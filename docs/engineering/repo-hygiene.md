@@ -1,0 +1,34 @@
+# Repository controls
+
+## Checks before merge
+
+[GitHub Actions](../../.github/workflows/check.yml) runs the same
+[`make check`](../../Makefile) command as contributors. It runs on every
+pull request, including title edits. The [checker](../../scripts/check.rb)
+covers the following cases.
+
+- Inline Markdown links to local files and directories must resolve to tracked
+  paths. Check anchors, reference links and external sites during review.
+- GitHub YAML must parse. Both issue forms must require all four spec fields.
+  Bug reports also require reproduction steps. Review the rendered forms for
+  layout and meaning.
+- A proposed title must have a lowercase type, optional scope, optional
+  breaking-change marker and a description, such as `fix(parser): handle blank lines`.
+
+These checks cover the repository. Reviewers still verify the evidence for
+each acceptance criterion. A requirement ID alone cannot prove test coverage.
+
+## GitHub settings
+
+| Control | Policy |
+| --- | --- |
+| [Rules for main](https://github.com/virajxp1/outpost/rules?ref=refs%2Fheads%2Fmain) | Require a pull request, resolved conversations and passing **Repository checks** on an up-to-date branch. Block force pushes and deletion. |
+| [Ownership](../../.github/CODEOWNERS) | Route reviews to the maintainer. With one maintainer, no second approval is required. |
+| Merging | Squash using the title and description. Delete merged branches automatically. |
+| [Actions security](https://docs.github.com/en/actions/reference/security/secure-use) | Pin actions to full commit SHAs. The check gets read-only access to repository contents and no persistent Git credentials. |
+| Vulnerabilities | Enable secret scanning, push protection, Dependabot alerts and security updates. Use [private reporting](../../SECURITY.md). |
+
+[Dependabot](../../.github/dependabot.yml) checks Actions weekly. When changing
+a required job name, run the new job successfully before switching the
+[required check](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
+Keep the old job until the rule points to the new one.

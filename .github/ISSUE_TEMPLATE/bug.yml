@@ -1,0 +1,39 @@
+name: Bug
+description: Report unexpected behavior and describe how to reproduce it.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: Expected behavior
+      description: What should happen? Link the relevant requirement if one exists.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Actual behavior and impact
+      description: What happened instead? Who did it affect and how?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include relevant inputs and environment. Remove secrets and personal data.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Which observable result would confirm the fix for the steps above?
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: Which related behaviors should stay the same?
+    validations:
+      required: true

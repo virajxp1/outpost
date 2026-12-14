@@ -1,0 +1,38 @@
+name: Change
+description: Propose a change to the product, repository or docs.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What
+      description: What will a user or contributor be able to do?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What problem does this solve and for whom?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Give one observable, testable result per criterion.
+      placeholder: |
+        - [ ] When I follow the setup link from the README, the setup guide opens.
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: Which related work will this change leave out?
+    validations:
+      required: true
+  - type: textarea
+    id: plan
+    attributes:
+      label: Plan (optional)
+      description: For complex changes, describe the approach, risks and checks.

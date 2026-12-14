@@ -1,0 +1,14 @@
+# Outpost documentation
+
+| To answer this question | Read or edit |
+| --- | --- |
+| Who needs Outpost, and how will we measure success? | [Vision](product/vision.md) |
+| Which decisions and outcomes come next? | [Roadmap](product/roadmap.md) |
+| What runs where, and what constraints shape it? | [Architecture](architecture/overview.md) |
+| How does a feature behave, and which tests prove it? | [Living specs](spec/README.md) |
+| How do I propose and verify a change? | [Workflow](engineering/workflow.md) |
+| What should I look for in review? | [Code standards](engineering/standards.md) |
+| What does GitHub enforce? | [Repository controls](engineering/repo-hygiene.md) |
+
+Keep each fact in one place and link to it. Follow the
+[shared rules](../AGENTS.md) when the product or plan changes.
