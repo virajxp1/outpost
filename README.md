@@ -13,13 +13,14 @@ There is no application to install or run yet.
 ## Check a change
 
 Run from the repository root with Git, Make and Ruby 2.6 or newer. No gems
-need to be installed. Stage new files first so the checks can see them.
+need to be installed. Install [actionlint](https://github.com/rhysd/actionlint)
+to lint workflows locally too. Stage new files first so the checks can see them.
 
 ```sh
 make check
 ```
 
-This checks local Markdown paths, GitHub YAML and the required issue fields.
+This checks local Markdown paths, GitHub YAML, workflows and the required issue fields.
 To include the same title check as CI, pass a proposed title.
 
 ```sh
