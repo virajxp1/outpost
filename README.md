@@ -1,8 +1,8 @@
 # Outpost
 
-Outpost is in product definition. The [roadmap](docs/product/roadmap.md)
-starts with choosing the first user task and defining how to tell it worked.
-There is no application to install or run yet.
+Outpost aims to let one developer hand off a coding task in the repository's
+devcontainer and get a GitHub draft pull request back for review. Start with
+the [roadmap](docs/product/roadmap.md) for the trial and first local milestone.
 
 ## Start here
 
