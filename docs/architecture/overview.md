@@ -5,13 +5,17 @@
 The [CLI](../../src/outpost/surfaces/cli/__init__.py) reads its version from
 installed package metadata. [Contract tests](../../tests/test_cli.py) exercise
 the console script. There is no live worker, database, cloud deployment or
-model client. The [roadmap](../product/roadmap.md) gates implementation.
+model client. Installing and testing the command requires no GitHub App,
+cloud project or paid model access. The [roadmap](../product/roadmap.md)
+describes the path from local execution to phone controls.
 
 ## Design for the first task
 
-One owner hands off a task and reviews the draft later. The first deployment
-uses local Docker on a disposable repository. Local tests can verify the
-protocol, budgets and repository transfer. They cannot establish VM network
+One owner hands off a task and reviews the draft later. Exercise lifecycle
+decisions offline, starting with cancellation before a worker starts. Use
+Docker for local execution. Before the core connects to GitHub, limit its
+App installation to a protected test repository. Local tests can verify
+the protocol, budgets and repository transfer. They cannot establish VM network
 isolation. The cloud design uses a dedicated GCP project and one short-lived
 Compute Engine VM per session.
 
