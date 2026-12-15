@@ -1,24 +1,29 @@
 # Roadmap
 
-## Decide whether to build
+The [goal](vision.md) is to hand off a coding task from a phone and receive a
+GitHub draft for review. Build the same flow locally first so each step can
+be tested before adding cloud infrastructure.
 
-Try ten real coding tasks on Claude Code on the web. Record any concrete
-blocker in the tracking issue. Proceed only if a task needs the repository's
-devcontainer, model and budget control, or a way into the live session.
-If all ten work without those gaps, stop here.
+## 1. Return a draft from the command line
 
-## 1. Return a draft from the CLI
+**Start offline.** Verify that the Python package installs and the command
+runs. Then test the task lifecycle locally. Start with a queued task that
+the owner cancels before a worker starts. This needs no GitHub access,
+cloud machine or paid model call.
 
-Before implementation, prepare a disposable repository with a GitHub App,
-a protected default branch and a read-only workflow token. Restrict Actions
-secrets to the default branch. Exclude repositories using
-`pull_request_target` or `workflow_run`.
+**Before connecting to GitHub**, use a disposable test repository so a
+mistake cannot affect a real project. Install a GitHub App for Outpost with
+access limited to that repository. Protect the default branch, keep the
+workflow token read-only and restrict Actions secrets to the default branch.
+Exclude repositories using `pull_request_target` or `workflow_run`.
 
-Run one task locally with Docker, OpenCode and the repository's devcontainer.
-The core owns the lifecycle, worker gateway, spending ledger and Git relay.
+**Complete the local flow.** Run OpenCode in the repository's devcontainer
+using Docker. The core manages the worker, applies model and spending limits,
+checks the proposed commits and publishes one branch for review.
 
-**Pass when** the CLI returns a GitHub draft, queued cancellation starts
-nothing, a budget refusal expires the task and worker loss produces `LOST`.
+**Pass when** the command returns a GitHub draft link, cancelling queued work
+starts no session, a budget refusal expires the task and worker loss produces
+`LOST`.
 The local canary must reject invalid session access, model requests and bundles.
 
 ## 2. Isolate each cloud session
@@ -34,8 +39,10 @@ core restart alone causes no task to become `LOST`.
 
 ## 3. Work from a phone
 
-Add the mobile control panel, Discord commands, file exchange and follow-up
-tasks on the same branch.
+Show startup progress, logs and spend on the mobile control panel. Let the
+owner extend or cancel work, exchange files and continue on the same branch
+with a fresh budget. Support starting and cancelling tasks from Discord.
+Send the review link back to the originating channel.
 
 **Pass when** the owner can get a draft with the laptop closed, untrusted
 outbox text cannot execute in the browser and another Discord user cannot
@@ -56,3 +63,9 @@ and extend gateway validation for the second request format.
 
 **Pass when** the same isolation tests pass for both agents, including the
 cases that must be refused.
+
+## Optional comparison
+
+To learn where self-hosting helps most, try ten real coding tasks on Claude
+Code on the web. Note where the repository environment, model controls or
+live access change the outcome. This comparison can run alongside development.

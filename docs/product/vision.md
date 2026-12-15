@@ -1,20 +1,26 @@
 # Outpost vision
 
-Outpost is a self-hosted way for one developer to hand off a coding task and
-review a draft pull request later. The owner should be able to start work from
-a phone with the laptop closed and keep the final merge decision on GitHub.
+## Hand off a task from your phone
 
-## When to build it
+A developer wants to send a coding task away and come back to a reviewable
+change, even with their laptop closed. Outpost is a self-hosted runner for
+one owner. The owner starts a task from the phone control panel, Discord or
+the command line, picks a repository and sets time and spending limits.
 
-A hosted coding session may already solve the problem. Self-hosting is worth
-the effort when real work stalls because the developer needs at least one of
-these capabilities.
+For example, ask the agent to fix a flaky checkout test. Outpost starts a fresh
+cloud machine, runs the agent in the repository's devcontainer and returns
+a draft pull request link to the same place the request came from. The machine
+is deleted after the session. The owner reviews the change on GitHub and
+decides whether to merge or ask for more work on the same branch.
 
-- Run the repository's devcontainer, including its Docker services.
-- Choose a model through OpenRouter and limit spend per task and per day.
-- Join an active session to inspect the agent, open a shell or forward a port.
+## What the owner controls
 
-Use the [ten-task trial](roadmap.md) to decide whether to proceed.
+- **Environment.** The repository defines the tools and Docker services used
+  to build and test the change.
+- **Model and cost.** The owner selects allowed OpenRouter models and sets
+  spending limits per task and per day.
+- **Access.** The owner can check progress, send files, join the running agent,
+  open a shell or forward a port while the task is active.
 
 ## Smallest valuable task
 
@@ -60,7 +66,6 @@ locally with Docker. Cloud isolation and phone controls come later.
 
 ## Open questions
 
-- Which task in the trial was blocked, and which missing capability caused it?
 - Which disposable repository, model and spending limits should the owner
   approve for the first live run?
 - If a task ends before a branch exists, should a follow-up start at the

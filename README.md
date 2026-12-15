@@ -1,8 +1,12 @@
 # Outpost
 
-Outpost aims to let one developer hand off a coding task in the repository's
-devcontainer and get a GitHub draft pull request back for review. Start with
-the [roadmap](docs/product/roadmap.md) for the trial and first local milestone.
+Outpost is a self-hosted coding runner. The goal is to send a task from your
+phone, close your laptop and review a draft pull request on GitHub. Each task
+gets a temporary machine running the repository's own development environment.
+You decide what to merge.
+
+The [roadmap](docs/product/roadmap.md) starts with one local task from the
+command line and builds toward cloud isolation and phone controls.
 
 ## Start here
 
