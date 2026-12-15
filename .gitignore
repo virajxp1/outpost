@@ -1,0 +1,22 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Local agent and workspace state
+.context/
+.claude/settings.local.json
+
+# Build output and dependencies (extend once the stack is chosen)
+node_modules/
+dist/
+build/
+coverage/
