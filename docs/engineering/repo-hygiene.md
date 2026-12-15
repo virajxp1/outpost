@@ -14,6 +14,9 @@ covers the following cases.
   layout and meaning.
 - A proposed title must have a lowercase type, optional scope, optional
   breaking-change marker and a description, such as `fix(parser): handle blank lines`.
+- Workflow files must pass [actionlint](https://github.com/rhysd/actionlint)
+  (expressions, contexts and job syntax). `make check` skips this step locally
+  when actionlint isn't installed, and CI always runs it.
 
 These checks cover the repository. Reviewers still verify the evidence for
 each acceptance criterion. A requirement ID alone cannot prove test coverage.
@@ -26,9 +29,10 @@ each acceptance criterion. A requirement ID alone cannot prove test coverage.
 | [Ownership](../../.github/CODEOWNERS) | Route reviews to the maintainer. With one maintainer, no second approval is required. |
 | Merging | Squash using the title and description. Delete merged branches automatically. |
 | [Actions security](https://docs.github.com/en/actions/reference/security/secure-use) | Pin actions to full commit SHAs. The check gets read-only access to repository contents and no persistent Git credentials. |
-| Vulnerabilities | Enable secret scanning, push protection, Dependabot alerts and security updates. Use [private reporting](../../SECURITY.md). |
+| Vulnerabilities | Enable secret scanning, push protection, CodeQL default setup, Dependabot alerts and security updates. Use [private reporting](../../SECURITY.md). |
 
-[Dependabot](../../.github/dependabot.yml) checks Actions weekly. When changing
+[Dependabot](../../.github/dependabot.yml) checks Actions weekly. It waits 7 days
+after each release and groups the updates into one PR. When changing
 a required job name, run the new job successfully before switching the
 [required check](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
 Keep the old job until the rule points to the new one.
