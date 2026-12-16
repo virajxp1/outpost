@@ -22,13 +22,17 @@ module ChangeSpec
       if heading
         section = heading[1].strip
         sections[section] = []
-      elsif section && !line.strip.empty?
+      elsif section
         sections[section] << line.strip
       end
     end
 
-    errors = HEADINGS.reject { |key| sections[key]&.any? }.map { |key| "Fill in '## #{key}'" }
-    header, divider, *rows = sections.fetch(ACCEPTANCE, []).grep(/^\|/)
+    missing = HEADINGS.reject { |key| sections.fetch(key, []).any? { |line| !line.empty? } }
+    errors = missing.map { |key| "Fill in '## #{key}'" }
+
+    # A Markdown row can omit the outer pipes. A blank line ends the table.
+    table = sections.fetch(ACCEPTANCE, []).drop_while { |line| !line.start_with?("|") }
+    header, divider, *rows = table.take_while { |line| !line.empty? }
     if !header&.match?(/^\|\s*Criterion\s*\|\s*Evidence\s*\|?$/i) ||
        !divider&.match?(/^\|\s*:?-+:?\s*\|\s*:?-+:?\s*\|?$/) ||
        rows.empty? || rows.any? { |row| !complete_row?(row) }
