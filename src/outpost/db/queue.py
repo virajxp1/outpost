@@ -1,7 +1,7 @@
 """Local task storage. One short transaction per public operation."""
 
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 import sqlalchemy as sa
@@ -78,6 +78,9 @@ class Queue:
             type(capacity) is not int or not 1 <= capacity <= 2**31 - 1
         ):
             raise ValueError("invalid capacity")
+        # SQLite otherwise creates prompt files with the process umask.
+        with suppress(FileExistsError):
+            path.touch(mode=0o600, exist_ok=False)
         self.engine = sa.create_engine(
             sa.URL.create("sqlite", database=str(path.resolve())),
             poolclass=sa.pool.NullPool,

@@ -1,5 +1,9 @@
 import subprocess
 from importlib.metadata import version
+from pathlib import Path
+
+from outpost.features.tasks import TaskEngine
+from outpost.kernel.tasks import Signal
 
 
 # CLI-1
@@ -15,3 +19,78 @@ def test_rejects_unknown_commands() -> None:
     result = subprocess.run(["outpost", "unknown"], capture_output=True, text=True)
     assert result.returncode == 2
     assert "unknown" in result.stderr
+
+
+def run_task(
+    path: Path, *args: str, prompt: str = ""
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["outpost", *args, "--db", str(path)],
+        input=prompt,
+        capture_output=True,
+        text=True,
+    )
+
+
+SUBMIT = ("submit", "team/repo", "--seconds", "600", "--budget-cents", "50")
+
+
+# CLI-3
+def test_owner_commands(tmp_path: Path) -> None:
+    path = tmp_path / "queue.db"
+    result = run_task(path, *SUBMIT, prompt="private task")
+    assert result.returncode == 0
+    assert result.stdout.strip() == "1 QUEUED team/repo"
+    assert path.stat().st_mode & 0o077 == 0
+    assert run_task(path, "status", "1").stdout == result.stdout
+    for _ in range(2):
+        cancelled = run_task(path, "cancel", "1")
+        assert cancelled.returncode == 0
+        assert cancelled.stdout.strip() == "1 CANCELLED team/repo"
+    assert TaskEngine(path, capacity=1).claim() is None
+    assert "private task" not in result.stdout + result.stderr
+
+
+# CLI-4
+def test_task_errors(tmp_path: Path) -> None:
+    path = tmp_path / "queue.db"
+    for args, prompt in [(SUBMIT, "  "), ((*SUBMIT[:-1], "0"), "private task")]:
+        result = run_task(path, *args, prompt=prompt)
+        assert result.returncode == 2
+        assert "private task" not in result.stderr
+        assert not path.exists()
+    missing = run_task(path, "status", "1")
+    assert missing.returncode == 1 and "not found" in missing.stderr
+    assert not path.exists()
+    storage = run_task(tmp_path, *SUBMIT, prompt="private task")
+    assert storage.returncode == 1
+    assert "private task" not in storage.stderr
+    assert "Traceback" not in storage.stderr
+
+
+# CLI-3, CLI-4
+def test_shipping_status(tmp_path: Path) -> None:
+    path = tmp_path / "queue.db"
+    assert run_task(path, *SUBMIT, prompt="test").returncode == 0
+    engine = TaskEngine(path, capacity=1)
+    task = engine.claim()
+    assert task and task.session_id
+    engine.signal(1, task.session_id, Signal.READY)
+    engine.signal(1, task.session_id, Signal.WORK_ACCEPTED)
+    refused = run_task(path, "cancel", "1")
+    assert refused.returncode == 1 and "SHIPPING" in refused.stderr
+    url = "https://github.com/team/repo/pull/5"
+    engine.finish_publication(1, url)
+    assert (
+        run_task(path, "status", "1").stdout.strip() == f"1 SUCCEEDED team/repo {url}"
+    )
+    assert run_task(path, "cancel", "99").returncode == 1
+
+
+# CLI-5
+def test_help() -> None:
+    for args in ([], ["--help"]):
+        result = subprocess.run(["outpost", *args], capture_output=True, text=True)
+        assert result.returncode == 0
+        for command in ("submit", "cancel", "status"):
+            assert command in result.stdout
