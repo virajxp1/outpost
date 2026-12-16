@@ -6,10 +6,10 @@ be tested before adding cloud infrastructure.
 
 ## 1. Return a draft from the command line
 
-**Start offline.** Verify that the Python package installs and the command
-runs. Then test the task lifecycle locally. Start with a queued task that
-the owner cancels before a worker starts. This needs no GitHub access,
-cloud machine or paid model call.
+**Start offline.** Let the owner cancel a queued task before a worker
+starts. When cancellation wins a race with a worker claiming the task,
+the task must stay cancelled and create no session. Test this locally
+without GitHub access, a cloud machine or a paid model call.
 
 **Before connecting to GitHub**, use a disposable test repository so a
 mistake cannot affect a real project. Install a GitHub App for Outpost with

@@ -20,3 +20,10 @@ node_modules/
 dist/
 build/
 coverage/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/

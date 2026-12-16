@@ -1,6 +1,12 @@
 .PHONY: check
 
 check:
+	uv sync --locked
+	uv run --no-sync ruff format --check src tests
+	uv run --no-sync ruff check src tests
+	uv run --no-sync basedpyright
+	uv run --no-sync pytest -q src tests
+	uv build
 	ruby scripts/check.rb
 	ruby scripts/test_check_spec.rb
 	ruby scripts/check_spec.rb

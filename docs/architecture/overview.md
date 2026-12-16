@@ -1,15 +1,95 @@
-# Architecture
+# Outpost architecture
 
-Outpost has no application runtime, services, persistent storage or deployment
-target. The repository runs [contributor checks](../engineering/repo-hygiene.md)
-locally and on GitHub. Their tools do not constrain the application stack.
+## Runnable surface
 
-## Design inputs
+The [CLI](../../src/outpost/surfaces/cli/__init__.py) reads its version from
+installed package metadata. [Contract tests](../../tests/test_cli.py) exercise
+the console script. There is no live worker, database, cloud deployment or
+model client. Installing and testing the command requires no GitHub App,
+cloud project or paid model access. The [roadmap](../product/roadmap.md)
+describes the path from local execution to phone controls.
 
-The [first user task](../product/roadmap.md) determines the system boundary.
-Before selecting infrastructure, identify the actor, the data that crosses
-each trust boundary, and the outcome when an external dependency fails.
+## Design for the first task
 
-As components ship, describe their responsibilities, source paths, interfaces
-and data ownership here. Explain the constraints behind the current design
-and link each component to its [behavior spec](../spec/README.md).
+One owner hands off a task and reviews the draft later. Exercise lifecycle
+decisions offline, starting with cancellation before a worker starts. Use
+Docker for local execution. Before the core connects to GitHub, limit its
+App installation to a protected test repository. Local tests can verify
+the protocol, budgets and repository transfer. They cannot establish VM network
+isolation. The cloud design uses a dedicated GCP project and one short-lived
+Compute Engine VM per session.
+
+Use Python 3.12 so the CLI, core and worker share one set of typed messages.
+Keep server dependencies out of the installed CLI. The following paths are
+the intended boundaries under `src/outpost/` as capabilities are added.
+
+| Boundary | Responsibility |
+| --- | --- |
+| `kernel/` | Shared Pydantic models, event types, worker messages, the transition table and compute contract. No I/O or feature imports. |
+| `surfaces/cli/` | Owner commands. Use Typer when commands need dispatch. Leave decisions to the core. |
+| `app.py` and `features/` | One FastAPI process wires the owner API, task queue, sessions, gateway, files, events and spending ledger. The owner listener binds to loopback. The worker listener uses a separate private address. |
+| `db/` | SQLModel with SQLite and Alembic. One core owns persistent writes. Atomically reserve budget and compare task states so simultaneous requests cannot claim the same capacity. |
+| `adapters/compute/` | Docker and Compute Engine implement create, delete and list operations. Both run the same contract tests. |
+| `worker/main.py` | Separate process. Fetch the base bundle, start the repository devcontainer and drive a pinned OpenCode server over HTTP. Treat the entire environment, including hooks, as untrusted. |
+
+Keep orchestration in named steps beside each feature's tests. Owner commands
+call tasks, tasks call sessions, and sessions use the gateway, spending and
+file APIs. Import other features through their public API. Return events
+instead of importing the caller. Add a shared interface when two implementations
+need the same contract.
+
+## Data and authority
+
+1. **Owner to core.** Admit only the configured owner and repositories. On
+   GCP, expose the owner listener through Tailscale Serve and reject missing
+   or mismatched identity. The core chooses the task number, base SHA and
+   branch. Only the owner decides whether to merge.
+2. **Core to worker.** Keep task state, events, token hashes, reservations and
+   settlements in SQLite. Store repository mirrors, bundles, file transfers,
+   session exports and gateway identity on the core's persistent disk. The
+   worker gets a repository snapshot and a revocable token for one session.
+   It gets no GitHub, model or cloud credentials.
+3. **Worker to gateway.** Use private HTTPS with the core certificate pinned.
+   Reject requests outside the session. Proxy only approved model requests
+   and registry downloads. Keep real keys in the core. In GCE, use no public
+   address or service account on the VM and restrict outbound traffic and
+   DNS to core services. Registry uploads and networked CI remain exposure
+   risks even with this policy.
+4. **Core to GitHub.** Accept one fast-forward ref descended from the assigned
+   base. Validate objects, size and every commit. Reject changes to `.github/`
+   or `.gitmodules`. Only the core's GitHub App pushes `outpost/<root task>`
+   and opens a draft. Treat agent text as untrusted and keep it inert in the
+   description. Check target repository safeguards before accepting work.
+
+## Time and spending
+
+The workload tolerates cold starts. A cached boot estimate of 90–180 seconds
+is a planning assumption. Use separate deadlines for worker contact and
+devcontainer startup. Example policy values are three concurrent tasks,
+oldest first, a two-hour task limit, 15 minutes without agent activity and an
+eight-hour VM ceiling enforced by the cloud provider.
+
+Reserve estimated input and maximum output cost before forwarding a model
+request. Charge against both the task and the UTC day. The proposed examples
+are USD 5 and USD 25 respectively. Require approved models and zero-retention
+routing. Refuse a reservation that does not fit, then expire the task. Settle
+to reported cost or keep the reservation for an interrupted stream. The
+estimate cannot guarantee the final invoice. Use a provider credit limit as
+a backstop. Infrastructure costs are separate.
+
+## Failure and recovery
+
+- Claim queued tasks with a conditional state update. A losing caller stops.
+  Queued cancellation allocates no compute. Cancellation during shipping
+  returns a conflict to avoid racing publication.
+- Expect a first heartbeat within six minutes and an agent start within 30.
+  Once running, expect contact every five seconds. Mark the task lost after
+  60 seconds of silence. Measure silence from the later of last contact and
+  core restart. Heartbeats alone do not count as agent activity.
+- On a terminal exit, allow up to 60 seconds for a final bundle. Revoke access,
+  stop in-flight calls, settle reservations and delete compute even on failure.
+  For expired or lost tasks, preserve the latest valid work on the task branch
+  when available. A rejected bundle must never be published.
+- On restart, retry publication for tasks still shipping without duplicating
+  results. Reconcile only machines labelled for this installation whose tasks
+  are terminal or unknown. Liveness checks own the lost state.
