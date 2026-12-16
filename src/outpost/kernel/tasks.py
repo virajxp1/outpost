@@ -7,7 +7,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 class TaskRequest(BaseModel):
     model_config = ConfigDict(
-        strict=True, frozen=True, extra="forbid", str_strip_whitespace=True
+        strict=True,
+        revalidate_instances="always",
+        frozen=True,
+        extra="forbid",
+        str_strip_whitespace=True,
     )
 
     repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")

@@ -1,7 +1,7 @@
 .PHONY: check
 
 check:
-	uv sync --locked
+	uv sync --locked --extra core
 	uv run --no-sync ruff format --check src tests
 	uv run --no-sync ruff check src tests
 	uv run --no-sync basedpyright

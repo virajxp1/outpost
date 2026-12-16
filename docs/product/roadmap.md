@@ -6,11 +6,6 @@ be tested before adding cloud infrastructure.
 
 ## 1. Return a draft from the command line
 
-**Start offline.** Let the owner cancel a queued task before a worker
-starts. When cancellation wins a race with a worker claiming the task,
-the task must stay cancelled and create no session. Test this locally
-without GitHub access, a cloud machine or a paid model call.
-
 **Before connecting to GitHub**, use a disposable test repository so a
 mistake cannot affect a real project. Install a GitHub App for Outpost with
 access limited to that repository. Protect the default branch, keep the

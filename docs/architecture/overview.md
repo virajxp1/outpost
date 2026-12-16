@@ -4,7 +4,8 @@
 
 The [CLI](../../src/outpost/surfaces/cli/__init__.py) reads its version from
 installed package metadata. [Contract tests](../../tests/test_cli.py) exercise
-the console script. There is no live worker, database, cloud deployment or
+the console script. The [offline task engine](../spec/tasks.md)
+stores tasks and events locally. There is no live worker, cloud deployment or
 model client. Installing and testing the command requires no GitHub App,
 cloud project or paid model access. The [roadmap](../product/roadmap.md)
 describes the path from local execution to phone controls.
@@ -37,6 +38,19 @@ call tasks, tasks call sessions, and sessions use the gateway, spending and
 file APIs. Import other features through their public API. Return events
 instead of importing the caller. Add a shared interface when two implementations
 need the same contract.
+
+## Local queue
+
+Install the optional core with `uv sync --locked --extra core`. The
+[queue](../../src/outpost/db/queue.py) runs Alembic operations under the same
+SQLite writer lock as initialization. SQLite application and schema IDs
+identify the file. Each mutation takes `BEGIN IMMEDIATE` before reading state,
+capacity or queue order. The conditional update, logical session (one ID on
+the task) and event commit together. No worker or network I/O runs inside
+the transaction. A lock timeout surfaces as a storage error, never as a
+successful claim. Keep the database on a local disk in an owner-only directory.
+Prompts are stored in plaintext. Session IDs correlate requests and confer no
+authentication.
 
 ## Data and authority
 

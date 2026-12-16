@@ -11,6 +11,13 @@ dependencies = [
 [project.scripts]
 outpost = "outpost.surfaces.cli:main"
 
+[project.optional-dependencies]
+core = [
+    "alembic>=1.15,<2",
+    "sqlalchemy>=2.0,<2.1",
+    "sqlmodel>=0.0.24,<0.1",
+]
+
 [build-system]
 requires = ["uv_build==0.11.33"]
 build-backend = "uv_build"
