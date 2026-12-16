@@ -35,7 +35,7 @@ Include the tests and any affected docs in the same PR.
    acceptance criterion, including any manual checks the change needs.
 2. Use a [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
    title such as `docs: explain how to verify a change`. Fill in the template
-   and link the issue when one exists.
+   and link the issue when one exists. [Check the draft](repo-hygiene.md) locally.
 3. Pair each criterion with a named test or reproducible check and its result.
    For example, for a corrected link, give the starting page, the link text
    and the page that opened. Record any gaps or failures.

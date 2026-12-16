@@ -51,4 +51,3 @@ end
 end
 
 abort errors.join("\n") unless errors.empty?
-puts "Repository checks passed"

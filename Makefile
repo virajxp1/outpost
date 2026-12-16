@@ -8,4 +8,11 @@ check:
 	uv run --no-sync pytest -q src tests
 	uv build
 	ruby scripts/check.rb
-	@if command -v actionlint >/dev/null; then actionlint; else echo "actionlint not installed; CI runs it (brew install actionlint)"; fi
+	ruby scripts/test_check_spec.rb
+	ruby scripts/check_spec.rb
+	@if [ "$$CI" = true ] || command -v actionlint >/dev/null; then \
+		actionlint; \
+	else \
+		echo "actionlint not installed; CI runs it (brew install actionlint)"; \
+	fi
+	@echo "Repository checks passed"

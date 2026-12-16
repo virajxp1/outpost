@@ -4,7 +4,7 @@
 
 [GitHub Actions](../../.github/workflows/check.yml) runs the same
 [`make check`](../../Makefile) command as contributors. It runs on every
-pull request, including title edits. The [checker](../../scripts/check.rb)
+pull request, including edits to the title or description. The [checker](../../scripts/check.rb)
 covers the following cases.
 
 - Inline Markdown links to local files and directories must resolve to tracked
@@ -14,9 +14,13 @@ covers the following cases.
   layout and meaning.
 - A proposed title must have a lowercase type, optional scope, optional
   breaking-change marker and a description, such as `fix(parser): handle blank lines`.
+- [Change specs](../../scripts/check_spec.rb) use the [template](../../.github/pull_request_template.md)
+  headings and evidence table. Fill in What, Why and Out of scope. Give every
+  criterion a result in the second column. Escape literal table pipes with
+  a backslash. To check a draft locally, run `PR_BODY_FILE=path/to/draft.md make check`.
 - Workflow files must pass [actionlint](https://github.com/rhysd/actionlint)
   (expressions, contexts and job syntax). `make check` skips this step locally
-  when actionlint isn't installed, and CI always runs it.
+  when actionlint isn't installed, and CI requires the checksum-verified binary.
 
 These checks cover the repository. Reviewers still verify the evidence for
 each acceptance criterion. A requirement ID alone cannot prove test coverage.
@@ -32,7 +36,12 @@ each acceptance criterion. A requirement ID alone cannot prove test coverage.
 | Vulnerabilities | Enable secret scanning, push protection, CodeQL default setup, Dependabot alerts and security updates. Use [private reporting](../../SECURITY.md). |
 
 [Dependabot](../../.github/dependabot.yml) checks Actions weekly. It waits 7 days
-after each release and groups the updates into one PR. When changing
+after each release and groups the updates into one PR. Only Dependabot's
+own PRs use its generated description. Their scope is dependency updates for
+maintenance or security. Check that the diff is limited to the named packages
+and their lock or pin changes, then verify CI. Review behavior changes separately.
+
+When changing
 a required job name, run the new job successfully before switching the
 [required check](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
 Keep the old job until the rule points to the new one.

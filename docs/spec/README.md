@@ -12,8 +12,9 @@ and its tests.
    use the trigger and expected response, following the
    [EARS pattern](https://alistairmavin.com/ears/).
 3. Include the relevant limits, invalid inputs and failure cases.
-4. Map each ID to its test. Include the ID in the test name or a comment
-   so a search finds both.
+4. Link each ID to its tracked test file with a relative Markdown link.
+   Give the test name and put the ID in the test name or a comment.
+   A moved file will then break the link check. Review the assertion too.
 
 Keep the ID when you refine the same requirement. Delete obsolete requirements
 without renumbering the rest or reusing their IDs.
