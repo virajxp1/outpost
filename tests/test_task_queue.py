@@ -81,10 +81,17 @@ def test_cancel_before_claim(tmp_path: Path, job: TaskRequest) -> None:
 
 
 # TASK-3
-def test_reject_foreign_database(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "schema",
+    [
+        "CREATE TABLE existing (id INTEGER)",
+        "CREATE VIEW existing AS SELECT 1",
+    ],
+)
+def test_reject_foreign_database(tmp_path: Path, schema: str) -> None:
     path = tmp_path / "other.db"
     with closing(sqlite3.connect(path)) as db:
-        db.execute("CREATE TABLE existing (id INTEGER)")
+        db.execute(schema)
     with pytest.raises(ValueError, match="unsupported"):
         TaskEngine(path)
     with closing(sqlite3.connect(path)) as db:
@@ -99,3 +106,14 @@ def test_revalidate_before_enqueue(tmp_path: Path, job: TaskRequest) -> None:
     with pytest.raises(ValueError):
         engine.submit(job.model_copy(update={"budget_cents": -1}))
     assert engine.claim() is None
+
+
+# TASK-3
+def test_private_database(tmp_path: Path, job: TaskRequest) -> None:
+    target = tmp_path / "queue #1 ? 🌊.db"
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    engine = TaskEngine(link)
+    assert target.stat().st_mode & 0o077 == 0
+    task = engine.submit(job)
+    assert TaskEngine(target).get(task.number).request == job
