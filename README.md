@@ -1,8 +1,12 @@
 # Outpost
 
-Outpost is in product definition. The [roadmap](docs/product/roadmap.md)
-starts with choosing the first user task and defining how to tell it worked.
-There is no application to install or run yet.
+Outpost is a self-hosted coding runner. The goal is to send a task from your
+phone, close your laptop and review a draft pull request on GitHub. Each task
+gets a temporary machine running the repository's own development environment.
+You decide what to merge.
+
+The [roadmap](docs/product/roadmap.md) starts with one local task from the
+command line and builds toward cloud isolation and phone controls.
 
 ## Start here
 
