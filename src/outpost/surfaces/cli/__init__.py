@@ -1,13 +1,106 @@
-"""Command-line entry point."""
+"""Offline owner commands. Load the optional core only for local tasks."""
 
-from argparse import ArgumentParser
+import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from importlib.metadata import version
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated
+
+import typer
+from pydantic import ValidationError
+
+from outpost.kernel.tasks import TaskConflict, TaskRequest
+
+if TYPE_CHECKING:
+    from outpost.db.queue import Task
+    from outpost.features.tasks import TaskEngine
+
+app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
+Database = Annotated[Path, typer.Option("--db", help="Path to a private SQLite file.")]
+
+
+@app.callback(invoke_without_command=True)
+def root(
+    ctx: typer.Context, version_flag: Annotated[bool, typer.Option("--version")] = False
+) -> None:
+    """Manage local Outpost tasks."""
+    if version_flag:
+        typer.echo(f"outpost {version('outpost')}")
+        raise typer.Exit()
+    if ctx.invoked_subcommand is None:
+        typer.echo(ctx.get_help())
+
+
+@contextmanager
+def _open(path: Path, *, create: bool = False) -> Generator["TaskEngine", None, None]:
+    try:
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from outpost.features.tasks import TaskEngine, TaskNotFound
+    except ModuleNotFoundError as error:
+        typer.echo(
+            "Local commands require outpost[core]. Use uv run --extra core.", err=True
+        )
+        raise typer.Exit(1) from error
+
+    try:
+        if not create and not path.is_file():
+            raise TaskNotFound
+        yield TaskEngine(path)
+    except TaskNotFound:
+        typer.echo("Task or database not found.", err=True)
+    except TaskConflict as error:
+        typer.echo(str(error), err=True)
+    except (SQLAlchemyError, OSError, ValueError):
+        typer.echo(
+            "Cannot use task database. Check the file and permissions.", err=True
+        )
+    else:
+        return
+    raise typer.Exit(1)
+
+
+def _show(task: "Task") -> None:
+    result = f" {task.draft_url}" if task.draft_url else ""
+    typer.echo(f"{task.number} {task.state} {task.request.repository}{result}")
+
+
+@app.command()
+def submit(
+    repository: str,
+    db: Database,
+    seconds: Annotated[int, typer.Option()],
+    budget_cents: Annotated[int, typer.Option()],
+) -> None:
+    """Queue a task for OWNER/REPO. Read its prompt from standard input."""
+    try:
+        request = TaskRequest(
+            repository=repository,
+            prompt=sys.stdin.read(),
+            time_limit_seconds=seconds,
+            budget_cents=budget_cents,
+        )
+    except ValidationError as error:
+        fields = ", ".join(str(item["loc"][0]) for item in error.errors())
+        raise typer.BadParameter(f"Check task fields: {fields}") from error
+    with _open(db, create=True) as engine:
+        _show(engine.submit(request))
+
+
+@app.command()
+def status(number: int, db: Database) -> None:
+    """Show the saved state and any draft link."""
+    with _open(db) as engine:
+        _show(engine.get(number))
+
+
+@app.command()
+def cancel(number: int, db: Database) -> None:
+    """Cancel a queued or active task before shipping."""
+    with _open(db) as engine:
+        _show(engine.cancel(number))
 
 
 def main() -> None:
-    parser = ArgumentParser(prog="outpost")
-    parser.add_argument(
-        "--version", action="version", version=f"%(prog)s {version('outpost')}"
-    )
-    parser.parse_args()
-    parser.print_help()
+    app()

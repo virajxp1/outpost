@@ -5,9 +5,9 @@ phone, close your laptop and review a draft pull request on GitHub. The design
 gives each task a temporary machine running the repository's own environment.
 You decide what to merge.
 
-The CLI currently supports help and version information. The
-[roadmap](docs/product/roadmap.md) starts with local task management and
-builds toward cloud isolation and phone controls.
+The [offline task engine](docs/spec/tasks.md) saves tasks locally. You can
+submit, inspect and cancel them. Worker execution and draft publication
+remain on the [roadmap](docs/product/roadmap.md).
 
 ## Start here
 
@@ -19,13 +19,31 @@ builds toward cloud isolation and phone controls.
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and
 run from the repository root. uv uses Python 3.12 and installs locked packages
-on first use. The [CLI](docs/spec/cli.md) prints help and version information.
-It does not start tasks or contact any services.
+on first use. The [CLI](docs/spec/cli.md)
+works without a GitHub account, cloud project or model access.
 
 ```sh
 uv run --locked outpost --version
 uv run --locked outpost --help
 ```
+
+## Try the local queue
+
+Use a private directory outside your checkout. The database stores prompts
+in plaintext. Read the prompt from standard input and specify the time limit
+in seconds and the budget in USD cents. This example creates a fresh queue.
+
+```sh
+db="$(mktemp -d)/tasks.db"
+printf '%s\n' 'Fix the checkout test' | uv run --locked --extra core outpost submit \
+  team/repo --seconds 600 --budget-cents 50 --db "$db"
+uv run --locked --extra core outpost status 1 --db "$db"
+uv run --locked --extra core outpost cancel 1 --db "$db"
+```
+
+Expect `1 QUEUED team/repo` twice, then `1 CANCELLED team/repo`.
+Reuse the same database path and the number from submit for later commands.
+Only the trusted core API can claim work. No background worker starts here.
 
 ## Check a change
 
