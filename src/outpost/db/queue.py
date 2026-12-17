@@ -55,12 +55,13 @@ def _create_tables(op: Operations) -> None:
     op.create_table("settings", sa.Column("capacity", sa.Integer, nullable=False))
 
 
-def _migrate(connection: sa.Connection) -> None:
+def _migrate(connection: sa.Connection, *, create: bool) -> None:
     version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
     app_id = connection.exec_driver_sql("PRAGMA application_id").scalar_one()
     op = Operations(MigrationContext.configure(connection))
     if (
-        not app_id
+        create
+        and not app_id
         and not version
         and connection.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1").first()
         is None
@@ -78,15 +79,18 @@ def _migrate(connection: sa.Connection) -> None:
 
 
 class Queue:
-    def __init__(self, path: Path, capacity: int | None) -> None:
+    def __init__(
+        self, path: Path, capacity: int | None, *, create: bool = True
+    ) -> None:
         if capacity is not None and (
             type(capacity) is not int or not 1 <= capacity <= 2**31 - 1
         ):
             raise ValueError("invalid capacity")
         # Resolve first so even a dangling link gets an owner-only target.
         path = path.resolve()
-        with suppress(FileExistsError):
-            path.touch(mode=0o600, exist_ok=False)
+        if create:
+            with suppress(FileExistsError):
+                path.touch(mode=0o600, exist_ok=False)
         # Do not let SQLite recreate a missing file with the process umask.
         self.engine = sa.create_engine(
             sa.URL.create(
@@ -97,7 +101,7 @@ class Queue:
         )
         with self.write() as db:
             connection = db.connection()
-            _migrate(connection)
+            _migrate(connection, create=create)
             if capacity is not None:
                 saved = connection.exec_driver_sql(
                     "SELECT capacity FROM settings"

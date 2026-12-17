@@ -71,6 +71,13 @@ def _transition(
     return task
 
 
+def _shipped(db: Session, number: int) -> bool:
+    shipping = select(Event).where(
+        Event.number == number, Event.state == State.SHIPPING
+    )
+    return db.exec(shipping).first() is not None
+
+
 class TaskEngine:
     def __init__(
         self,
@@ -78,8 +85,10 @@ class TaskEngine:
         *,
         capacity: int | None = None,
         clock: Callable[[], float] = time,
+        create: bool = True,
     ) -> None:
-        self._queue = Queue(path, capacity)
+        """With create=False, open only an existing Outpost database."""
+        self._queue = Queue(path, capacity, create=create)
         self._capacity = capacity
         self._clock = clock
 
@@ -164,7 +173,10 @@ class TaskEngine:
                 return _transition(db, task, due, now)
             if contact:
                 task.last_contact = received
-            if signal == Signal.HEARTBEAT:
+            # A repeated READY is a delivery retry, not a new transition.
+            if signal == Signal.HEARTBEAT or (
+                signal == Signal.READY and task.state == State.RUNNING
+            ):
                 return task
             return _transition(db, task, _TARGET[signal], now)
 
@@ -201,6 +213,12 @@ class TaskEngine:
         with self._queue.write() as db:
             task = _get(db, number)
             if task.state == State.SUCCEEDED and draft_url == task.draft_url:
+                return task
+            if (
+                draft_url is None
+                and task.state == State.FAILED
+                and _shipped(db, number)
+            ):
                 return task
             if task.state != State.SHIPPING:
                 raise TaskConflict("task is not shipping")
