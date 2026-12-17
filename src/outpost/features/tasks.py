@@ -142,23 +142,27 @@ class TaskEngine:
         observed_at: float | None = None,
     ) -> Task:
         """Apply a trusted report. A due timeout wins over a late report."""
-        received = self._clock() if observed_at is None else observed_at
         with self._queue.write() as db:
             task = _get(db, number)
             if task.state not in _ACTIVE or task.session_id != session_id:
                 raise TaskConflict("inactive or mismatched session")
+            # Read the clock under the writer lock so a report that waited
+            # behind another writer is never older than what that writer saved.
             now = self._clock()
-            latest = max(
-                t
-                for t in (task.claimed_at, task.restarted_at, task.last_contact)
-                if t is not None
+            received = now if observed_at is None else observed_at
+            contact = signal in (Signal.HEARTBEAT, Signal.READY)
+            floors = (
+                task.claimed_at,
+                task.restarted_at,
+                task.last_contact if contact else None,
             )
+            latest = max(t for t in floors if t is not None)
             if not latest <= received <= now:
                 raise TaskConflict("stale or future session report")
             due = _due(task, now)
             if due is not None:
                 return _transition(db, task, due, now)
-            if signal in (Signal.HEARTBEAT, Signal.READY):
+            if contact:
                 task.last_contact = received
             if signal == Signal.HEARTBEAT:
                 return task
@@ -204,7 +208,7 @@ class TaskEngine:
                 return _transition(db, task, State.FAILED, self._clock())
             repo = re.escape(task.request.repository)
             if not re.fullmatch(
-                rf"https://github\.com/{repo}/pull/[1-9][0-9]*", draft_url
+                rf"https://github\.com/(?i:{repo})/pull/[1-9][0-9]*", draft_url
             ):
                 raise ValueError("invalid draft URL for this repository")
             return _transition(db, task, State.SUCCEEDED, self._clock(), draft_url)
