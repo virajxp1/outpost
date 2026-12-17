@@ -62,6 +62,12 @@ def test_task_errors(tmp_path: Path) -> None:
     missing = run_task(path, "status", "1")
     assert missing.returncode == 1 and "not found" in missing.stderr
     assert not path.exists()
+    foreign = tmp_path / "notes.txt"
+    foreign.write_bytes(b"")
+    for command in ("status", "cancel"):
+        refused = run_task(foreign, command, "1")
+        assert refused.returncode == 1 and "Cannot use" in refused.stderr
+    assert foreign.read_bytes() == b""
     storage = run_task(tmp_path, *SUBMIT, prompt="private task")
     assert storage.returncode == 1
     assert "private task" not in storage.stderr
