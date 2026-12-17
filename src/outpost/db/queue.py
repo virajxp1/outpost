@@ -59,7 +59,12 @@ def _migrate(connection: sa.Connection) -> None:
     version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
     app_id = connection.exec_driver_sql("PRAGMA application_id").scalar_one()
     op = Operations(MigrationContext.configure(connection))
-    if not app_id and not version and not sa.inspect(connection).get_table_names():
+    if (
+        not app_id
+        and not version
+        and connection.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1").first()
+        is None
+    ):
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
@@ -78,11 +83,15 @@ class Queue:
             type(capacity) is not int or not 1 <= capacity <= 2**31 - 1
         ):
             raise ValueError("invalid capacity")
-        # SQLite otherwise creates prompt files with the process umask.
+        # Resolve first so even a dangling link gets an owner-only target.
+        path = path.resolve()
         with suppress(FileExistsError):
             path.touch(mode=0o600, exist_ok=False)
+        # Do not let SQLite recreate a missing file with the process umask.
         self.engine = sa.create_engine(
-            sa.URL.create("sqlite", database=str(path.resolve())),
+            sa.URL.create(
+                "sqlite", database=path.as_uri(), query={"uri": "true", "mode": "rw"}
+            ),
             poolclass=sa.pool.NullPool,
             hide_parameters=True,
         )

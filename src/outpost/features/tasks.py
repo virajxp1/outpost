@@ -158,11 +158,10 @@ class TaskEngine:
             due = _due(task, now)
             if due is not None:
                 return _transition(db, task, due, now)
+            if signal in (Signal.HEARTBEAT, Signal.READY):
+                task.last_contact = received
             if signal == Signal.HEARTBEAT:
-                task.last_contact = received
                 return task
-            if signal == Signal.READY:
-                task.last_contact = received
             return _transition(db, task, _TARGET[signal], now)
 
     def restart(self) -> None:
