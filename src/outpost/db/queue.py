@@ -18,6 +18,9 @@ class Task(SQLModel, table=True):
     state: State
     session_id: str | None = Field(default=None, unique=True)
     claimed_at: float | None = None
+    last_contact: float | None = None
+    restarted_at: float | None = None
+    draft_url: str | None = None
 
     @property
     def request(self) -> TaskRequest:
@@ -52,6 +55,28 @@ def _create_tables(op: Operations) -> None:
     op.create_table("settings", sa.Column("capacity", sa.Integer, nullable=False))
 
 
+def _migrate(connection: sa.Connection) -> None:
+    version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
+    app_id = connection.exec_driver_sql("PRAGMA application_id").scalar_one()
+    op = Operations(MigrationContext.configure(connection))
+    if (
+        not app_id
+        and not version
+        and connection.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1").first()
+        is None
+    ):
+        connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
+        _create_tables(op)
+        version = 1
+    elif app_id != 0x4F555450 or version not in (1, 2):
+        raise ValueError("unsupported task database")
+    if version == 1:
+        for name in ("last_contact", "restarted_at"):
+            op.add_column("task", sa.Column(name, sa.Float()))
+        op.add_column("task", sa.Column("draft_url", sa.String))
+        connection.exec_driver_sql("PRAGMA user_version = 2")
+
+
 class Queue:
     def __init__(self, path: Path, capacity: int | None) -> None:
         if capacity is not None and (
@@ -72,21 +97,7 @@ class Queue:
         )
         with self.write() as db:
             connection = db.connection()
-            version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
-            app_id = connection.exec_driver_sql("PRAGMA application_id").scalar_one()
-            if (
-                not app_id
-                and not version
-                and connection.exec_driver_sql(
-                    "SELECT 1 FROM sqlite_master LIMIT 1"
-                ).first()
-                is None
-            ):
-                connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
-                _create_tables(Operations(MigrationContext.configure(connection)))
-                connection.exec_driver_sql("PRAGMA user_version = 1")
-            elif app_id != 0x4F555450 or version != 1:
-                raise ValueError("unsupported task database")
+            _migrate(connection)
             if capacity is not None:
                 saved = connection.exec_driver_sql(
                     "SELECT capacity FROM settings"

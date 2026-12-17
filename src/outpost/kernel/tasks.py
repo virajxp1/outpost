@@ -55,3 +55,39 @@ _NEXT = {
 def check_transition(current: State, target: State) -> None:
     if target not in _NEXT.get(current, set()):
         raise TaskConflict(f"cannot change {current} to {target}")
+
+
+class Signal(StrEnum):
+    """Facts reported by the trusted core for a specific session."""
+
+    HEARTBEAT = "HEARTBEAT"
+    READY = "READY"
+    WORK_ACCEPTED = "WORK_ACCEPTED"
+    FAILURE = "FAILURE"
+    BUDGET_REFUSED = "BUDGET_REFUSED"
+
+
+def timeout(
+    state: State,
+    now: float,
+    claimed_at: float,
+    limit: int,
+    last_contact: float | None,
+    restarted_at: float | None,
+) -> State | None:
+    elapsed = now - claimed_at
+    if elapsed >= limit:
+        return State.EXPIRED
+    if state == State.STARTING:
+        if elapsed >= 1800 or (last_contact is None and elapsed >= 360):
+            return State.LOST
+    elif state == State.RUNNING:
+        assert last_contact is not None
+        baseline = (
+            max(last_contact, restarted_at)
+            if restarted_at is not None
+            else last_contact
+        )
+        if now - baseline >= 60:
+            return State.LOST
+    return None

@@ -29,3 +29,25 @@ a snapshot. The core must use the result of a successful claim to start work.
 | TASK-4 | The first configured capacity (1 through 2,147,483,647) applies to the file. Refuse mismatches and unconfigured claims. Claim the lowest queued number and set STARTING with a unique session ID and claim time. Return None if empty or at capacity. Only STARTING and RUNNING hold slots. | [test_claim_order_and_capacity](../../tests/test_task_queue.py) |
 | TASK-5 | Cancelling a queued task prevents any session. Active cancellation releases the slot and retains the closed session ID for audit. Cancelling again returns CANCELLED without another event. | [test_cancel_before_claim](../../tests/test_task_queue.py), [test_cancel_after_claim_keeps_session_across_reopen](../../tests/test_task_races.py) |
 | TASK-6 | Competing claims cannot take the same task or exceed capacity. A claim racing cancellation either loses and returns None, or commits first and the subsequent cancellation closes that session. | [test_competing_connections_claim_capacity_once](../../tests/test_task_races.py), [test_cancel_claim_race_has_one_serialized_outcome](../../tests/test_task_races.py) |
+
+## Driving a session
+
+The trusted core calls `restart()` once at boot before accepting traffic.
+It calls `sweep()` periodically and submits [signals](../../src/outpost/kernel/tasks.py)
+as they arrive. The engine runs no timer in the background. Reads never
+advance time. The first committed change wins a race with cancellation.
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| TASK-7 | Only the matching STARTING or RUNNING session can report. HEARTBEAT records contact without advancing state. READY records contact and moves STARTING to RUNNING. At 360 seconds from claim without first contact, or 1,800 seconds without READY, mark LOST. | [test_startup](../../tests/test_task_lifecycle.py), [test_session_guard](../../tests/test_task_lifecycle.py) |
+| TASK-8 | At 60 seconds of running silence from the later of last contact and core restart, mark LOST. Opening the database grants no grace. Reject a report observed by the core before claim or restart, or in the future. Also reject HEARTBEAT or READY observed before the last contact. Without `observed_at`, read the receipt time after acquiring the writer lock. | [test_silence](../../tests/test_task_lifecycle.py), [test_restart_grace](../../tests/test_task_lifecycle.py), [test_delayed_contact](../../tests/test_task_lifecycle.py), [test_report_waiting_for_lock](../../tests/test_task_lifecycle.py), [test_buffered_exit_after_later_contact](../../tests/test_task_lifecycle.py) |
+| TASK-9 | On a sweep or valid signal, check the limit from claim before checking loss or applying the signal. At the limit or on BUDGET_REFUSED, close as EXPIRED. FAILURE closes as FAILED. Return any slot immediately. | [test_time_limit](../../tests/test_task_lifecycle.py), [test_exit](../../tests/test_task_lifecycle.py) |
+| TASK-10 | WORK_ACCEPTED moves RUNNING to SHIPPING, releases the slot and blocks cancellation. List pending publications across restarts. Commit SUCCEEDED with an HTTPS GitHub draft URL for the task's repository, ignoring case as GitHub does, and a positive pull number, or FAILED on definitive publication failure. Replaying the same success is harmless. Reject a different result. | [test_recover_publication](../../tests/test_task_lifecycle.py), [test_publication_failure](../../tests/test_task_lifecycle.py), [test_draft_url_ignores_repository_case](../../tests/test_task_lifecycle.py) |
+
+Use the core's Unix clock in seconds. When dispatching a buffered signal,
+pass the original core receipt time as `observed_at`. Never trust a worker's
+clock. The core sends WORK_ACCEPTED only after validating the result.
+The publisher must reconcile by task number before retrying a pending item.
+On a transient error, leave it pending. Use `finish_publication(number, None)`
+only for a definitive failure. SQLite cannot make an external publication
+atomic with its local acknowledgement.
