@@ -1,7 +1,10 @@
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from sqlmodel import Session
 
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
@@ -207,3 +210,46 @@ def test_delayed_contact(engine: TaskEngine, clock: Clock) -> None:
             engine.signal(1, session, Signal.HEARTBEAT, observed_at=stamp)
     clock.now = 230
     assert engine.sweep()[0].state == State.LOST
+
+
+# TASK-8
+def test_report_waiting_for_lock(
+    engine: TaskEngine, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = claim(engine)
+    clock.now = 100
+    queue = engine._queue  # pyright: ignore[reportPrivateUsage]
+    enter = queue.write
+
+    @contextmanager
+    def contended() -> Generator[Session, None, None]:
+        # Another writer commits a later heartbeat while this report waits.
+        monkeypatch.setattr(queue, "write", enter)
+        clock.now = 101
+        engine.signal(1, session, Signal.HEARTBEAT)
+        with enter() as db:
+            yield db
+
+    monkeypatch.setattr(queue, "write", contended)
+    assert engine.signal(1, session, Signal.READY).state == State.RUNNING
+
+
+# TASK-8, TASK-9
+def test_buffered_exit_after_later_contact(engine: TaskEngine, clock: Clock) -> None:
+    session = claim(engine)
+    clock.now = 10
+    engine.signal(1, session, Signal.READY)
+    clock.now = 30
+    engine.signal(1, session, Signal.HEARTBEAT)
+    assert (
+        engine.signal(1, session, Signal.FAILURE, observed_at=20).state == State.FAILED
+    )
+
+
+# TASK-10
+def test_draft_url_ignores_repository_case(engine: TaskEngine) -> None:
+    session = claim(engine)
+    engine.signal(1, session, Signal.READY)
+    engine.signal(1, session, Signal.WORK_ACCEPTED)
+    url = "https://github.com/Org/Repo/pull/3"
+    assert engine.finish_publication(1, url).draft_url == url
