@@ -9,7 +9,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlmodel import Field, Session, SQLModel
 
-from outpost.kernel.tasks import State, TaskRequest
+from outpost.kernel.tasks import MAX_INT32, State, TaskRequest, within
 
 
 class Task(SQLModel, table=True):
@@ -39,7 +39,6 @@ class Reservation(SQLModel, table=True):
     number: int = Field(foreign_key="task.number", index=True)
     cents: int
     settled_cents: int | None = None
-    at: float
     day: str = Field(index=True)
 
 
@@ -95,22 +94,37 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
             ),
             sa.Column("cents", sa.Integer, nullable=False),
             sa.Column("settled_cents", sa.Integer),
-            sa.Column("at", sa.Float(), nullable=False),
             sa.Column("day", sa.String, nullable=False),
         )
+        op.create_table("budget", sa.Column("daily_cents", sa.Integer, nullable=False))
         op.create_index("ix_reservation_number", "reservation", ["number"])
         op.create_index("ix_reservation_day", "reservation", ["day"])
         connection.exec_driver_sql("PRAGMA user_version = 3")
 
 
+def _pin(connection: sa.Connection, table: str, value: int | None) -> int | None:
+    """Store the first configured file-wide limit and refuse a different one."""
+    saved = connection.exec_driver_sql(f"SELECT * FROM {table}").scalar()
+    if value is None or saved == value:
+        return saved
+    if saved is not None:
+        raise ValueError(f"{table} differs from task database")
+    connection.exec_driver_sql(f"INSERT INTO {table} VALUES (?)", (value,))
+    return value
+
+
 class Queue:
     def __init__(
-        self, path: Path, capacity: int | None, *, create: bool = True
+        self,
+        path: Path,
+        capacity: int | None,
+        daily_budget_cents: int | None = None,
+        *,
+        create: bool = True,
     ) -> None:
-        if capacity is not None and (
-            type(capacity) is not int or not 1 <= capacity <= 2**31 - 1
-        ):
-            raise ValueError("invalid capacity")
+        for limit in (capacity, daily_budget_cents):
+            if limit is not None and not within(limit, 1, MAX_INT32):
+                raise ValueError("invalid capacity or daily budget")
         # Resolve first so even a dangling link gets an owner-only target.
         path = path.resolve()
         if create:
@@ -127,16 +141,8 @@ class Queue:
         with self.write() as db:
             connection = db.connection()
             _migrate(connection, create=create)
-            if capacity is not None:
-                saved = connection.exec_driver_sql(
-                    "SELECT capacity FROM settings"
-                ).scalar()
-                if saved is None:
-                    connection.exec_driver_sql(
-                        "INSERT INTO settings VALUES (?)", (capacity,)
-                    )
-                elif saved != capacity:
-                    raise ValueError("capacity differs from task database")
+            _pin(connection, "settings", capacity)
+            self.daily_budget = _pin(connection, "budget", daily_budget_cents)
 
     @contextmanager
     def write(self) -> Generator[Session, None, None]:

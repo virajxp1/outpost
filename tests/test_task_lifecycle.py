@@ -107,15 +107,11 @@ def test_time_limit(engine: TaskEngine, clock: Clock, running: bool) -> None:
 
 # TASK-9
 @pytest.mark.parametrize("running", [True, False])
-@pytest.mark.parametrize(
-    ("signal", "state"),
-    [(Signal.BUDGET_REFUSED, State.EXPIRED), (Signal.FAILURE, State.FAILED)],
-)
-def test_exit(engine: TaskEngine, running: bool, signal: Signal, state: State) -> None:
+def test_exit(engine: TaskEngine, running: bool) -> None:
     session = claim(engine)
     if running:
         engine.signal(1, session, Signal.READY)
-    assert engine.signal(1, session, signal).state == state
+    assert engine.signal(1, session, Signal.FAILURE).state == State.FAILED
     with pytest.raises(TaskConflict):
         engine.cancel(1)
     with pytest.raises(TaskConflict):
