@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy.exc import IntegrityError
+from support import core
 
 from outpost.features.tasks import TaskEngine, TaskNotFound
 from outpost.kernel.tasks import State, TaskRequest
@@ -32,14 +33,14 @@ def test_reopen(tmp_path: Path, job: TaskRequest) -> None:
 # TASK-3
 def test_failed_event_rolls_back_claim(tmp_path: Path, job: TaskRequest) -> None:
     path = tmp_path / "queue.db"
-    engine = TaskEngine(path, capacity=1)
+    engine = core(path, capacity=1)
     task = engine.submit(job)
     with closing(sqlite3.connect(path)) as db:
         db.execute("""CREATE TRIGGER reject_event BEFORE INSERT ON event
                       BEGIN SELECT RAISE(ABORT, 'injected failure'); END""")
     with pytest.raises(IntegrityError, match="injected failure"):
         engine.claim()
-    reopened = TaskEngine(path, capacity=1)
+    reopened = core(path, capacity=1)
     assert reopened.get(task.number).state is State.QUEUED
     assert reopened.get(task.number).session_id is None
     assert len(reopened.history(task.number)) == 1
@@ -50,8 +51,8 @@ def test_claim_order_and_capacity(tmp_path: Path, job: TaskRequest) -> None:
     path = tmp_path / "queue.db"
     for invalid in (0, -1, True):
         with pytest.raises(ValueError):
-            TaskEngine(path, capacity=invalid)
-    engine = TaskEngine(path, capacity=2)
+            core(path, capacity=invalid)
+    engine = core(path, capacity=2)
     assert engine.claim() is None
     tasks = [engine.submit(job) for _ in range(3)]
     first, second = engine.claim(), engine.claim()
@@ -59,7 +60,7 @@ def test_claim_order_and_capacity(tmp_path: Path, job: TaskRequest) -> None:
     assert [first.number, second.number] == [t.number for t in tasks[:2]]
     assert engine.claim() is None
     with pytest.raises(ValueError):
-        TaskEngine(path, capacity=3)
+        core(path, capacity=3)
     with pytest.raises(ValueError):
         TaskEngine(path).claim()
     engine.cancel(first.number)
@@ -74,7 +75,7 @@ def test_cancel_before_claim(tmp_path: Path, job: TaskRequest) -> None:
     number = owner.submit(job).number
     for _ in range(2):
         assert owner.cancel(number).state is State.CANCELLED
-    worker = TaskEngine(path, capacity=1)
+    worker = core(path, capacity=1)
     assert worker.claim() is None
     assert worker.get(number).session_id is None
     assert [e.state for e in worker.history(number)] == [State.QUEUED, State.CANCELLED]
@@ -102,7 +103,7 @@ def test_reject_foreign_database(tmp_path: Path, schema: str) -> None:
 
 # TASK-1
 def test_revalidate_before_enqueue(tmp_path: Path, job: TaskRequest) -> None:
-    engine = TaskEngine(tmp_path / "queue.db", capacity=1)
+    engine = core(tmp_path / "queue.db", capacity=1)
     with pytest.raises(ValueError):
         engine.submit(job.model_copy(update={"budget_cents": -1}))
     assert engine.claim() is None

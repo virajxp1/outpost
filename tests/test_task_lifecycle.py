@@ -3,8 +3,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-from conftest import Clock
 from sqlmodel import Session
+from support import Clock, core
 
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
@@ -12,7 +12,7 @@ from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
 
 @pytest.fixture
 def engine(tmp_path: Path, clock: Clock) -> TaskEngine:
-    return TaskEngine(tmp_path / "local.db", capacity=1, clock=clock)
+    return core(tmp_path / "local.db", capacity=1, clock=clock)
 
 
 def claim(engine: TaskEngine, seconds: int = 3600) -> str:
@@ -70,7 +70,7 @@ def test_restart_grace(engine: TaskEngine, clock: Clock, tmp_path: Path) -> None
     session = claim(engine)
     engine.signal(1, session, Signal.READY)
     clock.now = 120
-    reopened = TaskEngine(tmp_path / "local.db", capacity=1, clock=clock)
+    reopened = core(tmp_path / "local.db", capacity=1, clock=clock)
     reopened.restart()
     clock.now += 59
     assert engine.sweep() == []
@@ -144,7 +144,7 @@ def test_recover_publication(engine: TaskEngine, tmp_path: Path, clock: Clock) -
     url = publish(engine)
     # Crash after the fake publisher stores the result, before acknowledgement.
     clock.now += 4000
-    reopened = TaskEngine(tmp_path / "local.db", capacity=1, clock=clock)
+    reopened = core(tmp_path / "local.db", capacity=1, clock=clock)
     reopened.restart()
     assert [t.number for t in reopened.sweep()] == [2]
     assert publish(reopened) == url

@@ -160,9 +160,12 @@ class TaskEngine:
             )
             if db.exec(active).one() >= self._capacity:
                 return None
+            # Every started session must be able to spend, or be refused.
             budget = _daily_budget(db)
+            if budget is None:
+                raise ValueError("claim requires a daily budget")
             now = self._clock()
-            if budget is not None and _total_cents(db, _on_day(now)) >= budget:
+            if _total_cents(db, _on_day(now)) >= budget:
                 return None
             task = db.exec(
                 select(Task)

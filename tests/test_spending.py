@@ -5,7 +5,7 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
-from conftest import Clock
+from support import Clock
 
 from outpost.features.tasks import ReservationConflict, ReservationNotFound, TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
@@ -75,9 +75,10 @@ def test_reserve_rejects_bad_input(engine: TaskEngine, tmp_path: Path) -> None:
     with pytest.raises(TaskConflict):
         engine.reserve(number, "other", 1)
     unconfigured = open_engine(tmp_path / "other.db", Clock(), daily=None)
-    other, other_session = start(unconfigured)
-    with pytest.raises(ValueError, match="daily budget"):
-        unconfigured.reserve(other, other_session, 1)
+    unconfigured.submit(request())
+    with pytest.raises(ValueError, match="claim requires a daily budget"):
+        unconfigured.claim()
+    assert unconfigured.get(1).state == State.QUEUED
     for budget in (0, 2**31, True):
         with pytest.raises(ValueError, match="invalid daily budget"):
             engine.set_daily_budget(budget)  # type: ignore[arg-type]
@@ -215,6 +216,8 @@ def test_ledger_persists_and_v2_database_migrates(tmp_path: Path, clock: Clock) 
         db.execute("PRAGMA user_version = 2")
     migrated = TaskEngine(path, clock=clock)
     assert migrated.daily_budget() is None
+    with pytest.raises(ValueError, match="reserve requires a daily budget"):
+        migrated.reserve(number, session, 2)
     migrated.set_daily_budget(100)
     assert migrated.get(number).state == State.STARTING
     assert migrated.spent(number) == 0

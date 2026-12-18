@@ -2,7 +2,8 @@ import subprocess
 from importlib.metadata import version
 from pathlib import Path
 
-from outpost.features.tasks import TaskEngine
+from support import core
+
 from outpost.kernel.tasks import Signal
 
 
@@ -47,7 +48,7 @@ def test_owner_commands(tmp_path: Path) -> None:
         cancelled = run_task(path, "cancel", "1")
         assert cancelled.returncode == 0
         assert cancelled.stdout.strip() == "1 CANCELLED team/repo"
-    assert TaskEngine(path, capacity=1).claim() is None
+    assert core(path, capacity=1).claim() is None
     assert "private task" not in result.stdout + result.stderr
 
 
@@ -78,7 +79,7 @@ def test_task_errors(tmp_path: Path) -> None:
 def test_shipping_status(tmp_path: Path) -> None:
     path = tmp_path / "queue.db"
     assert run_task(path, *SUBMIT, prompt="test").returncode == 0
-    engine = TaskEngine(path, capacity=1)
+    engine = core(path, capacity=1)
     task = engine.claim()
     assert task and task.session_id
     engine.signal(1, task.session_id, Signal.READY)

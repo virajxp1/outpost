@@ -104,11 +104,7 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
 
 class Queue:
     def __init__(
-        self,
-        path: Path,
-        capacity: int | None,
-        *,
-        create: bool = True,
+        self, path: Path, capacity: int | None, *, create: bool = True
     ) -> None:
         if capacity is not None and not within(capacity, 1, MAX_INT32):
             raise ValueError("invalid capacity")
