@@ -1,0 +1,13 @@
+# Spending ledger
+
+The trusted core uses [TaskEngine](../../src/outpost/features/tasks.py) to
+reserve model cost before forwarding a request. The ledger is part of the
+[local task engine](tasks.md) database. Supply `daily_budget_cents` (1 through
+2,147,483,647) on the core that reserves. The value is not persisted.
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| SPEND-1 | `reserve(number, session_id, cents)` accepts whole cents from 1 through 2,147,483,647 for the matching STARTING or RUNNING session and returns a reservation ID. Refuse a mismatched session or inactive task with TaskConflict, invalid cents with ValueError and an unconfigured daily budget with ValueError. A reservation that exactly fits the task budget and the UTC day budget succeeds. If the task's time limit is due, expire the task and return None without reserving. | [test_task_limit_exact_fit_and_over_by_one](../../tests/test_spending.py), [test_daily_limit_spans_tasks](../../tests/test_spending.py), [test_reserve_rejects_bad_input](../../tests/test_spending.py), [test_inactive_task_conflicts](../../tests/test_spending.py), [test_due_timeout_expires_without_reserving](../../tests/test_spending.py) |
+| SPEND-2 | If the task total plus the request exceeds the task budget, or the total for all tasks on the current UTC day plus the request exceeds the daily budget, record nothing, close the task as EXPIRED in the same transaction, release its slot and return None. | [test_refusal_expires_and_frees_slot](../../tests/test_spending.py) |
+| SPEND-3 | `settle(reservation_id, cents)` records the reported cost, 0 through 2,147,483,647, even when it exceeds the reservation or the task has closed. Settling lower releases headroom. Repeating the same value is harmless. A different value raises TaskConflict. An unknown ID raises ReservationNotFound. An unsettled reservation keeps counting at its reserved amount. | [test_settle_lower_releases_headroom](../../tests/test_spending.py), [test_settle_records_higher_cost_and_survives_close](../../tests/test_spending.py), [test_settle_repeat_and_conflict](../../tests/test_spending.py), [test_unsettled_reservation_keeps_counting](../../tests/test_spending.py) |
+| SPEND-4 | Assign each reservation to the UTC day of the core clock at reservation. `spent(number)` returns a task's total charge and `spent_today()` the current UTC day's total. At UTC midnight the daily total restarts while task totals remain. Persist the ledger across reopen and migrate version 2 databases without losing tasks. | [test_day_rolls_over_at_utc_midnight](../../tests/test_spending.py), [test_ledger_persists_and_v2_database_migrates](../../tests/test_spending.py) |

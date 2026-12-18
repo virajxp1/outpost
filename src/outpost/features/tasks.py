@@ -2,13 +2,15 @@
 
 import re
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from time import time
 from uuid import uuid4
 
+from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, func, select, update
 
-from outpost.db.queue import Event, Queue, Task
+from outpost.db.queue import Event, Queue, Reservation, Task
 from outpost.kernel.tasks import (
     Signal,
     State,
@@ -21,6 +23,10 @@ from outpost.kernel.tasks import (
 
 class TaskNotFound(Exception):
     """The task number does not exist in this queue."""
+
+
+class ReservationNotFound(Exception):
+    """The reservation ID does not exist in this queue."""
 
 
 def _get(db: Session, number: int) -> Task:
@@ -71,6 +77,21 @@ def _transition(
     return task
 
 
+def _cents(value: int, minimum: int) -> None:
+    if type(value) is not int or not minimum <= value <= 2**31 - 1:
+        raise ValueError("invalid cents")
+
+
+def _charged(db: Session, *where: ColumnElement[bool]) -> int:
+    # An unsettled reservation keeps counting at its reserved amount.
+    total = func.sum(func.coalesce(Reservation.settled_cents, Reservation.cents))
+    return db.exec(select(func.coalesce(total, 0)).where(*where)).one()
+
+
+def _day(at: float) -> str:
+    return datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d")
+
+
 def _shipped(db: Session, number: int) -> bool:
     shipping = select(Event).where(
         Event.number == number, Event.state == State.SHIPPING
@@ -84,11 +105,15 @@ class TaskEngine:
         path: Path,
         *,
         capacity: int | None = None,
+        daily_budget_cents: int | None = None,
         clock: Callable[[], float] = time,
         create: bool = True,
     ) -> None:
         """With create=False, open only an existing Outpost database."""
+        if daily_budget_cents is not None:
+            _cents(daily_budget_cents, 1)
         self._queue = Queue(path, capacity, create=create)
+        self._daily_budget = daily_budget_cents
         self._capacity = capacity
         self._clock = clock
 
@@ -179,6 +204,67 @@ class TaskEngine:
             ):
                 return task
             return _transition(db, task, _TARGET[signal], now)
+
+    def reserve(self, number: int, session_id: str, cents: int) -> int | None:
+        """Reserve model cost before forwarding a request.
+
+        Return the reservation ID, or None after expiring the task because the
+        cost does not fit its budget or the UTC day's budget, or because its
+        time limit is due.
+        """
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if task.state not in _ACTIVE or task.session_id != session_id:
+                raise TaskConflict("inactive or mismatched session")
+            _cents(cents, 1)
+            if self._daily_budget is None:
+                raise ValueError("reserve requires a configured daily budget")
+            now = self._clock()
+            due = _due(task, now)
+            if due is not None:
+                _transition(db, task, due, now)
+                return None
+            day = _day(now)
+            if (
+                _charged(db, col(Reservation.number) == number) + cents
+                > task.request.budget_cents
+                or _charged(db, col(Reservation.day) == day) + cents
+                > self._daily_budget
+            ):
+                _transition(db, task, State.EXPIRED, now)
+                return None
+            reservation = Reservation(number=number, cents=cents, at=now, day=day)
+            db.add(reservation)
+            db.flush()
+            return reservation.id
+
+    def settle(self, reservation_id: int, cents: int) -> None:
+        """Record reported cost, even after the task closes."""
+        _cents(cents, 0)
+        with self._queue.write() as db:
+            valid = type(reservation_id) is int and 1 <= reservation_id < 2**63
+            reservation = db.get(Reservation, reservation_id) if valid else None
+            if reservation is None:
+                raise ReservationNotFound
+            if reservation.settled_cents is not None:
+                if reservation.settled_cents != cents:
+                    raise TaskConflict("reservation already settled")
+                return
+            claim = update(Reservation).where(
+                col(Reservation.id) == reservation_id,
+                col(Reservation.settled_cents).is_(None),
+            )
+            if db.exec(claim.values(settled_cents=cents)).rowcount != 1:
+                raise TaskConflict("reservation changed")
+
+    def spent(self, number: int) -> int:
+        with Session(self._queue.engine) as db:
+            _get(db, number)
+            return _charged(db, col(Reservation.number) == number)
+
+    def spent_today(self) -> int:
+        with Session(self._queue.engine) as db:
+            return _charged(db, col(Reservation.day) == _day(self._clock()))
 
     def restart(self) -> None:
         """Call once on core restart, before processing signals or sweeping."""

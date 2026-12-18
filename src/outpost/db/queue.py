@@ -34,6 +34,15 @@ class Event(SQLModel, table=True):
     at: float
 
 
+class Reservation(SQLModel, table=True):
+    id: int = Field(default=None, primary_key=True)
+    number: int = Field(foreign_key="task.number", index=True)
+    cents: int
+    settled_cents: int | None = None
+    at: float
+    day: str = Field(index=True)
+
+
 def _create_tables(op: Operations) -> None:
     op.create_table(
         "task",
@@ -69,13 +78,29 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in (1, 2):
+    elif app_id != 0x4F555450 or version not in (1, 2, 3):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
             op.add_column("task", sa.Column(name, sa.Float()))
         op.add_column("task", sa.Column("draft_url", sa.String))
         connection.exec_driver_sql("PRAGMA user_version = 2")
+        version = 2
+    if version == 2:
+        op.create_table(
+            "reservation",
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column(
+                "number", sa.Integer, sa.ForeignKey("task.number"), nullable=False
+            ),
+            sa.Column("cents", sa.Integer, nullable=False),
+            sa.Column("settled_cents", sa.Integer),
+            sa.Column("at", sa.Float(), nullable=False),
+            sa.Column("day", sa.String, nullable=False),
+        )
+        op.create_index("ix_reservation_number", "reservation", ["number"])
+        op.create_index("ix_reservation_day", "reservation", ["day"])
+        connection.exec_driver_sql("PRAGMA user_version = 3")
 
 
 class Queue:

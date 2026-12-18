@@ -51,3 +51,5 @@ The publisher must reconcile by task number before retrying a pending item.
 On a transient error, leave it pending. Use `finish_publication(number, None)`
 only for a definitive failure. SQLite cannot make an external publication
 atomic with its local acknowledgement.
+
+The core reserves model cost through the [spending ledger](spending.md).
