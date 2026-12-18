@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # Limits stored in SQLite stay within a signed 32-bit integer.
 MAX_INT32 = 2**31 - 1
+MAX_ROWID = 2**63 - 1
 
 
 class TaskRequest(BaseModel):

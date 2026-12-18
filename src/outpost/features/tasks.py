@@ -13,6 +13,7 @@ from sqlmodel import Session, col, func, select, update
 from outpost.db.queue import Event, Queue, Reservation, Task
 from outpost.kernel.tasks import (
     MAX_INT32,
+    MAX_ROWID,
     Signal,
     State,
     TaskConflict,
@@ -35,12 +36,12 @@ class ReservationConflict(Exception):
     """The reservation was already settled with a different cost."""
 
 
-def _key(value: int) -> bool:
-    return within(value, 1, 2**63 - 1)
+def _valid_rowid(value: int) -> bool:
+    return within(value, 1, MAX_ROWID)
 
 
 def _get(db: Session, number: int) -> Task:
-    if not _key(number):
+    if not _valid_rowid(number):
         raise TaskNotFound
     task = db.get(Task, number)
     if task is None:
@@ -86,7 +87,7 @@ def _transition(
     return task
 
 
-def _charged(db: Session, *where: ColumnElement[bool]) -> int:
+def _total_cents(db: Session, *where: ColumnElement[bool]) -> int:
     # An unsettled reservation keeps counting at its reserved amount.
     total = func.sum(func.coalesce(Reservation.settled_cents, Reservation.cents))
     return db.exec(select(func.coalesce(total, 0)).where(*where)).one()
@@ -96,8 +97,13 @@ def _day(at: float) -> str:
     return datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d")
 
 
-def _on(at: float) -> ColumnElement[bool]:
+def _on_day(at: float) -> ColumnElement[bool]:
     return col(Reservation.day) == _day(at)
+
+
+def _daily_budget(db: Session) -> int | None:
+    """Read inside each transaction so every process sees the owner's change."""
+    return db.connection().exec_driver_sql("SELECT daily_cents FROM budget").scalar()
 
 
 def _shipped(db: Session, number: int) -> bool:
@@ -113,12 +119,11 @@ class TaskEngine:
         path: Path,
         *,
         capacity: int | None = None,
-        daily_budget_cents: int | None = None,
         clock: Callable[[], float] = time,
         create: bool = True,
     ) -> None:
         """With create=False, open only an existing Outpost database."""
-        self._queue = Queue(path, capacity, daily_budget_cents, create=create)
+        self._queue = Queue(path, capacity, create=create)
         self._capacity = capacity
         self._clock = clock
 
@@ -155,9 +160,9 @@ class TaskEngine:
             )
             if db.exec(active).one() >= self._capacity:
                 return None
-            budget = self._queue.daily_budget
+            budget = _daily_budget(db)
             now = self._clock()
-            if budget is not None and _charged(db, _on(now)) >= budget:
+            if budget is not None and _total_cents(db, _on_day(now)) >= budget:
                 return None
             task = db.exec(
                 select(Task)
@@ -221,24 +226,24 @@ class TaskEngine:
         because a timeout is due or because the cost does not fit the task or
         UTC day budget, which expires it.
         """
+        if not within(cents, 1, MAX_INT32):
+            raise ValueError("invalid cents")
         with self._queue.write() as db:
+            budget = _daily_budget(db)
+            if budget is None:
+                raise ValueError("reserve requires a daily budget")
             task = _get(db, number)
             if task.state not in _ACTIVE or task.session_id != session_id:
                 raise TaskConflict("inactive or mismatched session")
-            if not within(cents, 1, MAX_INT32):
-                raise ValueError("invalid cents")
-            budget = self._queue.daily_budget
-            if budget is None:
-                raise ValueError("reserve requires a configured daily budget")
             now = self._clock()
             due = _due(task, now)
             if due is not None:
                 _transition(db, task, due, now)
                 return None
             if (
-                _charged(db, col(Reservation.number) == number) + cents
+                _total_cents(db, col(Reservation.number) == number) + cents
                 > task.request.budget_cents
-                or _charged(db, _on(now)) + cents > budget
+                or _total_cents(db, _on_day(now)) + cents > budget
             ):
                 _transition(db, task, State.EXPIRED, now)
                 return None
@@ -253,7 +258,9 @@ class TaskEngine:
             raise ValueError("invalid cents")
         with self._queue.write() as db:
             reservation = (
-                db.get(Reservation, reservation_id) if _key(reservation_id) else None
+                db.get(Reservation, reservation_id)
+                if _valid_rowid(reservation_id)
+                else None
             )
             if reservation is None:
                 raise ReservationNotFound
@@ -264,11 +271,24 @@ class TaskEngine:
     def spent(self, number: int) -> int:
         with Session(self._queue.engine) as db:
             _get(db, number)
-            return _charged(db, col(Reservation.number) == number)
+            return _total_cents(db, col(Reservation.number) == number)
 
     def spent_today(self) -> int:
         with Session(self._queue.engine) as db:
-            return _charged(db, _on(self._clock()))
+            return _total_cents(db, _on_day(self._clock()))
+
+    def set_daily_budget(self, cents: int) -> None:
+        """Owner operation. The new limit applies to the current UTC day."""
+        if not within(cents, 1, MAX_INT32):
+            raise ValueError("invalid daily budget")
+        with self._queue.write() as db:
+            connection = db.connection()
+            connection.exec_driver_sql("DELETE FROM budget")
+            connection.exec_driver_sql("INSERT INTO budget VALUES (?)", (cents,))
+
+    def daily_budget(self) -> int | None:
+        with Session(self._queue.engine) as db:
+            return _daily_budget(db)
 
     def restart(self) -> None:
         """Call once on core restart, before processing signals or sweeping."""

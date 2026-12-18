@@ -1,45 +1,41 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
 from threading import Barrier
 
 import pytest
+from conftest import Clock
 
 from outpost.features.tasks import ReservationConflict, ReservationNotFound, TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
 
 
-@dataclass
-class Clock:
-    now: float = 0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-@pytest.fixture
-def clock() -> Clock:
-    return Clock()
+def open_engine(
+    path: Path, clock: Clock, capacity: int = 1, daily: int | None = 100
+) -> TaskEngine:
+    engine = TaskEngine(path, capacity=capacity, clock=clock)
+    if daily is not None:
+        engine.set_daily_budget(daily)
+    return engine
 
 
 @pytest.fixture
 def engine(tmp_path: Path, clock: Clock) -> TaskEngine:
-    return TaskEngine(
-        tmp_path / "local.db", capacity=1, daily_budget_cents=100, clock=clock
+    return open_engine(tmp_path / "local.db", clock)
+
+
+def request(budget: int = 10, seconds: int = 10**6) -> TaskRequest:
+    return TaskRequest(
+        repository="org/repo",
+        prompt="test",
+        budget_cents=budget,
+        time_limit_seconds=seconds,
     )
 
 
 def start(engine: TaskEngine, budget: int = 10) -> tuple[int, str]:
-    task = engine.submit(
-        TaskRequest(
-            repository="org/repo",
-            prompt="test",
-            budget_cents=budget,
-            time_limit_seconds=10**6,
-        )
-    )
+    task = engine.submit(request(budget))
     claimed = engine.claim()
     assert claimed and claimed.session_id
     assert claimed.number == task.number
@@ -59,9 +55,7 @@ def test_task_limit_exact_fit_and_over_by_one(engine: TaskEngine) -> None:
 
 # SPEND-1
 def test_daily_limit_spans_tasks(tmp_path: Path, clock: Clock) -> None:
-    engine = TaskEngine(
-        tmp_path / "local.db", capacity=2, daily_budget_cents=10, clock=clock
-    )
+    engine = open_engine(tmp_path / "local.db", clock, capacity=2, daily=10)
     first, first_session = start(engine, budget=50)
     second, second_session = start(engine, budget=50)
     assert engine.reserve(first, first_session, 6)
@@ -80,15 +74,14 @@ def test_reserve_rejects_bad_input(engine: TaskEngine, tmp_path: Path) -> None:
             engine.reserve(number, session, cents)  # type: ignore[arg-type]
     with pytest.raises(TaskConflict):
         engine.reserve(number, "other", 1)
-    unconfigured = TaskEngine(tmp_path / "other.db", capacity=1)
+    unconfigured = open_engine(tmp_path / "other.db", Clock(), daily=None)
     other, other_session = start(unconfigured)
     with pytest.raises(ValueError, match="daily budget"):
         unconfigured.reserve(other, other_session, 1)
     for budget in (0, 2**31, True):
-        with pytest.raises(ValueError):
-            TaskEngine(tmp_path / "other.db", daily_budget_cents=budget)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="differs"):
-        TaskEngine(tmp_path / "local.db", daily_budget_cents=101)
+        with pytest.raises(ValueError, match="invalid daily budget"):
+            engine.set_daily_budget(budget)  # type: ignore[arg-type]
+    assert engine.daily_budget() == 100
     assert engine.get(number).state == State.STARTING
 
 
@@ -104,11 +97,7 @@ def test_inactive_task_conflicts(engine: TaskEngine) -> None:
 def test_due_timeout_expires_without_reserving(
     engine: TaskEngine, clock: Clock
 ) -> None:
-    engine.submit(
-        TaskRequest(
-            repository="org/repo", prompt="t", budget_cents=10, time_limit_seconds=5
-        )
-    )
+    engine.submit(request(seconds=5))
     task = engine.claim()
     assert task and task.session_id
     clock.now = 5
@@ -132,11 +121,7 @@ def test_silent_session_is_lost_without_reserving(
 # SPEND-2
 def test_refusal_expires_and_frees_slot(engine: TaskEngine, clock: Clock) -> None:
     number, session = start(engine, budget=5)
-    engine.submit(
-        TaskRequest(
-            repository="org/repo", prompt="next", budget_cents=5, time_limit_seconds=60
-        )
-    )
+    engine.submit(request(budget=5))
     assert engine.claim() is None
     clock.now = 7
     assert engine.reserve(number, session, 6) is None
@@ -199,9 +184,7 @@ def test_unsettled_reservation_keeps_counting(engine: TaskEngine) -> None:
 
 # SPEND-4
 def test_day_rolls_over_at_utc_midnight(tmp_path: Path, clock: Clock) -> None:
-    engine = TaskEngine(
-        tmp_path / "local.db", capacity=1, daily_budget_cents=10, clock=clock
-    )
+    engine = open_engine(tmp_path / "local.db", clock, capacity=1, daily=10)
     clock.now = 86400 - 1
     number, session = start(engine, budget=50)
     assert engine.reserve(number, session, 10)
@@ -219,7 +202,7 @@ def test_day_rolls_over_at_utc_midnight(tmp_path: Path, clock: Clock) -> None:
 # SPEND-4
 def test_ledger_persists_and_v2_database_migrates(tmp_path: Path, clock: Clock) -> None:
     path = tmp_path / "local.db"
-    engine = TaskEngine(path, capacity=1, daily_budget_cents=100, clock=clock)
+    engine = open_engine(path, clock)
     number, session = start(engine)
     assert engine.reserve(number, session, 4)
     reopened = TaskEngine(path, clock=clock)
@@ -230,7 +213,9 @@ def test_ledger_persists_and_v2_database_migrates(tmp_path: Path, clock: Clock) 
         db.execute("DROP TABLE reservation")
         db.execute("DROP TABLE budget")
         db.execute("PRAGMA user_version = 2")
-    migrated = TaskEngine(path, daily_budget_cents=100, clock=clock)
+    migrated = TaskEngine(path, clock=clock)
+    assert migrated.daily_budget() is None
+    migrated.set_daily_budget(100)
     assert migrated.get(number).state == State.STARTING
     assert migrated.spent(number) == 0
     assert migrated.reserve(number, session, 2)
@@ -239,17 +224,11 @@ def test_ledger_persists_and_v2_database_migrates(tmp_path: Path, clock: Clock) 
 
 # SPEND-2
 def test_claim_waits_while_daily_budget_is_spent(tmp_path: Path, clock: Clock) -> None:
-    engine = TaskEngine(
-        tmp_path / "local.db", capacity=2, daily_budget_cents=10, clock=clock
-    )
+    engine = open_engine(tmp_path / "local.db", clock, capacity=2, daily=10)
     number, session = start(engine, budget=50)
     reservation = engine.reserve(number, session, 10)
     assert reservation
-    engine.submit(
-        TaskRequest(
-            repository="org/repo", prompt="next", budget_cents=5, time_limit_seconds=60
-        )
-    )
+    engine.submit(request(budget=5))
     assert engine.claim() is None
     engine.settle(reservation, 9)
     claimed = engine.claim()
@@ -257,15 +236,17 @@ def test_claim_waits_while_daily_budget_is_spent(tmp_path: Path, clock: Clock) -
 
 
 # SPEND-2
-def test_competing_reservations_never_exceed_daily_budget(tmp_path: Path) -> None:
+def test_competing_reservations_never_exceed_daily_budget(
+    tmp_path: Path, clock: Clock
+) -> None:
     path = tmp_path / "local.db"
-    setup = TaskEngine(path, capacity=8, daily_budget_cents=50)
+    setup = open_engine(path, clock, capacity=8, daily=50)
     sessions = [start(setup, budget=100) for _ in range(8)]
     gate = Barrier(len(sessions), timeout=10)
 
     def reserve(pair: tuple[int, str]) -> int | None:
         number, session = pair
-        engine = TaskEngine(path, daily_budget_cents=50)
+        engine = TaskEngine(path, clock=clock)
         gate.wait()
         return engine.reserve(number, session, 10)
 
@@ -280,3 +261,24 @@ def test_competing_reservations_never_exceed_daily_budget(tmp_path: Path) -> Non
         if r is None
     ]
     assert expired == [State.EXPIRED] * 3
+
+
+# SPEND-5
+def test_owner_changes_daily_budget_for_every_process(
+    tmp_path: Path, clock: Clock
+) -> None:
+    path = tmp_path / "local.db"
+    core = open_engine(path, clock, capacity=2, daily=None)
+    owner = TaskEngine(path, clock=clock)
+    owner.set_daily_budget(10)
+    number, session = start(core, budget=50)
+    assert core.reserve(number, session, 10)
+    core.submit(request())
+    assert core.claim() is None
+    owner.set_daily_budget(20)
+    assert core.daily_budget() == 20
+    claimed = core.claim()
+    assert claimed and claimed.session_id
+    owner.set_daily_budget(5)
+    assert core.reserve(claimed.number, claimed.session_id, 1) is None
+    assert core.get(claimed.number).state == State.EXPIRED

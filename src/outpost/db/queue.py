@@ -102,29 +102,16 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA user_version = 3")
 
 
-def _pin(connection: sa.Connection, table: str, value: int | None) -> int | None:
-    """Store the first configured file-wide limit and refuse a different one."""
-    saved = connection.exec_driver_sql(f"SELECT * FROM {table}").scalar()
-    if value is None or saved == value:
-        return saved
-    if saved is not None:
-        raise ValueError(f"{table} differs from task database")
-    connection.exec_driver_sql(f"INSERT INTO {table} VALUES (?)", (value,))
-    return value
-
-
 class Queue:
     def __init__(
         self,
         path: Path,
         capacity: int | None,
-        daily_budget_cents: int | None = None,
         *,
         create: bool = True,
     ) -> None:
-        for limit in (capacity, daily_budget_cents):
-            if limit is not None and not within(limit, 1, MAX_INT32):
-                raise ValueError("invalid capacity or daily budget")
+        if capacity is not None and not within(capacity, 1, MAX_INT32):
+            raise ValueError("invalid capacity")
         # Resolve first so even a dangling link gets an owner-only target.
         path = path.resolve()
         if create:
@@ -141,8 +128,16 @@ class Queue:
         with self.write() as db:
             connection = db.connection()
             _migrate(connection, create=create)
-            _pin(connection, "settings", capacity)
-            self.daily_budget = _pin(connection, "budget", daily_budget_cents)
+            if capacity is not None:
+                saved = connection.exec_driver_sql(
+                    "SELECT capacity FROM settings"
+                ).scalar()
+                if saved is None:
+                    connection.exec_driver_sql(
+                        "INSERT INTO settings VALUES (?)", (capacity,)
+                    )
+                elif saved != capacity:
+                    raise ValueError("capacity differs from task database")
 
     @contextmanager
     def write(self) -> Generator[Session, None, None]:

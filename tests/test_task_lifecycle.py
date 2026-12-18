@@ -1,26 +1,13 @@
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from conftest import Clock
 from sqlmodel import Session
 
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
-
-
-@dataclass
-class Clock:
-    now: float = 0
-
-    def __call__(self) -> float:
-        return self.now
-
-
-@pytest.fixture
-def clock() -> Clock:
-    return Clock()
 
 
 @pytest.fixture
