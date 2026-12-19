@@ -15,6 +15,7 @@ class FakeDocker:
         self.endpoint = "unix:///var/run/docker.sock"
         self.container = ""
         self.fail = ""
+        self.delay_launch = False
 
     def run(
         self, args: list[str], **kwargs: object
@@ -30,6 +31,9 @@ class FakeDocker:
             self.container = result = ID
         if operation == "ps":
             result = self.container
+            if self.delay_launch:
+                result = ""
+                self.delay_launch = False
         if operation == "exec":
             result = str(kwargs["input"])
         if operation == "rm":
@@ -114,3 +118,13 @@ def test_contact_requires_live_owned_id(cli: FakeDocker) -> None:
     with pytest.raises(DockerError):
         docker.contact(container, "b" * 64)
     assert all("exec" not in args for args in cli.calls)
+
+
+# DOCKER-2
+def test_late_launch(cli: FakeDocker) -> None:
+    cli.fail = "run"
+    cli.delay_launch = True
+    with pytest.raises(DockerError):
+        with Docker().worker(SESSION):
+            pytest.fail("timed out")
+    assert not cli.container

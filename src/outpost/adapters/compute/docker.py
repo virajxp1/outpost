@@ -5,6 +5,7 @@ import re
 import subprocess
 from collections.abc import Generator
 from contextlib import contextmanager
+from time import sleep
 from uuid import uuid4
 
 _IMAGE = (
@@ -76,8 +77,16 @@ class Docker:
             raise DockerError("invalid Docker container list")
         return ids
 
-    def _cleanup(self, labels: tuple[str, str]) -> None:
-        for container in self._list(labels):
+    def _cleanup(self, labels: tuple[str, str], *, uncertain: bool) -> None:
+        containers = self._list(labels)
+        if uncertain:
+            # A daemon may finish creating the worker after the client exits.
+            for delay in (0.2, 0.5, 1.0):
+                if containers:
+                    break
+                sleep(delay)
+                containers = self._list(labels)
+        for container in containers:
             try:
                 self._run("rm", "--force", container)
             except DockerError:
@@ -92,6 +101,7 @@ class Docker:
         if not re.fullmatch("[0-9a-f]{32}", session_id):
             raise DockerError("invalid session ID")
         labels = (f"outpost.probe={uuid4().hex}", f"outpost.session={session_id}")
+        uncertain = True
         try:
             container = self._run(
                 "run",
@@ -114,13 +124,14 @@ class Docker:
             )
             if not re.fullmatch("[0-9a-f]{64}", container):
                 raise DockerError("invalid Docker container ID")
+            uncertain = False
             self._active.add(container)
             try:
                 yield container
             finally:
                 self._active.discard(container)
         finally:
-            self._cleanup(labels)
+            self._cleanup(labels, uncertain=uncertain)
 
     def contact(self, container_id: str, token: str) -> str:
         if container_id not in self._active:
