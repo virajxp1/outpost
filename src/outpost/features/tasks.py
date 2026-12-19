@@ -8,10 +8,13 @@ from pathlib import Path
 from time import time
 from uuid import uuid4
 
+from pydantic import SecretStr
 from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, func, select, update
 
 from outpost.db.queue import Event, Queue, Reservation, Task
+from outpost.features import sessions
+from outpost.features.sessions import SessionDenied
 from outpost.kernel.tasks import (
     MAX_INT32,
     MAX_ROWID,
@@ -51,6 +54,7 @@ def _get(db: Session, number: int) -> Task:
 
 
 _ACTIVE = (State.STARTING, State.RUNNING)
+_CONTACT = (Signal.HEARTBEAT, Signal.READY)
 _TARGET = {
     Signal.READY: State.RUNNING,
     Signal.WORK_ACCEPTED: State.SHIPPING,
@@ -81,6 +85,8 @@ def _transition(
     db: Session, task: Task, state: State, now: float, draft_url: str | None = None
 ) -> Task:
     check_transition(task.state, state)
+    if task.state in _ACTIVE and state not in _ACTIVE:
+        sessions.revoke(db, task.number)
     change = update(Task).where(
         col(Task.number) == task.number, col(Task.state) == task.state
     )
@@ -93,6 +99,32 @@ def _transition(
     db.add(Event(number=task.number, state=state, at=now))
     db.refresh(task)
     return task
+
+
+def _apply_signal(
+    db: Session, task: Task, signal: Signal, now: float, observed_at: float | None
+) -> Task:
+    received = now if observed_at is None else observed_at
+    contact = signal in _CONTACT
+    floors = (
+        task.claimed_at,
+        task.restarted_at,
+        task.last_contact if contact else None,
+    )
+    latest = max(t for t in floors if t is not None)
+    if not latest <= received <= now:
+        raise TaskConflict("stale or future session report")
+    due = _due(task, now)
+    if due is not None:
+        return _transition(db, task, due, now)
+    if contact:
+        task.last_contact = received
+    # A repeated READY is a delivery retry, not a new transition.
+    if signal == Signal.HEARTBEAT or (
+        signal == Signal.READY and task.state == State.RUNNING
+    ):
+        return task
+    return _transition(db, task, _TARGET[signal], now)
 
 
 def _total_cents(db: Session, *where: ColumnElement[bool]) -> int:
@@ -207,27 +239,43 @@ class TaskEngine:
             # Read the clock under the writer lock so a report that waited
             # behind another writer is never older than what that writer saved.
             now = self._clock()
-            received = now if observed_at is None else observed_at
-            contact = signal in (Signal.HEARTBEAT, Signal.READY)
-            floors = (
-                task.claimed_at,
-                task.restarted_at,
-                task.last_contact if contact else None,
-            )
-            latest = max(t for t in floors if t is not None)
-            if not latest <= received <= now:
-                raise TaskConflict("stale or future session report")
+            return _apply_signal(db, task, signal, now, observed_at)
+
+    def issue_token(self, number: int, session_id: str) -> SecretStr:
+        """Trusted bootstrap. Each successful issue replaces the previous token."""
+        with self._queue.write() as db:
+            task = _active_session(db, number, session_id)
+            now = self._clock()
             due = _due(task, now)
-            if due is not None:
-                return _transition(db, task, due, now)
-            if contact:
-                task.last_contact = received
-            # A repeated READY is a delivery retry, not a new transition.
-            if signal == Signal.HEARTBEAT or (
-                signal == Signal.READY and task.state == State.RUNNING
-            ):
-                return task
-            return _transition(db, task, _TARGET[signal], now)
+            if due is None:
+                return sessions.issue(db, number)
+            _transition(db, task, due, now)
+        # Commit timeout and revocation before reporting the refusal.
+        raise TaskConflict("session timed out")
+
+    def revoke_token(self, number: int, session_id: str) -> None:
+        """Withdraw access without cancelling the task."""
+        with self._queue.write() as db:
+            _active_session(db, number, session_id)
+            sessions.revoke(db, number)
+
+    def worker_contact(
+        self, number: int, session_id: str, token: str, signal: Signal
+    ) -> State:
+        """Only the worker's own heartbeat and readiness may enter here."""
+        if type(signal) is not Signal or signal not in _CONTACT:
+            raise SessionDenied
+        with self._queue.write() as db:
+            try:
+                task = _active_session(db, number, session_id)
+                sessions.verify(db, number, token)
+                state = _apply_signal(db, task, signal, self._clock(), None).state
+            except (TaskNotFound, TaskConflict):
+                raise SessionDenied from None
+            if state in _ACTIVE:
+                return state
+        # A valid but late request closed the task. Do not roll that back.
+        raise SessionDenied
 
     def reserve(self, number: int, session_id: str, cents: int) -> int | None:
         """Reserve model cost before forwarding a request.

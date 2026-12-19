@@ -219,6 +219,7 @@ def test_ledger_persists_and_v2_database_migrates(tmp_path: Path, clock: Clock) 
     assert reopened.spent_today() == 4
     assert reopened.reserve(number, session, 1)
     with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP TABLE credential")
         db.execute("DROP TABLE reservation")
         db.execute("DROP TABLE budget")
         db.execute("PRAGMA user_version = 2")
