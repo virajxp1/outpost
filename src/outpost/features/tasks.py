@@ -285,6 +285,11 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _total_cents(db, _on_day(self._clock()))
 
+    def daily_usage(self) -> tuple[int | None, int]:
+        """Read the limit and today's charges in one consistent snapshot."""
+        with self._queue.write() as db:
+            return _daily_budget(db), _total_cents(db, _on_day(self._clock()))
+
     def set_daily_budget(self, cents: int) -> None:
         """Owner operation. The new limit applies to the current UTC day."""
         if not within(cents, 1, MAX_INT32):
