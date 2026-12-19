@@ -55,8 +55,8 @@ authentication.
 ## Worker contact
 
 The [session canary](../spec/sessions.md) exercises the in-process boundary
-that a future gateway will call. Only expose `worker_contact` to worker
-reports. Task signals, token issuance, budget reservations and publication
+that a future gateway will call. Use `worker_contact` for worker reports and the
+[model gateway](../spec/gateway.md) for model requests. Task signals, token issuance, budget reservations and publication
 remain trusted core operations. No listener or compute adapter runs yet.
 
 The [credential store](../../src/outpost/features/sessions.py) generates
@@ -96,6 +96,13 @@ is a planning assumption. Use separate deadlines for worker contact and
 devcontainer startup. Example policy values are three concurrent tasks,
 oldest first, a two-hour task limit, 15 minutes without agent activity and an
 eight-hour VM ceiling enforced by the cloud provider.
+
+The [offline gateway](../spec/gateway.md) accepts normalized text requests.
+The core supplies the approved routes, token counters and prices. It verifies
+session access before estimation, when reserving and before releasing a result.
+The reservation commit authorizes one send. Revocation after that point
+prevents further authorizations and delivery of the response. A live adapter
+must also handle stopping in-flight calls. No transport runs in the canary.
 
 Reserve estimated input and maximum output cost before forwarding a model
 request. Charge against both the task and the UTC day. The proposed examples
