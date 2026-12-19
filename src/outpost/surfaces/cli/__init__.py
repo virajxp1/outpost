@@ -125,9 +125,17 @@ def budget(
 
 
 @app.command()
-def docker_check() -> None:
-    """Check local Docker readiness and cancellation in a disposable queue."""
+def docker_check(
+    code: Annotated[
+        bool,
+        typer.Option(
+            "--code", help="Test a scripted Python repair instead of cancellation."
+        ),
+    ] = False,
+) -> None:
+    """Check a local Docker worker in a disposable queue."""
     from outpost.adapters.compute.docker import Docker, DockerError
+    from outpost.adapters.git import BundleError
 
     with TemporaryDirectory() as directory:
         path = Path(directory) / "probe.db"
@@ -139,21 +147,27 @@ def docker_check() -> None:
             engine.submit(
                 TaskRequest(
                     repository="local/probe",
-                    prompt="Check worker contact",
+                    prompt="Fix addition in sum.py" if code else "Check worker contact",
                     budget_cents=1,
                     time_limit_seconds=120,
                 )
             )
             try:
-                if not run_probe(engine, Docker()):
+                if not run_probe(engine, Docker(), code=code):
                     raise DockerError("could not claim the probe task")
-            except (DockerError, SessionDenied) as error:
+            except (BundleError, DockerError, SessionDenied) as error:
                 typer.echo(
                     f"Docker check failed. {error}. "
-                    "Check the local daemon and pinned image.",
+                    "Check Git, the local daemon and pinned image.",
                     err=True,
                 )
                 raise typer.Exit(1) from error
+    if code:
+        typer.echo(
+            "Docker check passed. Repair verified, container removed. "
+            "Disposable task reached SHIPPING. Nothing published."
+        )
+        return
     typer.echo(
         "Docker check passed. Worker ready, task cancelled, "
         "access denied and container removed."

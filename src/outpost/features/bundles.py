@@ -1,41 +1,13 @@
 """Offline Git handoff for a trusted local source and disposable test workers."""
 
-import os
 import re
-import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from outpost.adapters.git import BundleError as BundleError
+from outpost.adapters.git import git
+
 _RESULT = re.compile(rb"# v2 git bundle\n([0-9a-f]{40}) refs/heads/result\n\n(?=PACK)")
-
-
-class BundleError(Exception):
-    """The handoff failed. Never forward Git diagnostics from worker data."""
-
-
-def _git(directory: Path, *args: str) -> bytes:
-    try:
-        return subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", *args],
-            cwd=directory,
-            env={
-                "PATH": os.environ["PATH"],
-                "HOME": str(directory),
-                "LC_ALL": "C",
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_NO_REPLACE_OBJECTS": "1",
-                "GIT_ALLOW_PROTOCOL": "file",
-                "GIT_TERMINAL_PROMPT": "0",
-            },
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-            check=True,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        raise BundleError(f"Git {args[0]} failed") from None
 
 
 def _positive(value: int) -> None:
@@ -46,17 +18,17 @@ def _positive(value: int) -> None:
 def _init(directory: Path, base: str) -> None:
     if type(base) is not str or not re.fullmatch("[0-9a-f]{40}", base):
         raise BundleError("Expected a full lowercase SHA-1 base")
-    _git(directory, "init", "--bare", "--template=", "--object-format=sha1")
+    git(directory, "init", "--bare", "--template=", "--object-format=sha1")
 
 
 def _commit(directory: Path, oid: str) -> None:
-    if _git(directory, "cat-file", "-t", oid) != b"commit\n":
+    if git(directory, "cat-file", "-t", oid) != b"commit\n":
         raise BundleError("Expected a commit")
 
 
 def _bundle(directory: Path, ref: str, max_bytes: int) -> bytes:
     path = directory / "output.bundle"
-    _git(directory, "bundle", "create", "--version=2", str(path), ref)
+    git(directory, "bundle", "create", "--version=2", str(path), ref)
     if path.stat().st_size > max_bytes:
         raise BundleError("Output bundle too large")
     return path.read_bytes()
@@ -71,7 +43,7 @@ def export_base(repository: Path, base: str, *, max_bytes: int) -> bytes:
         if not repository.is_dir():
             raise BundleError("Missing local repository")
         ref = "refs/heads/base"
-        _git(
+        git(
             directory,
             "fetch",
             "--no-tags",
@@ -80,14 +52,14 @@ def export_base(repository: Path, base: str, *, max_bytes: int) -> bytes:
             str(repository.resolve()),
             f"{base}:{ref}",
         )
-        if _git(directory, "rev-parse", ref).strip() != base.encode():
+        if git(directory, "rev-parse", ref).strip() != base.encode():
             raise BundleError("Fetched a different base")
         _commit(directory, base)
         return _bundle(directory, ref, max_bytes)
 
 
 def _check_paths(directory: Path, commit: str) -> None:
-    paths = _git(
+    paths = git(
         directory,
         "diff-tree",
         "--no-renames",
@@ -125,12 +97,12 @@ def validate_result(
         # File mode rejects trailing bytes that Git permits on a stream.
         pack = directory / "objects/pack" / f"pack-{data[-20:].hex()}.pack"
         pack.write_bytes(data[match.end() :])
-        _git(directory, "index-pack", "--strict", str(pack))
+        git(directory, "index-pack", "--strict", str(pack))
         _commit(directory, base)
         _commit(directory, tip)
-        _git(directory, "merge-base", "--is-ancestor", base, tip)
+        git(directory, "merge-base", "--is-ancestor", base, tip)
         commits = (
-            _git(
+            git(
                 directory,
                 "rev-list",
                 f"--max-count={max_commits + 1}",
@@ -141,10 +113,10 @@ def validate_result(
         )
         if not 1 <= len(commits) <= max_commits:
             raise BundleError("Invalid proposed commit count")
-        if _git(directory, "rev-list", "--max-parents=0", "-1", f"{base}..{tip}"):
+        if git(directory, "rev-list", "--max-parents=0", "-1", f"{base}..{tip}"):
             raise BundleError("Unrelated history")
         for commit in commits:
             _check_paths(directory, commit)
         ref = f"refs/heads/outpost/{number}"
-        _git(directory, "update-ref", ref, tip)
+        git(directory, "update-ref", ref, tip)
         return _bundle(directory, ref, max_bytes)

@@ -4,13 +4,34 @@ import os
 import re
 import subprocess
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from time import sleep
 from uuid import uuid4
 
 _IMAGE = (
     "alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 )
+_CODE_IMAGE = (
+    "mcr.microsoft.com/playwright@sha256:"
+    "2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f"
+)
+_REPAIR = """
+cd /tmp
+export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
+cat > base.bundle
+git clone -q --template= --branch base /tmp/base.bundle work
+cd work
+git switch -q -c result
+status=0
+python3 -B -I sum.py >&2 || status=$?
+test "$status" = 1
+sed -i 's/a - b/a + b/' sum.py
+python3 -B -I sum.py >&2
+git config user.name Outpost
+git config user.email probe@example.invalid
+git commit -qm 'Fix sum' -- sum.py
+git bundle create --version=2 - refs/heads/result
+"""
 _READY = """
 test "$(id -u)" = 65534
 test ! -e /var/run/docker.sock
@@ -33,19 +54,25 @@ class DockerError(Exception):
     """Docker could not start, verify or remove the local worker."""
 
 
-def _call(*args: str, data: str = "") -> str:
+def _binary(*args: str, data: bytes) -> bytes:
     try:
         result = subprocess.run(
             ["docker", *args],
             input=data,
             capture_output=True,
-            text=True,
             check=True,
             timeout=15,
         )
-    except (OSError, subprocess.SubprocessError, UnicodeError):
+    except (OSError, subprocess.SubprocessError):
         raise DockerError("Docker command failed or timed out") from None
-    return result.stdout.strip()
+    return result.stdout
+
+
+def _call(*args: str, data: str = "") -> str:
+    try:
+        return _binary(*args, data=data.encode()).decode().strip()
+    except UnicodeError:
+        raise DockerError("invalid Docker text") from None
 
 
 def _local_host() -> str:
@@ -60,7 +87,7 @@ def _local_host() -> str:
 class Docker:
     def __init__(self) -> None:
         self._host = _local_host()
-        self._active: set[str] = set()
+        self._active: dict[str, str] = {}
 
     def _run(self, *args: str, data: str = "") -> str:
         return _call("--host", self._host, *args, data=data)
@@ -96,8 +123,15 @@ class Docker:
         if self._list(labels):
             raise DockerError("worker removal could not be confirmed")
 
+    def worker(self, session_id: str) -> AbstractContextManager[str]:
+        return self._worker(session_id, _IMAGE)
+
+    def coding_worker(self, session_id: str) -> AbstractContextManager[str]:
+        return self._worker(session_id, _CODE_IMAGE)
+
     @contextmanager
-    def worker(self, session_id: str) -> Generator[str, None, None]:
+    def _worker(self, session_id: str, image: str) -> Generator[str, None, None]:
+        scratch = ("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=8m,mode=1777",)
         if not re.fullmatch("[0-9a-f]{32}", session_id):
             raise DockerError("invalid session ID")
         labels = (f"outpost.probe={uuid4().hex}", f"outpost.session={session_id}")
@@ -118,18 +152,19 @@ class Docker:
                 "--memory=32m",
                 "--cpus=0.25",
                 *(f"--label={label}" for label in labels),
+                *(scratch if image == _CODE_IMAGE else ()),
                 "--entrypoint=/bin/sleep",
-                _IMAGE,
+                image,
                 "120",
             )
             if not re.fullmatch("[0-9a-f]{64}", container):
                 raise DockerError("invalid Docker container ID")
             uncertain = False
-            self._active.add(container)
+            self._active[container] = image
             try:
                 yield container
             finally:
-                self._active.discard(container)
+                del self._active[container]
         finally:
             self._cleanup(labels, uncertain=uncertain)
 
@@ -138,4 +173,20 @@ class Docker:
             raise DockerError("invalid Docker container ID")
         return self._run(
             "exec", "-i", container_id, "/bin/sh", "-ec", _READY, data=token + "\n"
+        )
+
+    def repair(self, container_id: str, base: bytes) -> bytes:
+        """Run the fixed repair on the synthetic probe fixture only."""
+        if self._active.get(container_id) != _CODE_IMAGE:
+            raise DockerError("invalid coding worker ID")
+        return _binary(
+            "--host",
+            self._host,
+            "exec",
+            "-i",
+            container_id,
+            "/bin/sh",
+            "-ec",
+            _REPAIR,
+            data=base,
         )

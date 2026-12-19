@@ -10,7 +10,7 @@ submit, inspect and cancel them. A [Docker check](docs/spec/docker.md) exercises
 worker. The [Git handoff](docs/spec/bundles.md) tests proposed commits in
 disposable repositories. Run `uv run --extra core pytest -q tests/test_bundles.py`
 with Git installed to check accepted and refused bundles.
-Coding tasks and draft publication remain on the [roadmap](docs/product/roadmap.md).
+Autonomous coding and draft publication remain on the [roadmap](docs/product/roadmap.md).
 
 ## Start here
 
@@ -75,6 +75,21 @@ Expect `Docker check passed` after readiness, cancellation, refused token
 reuse and container removal. The [probe](docs/spec/docker.md) creates a
 temporary database. It has no access to your task queue and mounts no
 checkout. It runs a fixed readiness command without an agent or model.
+
+## Check a scripted repair
+
+Use Git and the pinned image below for the optional coding check. The
+image includes Python and Git. Skip the pull if it is already cached.
+
+```sh
+docker pull mcr.microsoft.com/playwright@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+uv run --locked --extra core outpost docker-check --code
+```
+
+The worker reproduces an addition bug, applies a fixed edit and reruns the
+test. Expect `Repair verified` after the core validates the returned commit
+and confirms container removal. The temporary queue stops at `SHIPPING`.
+The check discards the repository and queue. It never publishes.
 
 ## Check a change
 

@@ -154,3 +154,111 @@ def test_missing_docker(tmp_path: Path) -> None:
     assert "Docker check failed" in result.stderr
     assert "Traceback" not in result.stderr
     assert not result.stdout
+
+
+class CodingDocker(FakeDocker):
+    coding_worker = FakeDocker.worker
+
+    def __init__(self, repo: Path, *, fault: str = ""):
+        super().__init__()
+        self.repo = repo
+        self.fault = fault
+        self.repairs = 0
+
+    def repair(self, container_id: str, base: bytes) -> bytes:
+        from outpost.adapters.git import git
+
+        self.repairs += 1
+        if self.fault == "malformed":
+            return b"private invalid result"
+        path = self.repo / "input.bundle"
+        path.write_bytes(base)
+        git(self.repo, "clone", "--template=", "-b", "base", str(path), "worker")
+        work = self.repo / "worker"
+        git(work, "switch", "-c", "result")
+        source = work / "sum.py"
+        assert "a - b" in source.read_text()
+        source.write_text(source.read_text().replace("a - b", "a + b"))
+        if self.fault == "extra":
+            (work / "unexpected").write_text("extra")
+        git(work, "add", ".")
+        git(
+            work,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-m",
+            "repair",
+        )
+        return git(work, "bundle", "create", "--version=2", "-", "refs/heads/result")
+
+
+# PROBE-3
+def test_repair_reaches_shipping(tmp_path: Path) -> None:
+    engine = _engine(tmp_path)
+    docker = CodingDocker(tmp_path)
+    assert run_probe(engine, docker, code=True)
+    assert docker.cleaned == docker.repairs == 1
+    assert [event.state for event in engine.history(1)] == [
+        State.QUEUED,
+        State.STARTING,
+        State.RUNNING,
+        State.SHIPPING,
+    ]
+    assert engine.get(1).draft_url is None
+
+
+# PROBE-3
+@pytest.mark.parametrize("fault", ["extra", "malformed", "cleanup", "auth"])
+def test_repair_failure(tmp_path: Path, fault: str) -> None:
+    from outpost.features.bundles import BundleError
+
+    engine = _engine(tmp_path)
+    docker = CodingDocker(tmp_path, fault=fault)
+    docker.fail_cleanup = fault == "cleanup"
+    if fault == "auth":
+        docker.response = "bad"
+    error = {"auth": SessionDenied, "cleanup": DockerError}.get(fault, BundleError)
+    with pytest.raises(error):
+        run_probe(engine, docker, code=True)
+    assert docker.cleaned == 1
+    assert docker.repairs == (0 if fault == "auth" else 1)
+    assert engine.get(1).state == State.FAILED
+
+
+# PROBE-3
+def test_cancel_during_repair(tmp_path: Path) -> None:
+    engine = _engine(tmp_path)
+
+    class Cancelled(CodingDocker):
+        def repair(self, container_id: str, base: bytes) -> bytes:
+            engine.cancel(1)
+            return super().repair(container_id, base)
+
+    docker = Cancelled(tmp_path)
+    with pytest.raises(SessionDenied):
+        run_probe(engine, docker, code=True)
+    assert docker.cleaned == 1
+    assert engine.get(1).state == State.CANCELLED
+
+
+# CLI-9
+@pytest.mark.parametrize("fault", ["", "malformed"])
+def test_code_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from typer.testing import CliRunner
+
+    from outpost.surfaces.cli import app
+
+    fake = CodingDocker(tmp_path, fault=fault)
+    monkeypatch.setattr("outpost.adapters.compute.docker.Docker", lambda: fake)
+    result = CliRunner().invoke(app, ["docker-check", "--code"])
+    assert result.exit_code == (1 if fault else 0)
+    assert ("Repair verified" in result.stdout) == (not fault)
+    assert ("reached SHIPPING" in result.stdout) == (not fault)
+    assert "private" not in result.output
+    assert fake.contact_tokens[0] not in result.output
+    assert fake.cleaned == 1
