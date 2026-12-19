@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 from pydantic import ValidationError
 
-from outpost.kernel.tasks import TaskConflict, TaskRequest
+from outpost.kernel.tasks import MAX_INT32, TaskConflict, TaskRequest
 
 if TYPE_CHECKING:
     from outpost.db.queue import Task
@@ -100,6 +100,25 @@ def cancel(number: int, db: Database) -> None:
     """Cancel a queued or active task before shipping."""
     with _open(db) as engine:
         _show(engine.cancel(number))
+
+
+@app.command()
+def budget(
+    db: Database,
+    set_cents: Annotated[
+        int | None,
+        typer.Option(min=1, max=MAX_INT32, help="Set the daily limit in USD cents."),
+    ] = None,
+) -> None:
+    """Show the UTC daily limit and usage including pending reservations."""
+    with _open(db, create=set_cents is not None) as engine:
+        if set_cents is not None:
+            engine.set_daily_budget(set_cents)
+            typer.echo(f"UTC daily limit set to {set_cents} cents")
+            return
+        limit, used = engine.daily_usage()
+        amount = "unset" if limit is None else f"{limit} cents"
+        typer.echo(f"UTC daily limit {amount}, used {used} cents")
 
 
 def main() -> None:

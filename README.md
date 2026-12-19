@@ -45,9 +45,22 @@ Expect `1 QUEUED team/repo` twice, then `1 CANCELLED team/repo`.
 Reuse the same database path and the number from submit for later commands.
 Only the trusted core API can claim work. No background worker starts here.
 
+## Set the daily budget
+
+Set a limit before a core can claim tasks. This example sets a shared limit
+of 200 USD cents for the database, then shows usage for the current UTC day.
+
+```sh
+uv run --locked --extra core outpost budget --db "$db" --set-cents 200
+uv run --locked --extra core outpost budget --db "$db"
+```
+
+Usage includes pending reservations. Changing the limit retains today's
+charges. See the [spending rules](docs/spec/spending.md).
+
 ## Check a change
 
-Use uv, Git, Make and Ruby 2.6 or newer. No gems
+Use uv 0.11.33 (the CI version), Git, Make and Ruby 2.6 or newer. No gems
 need to be installed. Install [actionlint](https://github.com/rhysd/actionlint)
 to lint workflows locally too. Stage new files first so the checks can see them.
 

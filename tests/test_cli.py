@@ -1,10 +1,15 @@
 import subprocess
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 
-from support import core
+import pytest
+from support import Clock, core
+from typer.testing import CliRunner
 
+from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal
+from outpost.surfaces.cli import app
 
 
 # CLI-1
@@ -99,5 +104,54 @@ def test_help() -> None:
     for args in ([], ["--help"]):
         result = subprocess.run(["outpost", *args], capture_output=True, text=True)
         assert result.returncode == 0
-        for command in ("submit", "cancel", "status"):
+        for command in ("submit", "cancel", "status", "budget"):
             assert command in result.stdout
+
+
+# CLI-6
+def test_daily_budget(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "queue.db"
+    assert run_task(path, *SUBMIT, prompt="test").returncode == 0
+    engine = TaskEngine(path, capacity=1, clock=clock)
+
+    # Freeze both sides of the usage query so midnight cannot split the test.
+    monkeypatch.setattr(
+        "outpost.features.tasks.TaskEngine", partial(TaskEngine, clock=clock)
+    )
+
+    def usage() -> str:
+        result = CliRunner().invoke(app, ["budget", "--db", str(path)])
+        assert result.exit_code == 0
+        return result.stdout.strip()
+
+    assert usage() == "UTC daily limit unset, used 0 cents"
+    result = run_task(path, "budget", "--set-cents", "50")
+    assert result.returncode == 0
+    assert result.stdout.strip() == "UTC daily limit set to 50 cents"
+    task = engine.claim()
+    assert task and task.session_id
+    reservation = engine.reserve(task.number, task.session_id, 40)
+    assert reservation
+    assert usage() == "UTC daily limit 50 cents, used 40 cents"
+    engine.settle(reservation, 15)
+    assert run_task(path, "budget", "--set-cents", "10").returncode == 0
+    assert usage() == "UTC daily limit 10 cents, used 15 cents"
+    assert engine.reserve(task.number, task.session_id, 1) is None
+
+
+# CLI-7
+def test_budget_errors(tmp_path: Path) -> None:
+    path = tmp_path / "queue.db"
+    assert run_task(path, "budget").returncode == 1
+    for invalid in ("0", "-1", "1.5", str(2**31)):
+        assert run_task(path, "budget", "--set-cents", invalid).returncode == 2
+    assert not path.exists()
+    foreign = tmp_path / "notes"
+    foreign.touch()
+    assert run_task(foreign, "budget").returncode == 1
+    assert foreign.read_bytes() == b""
+    assert run_task(path, "budget", "--set-cents", str(2**31 - 1)).returncode == 0
+    assert TaskEngine(path).daily_budget() == 2**31 - 1
+    assert path.stat().st_mode & 0o077 == 0
