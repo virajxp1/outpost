@@ -129,8 +129,6 @@ def test_session_guard(engine: TaskEngine) -> None:
     with pytest.raises(TaskConflict):
         engine.signal(1, session, Signal.WORK_ACCEPTED)
     engine.signal(1, session, Signal.READY)
-    with pytest.raises(TaskConflict):
-        engine.signal(1, session, Signal.READY)
     engine.cancel(1)
     for signal in Signal:
         with pytest.raises(TaskConflict):
@@ -248,8 +246,50 @@ def test_buffered_exit_after_later_contact(engine: TaskEngine, clock: Clock) -> 
 
 # TASK-10
 def test_draft_url_ignores_repository_case(engine: TaskEngine) -> None:
-    session = claim(engine)
-    engine.signal(1, session, Signal.READY)
-    engine.signal(1, session, Signal.WORK_ACCEPTED)
-    url = "https://github.com/Org/Repo/pull/3"
+    engine.submit(
+        TaskRequest(
+            repository="team/kit", prompt="test", budget_cents=1, time_limit_seconds=60
+        )
+    )
+    task = engine.claim()
+    assert task and task.session_id
+    engine.signal(1, task.session_id, Signal.READY)
+    engine.signal(1, task.session_id, Signal.WORK_ACCEPTED)
+    with pytest.raises(ValueError):
+        engine.finish_publication(1, "https://github.com/team/k\u0131t/pull/3")
+    assert engine.get(1).state == State.SHIPPING
+    url = "https://github.com/Team/Kit/pull/3"
     assert engine.finish_publication(1, url).draft_url == url
+
+
+# TASK-7
+def test_repeated_ready(engine: TaskEngine, clock: Clock) -> None:
+    session = claim(engine)
+    clock.now = 10
+    engine.signal(1, session, Signal.READY)
+    clock.now = 50
+    task = engine.signal(1, session, Signal.READY)
+    assert (task.state, task.last_contact) == (State.RUNNING, 50)
+    assert len(engine.history(1)) == 3
+
+
+# TASK-10
+def test_repeated_publication_failure(engine: TaskEngine) -> None:
+    session = claim(engine)
+    engine.signal(1, session, Signal.FAILURE)
+    with pytest.raises(TaskConflict):
+        engine.finish_publication(1, None)
+    engine.submit(
+        TaskRequest(
+            repository="org/repo", prompt="t", budget_cents=1, time_limit_seconds=9
+        )
+    )
+    session = engine.claim()
+    assert session and session.session_id
+    engine.signal(2, session.session_id, Signal.READY)
+    engine.signal(2, session.session_id, Signal.WORK_ACCEPTED)
+    assert engine.finish_publication(2, None).state == State.FAILED
+    assert engine.finish_publication(2, None).state == State.FAILED
+    assert len(engine.history(2)) == 5
+    with pytest.raises(TaskConflict):
+        engine.finish_publication(2, "https://github.com/org/repo/pull/1")

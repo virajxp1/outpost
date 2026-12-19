@@ -47,7 +47,7 @@ def _open(path: Path, *, create: bool = False) -> Generator["TaskEngine", None, 
     try:
         if not create and not path.is_file():
             raise TaskNotFound
-        yield TaskEngine(path)
+        yield TaskEngine(path, create=create)
     except TaskNotFound:
         typer.echo("Task or database not found.", err=True)
     except TaskConflict as error:
