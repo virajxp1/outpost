@@ -13,6 +13,7 @@ It uses temporary databases and no worker process or external service.
 | SESSION-3 | Check [timeouts](tasks.md) under the writer lock. At a deadline, a valid contact records the due outcome and denies access. A request to issue a new token records the same outcome and raises TaskConflict. Invalid credentials cannot close a task. | [test_late_contact](../../tests/test_sessions.py), [test_cannot_issue_after_deadline](../../tests/test_sessions.py) |
 | SESSION-4 | Leaving STARTING or RUNNING for any inactive state removes access in the state transaction. Preserve reservations for settlement. Contact racing cancellation, rotation or revocation either commits first or is denied. A failed cancellation preserves the original token. | [test_exit_clears_credential](../../tests/test_sessions.py), [test_contact_races_revocation](../../tests/test_session_races.py), [test_cancel_event_abort_rolls_back_token_revocation](../../tests/test_session_races.py) |
 
+Model requests use the [model gateway](gateway.md) with the same token.
 The core must deliver the value of the returned `SecretStr` privately.
 If delivery fails, issue a replacement. Keep tokens out of logs, commands
 and task prompts. A session ID by itself grants no access.

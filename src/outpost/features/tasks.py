@@ -69,6 +69,15 @@ def _active_session(db: Session, number: int, session_id: str) -> Task:
     return task
 
 
+def _worker_session(db: Session, number: int, session_id: str, token: str) -> Task:
+    try:
+        task = _active_session(db, number, session_id)
+    except (TaskNotFound, TaskConflict):
+        raise SessionDenied from None
+    sessions.verify(db, number, token)
+    return task
+
+
 def _due(task: Task, now: float) -> State | None:
     assert task.claimed_at is not None
     return timeout(
@@ -145,6 +154,34 @@ def _on_day(at: float) -> ColumnElement[bool]:
 def _daily_budget(db: Session) -> int | None:
     """Read inside each transaction so every process sees the owner's change."""
     return db.connection().exec_driver_sql("SELECT daily_cents FROM budget").scalar()
+
+
+def _reservation_budget(db: Session) -> int:
+    budget = _daily_budget(db)
+    if budget is None:
+        raise ValueError("reserve requires a daily budget")
+    return budget
+
+
+def _reserve(
+    db: Session, task: Task, cents: int, budget: int, now: float
+) -> int | None:
+    number = task.number
+    due = _due(task, now)
+    if due is not None:
+        _transition(db, task, due, now)
+        return None
+    if (
+        _total_cents(db, col(Reservation.number) == number) + cents
+        > task.request.budget_cents
+        or _total_cents(db, _on_day(now)) + cents > budget
+    ):
+        _transition(db, task, State.EXPIRED, now)
+        return None
+    reservation = Reservation(number=number, cents=cents, day=_day(now))
+    db.add(reservation)
+    db.flush()
+    return reservation.id
 
 
 def _shipped(db: Session, number: int) -> bool:
@@ -266,11 +303,10 @@ class TaskEngine:
         if type(signal) is not Signal or signal not in _CONTACT:
             raise SessionDenied
         with self._queue.write() as db:
+            task = _worker_session(db, number, session_id, token)
             try:
-                task = _active_session(db, number, session_id)
-                sessions.verify(db, number, token)
                 state = _apply_signal(db, task, signal, self._clock(), None).state
-            except (TaskNotFound, TaskConflict):
+            except TaskConflict:
                 raise SessionDenied from None
             if state in _ACTIVE:
                 return state
@@ -287,26 +323,31 @@ class TaskEngine:
         if not within(cents, 1, MAX_INT32):
             raise ValueError("invalid cents")
         with self._queue.write() as db:
-            budget = _daily_budget(db)
-            if budget is None:
-                raise ValueError("reserve requires a daily budget")
+            budget = _reservation_budget(db)
             task = _active_session(db, number, session_id)
+            return _reserve(db, task, cents, budget, self._clock())
+
+    def check_worker(self, number: int, session_id: str, token: str) -> None:
+        """Check access at this instant. Mutations must verify it again."""
+        with self._queue.write() as db:
+            task = _worker_session(db, number, session_id, token)
             now = self._clock()
             due = _due(task, now)
-            if due is not None:
-                _transition(db, task, due, now)
-                return None
-            if (
-                _total_cents(db, col(Reservation.number) == number) + cents
-                > task.request.budget_cents
-                or _total_cents(db, _on_day(now)) + cents > budget
-            ):
-                _transition(db, task, State.EXPIRED, now)
-                return None
-            reservation = Reservation(number=number, cents=cents, day=_day(now))
-            db.add(reservation)
-            db.flush()
-            return reservation.id
+            if due is None:
+                return
+            _transition(db, task, due, now)
+        raise SessionDenied
+
+    def reserve_for_worker(
+        self, number: int, session_id: str, token: str, cents: int
+    ) -> int | None:
+        """The core supplies the estimate. Recheck authority at the write."""
+        if not within(cents, 1, MAX_INT32):
+            raise ValueError("invalid cents")
+        with self._queue.write() as db:
+            task = _worker_session(db, number, session_id, token)
+            budget = _reservation_budget(db)
+            return _reserve(db, task, cents, budget, self._clock())
 
     def settle(self, reservation_id: int, cents: int) -> None:
         """Record reported cost, even after the task closes."""
