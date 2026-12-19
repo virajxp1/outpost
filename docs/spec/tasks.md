@@ -19,8 +19,8 @@ validate a request from the owner and decide whether a state change is legal.
 ## Queue and session ownership
 
 Use [TaskEngine](../../src/outpost/features/tasks.py) with a private SQLite
-file. Opening an empty file initializes the queue. Supply a capacity on the
-core that claims work. Owner operations need only the path. Each call returns
+file. Opening an empty file initializes the queue. Supply a capacity and set the [daily budget](spending.md)
+before claiming work. Owner operations need only the path. Each call returns
 a snapshot. The core must use the result of a successful claim to start work.
 
 | ID | Behavior | Verification |

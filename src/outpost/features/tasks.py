@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from math import floor
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -57,6 +58,13 @@ _TARGET = {
 }
 
 
+def _active_session(db: Session, number: int, session_id: str) -> Task:
+    task = _get(db, number)
+    if task.state not in _ACTIVE or task.session_id != session_id:
+        raise TaskConflict("inactive or mismatched session")
+    return task
+
+
 def _due(task: Task, now: float) -> State | None:
     assert task.claimed_at is not None
     return timeout(
@@ -94,7 +102,8 @@ def _total_cents(db: Session, *where: ColumnElement[bool]) -> int:
 
 
 def _day(at: float) -> str:
-    return datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d")
+    # datetime rounds fractional seconds to microseconds, possibly into tomorrow.
+    return datetime.fromtimestamp(floor(at), UTC).date().isoformat()
 
 
 def _on_day(at: float) -> ColumnElement[bool]:
@@ -194,9 +203,7 @@ class TaskEngine:
     ) -> Task:
         """Apply a trusted report. A due timeout wins over a late report."""
         with self._queue.write() as db:
-            task = _get(db, number)
-            if task.state not in _ACTIVE or task.session_id != session_id:
-                raise TaskConflict("inactive or mismatched session")
+            task = _active_session(db, number, session_id)
             # Read the clock under the writer lock so a report that waited
             # behind another writer is never older than what that writer saved.
             now = self._clock()
@@ -235,9 +242,7 @@ class TaskEngine:
             budget = _daily_budget(db)
             if budget is None:
                 raise ValueError("reserve requires a daily budget")
-            task = _get(db, number)
-            if task.state not in _ACTIVE or task.session_id != session_id:
-                raise TaskConflict("inactive or mismatched session")
+            task = _active_session(db, number, session_id)
             now = self._clock()
             due = _due(task, now)
             if due is not None:

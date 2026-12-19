@@ -1,6 +1,7 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from math import nextafter
 from pathlib import Path
 from threading import Barrier
 
@@ -184,11 +185,15 @@ def test_unsettled_reservation_keeps_counting(engine: TaskEngine) -> None:
 
 
 # SPEND-4
-def test_day_rolls_over_at_utc_midnight(tmp_path: Path, clock: Clock) -> None:
+@pytest.mark.parametrize("before", [86399.0, nextafter(86400.0, 0.0)])
+def test_day_rolls_over_at_utc_midnight(
+    tmp_path: Path, clock: Clock, before: float
+) -> None:
     engine = open_engine(tmp_path / "local.db", clock, capacity=1, daily=10)
-    clock.now = 86400 - 1
+    clock.now = before
     number, session = start(engine, budget=50)
-    assert engine.reserve(number, session, 10)
+    yesterday = engine.reserve(number, session, 10)
+    assert yesterday
     assert engine.spent_today() == 10
     clock.now = 86400
     assert engine.spent_today() == 0
@@ -196,8 +201,11 @@ def test_day_rolls_over_at_utc_midnight(tmp_path: Path, clock: Clock) -> None:
     assert engine.reserve(number, session, 10)
     assert engine.spent_today() == 10
     assert engine.spent(number) == 20
-    clock.now = 86400 - 1
+    engine.settle(yesterday, 4)
     assert engine.spent_today() == 10
+    assert engine.spent(number) == 14
+    clock.now = before
+    assert engine.spent_today() == 4
 
 
 # SPEND-4
