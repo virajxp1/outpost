@@ -36,10 +36,10 @@ class Event(SQLModel, table=True):
 
 class Reservation(SQLModel, table=True):
     id: int = Field(default=None, primary_key=True)
-    number: int = Field(foreign_key="task.number", index=True)
+    number: int = Field(foreign_key="task.number")
     cents: int
     settled_cents: int | None = None
-    day: str = Field(index=True)
+    day: str
 
 
 def _create_tables(op: Operations) -> None:

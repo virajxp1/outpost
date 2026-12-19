@@ -153,6 +153,10 @@ class TaskEngine:
         if self._capacity is None:
             raise ValueError("claim requires a configured capacity")
         with self._queue.write() as db:
+            # Every started session must be able to spend, or be refused.
+            budget = _daily_budget(db)
+            if budget is None:
+                raise ValueError("claim requires a daily budget")
             active = (
                 select(func.count())
                 .select_from(Task)
@@ -160,10 +164,6 @@ class TaskEngine:
             )
             if db.exec(active).one() >= self._capacity:
                 return None
-            # Every started session must be able to spend, or be refused.
-            budget = _daily_budget(db)
-            if budget is None:
-                raise ValueError("claim requires a daily budget")
             now = self._clock()
             if _total_cents(db, _on_day(now)) >= budget:
                 return None
