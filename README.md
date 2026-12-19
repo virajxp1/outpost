@@ -7,7 +7,10 @@ You decide what to merge.
 
 The [offline task engine](docs/spec/tasks.md) saves tasks locally. You can
 submit, inspect and cancel them. A [Docker check](docs/spec/docker.md) exercises a disposable
-worker. Coding tasks and draft publication remain on the [roadmap](docs/product/roadmap.md).
+worker. The [Git handoff](docs/spec/bundles.md) tests proposed commits in
+disposable repositories. Run `uv run --extra core pytest -q tests/test_bundles.py`
+with Git installed to check accepted and refused bundles.
+Coding tasks and draft publication remain on the [roadmap](docs/product/roadmap.md).
 
 ## Start here
 

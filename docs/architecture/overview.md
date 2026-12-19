@@ -6,7 +6,9 @@ The [CLI](../../src/outpost/surfaces/cli/__init__.py) reads its version from
 installed package metadata. [Contract tests](../../tests/test_cli.py) exercise
 the console script. The [offline task engine](../spec/tasks.md)
 stores tasks and events locally. The [Docker check](../spec/docker.md)
-starts one short-lived container for a synthetic task. No coding worker,
+starts one short-lived container for a synthetic task. The [offline Git handoff](../spec/bundles.md) checks
+proposals in separate bare repositories with no worker connection.
+No coding worker,
 cloud deployment or model client runs yet. Installing and testing the command requires no GitHub App,
 cloud project or paid model access. The [roadmap](../product/roadmap.md)
 describes the path from local execution to phone controls.
