@@ -229,10 +229,19 @@ def test_buffered_exit_after_later_contact(engine: TaskEngine, clock: Clock) -> 
 
 # TASK-10
 def test_draft_url_ignores_repository_case(engine: TaskEngine) -> None:
-    session = claim(engine)
-    engine.signal(1, session, Signal.READY)
-    engine.signal(1, session, Signal.WORK_ACCEPTED)
-    url = "https://github.com/Org/Repo/pull/3"
+    engine.submit(
+        TaskRequest(
+            repository="team/kit", prompt="test", budget_cents=1, time_limit_seconds=60
+        )
+    )
+    task = engine.claim()
+    assert task and task.session_id
+    engine.signal(1, task.session_id, Signal.READY)
+    engine.signal(1, task.session_id, Signal.WORK_ACCEPTED)
+    with pytest.raises(ValueError):
+        engine.finish_publication(1, "https://github.com/team/k\u0131t/pull/3")
+    assert engine.get(1).state == State.SHIPPING
+    url = "https://github.com/Team/Kit/pull/3"
     assert engine.finish_publication(1, url).draft_url == url
 
 

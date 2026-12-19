@@ -339,7 +339,7 @@ class TaskEngine:
                 return _transition(db, task, State.FAILED, self._clock())
             repo = re.escape(task.request.repository)
             if not re.fullmatch(
-                rf"https://github\.com/(?i:{repo})/pull/[1-9][0-9]*", draft_url
+                rf"https://github\.com/(?ai:{repo})/pull/[1-9][0-9]*", draft_url
             ):
                 raise ValueError("invalid draft URL for this repository")
             return _transition(db, task, State.SUCCEEDED, self._clock(), draft_url)
