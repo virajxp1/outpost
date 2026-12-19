@@ -6,8 +6,8 @@ gives each task a temporary machine running the repository's own environment.
 You decide what to merge.
 
 The [offline task engine](docs/spec/tasks.md) saves tasks locally. You can
-submit, inspect and cancel them. Worker execution and draft publication
-remain on the [roadmap](docs/product/roadmap.md).
+submit, inspect and cancel them. A [Docker check](docs/spec/docker.md) exercises a disposable
+worker. Coding tasks and draft publication remain on the [roadmap](docs/product/roadmap.md).
 
 ## Start here
 
@@ -57,6 +57,21 @@ uv run --locked --extra core outpost budget --db "$db"
 
 Usage includes pending reservations. Changing the limit retains today's
 charges. See the [spending rules](docs/spec/spending.md).
+
+## Check the local Docker worker
+
+Use a local Docker daemon with a Unix socket. If the pinned image is
+missing, fetch it once with the first command. The check itself never pulls.
+
+```sh
+docker pull alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+uv run --locked --extra core outpost docker-check
+```
+
+Expect `Docker check passed` after readiness, cancellation, refused token
+reuse and container removal. The [probe](docs/spec/docker.md) creates a
+temporary database. It has no access to your task queue and mounts no
+checkout. It runs a fixed readiness command without an agent or model.
 
 ## Check a change
 

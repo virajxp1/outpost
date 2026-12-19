@@ -5,8 +5,9 @@
 The [CLI](../../src/outpost/surfaces/cli/__init__.py) reads its version from
 installed package metadata. [Contract tests](../../tests/test_cli.py) exercise
 the console script. The [offline task engine](../spec/tasks.md)
-stores tasks and events locally. There is no live worker, cloud deployment or
-model client. Installing and testing the command requires no GitHub App,
+stores tasks and events locally. The [Docker check](../spec/docker.md)
+starts one short-lived container for a synthetic task. No coding worker,
+cloud deployment or model client runs yet. Installing and testing the command requires no GitHub App,
 cloud project or paid model access. The [roadmap](../product/roadmap.md)
 describes the path from local execution to phone controls.
 
@@ -52,12 +53,22 @@ successful claim. Keep the database on a local disk in an owner-only directory.
 Prompts are stored in plaintext. Session IDs correlate requests and confer no
 authentication.
 
+## Local compute
+
+The [Docker adapter](../../src/outpost/adapters/compute/docker.py) owns
+the container from launch through removal. Each probe has a separate
+run label and session label. Its fixed process exits after 120 seconds.
+The [probe](../../src/outpost/features/probe.py) owns the task transitions.
+The core issues a token before launch and checks the response through
+the worker entry point. The probe does not forward a prompt, credentials
+for other services or a repository.
+
 ## Worker contact
 
 The [session canary](../spec/sessions.md) exercises the in-process boundary
 that a future gateway will call. Use `worker_contact` for worker reports and the
 [model gateway](../spec/gateway.md) for model requests. Task signals, token issuance, budget reservations and publication
-remain trusted core operations. No listener or compute adapter runs yet.
+remain trusted core operations. The local probe uses Docker exec streams. No network listener runs yet.
 
 The [credential store](../../src/outpost/features/sessions.py) generates
 32 random bytes with Python's secrets module and keeps the SHA-256 digest

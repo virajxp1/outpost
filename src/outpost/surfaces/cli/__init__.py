@@ -5,6 +5,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Annotated
 
 import typer
@@ -33,7 +34,9 @@ def root(
 
 
 @contextmanager
-def _open(path: Path, *, create: bool = False) -> Generator["TaskEngine", None, None]:
+def _open(
+    path: Path, *, create: bool = False, capacity: int | None = None
+) -> Generator["TaskEngine", None, None]:
     try:
         from sqlalchemy.exc import SQLAlchemyError
 
@@ -47,7 +50,7 @@ def _open(path: Path, *, create: bool = False) -> Generator["TaskEngine", None, 
     try:
         if not create and not path.is_file():
             raise TaskNotFound
-        yield TaskEngine(path, create=create)
+        yield TaskEngine(path, create=create, capacity=capacity)
     except TaskNotFound:
         typer.echo("Task or database not found.", err=True)
     except TaskConflict as error:
@@ -119,6 +122,42 @@ def budget(
         limit, used = engine.daily_usage()
         amount = "unset" if limit is None else f"{limit} cents"
         typer.echo(f"UTC daily limit {amount}, used {used} cents")
+
+
+@app.command()
+def docker_check() -> None:
+    """Check local Docker readiness and cancellation in a disposable queue."""
+    from outpost.adapters.compute.docker import Docker, DockerError
+
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "probe.db"
+        with _open(path, create=True, capacity=1) as engine:
+            from outpost.features.probe import run_probe
+            from outpost.features.sessions import SessionDenied
+
+            engine.set_daily_budget(1)
+            engine.submit(
+                TaskRequest(
+                    repository="local/probe",
+                    prompt="Check worker contact",
+                    budget_cents=1,
+                    time_limit_seconds=120,
+                )
+            )
+            try:
+                if not run_probe(engine, Docker()):
+                    raise DockerError("could not claim the probe task")
+            except (DockerError, SessionDenied) as error:
+                typer.echo(
+                    f"Docker check failed. {error}. "
+                    "Check the local daemon and pinned image.",
+                    err=True,
+                )
+                raise typer.Exit(1) from error
+    typer.echo(
+        "Docker check passed. Worker ready, task cancelled, "
+        "access denied and container removed."
+    )
 
 
 def main() -> None:

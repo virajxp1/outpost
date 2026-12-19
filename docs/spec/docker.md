@@ -18,3 +18,17 @@ After an ambiguous launch, retry empty listings three times. The launch
 still fails. A daemon may finish creation after these retries.
 If the client dies, the container's sleep deadline and automatic removal
 limit its lifetime while the daemon remains healthy.
+
+## Task lifecycle
+
+Run `uv run --locked --extra core outpost docker-check` with the
+[image in the local cache](../../README.md). The [probe](../../src/outpost/features/probe.py)
+uses a new queue for every invocation. It does not accept a database path.
+The fixed command returns the session token over Docker exec only after its
+environment checks pass. This verifies the contact path with a synthetic
+worker. It does not exercise OpenCode, a devcontainer or live transport.
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| PROBE-1 | Claim before launch. A cancelled queued task starts nothing. Verify READY and HEARTBEAT, cancel, and reject another contact with the original token before reporting success. | [test_cancelled_queued_task_does_not_start_docker](../../tests/test_probe.py), [test_probe_authenticates_cancels_denies_and_cleans_container](../../tests/test_probe.py) |
+| PROBE-2 | A launch failure or invalid worker reply fails the active task. Always attempt cleanup. Cleanup failure prevents a success report. | [test_bad_worker_token_fails_probe_and_cleans_container](../../tests/test_probe.py), [test_docker_launch_failure_fails_task_and_cleans_up](../../tests/test_probe.py), [test_probe_command](../../tests/test_probe.py) |
