@@ -5,6 +5,7 @@ from pathlib import Path
 from threading import Barrier
 
 import pytest
+from support import core
 
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import State, TaskRequest
@@ -22,8 +23,8 @@ def request() -> TaskRequest:
 @pytest.mark.parametrize("count", [1, 2])
 def test_competing_connections_claim_capacity_once(tmp_path: Path, count: int) -> None:
     path = tmp_path / "tasks.sqlite"
-    first = TaskEngine(path, capacity=1)
-    second = TaskEngine(path, capacity=1)
+    first = core(path, capacity=1)
+    second = core(path, capacity=1)
     number = first.submit(request()).number
     if count == 2:
         first.submit(request())
@@ -48,10 +49,10 @@ def test_competing_connections_claim_capacity_once(tmp_path: Path, count: int) -
 
 def test_cancel_claim_race_has_one_serialized_outcome(tmp_path: Path) -> None:
     path = tmp_path / "tasks.sqlite"
-    setup = TaskEngine(path, capacity=1)
+    setup = core(path, capacity=1)
     number = setup.submit(request()).number
-    claimer = TaskEngine(path, capacity=1)
-    canceller = TaskEngine(path, capacity=1)
+    claimer = core(path, capacity=1)
+    canceller = core(path, capacity=1)
     gate = Barrier(3, timeout=10)
 
     def claim():
@@ -82,13 +83,13 @@ def test_cancel_claim_race_has_one_serialized_outcome(tmp_path: Path) -> None:
 
 def test_cancel_after_claim_keeps_session_across_reopen(tmp_path: Path) -> None:
     path = tmp_path / "tasks.sqlite"
-    engine = TaskEngine(path, capacity=1)
+    engine = core(path, capacity=1)
     number = engine.submit(request()).number
     claimed = engine.claim()
     assert claimed is not None
 
     cancelled = engine.cancel(number)
-    reopened = TaskEngine(path, capacity=1)
+    reopened = core(path, capacity=1)
     current = reopened.get(number)
 
     assert cancelled.state is State.CANCELLED
