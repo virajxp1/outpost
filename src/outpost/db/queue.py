@@ -9,7 +9,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlmodel import Field, Session, SQLModel
 
-from outpost.kernel.tasks import State, TaskRequest
+from outpost.kernel.tasks import MAX_INT32, State, TaskRequest, within
 
 
 class Task(SQLModel, table=True):
@@ -32,6 +32,14 @@ class Event(SQLModel, table=True):
     number: int = Field(foreign_key="task.number")
     state: State
     at: float
+
+
+class Reservation(SQLModel, table=True):
+    id: int = Field(default=None, primary_key=True)
+    number: int = Field(foreign_key="task.number")
+    cents: int
+    settled_cents: int | None = None
+    day: str
 
 
 def _create_tables(op: Operations) -> None:
@@ -69,22 +77,36 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in (1, 2):
+    elif app_id != 0x4F555450 or version not in (1, 2, 3):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
             op.add_column("task", sa.Column(name, sa.Float()))
         op.add_column("task", sa.Column("draft_url", sa.String))
         connection.exec_driver_sql("PRAGMA user_version = 2")
+        version = 2
+    if version == 2:
+        op.create_table(
+            "reservation",
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column(
+                "number", sa.Integer, sa.ForeignKey("task.number"), nullable=False
+            ),
+            sa.Column("cents", sa.Integer, nullable=False),
+            sa.Column("settled_cents", sa.Integer),
+            sa.Column("day", sa.String, nullable=False),
+        )
+        op.create_table("budget", sa.Column("daily_cents", sa.Integer, nullable=False))
+        op.create_index("ix_reservation_number", "reservation", ["number"])
+        op.create_index("ix_reservation_day", "reservation", ["day"])
+        connection.exec_driver_sql("PRAGMA user_version = 3")
 
 
 class Queue:
     def __init__(
         self, path: Path, capacity: int | None, *, create: bool = True
     ) -> None:
-        if capacity is not None and (
-            type(capacity) is not int or not 1 <= capacity <= 2**31 - 1
-        ):
+        if capacity is not None and not within(capacity, 1, MAX_INT32):
             raise ValueError("invalid capacity")
         # Resolve first so even a dangling link gets an owner-only target.
         path = path.resolve()

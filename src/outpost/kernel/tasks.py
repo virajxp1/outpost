@@ -4,6 +4,11 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+# Limits stored in SQLite stay within a signed 32-bit integer.
+MAX_INT32 = 2**31 - 1
+# Task numbers and reservation IDs are positive SQLite rowids.
+MAX_ROWID = 2**63 - 1
+
 
 class TaskRequest(BaseModel):
     model_config = ConfigDict(
@@ -16,8 +21,8 @@ class TaskRequest(BaseModel):
 
     repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
     prompt: str = Field(min_length=1)
-    time_limit_seconds: int = Field(gt=0, le=2**31 - 1)
-    budget_cents: int = Field(gt=0, le=2**31 - 1)
+    time_limit_seconds: int = Field(gt=0, le=MAX_INT32)
+    budget_cents: int = Field(gt=0, le=MAX_INT32)
 
     @field_validator("repository")
     @classmethod
@@ -43,6 +48,11 @@ class TaskConflict(Exception):
     """The requested operation is incompatible with the current task."""
 
 
+def within(value: object, low: int, high: int) -> bool:
+    """Accept only a real int (not bool) in the inclusive range."""
+    return type(value) is int and low <= value <= high
+
+
 _ACTIVE_EXITS = {State.FAILED, State.LOST, State.CANCELLED, State.EXPIRED}
 _NEXT = {
     State.QUEUED: {State.STARTING, State.CANCELLED},
@@ -64,7 +74,6 @@ class Signal(StrEnum):
     READY = "READY"
     WORK_ACCEPTED = "WORK_ACCEPTED"
     FAILURE = "FAILURE"
-    BUDGET_REFUSED = "BUDGET_REFUSED"
 
 
 def timeout(
