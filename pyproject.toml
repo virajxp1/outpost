@@ -15,12 +15,12 @@ outpost = "outpost.surfaces.cli:main"
 [project.optional-dependencies]
 core = [
     "alembic>=1.15,<2",
-    "sqlalchemy>=2.0,<2.1",
+    "sqlalchemy>=2.1.10,<2.2",
     "sqlmodel>=0.0.24,<0.1",
 ]
 
 [build-system]
-requires = ["uv_build==0.11.33"]
+requires = ["uv_build==0.13.13"]
 build-backend = "uv_build"
 
 [dependency-groups]
