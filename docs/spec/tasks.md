@@ -32,6 +32,7 @@ a snapshot. The core must use the result of a successful claim to start work.
 
 ## Driving a session
 
+Worker contact follows the [session access rules](sessions.md).
 The trusted core calls `restart()` once at boot before accepting traffic.
 It calls `sweep()` periodically and submits [signals](../../src/outpost/kernel/tasks.py)
 as they arrive. The engine runs no timer in the background. Reads never

@@ -52,6 +52,20 @@ successful claim. Keep the database on a local disk in an owner-only directory.
 Prompts are stored in plaintext. Session IDs correlate requests and confer no
 authentication.
 
+## Worker contact
+
+The [session canary](../spec/sessions.md) exercises the in-process boundary
+that a future gateway will call. Only expose `worker_contact` to worker
+reports. Task signals, token issuance, budget reservations and publication
+remain trusted core operations. No listener or compute adapter runs yet.
+
+The [credential store](../../src/outpost/features/sessions.py) generates
+32 random bytes with Python's secrets module and keeps the SHA-256 digest
+of the encoded token in a separate SQLite table. One row per task matches
+the one-session rule. Verify the digest with a constant-time comparison
+under the same write lock as contact and revocation. Delete the row when
+the task leaves the active states. Machine cleanup is a separate operation.
+
 ## Data and authority
 
 1. **Owner to core.** Admit only the configured owner and repositories. On
