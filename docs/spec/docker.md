@@ -40,7 +40,8 @@ and sends only a [base bundle](bundles.md). The pinned Playwright image
 provides Git and Python. The script expects exit 1 before the edit and 0
 after replacing subtraction with addition. It returns a v2 result bundle.
 The check accepts no user input. Docker output is buffered before validation.
-Only use the fixed fixture. Live worker input still needs resource isolation.
+Only use the fixed fixture. The separate [bundle validator](bundles.md)
+isolates Git processing. The probe's buffered transport accepts no live input.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
