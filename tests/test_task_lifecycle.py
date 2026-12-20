@@ -120,6 +120,7 @@ def test_session_guard(engine: TaskEngine) -> None:
 
 
 # TASK-10
+@pytest.mark.usefixtures("validation_cli")
 def test_recover_publication(engine: TaskEngine, tmp_path: Path, clock: Clock) -> None:
     session = claim(engine)
     engine.signal(1, session, Signal.READY)
@@ -164,6 +165,7 @@ def test_recover_publication(engine: TaskEngine, tmp_path: Path, clock: Clock) -
 
 
 # TASK-10
+@pytest.mark.usefixtures("validation_cli")
 def test_publication_failure(engine: TaskEngine) -> None:
     session = claim(engine)
     with pytest.raises(TaskConflict):
@@ -228,6 +230,7 @@ def test_buffered_exit_after_later_contact(engine: TaskEngine, clock: Clock) -> 
 
 
 # TASK-10
+@pytest.mark.usefixtures("validation_cli")
 def test_draft_url_ignores_repository_case(engine: TaskEngine) -> None:
     engine.submit(
         TaskRequest(
@@ -257,6 +260,7 @@ def test_repeated_ready(engine: TaskEngine, clock: Clock) -> None:
 
 
 # TASK-10
+@pytest.mark.usefixtures("validation_cli")
 def test_repeated_publication_failure(engine: TaskEngine) -> None:
     session = claim(engine)
     engine.signal(1, session, Signal.FAILURE)

@@ -125,6 +125,7 @@ def test_cannot_issue_after_deadline(engine: TaskEngine, clock: Clock) -> None:
     "exit_state",
     [State.CANCELLED, State.LOST, State.EXPIRED, State.FAILED, State.SHIPPING],
 )
+@pytest.mark.usefixtures("validation_cli")
 def test_exit_clears_credential(
     engine: TaskEngine, clock: Clock, tmp_path: Path, exit_state: State
 ) -> None:

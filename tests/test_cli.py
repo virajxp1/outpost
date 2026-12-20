@@ -81,6 +81,7 @@ def test_task_errors(tmp_path: Path) -> None:
 
 
 # CLI-3, CLI-4
+@pytest.mark.usefixtures("validation_cli")
 def test_shipping_status(tmp_path: Path) -> None:
     path = tmp_path / "queue.db"
     assert run_task(path, *SUBMIT, prompt="test").returncode == 0

@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from io import BytesIO, FileIO
 from math import floor
 from pathlib import Path
 from time import time
@@ -462,14 +463,14 @@ class TaskEngine:
         number: int,
         session_id: str,
         token: str,
-        data: bytes,
+        stream: BytesIO | FileIO,
         *,
         max_bytes: int,
         max_commits: int,
     ) -> Task:
         """Validate the final worker bundle and atomically close the session."""
         return self._save(
-            number, session_id, token, data, max_bytes, max_commits, final=True
+            number, session_id, token, stream, max_bytes, max_commits, final=True
         )
 
     def save_checkpoint(
@@ -477,14 +478,14 @@ class TaskEngine:
         number: int,
         session_id: str,
         token: str,
-        data: bytes,
+        stream: BytesIO | FileIO,
         *,
         max_bytes: int,
         max_commits: int,
     ) -> Task:
         """Keep the latest validated checkpoint without accepting it for publication."""
         return self._save(
-            number, session_id, token, data, max_bytes, max_commits, final=False
+            number, session_id, token, stream, max_bytes, max_commits, final=False
         )
 
     def _save(
@@ -492,7 +493,7 @@ class TaskEngine:
         number: int,
         session_id: str,
         token: str,
-        data: bytes,
+        stream: BytesIO | FileIO,
         max_bytes: int,
         max_commits: int,
         *,
@@ -510,7 +511,7 @@ class TaskEngine:
         record = handoff.stage(
             self._queue.work,
             assigned,
-            data,
+            stream,
             final=final,
             max_bytes=max_bytes,
             max_commits=max_commits,

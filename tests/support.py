@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from functools import cache
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -71,5 +72,10 @@ def accept(
     if token is None:
         token = engine.issue_token(number, session).get_secret_value()
     return engine.accept_work(
-        number, session, token, example_bundle()[2], max_bytes=65536, max_commits=1
+        number,
+        session,
+        token,
+        BytesIO(example_bundle()[2]),
+        max_bytes=65536,
+        max_commits=1,
     )

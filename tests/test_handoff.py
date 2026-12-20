@@ -5,6 +5,7 @@ import subprocess
 import sys
 from contextlib import closing
 from hashlib import sha256
+from io import BytesIO, FileIO
 from pathlib import Path
 
 import pytest
@@ -12,8 +13,11 @@ from sqlalchemy.exc import IntegrityError
 from support import Clock, example_bundle
 
 from outpost.adapters.git import BundleError
+from outpost.features.bundles import ValidatedResult
 from outpost.features.tasks import SessionDenied, TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
+
+pytestmark = pytest.mark.usefixtures("validation_cli")
 
 REQUEST = TaskRequest(
     repository="team/repo", prompt="repair", budget_cents=10, time_limit_seconds=120
@@ -96,7 +100,10 @@ def test_reopen_after_commit(
     ) == (1, session, REQUEST.repository, base, 1, "refs/heads/outpost/1")
     with pytest.raises(TaskConflict):
         engine.signal(1, session, Signal.WORK_ACCEPTED)
-    assert engine.accept_work(1, session, token, data, **LIMITS).state == State.SHIPPING
+    assert (
+        engine.accept_work(1, session, token, BytesIO(data), **LIMITS).state
+        == State.SHIPPING
+    )
     # Simulate death after commit, before any publisher observes the result.
     reopened = TaskEngine(path, clock=clock)
     reopened.restart()
@@ -123,7 +130,7 @@ def test_wrong_base(
 ) -> None:
     engine, session, token = running(tmp_path / "tasks", clock, "1" * 40)
     with pytest.raises(BundleError):
-        engine.accept_work(1, session, token, proposal[2], **LIMITS)
+        engine.accept_work(1, session, token, BytesIO(proposal[2]), **LIMITS)
     assert engine.get(1).state == State.RUNNING
     assert engine.accepted_work(1) is None
 
@@ -136,7 +143,7 @@ def test_quarantine(
     path = tmp_path / "tasks"
     base, _, data = proposal
     engine, session, token = running(path, clock, base)
-    engine.accept_work(1, session, token, data, **LIMITS)
+    engine.accept_work(1, session, token, BytesIO(data), **LIMITS)
     (file,) = tmp_path.rglob("*.bundle")
     if fault == "missing":
         file.unlink()
@@ -189,8 +196,13 @@ def test_commit_rechecks(
     validate = handoff.validate_result
 
     def interrupt(
-        data: bytes, base: str, number: int, *, max_bytes: int, max_commits: int
-    ) -> bytes:
+        data: BytesIO | FileIO,
+        base: str,
+        number: int,
+        *,
+        max_bytes: int,
+        max_commits: int,
+    ) -> ValidatedResult:
         # A second writer can make progress during Git validation.
         if action == "revoke":
             other.revoke_token(1, session)
@@ -218,7 +230,7 @@ def test_commit_rechecks(
     monkeypatch.setattr(handoff, "validate_result", interrupt)
     save = engine.accept_work if final else engine.save_checkpoint
     with pytest.raises(SessionDenied):
-        save(1, session, token, data, **LIMITS)
+        save(1, session, token, BytesIO(data), **LIMITS)
     assert other.get(1).state == state
     assert other.checkpoint(1) is None
     assert other.accepted_work(1) is None
@@ -234,14 +246,14 @@ def test_abort_before_commit(
     path = tmp_path / "tasks"
     base, _, data = proposal
     engine, session, token = running(path, clock, base)
-    engine.save_checkpoint(1, session, token, data, **LIMITS)
+    engine.save_checkpoint(1, session, token, BytesIO(data), **LIMITS)
     saved = engine.checkpoint(1)
     assert saved and saved.data != data
     with closing(sqlite3.connect(path)) as db:
         db.execute("""CREATE TRIGGER fail_ship BEFORE INSERT ON event
            WHEN NEW.state = 'SHIPPING' BEGIN SELECT RAISE(ABORT,'stop'); END""")
     with pytest.raises(IntegrityError, match="stop"):
-        engine.accept_work(1, session, token, data, **LIMITS)
+        engine.accept_work(1, session, token, BytesIO(data), **LIMITS)
     reopened = TaskEngine(path, clock=clock)
     reopened.restart()
     assert len(list(tmp_path.rglob("*.bundle"))) == 1
@@ -264,7 +276,7 @@ def test_checkpoint_only_recovery(
     path = tmp_path / "tasks"
     base, tip, data = proposal
     engine, session, token = running(path, clock, base)
-    engine.save_checkpoint(1, session, token, data, **LIMITS)
+    engine.save_checkpoint(1, session, token, BytesIO(data), **LIMITS)
     assert engine.get(1).state == State.RUNNING
     assert engine.pending_publications() == []
     clock.now = now
@@ -273,7 +285,7 @@ def test_checkpoint_only_recovery(
     core.restart()
     for save in (core.accept_work, core.save_checkpoint):
         with pytest.raises(SessionDenied):
-            save(1, session, token, data, **LIMITS)
+            save(1, session, token, BytesIO(data), **LIMITS)
     saved = core.checkpoint(1)
     assert saved and saved.tip == tip
     assert core.accepted_work(1) is None
@@ -301,7 +313,7 @@ def test_restart_respects_queue_ownership(
     path = tmp_path / "tasks"
     base, _, data = proposal
     engine, session, token = running(path, clock, base)
-    engine.accept_work(1, session, token, data, **LIMITS)
+    engine.accept_work(1, session, token, BytesIO(data), **LIMITS)
     (bundle,) = tmp_path.rglob("*.bundle")
     backup = path.rename(tmp_path / "original")
     queue(path, clock).restart()
@@ -319,12 +331,12 @@ def test_replace_checkpoint(
 ) -> None:
     base, _, data = proposal
     engine, session, token = running(tmp_path / "tasks", clock, base)
-    engine.save_checkpoint(1, session, token, data, **LIMITS)
+    engine.save_checkpoint(1, session, token, BytesIO(data), **LIMITS)
     (first,) = tmp_path.rglob("*.bundle")
-    engine.save_checkpoint(1, session, token, data, **LIMITS)
+    engine.save_checkpoint(1, session, token, BytesIO(data), **LIMITS)
     assert not first.exists()
     assert engine.checkpoint(1)
-    engine.accept_work(1, session, token, data, **LIMITS)
+    engine.accept_work(1, session, token, BytesIO(data), **LIMITS)
     engine.restart()
     assert engine.checkpoint(1) and engine.accepted_work(1)
     assert len(list(tmp_path.rglob("*.bundle"))) == 2
@@ -352,10 +364,11 @@ def test_process_death(
     _, session, token = running(path, clock, base)
     # Kill the child at the SQLite commit boundary, bypassing all Python cleanup.
     code = """
-import os, sys
+import io, os, sys
 from pathlib import Path
 from sqlalchemy import event
 from sqlmodel import Session
+from outpost.features.bundles import ValidatedResult
 from outpost.features.tasks import TaskEngine
 
 engine = TaskEngine(Path("tasks"), clock=lambda: 0)
@@ -367,7 +380,7 @@ def die(db):
 
 if sys.argv[1] == "before":
     event.listen(Session, "before_commit", die)
-engine.accept_work(1,sys.argv[2],token.decode(),data,max_bytes=65536,max_commits=1)
+engine.accept_work(1,sys.argv[2],token.decode(),io.BytesIO(data),max_bytes=65536,max_commits=1)
 os._exit(43)
 """
     result = subprocess.run(
@@ -404,7 +417,7 @@ def test_stage_must_match_at_commit(
     def damage(
         directory: Path,
         assigned: handoff.Assignment,
-        data: bytes,
+        data: BytesIO | FileIO,
         *,
         final: bool,
         max_bytes: int,
@@ -427,7 +440,7 @@ def test_stage_must_match_at_commit(
 
     monkeypatch.setattr(handoff, "stage", damage)
     with pytest.raises(TaskConflict):
-        engine.accept_work(1, session, token, data, **LIMITS)
+        engine.accept_work(1, session, token, BytesIO(data), **LIMITS)
     assert engine.get(1).state == State.RUNNING
     assert engine.accepted_work(1) is None
 
@@ -446,7 +459,7 @@ def test_read_during_replacement(
     base, _, data = proposal
     engine, session, token = running(path, clock, base)
     other = TaskEngine(path, clock=clock)
-    engine.save_checkpoint(1, session, token, data, **LIMITS)
+    engine.save_checkpoint(1, session, token, BytesIO(data), **LIMITS)
     original = handoff.read
 
     def replace(directory: Path, assigned: handoff.Assignment, record: Artifact):
@@ -459,7 +472,7 @@ def test_read_during_replacement(
                 assert "locked" in str(error)
             else:
                 db.rollback()
-                other.save_checkpoint(1, session, token, data, **LIMITS)
+                other.save_checkpoint(1, session, token, BytesIO(data), **LIMITS)
         return original(directory, assigned, record)
 
     monkeypatch.setattr(handoff, "read", replace)
@@ -499,13 +512,13 @@ def test_cleanup_leaves_unexpected_directories(
 ) -> None:
     base, _, data = proposal
     engine, session, token = running(tmp_path / "tasks", clock, base)
-    engine.save_checkpoint(1, session, token, data, **LIMITS)
+    engine.save_checkpoint(1, session, token, BytesIO(data), **LIMITS)
     (file,) = tmp_path.rglob("*.bundle")
     file.unlink()
     file.mkdir()
     marker = file / "keep"
     marker.write_text("unrelated")
-    engine.save_checkpoint(1, session, token, data, **LIMITS)
+    engine.save_checkpoint(1, session, token, BytesIO(data), **LIMITS)
     engine.restart()
     assert marker.read_text() == "unrelated"
     assert engine.checkpoint(1) is not None

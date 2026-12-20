@@ -68,7 +68,8 @@ only from a successful claim. Read the binding with `assignment(number)`.
 | TASK-14 | Under the same authorization and validation rules, replace the checkpoint without advancing state or extending contact. After revocation the core can read previously committed work only. A checkpoint never authorizes publication or changes a terminal outcome. | [test_commit_rechecks](../../tests/test_handoff.py), [test_abort_before_commit](../../tests/test_handoff.py), [test_replace_checkpoint](../../tests/test_handoff.py), [test_read_during_replacement](../../tests/test_handoff.py), [test_checkpoint_only_recovery](../../tests/test_handoff.py) |
 
 Call `save_checkpoint` or `accept_work` with the number, session ID, token,
-worker bundle and core-selected [limits](bundles.md). The core retrieves
+[unbuffered upload stream](bundles.md) and core-selected limits. The caller
+closes the stream, including on refusal. The core retrieves
 verified bytes with `checkpoint(number)` or `accepted_work(number)`. Use
 `pending_publications()` for discovery and check the returned work again at
 use. A missing result means stop. Never substitute a checkpoint. These
