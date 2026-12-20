@@ -19,14 +19,14 @@ validate a request from the owner and decide whether a state change is legal.
 ## Queue and session ownership
 
 Use [TaskEngine](../../src/outpost/features/tasks.py) with a private SQLite
-file. Opening an empty file initializes the queue. Supply a capacity and set the [daily budget](spending.md)
-before claiming work. Owner operations need only the path. Each call returns
-a snapshot. The core must use the result of a successful claim to start work.
+file. Opening an empty file initializes the queue. Before claiming work, set
+the capacity, [daily budget](spending.md) and admission policy (TASK-11).
+Owner operations need only the path. Each call returns a snapshot.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
 | TASK-3 | On submit, revalidate the request and assign a positive task number. Persist the request, state and ordered transition history across reopen. An unknown number raises TaskNotFound. A failed transaction leaves no partial changes. Create owner-only files even through a symbolic link. Reject foreign schemas including views. | [test_reopen](../../tests/test_task_queue.py), [test_revalidate_before_enqueue](../../tests/test_task_queue.py), [test_failed_event_rolls_back_claim](../../tests/test_task_queue.py), [test_reject_foreign_database](../../tests/test_task_queue.py), [test_private_database](../../tests/test_task_queue.py) |
-| TASK-4 | The first configured capacity (1 through 2,147,483,647) applies to the file. Refuse mismatches and claims without a capacity or [daily budget](spending.md). Claim the lowest queued number and set STARTING with a unique session ID and claim time. Return None if empty, at capacity or out of daily budget (SPEND-2). Only STARTING and RUNNING hold slots. | [test_claim_order_and_capacity](../../tests/test_task_queue.py), [test_claim_waits_while_daily_budget_is_spent](../../tests/test_spending.py), [test_reserve_rejects_bad_input](../../tests/test_spending.py) |
+| TASK-4 | The first configured capacity (1 through 2,147,483,647) applies to the file. Refuse mismatches and claims without a capacity or [daily budget](spending.md). After admission, claim the lowest queued number and set STARTING with a unique session ID and claim time. Return None if empty, at capacity or out of daily budget (SPEND-2). Only STARTING and RUNNING hold slots. | [test_claim_order_and_capacity](../../tests/test_task_queue.py), [test_claim_waits_while_daily_budget_is_spent](../../tests/test_spending.py), [test_reserve_rejects_bad_input](../../tests/test_spending.py) |
 | TASK-5 | Cancelling a queued task prevents any session. Active cancellation releases the slot and retains the closed session ID for audit. Cancelling again returns CANCELLED without another event. | [test_cancel_before_claim](../../tests/test_task_queue.py), [test_cancel_after_claim_keeps_session_across_reopen](../../tests/test_task_races.py) |
 | TASK-6 | Competing claims cannot take the same task or exceed capacity. A claim racing cancellation either loses and returns None, or commits first and the subsequent cancellation closes that session. | [test_competing_connections_claim_capacity_once](../../tests/test_task_races.py), [test_cancel_claim_race_has_one_serialized_outcome](../../tests/test_task_races.py) |
 
@@ -43,12 +43,33 @@ advance time. The first committed change wins a race with cancellation.
 | TASK-7 | Only the matching STARTING or RUNNING session can report. HEARTBEAT records contact without advancing state. READY records contact and moves STARTING to RUNNING. A repeated READY while RUNNING records contact only. At 360 seconds from claim without first contact, or 1,800 seconds without READY, mark LOST. | [test_startup](../../tests/test_task_lifecycle.py), [test_session_guard](../../tests/test_task_lifecycle.py), [test_repeated_ready](../../tests/test_task_lifecycle.py) |
 | TASK-8 | At 60 seconds of running silence from the later of last contact and core restart, mark LOST. Opening the database grants no grace. Reject a report observed by the core before claim or restart, or in the future. Also reject HEARTBEAT or READY observed before the last contact. Without `observed_at`, read the receipt time after acquiring the writer lock. | [test_silence](../../tests/test_task_lifecycle.py), [test_restart_grace](../../tests/test_task_lifecycle.py), [test_delayed_contact](../../tests/test_task_lifecycle.py), [test_report_waiting_for_lock](../../tests/test_task_lifecycle.py), [test_buffered_exit_after_later_contact](../../tests/test_task_lifecycle.py) |
 | TASK-9 | On a sweep or valid signal, check the limit from claim before checking loss or applying the signal. At the limit, close as EXPIRED. Budget refusal is SPEND-2. FAILURE closes as FAILED. Return any slot immediately. | [test_time_limit](../../tests/test_task_lifecycle.py), [test_exit](../../tests/test_task_lifecycle.py) |
-| TASK-10 | WORK_ACCEPTED moves RUNNING to SHIPPING, releases the slot and blocks cancellation. List pending publications across restarts. Commit SUCCEEDED with an HTTPS GitHub draft URL for the task's repository, ignoring ASCII case only, and a positive pull number, or FAILED on definitive publication failure. Replaying the same success, or a failure after shipping, is harmless. Reject a different result. | [test_recover_publication](../../tests/test_task_lifecycle.py), [test_publication_failure](../../tests/test_task_lifecycle.py), [test_draft_url_ignores_repository_case](../../tests/test_task_lifecycle.py), [test_repeated_publication_failure](../../tests/test_task_lifecycle.py) |
+| TASK-10 | Final acceptance moves RUNNING to SHIPPING, releases the slot and blocks cancellation. List pending publications across restarts. Commit SUCCEEDED with an HTTPS GitHub draft URL for the task's repository, ignoring ASCII case only, and a positive pull number, or FAILED on definitive publication failure. Replaying the same success, or a failure after shipping, is harmless. Reject a different result. | [test_recover_publication](../../tests/test_task_lifecycle.py), [test_publication_failure](../../tests/test_task_lifecycle.py), [test_draft_url_ignores_repository_case](../../tests/test_task_lifecycle.py), [test_repeated_publication_failure](../../tests/test_task_lifecycle.py) |
 
 Use the core's Unix clock in seconds. When dispatching a buffered signal,
 pass the original core receipt time as `observed_at`. Never trust a worker's
-clock. The core sends WORK_ACCEPTED only after validating the result.
+clock. Only the [disposable probe](docker.md) can send a bare WORK_ACCEPTED.
 The publisher must reconcile by task number before retrying a pending item.
 On a transient error, leave it pending. Use `finish_publication(number, None)`
 only for a definitive failure. SQLite cannot make an external publication
 atomic with its local acknowledgement.
+
+## Assignment and durable handoff
+
+The trusted core passes `admit` to the engine. This callback checks the
+validated request against the owner's policy and returns the approved base
+commit or None. It may run more than once under contention. Launch compute
+only from a successful claim. Read the binding with `assignment(number)`.
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| TASK-11 | Leave the head queued unless its number fits the [bundle limits](bundles.md) and fresh admission returns a full lowercase SHA-1. Resolve the base outside the writer lock. Recheck the same request, queue position, capacity and budget at claim. Bind the repository, base, root (the task number) and `refs/heads/outpost/<root>` to one immutable session. Keep probe claims separate. | [test_claim_requires_fresh_admission](../../tests/test_handoff.py), [test_only_supported_roots_can_start](../../tests/test_handoff.py), [test_admission_cannot_transfer_to_next_task](../../tests/test_handoff.py), [test_assignment_cannot_be_rewritten](../../tests/test_handoff.py), [test_fixture_never_enters_normal_dispatch](../../tests/test_handoff.py) |
+| TASK-12 | For a RUNNING session, validate against the assigned base and stage only the rebuilt bundle. Recheck token, assignment, time and file at commit. Commit tip, SHA-256, size, file key, SHIPPING and revocation together. On restart discard unreferenced regular bundle files in this store. Withhold missing, unreadable, corrupt or mismatched work from publication and both acknowledgements. | [test_reopen_after_commit](../../tests/test_handoff.py), [test_wrong_base](../../tests/test_handoff.py), [test_commit_rechecks](../../tests/test_handoff.py), [test_stage_must_match_at_commit](../../tests/test_handoff.py), [test_quarantine](../../tests/test_handoff.py), [test_process_death](../../tests/test_handoff.py), [test_restart_respects_queue_ownership](../../tests/test_handoff.py), [test_cleanup_leaves_unexpected_directories](../../tests/test_handoff.py) |
+| TASK-13 | Upgrade queues from versions 1 through 4 without losing requests, events, sessions, credentials or charges. Apply TASK-11 to queued work. Unassigned active sessions keep their slots and cannot be claimed again. Preserve legacy SHIPPING rows without dispatching them. | [test_upgrade_and_restore](../../tests/test_upgrades.py), [test_upgrade_requires_fresh_admission](../../tests/test_upgrades.py), [test_upgrade_withholds_legacy_shipping](../../tests/test_upgrades.py) |
+| TASK-14 | Under the same authorization and validation rules, replace the checkpoint without advancing state or extending contact. After revocation the core can read previously committed work only. A checkpoint never authorizes publication or changes a terminal outcome. | [test_commit_rechecks](../../tests/test_handoff.py), [test_abort_before_commit](../../tests/test_handoff.py), [test_replace_checkpoint](../../tests/test_handoff.py), [test_read_during_replacement](../../tests/test_handoff.py), [test_checkpoint_only_recovery](../../tests/test_handoff.py) |
+
+Call `save_checkpoint` or `accept_work` with the number, session ID, token,
+worker bundle and core-selected [limits](bundles.md). The core retrieves
+verified bytes with `checkpoint(number)` or `accepted_work(number)`. Use
+`pending_publications()` for discovery and check the returned work again at
+use. A missing result means stop. Never substitute a checkpoint. These
+operations use offline fixtures. They do not push to a remote.

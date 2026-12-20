@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from sqlmodel import Session
-from support import Clock, core
+from support import Clock, accept, core
 
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
@@ -123,7 +123,7 @@ def test_session_guard(engine: TaskEngine) -> None:
 def test_recover_publication(engine: TaskEngine, tmp_path: Path, clock: Clock) -> None:
     session = claim(engine)
     engine.signal(1, session, Signal.READY)
-    assert engine.signal(1, session, Signal.WORK_ACCEPTED).state == State.SHIPPING
+    assert accept(engine, 1, session).state == State.SHIPPING
     with pytest.raises(TaskConflict):
         engine.cancel(1)
     with pytest.raises(TaskConflict):
@@ -169,7 +169,7 @@ def test_publication_failure(engine: TaskEngine) -> None:
     with pytest.raises(TaskConflict):
         engine.finish_publication(1, None)
     engine.signal(1, session, Signal.READY)
-    engine.signal(1, session, Signal.WORK_ACCEPTED)
+    accept(engine, 1, session)
     assert engine.finish_publication(1, None).state == State.FAILED
     assert engine.get(1).draft_url is None
     assert engine.pending_publications() == []
@@ -237,7 +237,7 @@ def test_draft_url_ignores_repository_case(engine: TaskEngine) -> None:
     task = engine.claim()
     assert task and task.session_id
     engine.signal(1, task.session_id, Signal.READY)
-    engine.signal(1, task.session_id, Signal.WORK_ACCEPTED)
+    accept(engine, 1, task.session_id)
     with pytest.raises(ValueError):
         engine.finish_publication(1, "https://github.com/team/k\u0131t/pull/3")
     assert engine.get(1).state == State.SHIPPING
@@ -270,7 +270,7 @@ def test_repeated_publication_failure(engine: TaskEngine) -> None:
     session = engine.claim()
     assert session and session.session_id
     engine.signal(2, session.session_id, Signal.READY)
-    engine.signal(2, session.session_id, Signal.WORK_ACCEPTED)
+    accept(engine, 2, session.session_id)
     assert engine.finish_publication(2, None).state == State.FAILED
     assert engine.finish_publication(2, None).state == State.FAILED
     assert len(engine.history(2)) == 5

@@ -1,11 +1,10 @@
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from math import nextafter
 from pathlib import Path
 from threading import Barrier
 
 import pytest
+from legacy import SESSION, legacy_database
 from support import Clock
 
 from outpost.features.tasks import ReservationConflict, ReservationNotFound, TaskEngine
@@ -15,7 +14,7 @@ from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
 def open_engine(
     path: Path, clock: Clock, capacity: int = 1, daily: int | None = 100
 ) -> TaskEngine:
-    engine = TaskEngine(path, capacity=capacity, clock=clock)
+    engine = TaskEngine(path, capacity=capacity, clock=clock, admit=lambda _: "a" * 40)
     if daily is not None:
         engine.set_daily_budget(daily)
     return engine
@@ -218,11 +217,9 @@ def test_ledger_persists_and_v2_database_migrates(tmp_path: Path, clock: Clock) 
     assert reopened.spent(number) == 4
     assert reopened.spent_today() == 4
     assert reopened.reserve(number, session, 1)
-    with closing(sqlite3.connect(path)) as db:
-        db.execute("DROP TABLE credential")
-        db.execute("DROP TABLE reservation")
-        db.execute("DROP TABLE budget")
-        db.execute("PRAGMA user_version = 2")
+    path = tmp_path / "v2.db"
+    legacy_database(path, 2)
+    number, session = 1, SESSION
     migrated = TaskEngine(path, clock=clock)
     assert migrated.daily_budget() is None
     with pytest.raises(ValueError, match="reserve requires a daily budget"):

@@ -9,7 +9,7 @@ from outpost.kernel.tasks import Signal, State, TaskConflict
 
 def run_probe(engine: TaskEngine, docker: Docker, *, code: bool = False) -> bool:
     """Claim one synthetic task. Never point this check at the owner's queue."""
-    task = engine.claim()
+    task = engine.claim(probe=True)
     if task is None:
         return False
     number, session = task.number, task.session_id
