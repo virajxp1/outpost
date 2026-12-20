@@ -8,7 +8,11 @@ the console script. The [offline task engine](../spec/tasks.md)
 stores tasks and events locally. The [Docker check](../spec/docker.md)
 starts one short-lived container for a synthetic task.
 The [offline Git handoff](../spec/bundles.md) checks
-proposals in separate bare repositories. The optional scripted repair
+proposals in separate bare repositories. The
+[validator](../../src/outpost/adapters/validation.py) spools a bounded upload
+privately and runs Git in a disposable, resource-limited container with no
+host mounts. Base export uses a separate container with read-only access
+to the trusted object directory. The optional scripted repair
 connects these checks. No autonomous agent, cloud deployment or model client
 runs yet. Installing and testing the command requires no GitHub App,
 cloud project or paid model access. The [roadmap](../product/roadmap.md)

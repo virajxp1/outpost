@@ -196,6 +196,7 @@ class CodingDocker(FakeDocker):
 
 
 # PROBE-3
+@pytest.mark.usefixtures("validation_cli")
 def test_repair_reaches_shipping(tmp_path: Path) -> None:
     engine = _engine(tmp_path)
     docker = CodingDocker(tmp_path)
@@ -212,6 +213,7 @@ def test_repair_reaches_shipping(tmp_path: Path) -> None:
 
 # PROBE-3
 @pytest.mark.parametrize("fault", ["extra", "malformed", "cleanup", "auth"])
+@pytest.mark.usefixtures("validation_cli")
 def test_repair_failure(tmp_path: Path, fault: str) -> None:
     from outpost.features.bundles import BundleError
 
@@ -229,6 +231,7 @@ def test_repair_failure(tmp_path: Path, fault: str) -> None:
 
 
 # PROBE-3
+@pytest.mark.usefixtures("validation_cli")
 def test_cancel_during_repair(tmp_path: Path) -> None:
     engine = _engine(tmp_path)
 
@@ -246,6 +249,7 @@ def test_cancel_during_repair(tmp_path: Path) -> None:
 
 # CLI-9
 @pytest.mark.parametrize("fault", ["", "malformed"])
+@pytest.mark.usefixtures("validation_cli")
 def test_code_option(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:

@@ -1,5 +1,6 @@
 """One fixed offline coding exercise, with no user-supplied inputs."""
 
+import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -38,14 +39,16 @@ def verify_repair(docker: Docker, container: str, number: int) -> None:
         base = git(repo, "rev-parse", "HEAD").decode().strip()
         data = export_base(repo, base, max_bytes=_LIMIT)
         result = docker.repair(container, data)
-        clean = validate_result(result, base, number, max_bytes=_LIMIT, max_commits=1)
+        clean = validate_result(
+            io.BytesIO(result), base, number, max_bytes=_LIMIT, max_commits=1
+        )
 
         # Compare Git trees without checking out or executing the response.
         source.write_text(_FIXED)
         git(repo, "add", "sum.py")
         expected = git(repo, "write-tree")
         transfer = repo / "accepted.bundle"
-        transfer.write_bytes(clean)
+        transfer.write_bytes(clean.bundle)
         git(repo, "fetch", "--no-tags", str(transfer), f"refs/heads/outpost/{number}")
         if git(repo, "rev-parse", "FETCH_HEAD^{tree}") != expected:
             raise BundleError("Unexpected repair")

@@ -11,7 +11,7 @@ from uuid import uuid4
 _IMAGE = (
     "alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 )
-_CODE_IMAGE = (
+CODE_IMAGE = (
     "mcr.microsoft.com/playwright@sha256:"
     "2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f"
 )
@@ -54,30 +54,30 @@ class DockerError(Exception):
     """Docker could not start, verify or remove the local worker."""
 
 
-def _binary(*args: str, data: bytes) -> bytes:
+def _binary(*args: str, data: bytes, timeout: float = 15) -> bytes:
     try:
         result = subprocess.run(
             ["docker", *args],
             input=data,
             capture_output=True,
             check=True,
-            timeout=15,
+            timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         raise DockerError("Docker command failed or timed out") from None
     return result.stdout
 
 
-def _call(*args: str, data: str = "") -> str:
+def _call(*args: str, data: str = "", timeout: float = 15) -> str:
     try:
-        return _binary(*args, data=data.encode()).decode().strip()
+        return _binary(*args, data=data.encode(), timeout=timeout).decode().strip()
     except UnicodeError:
         raise DockerError("invalid Docker text") from None
 
 
-def _local_host() -> str:
+def local_host(*, timeout: float = 15) -> str:
     host = os.environ.get("DOCKER_HOST") or _call(
-        "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"
+        "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", timeout=timeout
     )
     if not host.startswith("unix:///"):
         raise DockerError("a local Docker Unix socket is required")
@@ -86,7 +86,7 @@ def _local_host() -> str:
 
 class Docker:
     def __init__(self) -> None:
-        self._host = _local_host()
+        self._host = local_host()
         self._active: dict[str, str] = {}
 
     def _run(self, *args: str, data: str = "") -> str:
@@ -127,7 +127,7 @@ class Docker:
         return self._worker(session_id, _IMAGE)
 
     def coding_worker(self, session_id: str) -> AbstractContextManager[str]:
-        return self._worker(session_id, _CODE_IMAGE)
+        return self._worker(session_id, CODE_IMAGE)
 
     @contextmanager
     def _worker(self, session_id: str, image: str) -> Generator[str, None, None]:
@@ -152,7 +152,7 @@ class Docker:
                 "--memory=32m",
                 "--cpus=0.25",
                 *(f"--label={label}" for label in labels),
-                *(scratch if image == _CODE_IMAGE else ()),
+                *(scratch if image == CODE_IMAGE else ()),
                 "--entrypoint=/bin/sleep",
                 image,
                 "120",
@@ -177,7 +177,7 @@ class Docker:
 
     def repair(self, container_id: str, base: bytes) -> bytes:
         """Run the fixed repair on the synthetic probe fixture only."""
-        if self._active.get(container_id) != _CODE_IMAGE:
+        if self._active.get(container_id) != CODE_IMAGE:
             raise DockerError("invalid coding worker ID")
         return _binary(
             "--host",

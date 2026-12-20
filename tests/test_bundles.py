@@ -1,5 +1,6 @@
 """Offline handoff canary. All repositories are disposable."""
 
+import io
 import os
 import subprocess
 from pathlib import Path
@@ -7,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from outpost.features.bundles import BundleError, export_base, validate_result
+
+pytestmark = pytest.mark.usefixtures("validation_cli")
 
 LIMIT = 100_000
 
@@ -59,7 +62,9 @@ def receive(repo: Path, name: str, data: bytes, ref: str) -> Path:
 
 
 def validate(data: bytes, base: str, count: int = 1) -> bytes:
-    return validate_result(data, base, 17, max_bytes=LIMIT, max_commits=count)
+    return validate_result(
+        io.BytesIO(data), base, 17, max_bytes=LIMIT, max_commits=count
+    ).bundle
 
 
 # BUNDLE-1, BUNDLE-4
@@ -144,7 +149,9 @@ def test_limits(repo: Path) -> None:
             validate(data, base, count)
     for number, size in ((0, LIMIT), (True, LIMIT), (17, len(data) - 1), (17, 0)):
         with pytest.raises(BundleError):
-            validate_result(data, base, number, max_bytes=size, max_commits=2)
+            validate_result(
+                io.BytesIO(data), base, number, max_bytes=size, max_commits=2
+            )
 
 
 # BUNDLE-3
