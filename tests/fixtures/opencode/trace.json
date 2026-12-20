@@ -1,0 +1,297 @@
+{
+  "calls": [
+    {
+      "request": {
+        "max_completion_tokens": 1024,
+        "messages": [
+          {
+            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: darwin\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
+            "role": "system"
+          },
+          {
+            "content": "Fix answer.txt and run sh test.sh.",
+            "role": "user"
+          }
+        ],
+        "model": "synthetic",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "response": "data: {\"id\":\"chatcmpl-0\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"synthetic\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"answer.txt\\\",\\\"oldString\\\":\\\"wrong\\\",\\\"newString\\\":\\\"right\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"synthetic\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"total_tokens\":110}}\n\ndata: [DONE]\n\n"
+    },
+    {
+      "request": {
+        "max_completion_tokens": 1024,
+        "messages": [
+          {
+            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: darwin\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
+            "role": "system"
+          },
+          {
+            "content": "Fix answer.txt and run sh test.sh.",
+            "role": "user"
+          },
+          {
+            "content": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"path\":\"answer.txt\",\"oldString\":\"wrong\",\"newString\":\"right\"}",
+                  "name": "edit"
+                },
+                "id": "call_0",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "Edited answer.txt (1 replacement)",
+            "role": "tool",
+            "tool_call_id": "call_0"
+          }
+        ],
+        "model": "synthetic",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "response": "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"synthetic\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"sh test.sh\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"synthetic\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":101,\"completion_tokens\":10,\"total_tokens\":111}}\n\ndata: [DONE]\n\n"
+    },
+    {
+      "request": {
+        "max_completion_tokens": 1024,
+        "messages": [
+          {
+            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: darwin\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
+            "role": "system"
+          },
+          {
+            "content": "Fix answer.txt and run sh test.sh.",
+            "role": "user"
+          },
+          {
+            "content": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"path\":\"answer.txt\",\"oldString\":\"wrong\",\"newString\":\"right\"}",
+                  "name": "edit"
+                },
+                "id": "call_0",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "Edited answer.txt (1 replacement)",
+            "role": "tool",
+            "tool_call_id": "call_0"
+          },
+          {
+            "content": null,
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "function": {
+                  "arguments": "{\"command\":\"sh test.sh\"}",
+                  "name": "shell"
+                },
+                "id": "call_1",
+                "type": "function"
+              }
+            ]
+          },
+          {
+            "content": "PASS",
+            "role": "tool",
+            "tool_call_id": "call_1"
+          }
+        ],
+        "model": "synthetic",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "response": "data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"synthetic\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Test passed.\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"synthetic\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":102,\"completion_tokens\":10,\"total_tokens\":112}}\n\ndata: [DONE]\n\n"
+    },
+    {
+      "request": {
+        "max_completion_tokens": 1024,
+        "messages": [
+          {
+            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: darwin\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
+            "role": "system"
+          },
+          {
+            "content": "Cancel me.",
+            "role": "user"
+          }
+        ],
+        "model": "synthetic",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        }
+      },
+      "response": "data: {\"id\":\"chatcmpl-3\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"synthetic\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Partial\"},\"finish_reason\":null}]}\n\n"
+    }
+  ],
+  "interrupt": {
+    "error": "aborted",
+    "outcome": "interrupted",
+    "provider_eof": true,
+    "response": {
+      "interrupted": true
+    }
+  },
+  "result": {
+    "answer": "right\n",
+    "exit": 0,
+    "outcome": "succeeded",
+    "text": "Test passed.",
+    "usage": [
+      {
+        "input": 100,
+        "output": 10
+      },
+      {
+        "input": 101,
+        "output": 10
+      },
+      {
+        "input": 102,
+        "output": 10
+      }
+    ]
+  },
+  "tools": [
+    {
+      "function": {
+        "description": "Edit the contents of a file by finding and replacing exact text. When editing text from Read output, preserve the exact indentation (tabs or spaces) and omit the line-number prefix, such as `1: `. Never include the prefix in oldString or newString. Write line breaks as \\n; the file's existing CRLF or LF line endings are matched and preserved. To change line endings themselves, make oldString and newString differ only in \\r; that edit applies to the exact bytes. If there is no exact match, the edit retries while ignoring typographic quote, dash, and space variants, then trailing whitespace on each line. The edit fails if oldString is not found. By default, oldString must identify a UNIQUE location. Multiple matches FAIL unless replaceAll is true. Add more surrounding context to disambiguate, or set replaceAll to true to replace every occurrence. Use replaceAll when the change should apply to every occurrence, such as renaming a variable.",
+        "name": "edit",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "newString": {
+              "description": "Text to replace oldString with (must differ from oldString)",
+              "type": "string"
+            },
+            "oldString": {
+              "description": "Exact text to find and replace",
+              "type": "string"
+            },
+            "path": {
+              "description": "File to edit",
+              "type": "string"
+            },
+            "replaceAll": {
+              "description": "Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "path",
+            "oldString",
+            "newString"
+          ],
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Remove a worktree. The repository location selects configuration; directory identifies the worktree to remove.",
+        "name": "opencode_worktree_remove",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "directory": {
+              "description": "Absolute path of the worktree to remove.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "force": {
+              "description": "Discard modified and untracked files. Only set this when the user has confirmed forced removal.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "directory"
+          ],
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Execute a shell command and return its output. Commands run on macOS using bash. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
+        "name": "shell",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "background": {
+              "description": "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion.",
+              "type": "boolean"
+            },
+            "command": {
+              "description": "Shell command string to execute",
+              "type": "string"
+            },
+            "timeout": {
+              "description": "Optional timeout in milliseconds (default 120000). When it expires, a foreground command moves to the background and a background command is stopped.",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workdir": {
+              "description": "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "Writes a file to the local filesystem, overwriting if one exists.\n\nMissing parent directories are created automatically.\n\nUse this tool to create new files or overwrite existing files. For partial changes, use the edit tool instead.",
+        "name": "write",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "content": {
+              "description": "Content to write to the file",
+              "type": "string"
+            },
+            "path": {
+              "description": "Path to the file to write to",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "type": "object"
+        },
+        "strict": false
+      },
+      "type": "function"
+    }
+  ],
+  "version": "2.4.6"
+}
