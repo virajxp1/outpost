@@ -110,17 +110,21 @@ def _transition(
     return task
 
 
+def _report_floor(task: Task, *, include_contact: bool) -> float:
+    floors = (
+        task.claimed_at,
+        task.restarted_at,
+        task.last_contact if include_contact else None,
+    )
+    return max(t for t in floors if t is not None)
+
+
 def _apply_signal(
     db: Session, task: Task, signal: Signal, now: float, observed_at: float | None
 ) -> Task:
     received = now if observed_at is None else observed_at
     contact = signal in _CONTACT
-    floors = (
-        task.claimed_at,
-        task.restarted_at,
-        task.last_contact if contact else None,
-    )
-    latest = max(t for t in floors if t is not None)
+    latest = _report_floor(task, include_contact=contact)
     if not latest <= received <= now:
         raise TaskConflict("stale or future session report")
     due = _due(task, now)
@@ -518,6 +522,8 @@ class TaskEngine:
             if handoff.read(self._queue.work, assigned, record) is None:
                 raise TaskConflict("staged work missing or corrupt")
             now = self._clock()
+            if not _report_floor(task, include_contact=True) <= now:
+                raise SessionDenied
             due = _due(task, now)
             if due is not None:
                 _transition(db, task, due, now)

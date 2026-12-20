@@ -166,6 +166,8 @@ def test_quarantine(
         ("limit", State.EXPIRED),
         ("silence", State.LOST),
         ("assignment", State.RUNNING),
+        ("clock_rollback", State.RUNNING),
+        ("before_restart", State.RUNNING),
     ],
 )
 @pytest.mark.parametrize("final", [False, True])
@@ -196,6 +198,12 @@ def test_commit_rechecks(
             other.issue_token(1, session)
         elif action == "cancel":
             other.cancel(1)
+        elif action == "clock_rollback":
+            clock.now = -1
+        elif action == "before_restart":
+            clock.now = 20
+            other.restart()
+            clock.now = 19
         elif action == "assignment":
             with closing(sqlite3.connect(path)) as db, db:
                 # Simulate a migrator bypassing the immutability guard.
