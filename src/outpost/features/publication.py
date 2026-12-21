@@ -1,11 +1,13 @@
 """Runner hooks for conditional branch delivery and verified draft publication."""
 
+import logging
 from dataclasses import dataclass
 
 from outpost.adapters.git import BundleError, GitUnavailable
 from outpost.adapters.github import (
     GitHubApp,
     InspectionUnavailable,
+    InstallationStop,
     Pull,
     RepositoryDenied,
     Target,
@@ -37,7 +39,8 @@ class Publisher:
             return self._deliver(work, final=True)
         except (InspectionUnavailable, GitUnavailable):
             raise OSError("Inspection unavailable") from None
-        except (RepositoryDenied, BundleError):
+        except (RepositoryDenied, BundleError) as error:
+            _report(number, error)
             return None
 
     def recover(self, work: Work) -> None:
@@ -54,7 +57,10 @@ class Publisher:
             raise OSError("No matching selected checkpoint")
         try:
             self._deliver(work, final=False)
-        except (RepositoryDenied, BundleError):
+        except (InspectionUnavailable, GitUnavailable):
+            raise OSError("Inspection unavailable") from None
+        except (RepositoryDenied, BundleError) as error:
+            _report(number, error)
             raise OSError("Checkpoint delivery blocked") from None
 
     def _observe(self, work: Work, final: bool) -> tuple[Target, tuple[Pull, ...]]:
@@ -95,6 +101,14 @@ class Publisher:
         if current.head != work.tip:
             raise OSError("Branch update unconfirmed")
         return current, pulls
+
+
+def _report(number: int, error: RepositoryDenied | BundleError) -> None:
+    """Refusal reasons are fixed core text, never transport or worker output."""
+    level = logging.CRITICAL if isinstance(error, InstallationStop) else logging.ERROR
+    logging.getLogger(__name__).log(
+        level, "Publication refused for task %d: %s", number, error
+    )
 
 
 def _url(target: Target, pulls: tuple[Pull, ...]) -> str:

@@ -1,6 +1,8 @@
 """Exercise real queue restarts against an offline installation."""
 
+import logging
 from copy import deepcopy
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import cast
@@ -146,7 +148,9 @@ def test_restart(job: Job, tmp_path: Path, clock: Clock, effect: str) -> None:
 
 # PUB-2
 @pytest.mark.parametrize("fault", ["repository", "head", "draft", "gate", "corrupt"])
-def test_refusal(job: Job, tmp_path: Path, fault: str) -> None:
+def test_refusal(
+    job: Job, tmp_path: Path, fault: str, caplog: pytest.LogCaptureFixture
+) -> None:
     runner, remote, sid, token = job
     accept(runner.engine, 1, sid, token)
     if fault == "repository":
@@ -167,6 +171,49 @@ def test_refusal(job: Job, tmp_path: Path, fault: str) -> None:
     assert runner.engine.get(1).state == (
         State.SHIPPING if fault == "corrupt" else State.FAILED
     )
+    levels = [r.levelno for r in caplog.records if "refused for task 1" in r.message]
+    if fault == "corrupt":
+        assert not levels
+    elif fault in ("repository", "gate"):
+        assert levels == [logging.CRITICAL]
+        assert "suspend or uninstall the App" in caplog.text
+    else:
+        assert levels == [logging.ERROR]
+    if fault == "gate":
+        assert "handoff drift" in caplog.text
+
+
+# PUB-2
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"head_repository": "other/sample"},
+        {"base_repository": "other/sample"},
+        {"ref": "refs/heads/other"},
+        {"tip": "f" * 40},
+        {"number": 0},
+        {"draft": False},
+        {"open": False},
+        None,
+    ],
+)
+def test_conflicting_pull(
+    job: Job, change: dict[str, object] | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    tip = example_bundle()[1]
+    remote.move(tip)
+    pull = Pull(REPO, REF, tip, BRANCH, 8, REPO, True, True)
+    # None means a second, otherwise valid draft.
+    remote.pulls = (
+        [pull, replace(pull, number=9)]
+        if change is None
+        else [replace(pull, **cast(dict[str, str], change))]
+    )
+    runner.tick()
+    assert not remote.writes and runner.engine.get(1).state == State.FAILED
+    assert "Conflicting draft" in caplog.text
 
 
 # PUB-2
@@ -217,6 +264,37 @@ def test_checkpoint(
     task = reopen(tmp_path, clock, remote).get(1)
     assert task.state == state and task.recovered and task.draft_url is None
     assert not remote.pulls and remote.writes == (["push"] if valid else [])
+
+
+# PUB-3
+@pytest.mark.parametrize(
+    ("head", "pull", "reason"),
+    [
+        ("f" * 40, False, "Expected a commit"),
+        (None, True, "Conflicting pull"),
+        ("tip", True, "Unexpected pull for checkpoint"),
+    ],
+)
+def test_checkpoint_refusal(
+    job: Job,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
+    head: str | None,
+    pull: bool,
+    reason: str,
+) -> None:
+    runner, remote, sid, token = job
+    save_checkpoint(runner.engine, 1, sid, token)
+    tip = example_bundle()[1]
+    if head is not None:
+        remote.move(tip if head == "tip" else head)
+    if pull:
+        remote.pulls.append(Pull(REPO, REF, tip, BRANCH, 8, REPO, True, True))
+    clock.now = 60
+    runner.tick()
+    task = runner.engine.get(1)
+    assert task.state == State.LOST and not task.recovered and not remote.writes
+    assert f"Publication refused for task 1: {reason}" in caplog.text
 
 
 # PUB-2
