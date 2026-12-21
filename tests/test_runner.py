@@ -58,6 +58,12 @@ class Fake:
         return job.session_id, token
 
 
+def save_checkpoint(engine: TaskEngine, number: int, sid: str, token: str) -> None:
+    engine.save_checkpoint(
+        number, sid, token, BytesIO(example_bundle()[2]), max_bytes=65536, max_commits=1
+    )
+
+
 def submit(engine: TaskEngine, limit: int = 3600) -> None:
     engine.submit(
         TaskRequest(
@@ -159,16 +165,11 @@ def test_recovery_window(tmp_path: Path, clock: Clock, delay: int) -> None:
     Runner(engine, fake).tick()
     sid, token = fake.ready(engine)
 
-    def save() -> None:
-        engine.save_checkpoint(
-            1, sid, token, BytesIO(example_bundle()[2]), max_bytes=65536, max_commits=1
-        )
-
-    save()
+    save_checkpoint(engine, 1, sid, token)
     clock.now = 60
     assert engine.sweep()[0].state == State.EXPIRED
     with pytest.raises(SessionDenied):
-        save()
+        save_checkpoint(engine, 1, sid, token)
     clock.now += delay
     runner = Runner(core(path, 1, clock=clock), fake)
     runner.tick()
@@ -263,9 +264,7 @@ def test_retry_checkpoint(tmp_path: Path, clock: Clock) -> None:
     runner = Runner(engine, fake)
     runner.tick()
     sid, token = fake.ready(engine)
-    engine.save_checkpoint(
-        1, sid, token, BytesIO(example_bundle()[2]), max_bytes=65536, max_commits=1
-    )
+    save_checkpoint(engine, 1, sid, token)
     (file,) = tmp_path.rglob("*.bundle")
     file.chmod(0)
     clock.now = 60
@@ -337,9 +336,7 @@ def test_recovery_delivery_after_cutoff(tmp_path: Path, clock: Clock) -> None:
     runner = Runner(engine, fake)
     runner.tick()
     sid, token = fake.ready(engine)
-    engine.save_checkpoint(
-        1, sid, token, BytesIO(example_bundle()[2]), max_bytes=65536, max_commits=1
-    )
+    save_checkpoint(engine, 1, sid, token)
     expected = engine.checkpoint(1)
     assert expected
     clock.now = 60
@@ -373,14 +370,7 @@ def test_select_before_cleanup(tmp_path: Path, clock: Clock) -> None:
         job, secret = fake.launches[-1]
         token = secret.get_secret_value()
         engine.worker_contact(number, job.session_id, token, Signal.READY)
-        engine.save_checkpoint(
-            number,
-            job.session_id,
-            token,
-            BytesIO(example_bundle()[2]),
-            max_bytes=65536,
-            max_commits=1,
-        )
+        save_checkpoint(engine, number, job.session_id, token)
     clock.now = 60
     assert len(engine.sweep()) == 2
     clock.now = 119
