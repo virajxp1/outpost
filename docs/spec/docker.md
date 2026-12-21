@@ -57,7 +57,7 @@ with the same cached Alpine digest as the readiness probe.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
-| DEV-1 | Reject unsafe paths, unknown settings, unapproved images and unsupported build instructions before launch. | [test_snapshot_paths, test_reject_options, test_only_approved_base, test_build_policy](../../tests/test_devcontainer.py) |
+| DEV-1 | Reject invalid UTF-8 commands, unsafe paths, unknown settings, unapproved images and unsupported build instructions before launch. | [test_invalid_command_encoding, test_snapshot_paths, test_reject_options, test_only_approved_base, test_build_policy](../../tests/test_devcontainer.py) |
 | DEV-2 | Isolate each session, restrict contact to core-initiated exec streams, invalidate the handle and reconcile both labels on exit including uncertain creation. | [test_session](../../tests/test_devcontainer.py), [check](../../scripts/check_devcontainer.py) |
 
 Accept exactly one of `.devcontainer.json` and `.devcontainer/devcontainer.json`

@@ -108,6 +108,10 @@ def _relative(path: str) -> str:
 def _text(value: object, field: str, *, limit: int = 4096) -> str:
     if not isinstance(value, str) or not value or len(value) > limit:
         raise DevcontainerError(f"{field} must be a non-empty string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise DevcontainerError(f"{field} must be valid UTF-8") from None
     if "${" in value:
         raise DevcontainerError(f"{field}: variable substitution is not supported")
     if any(ord(char) < 32 and char not in "\t\n" for char in value):

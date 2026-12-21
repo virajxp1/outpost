@@ -89,3 +89,10 @@ def test_build_policy(instruction: str):
 def test_snapshot_paths(path: str):
     with pytest.raises(dev.DevcontainerError):
         dev.Snapshot.of({path: b""})
+
+
+# DEV-1
+@pytest.mark.parametrize("command", ["echo \ud800", ["echo", "\udcff"]])
+def test_invalid_command_encoding(command: object):
+    with pytest.raises(dev.DevcontainerError, match="UTF-8"):
+        dev.parse(snapshot(image=docker.ALPINE, postCreateCommand=command))
