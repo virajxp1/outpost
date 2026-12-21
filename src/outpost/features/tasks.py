@@ -13,6 +13,7 @@ from pydantic import SecretStr
 from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, func, select, update
 
+from outpost.adapters.git import SHA1_PATTERN
 from outpost.db.queue import Artifact, Event, Queue, Reservation, Task
 from outpost.features import handoff, sessions
 from outpost.features.sessions import SessionDenied
@@ -281,7 +282,7 @@ class TaskEngine:
         if self._admit is None:
             return None
         base = self._admit(candidate.request)
-        if type(base) is not str or not re.fullmatch("[0-9a-f]{40}", base):
+        if type(base) is not str or not re.fullmatch(SHA1_PATTERN, base):
             return None
         with self._queue.write() as db:
             now = self._clock()

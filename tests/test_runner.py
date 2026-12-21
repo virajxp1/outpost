@@ -41,7 +41,7 @@ class Fake:
     def recover(self, work: Work) -> None:
         self.recovered.append(work)
 
-    def publish(self, work: Work) -> str:
+    def publish(self, work: Work) -> str | None:
         self.published.append(work)
         if self.retry:
             raise OSError
@@ -302,7 +302,7 @@ def test_retry_checkpoint(tmp_path: Path, clock: Clock) -> None:
 # TASK-17
 def test_publication_quarantine(tmp_path: Path, clock: Clock) -> None:
     class Interrupted(Fake):
-        def publish(self, work: Work) -> str:
+        def publish(self, work: Work) -> str | None:
             (file,) = tmp_path.rglob("*.bundle")
             file.chmod(0)
             return super().publish(work)

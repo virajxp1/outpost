@@ -1,7 +1,8 @@
 """Core-only GitHub App boundary. No network transport is installed."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from pydantic import SecretStr
 
@@ -18,6 +19,10 @@ class InstallationStop(RepositoryDenied):
             f"{reason}. "
             "Immediately withhold credentials and suspend or uninstall the App"
         )
+
+
+class InspectionUnavailable(InstallationStop):
+    """Transient inspection failure."""
 
 
 class InstallationTransport(Protocol):
@@ -49,10 +54,12 @@ class GitHubApp:
     def inspect(self, repository: str) -> object:
         try:
             return self._transport.inspect(self._token, repository)
+        except OSError:
+            failure = InspectionUnavailable("Repository unavailable")
         except Exception:
             # Leave the handler before raising to discard credential-bearing context.
-            pass
-        raise RepositoryDenied("Repository inspection failed")
+            failure = RepositoryDenied("Repository inspection failed")
+        raise failure
 
     def fetch(self, repository: str, branch: str) -> bytes:
         try:
@@ -61,3 +68,72 @@ class GitHubApp:
             # Leave the handler before raising to discard credential-bearing context.
             pass
         raise InstallationStop("GATE-3: repository transfer failed")
+
+    def _writer(self) -> "PublicationTransport":
+        if not isinstance(self._transport, PublicationTransport):
+            raise RepositoryDenied("Publication unavailable")
+        return self._transport
+
+    def _call[T](self, operation: Callable[["PublicationTransport"], T]) -> T:
+        try:
+            return operation(self._writer())
+        except RepositoryDenied:
+            failure: Exception = RepositoryDenied("Publication denied")
+        except Exception:
+            failure = OSError("Publication unavailable")
+        raise failure
+
+    def snapshot(self, repository: str, ref: str) -> "Snapshot":
+        return self._call(lambda writer: writer.snapshot(self._token, repository, ref))
+
+    def apply(self, target: "Target", bundle: bytes | None) -> None:
+        self._call(lambda writer: writer.apply(self._token, target, bundle))
+
+
+@dataclass(frozen=True)
+class Pull:
+    """One pull against the queried repository, including closed matches."""
+
+    head_repository: str
+    ref: str
+    tip: str
+    base: str
+    number: int
+    base_repository: str
+    draft: bool
+    open: bool
+
+
+@dataclass(frozen=True)
+class Target:
+    repository: str
+    default: str
+    base: str
+    ref: str
+    head: str | None
+    tip: str
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    evidence: object = field(repr=False)
+    pulls: tuple[Pull, ...]
+
+
+@runtime_checkable
+class PublicationTransport(Protocol):
+    def snapshot(self, token: SecretStr, repository: str, ref: str) -> Snapshot:
+        """Return coherent repository evidence and all pulls for this source ref.
+
+        Raise OSError if the view is incomplete or changes during collection.
+        """
+        ...
+
+    def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
+        """Require unchanged protection, default and head, and no matching pull.
+
+        With bytes, fast-forward only the target ref. Otherwise create one
+        draft using fixed text. Raise OSError on races or ambiguous writes,
+        RepositoryDenied on definitive refusal. Never retry internally.
+        """
+        ...

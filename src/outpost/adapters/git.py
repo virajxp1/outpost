@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+SHA1_PATTERN = r"^[0-9a-f]{40}$"
 _RESULT = re.compile(rb"# v2 git bundle\n([0-9a-f]{40}) refs/heads/result\n\n(?=PACK)")
 
 
@@ -26,6 +27,10 @@ ERRORS = {
 
 class BundleError(Exception):
     """The handoff failed. Never forward Git diagnostics from worker data."""
+
+
+class GitUnavailable(BundleError):
+    """Git could not run to completion. Retry without trusting any output."""
 
 
 def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
@@ -50,13 +55,23 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
             check=True,
         ).stdout
     except subprocess.TimeoutExpired:
-        raise BundleError("Validation timed out") from None
-    except (OSError, subprocess.SubprocessError):
-        raise BundleError(f"Git {args[0]} failed") from None
+        raise GitUnavailable("Validation timed out") from None
+    except OSError:
+        raise GitUnavailable("Git unavailable") from None
+    except subprocess.CalledProcessError as error:
+        # Only a negative predicate proves a publication conflict. A fatal
+        # exit (for example ENOSPC during init) says nothing about ancestry.
+        if error.returncode == 1 and args[0] in ("check-ref-format", "merge-base"):
+            raise BundleError(f"Git {args[0]} failed") from None
+        raise GitUnavailable(f"Git {args[0]} unavailable") from None
 
 
 def require_commit(directory: Path, oid: str) -> None:
-    if git(directory, "cat-file", "-t", oid) != b"commit\n":
+    # Batch mode reports a missing object on stdout with a successful exit.
+    kind = git(
+        directory, "cat-file", "--batch-check=%(objecttype)", data=f"{oid}\n".encode()
+    )
+    if kind != b"commit\n":
         raise BundleError("Expected a commit")
 
 

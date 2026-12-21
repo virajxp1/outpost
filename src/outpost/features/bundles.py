@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from outpost.adapters.git import SHA1_PATTERN
 from outpost.adapters.git import BundleError as BundleError
 from outpost.adapters.validation import run_validation
 
@@ -25,7 +26,7 @@ def _positive(value: int, maximum: int) -> None:
 
 def _check(base: str, max_bytes: int) -> None:
     _positive(max_bytes, MAX_BASE_BYTES)
-    if type(base) is not str or not re.fullmatch("[0-9a-f]{40}", base):
+    if type(base) is not str or not re.fullmatch(SHA1_PATTERN, base):
         raise BundleError("Expected a full lowercase SHA-1 base")
 
 

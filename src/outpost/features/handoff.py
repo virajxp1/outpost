@@ -42,6 +42,16 @@ class Work:
     digest: str
     data: bytes = field(repr=False)
 
+    @property
+    def header(self) -> bytes:
+        return f"# v2 git bundle\n{self.tip} {self.assignment.ref}\n\n".encode()
+
+    def intact(self) -> bool:
+        return (
+            self.data.startswith(self.header + b"PACK")
+            and sha256(self.data).hexdigest() == self.digest
+        )
+
 
 def assignment(task: Task) -> Assignment | None:
     if not task.base or not task.session_id:
@@ -124,12 +134,10 @@ def read(directory: Path, assigned: Assignment, record: Artifact) -> Work | None
             return None
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
             data = file.read(record.size + 1)
-        header = f"# v2 git bundle\n{record.tip} {assigned.ref}\n\nPACK".encode()
-        if sha256(data).hexdigest() != record.digest or not data.startswith(header):
-            return None
     except OSError:
         return None
-    return Work(assigned, record.tip, record.digest, data)
+    work = Work(assigned, record.tip, record.digest, data)
+    return work if work.intact() else None
 
 
 def discard(directory: Path, key: str) -> None:

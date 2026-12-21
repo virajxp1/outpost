@@ -9,8 +9,21 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from outpost.adapters.git import BundleError, git, index_pack, require_commit
-from outpost.adapters.github import GitHubApp, InstallationStop
+from outpost.adapters.git import (
+    SHA1_PATTERN,
+    BundleError,
+    GitUnavailable,
+    git,
+    index_pack,
+    require_commit,
+)
+from outpost.adapters.github import (
+    GitHubApp,
+    InspectionUnavailable,
+    InstallationStop,
+    Pull,
+    Snapshot,
+)
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
 
@@ -69,14 +82,14 @@ class _Environment(_Evidence):
 
 
 class _Ref(_Evidence):
-    sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    sha: str = Field(pattern=SHA1_PATTERN)
     workflows: list[_Workflow]
 
 
 class _Snapshot(_Evidence):
     repository: str
     default_branch: str
-    tip: str = Field(pattern=r"^[0-9a-f]{40}$")
+    tip: str = Field(pattern=SHA1_PATTERN)
     reviewed_revision: str
     complete: bool
     disposable: bool
@@ -144,6 +157,8 @@ class _Snapshot(_Evidence):
                     raise RepositoryDenied("GATE-4/6: invalid ref inventory")
                 try:
                     git(Path(empty), "check-ref-format", name)
+                except GitUnavailable:
+                    raise InspectionUnavailable("Git unavailable") from None
                 except BundleError:
                     raise RepositoryDenied("GATE-4/6: invalid ref name") from None
 
@@ -166,6 +181,26 @@ class _Review(_Preflight):
     installed: _Scope
     installation_id: int
     credential_type: Literal["installation"]
+
+    def expected(self, ref: str | None, final: bool) -> tuple[_Snapshot, str | None]:
+        """Only the assigned branch may differ. Caller verifies its ancestry."""
+        expected = self.recorded
+        head = None
+        if ref is not None:
+            grants = self.installed.permissions
+            if grants.contents != "write" or (
+                final and grants.pull_requests != "write"
+            ):
+                raise RepositoryDenied("GATE-2: publication permission missing")
+            if ref == f"refs/heads/{expected.default_branch}":
+                raise RepositoryDenied("Cannot publish to default")
+            current = self.handoff.refs.get(ref)
+            if current is not None:
+                head = current.sha
+                expected = expected.model_copy(
+                    update={"refs": {**expected.refs, ref: current}}
+                )
+        return expected, head
 
 
 @dataclass(frozen=True)
@@ -207,21 +242,49 @@ class RepositoryPolicy:
 
     def check(self, app: GitHubApp, owner: str, repository: str) -> Base:
         """Recheck all evidence without transferring history or admitting work."""
+        return self._review(app, owner, repository, None, False)[0]
+
+    def publication_head(
+        self, app: GitHubApp, repository: str, ref: str, *, final: bool
+    ) -> tuple[Base, str | None, tuple[Pull, ...]]:
+        """The publisher must prove the returned task head against its bundle."""
+        if not re.fullmatch(r"refs/heads/outpost/[1-9][0-9]*", ref):
+            raise RepositoryDenied("Invalid publication ref")
+        return self._review(app, self.owner, repository, ref, final)
+
+    def _review(
+        self, app: GitHubApp, owner: str, repository: str, ref: str | None, final: bool
+    ) -> tuple[Base, str | None, tuple[Pull, ...]]:
+        """Read the default and ref inventory from the same gated snapshot."""
         if owner != self.owner or repository != self.repository:
             raise RepositoryDenied("Owner or repository not allowed")
         try:
-            review = _Review.model_validate(app.inspect(repository))
+            snapshot = (
+                Snapshot(app.inspect(repository), ())
+                if ref is None
+                else app.snapshot(repository, ref)
+            )
+            if type(snapshot) is not Snapshot or type(snapshot.pulls) is not tuple:
+                raise RepositoryDenied("Missing publication inventory")
+            review = _Review.model_validate(snapshot.evidence)
             review.verify(owner, repository)
-            if review.handoff != review.recorded:
+            expected, head = review.expected(ref, final)
+            if review.handoff != expected:
                 raise RepositoryDenied("GATE-1 through GATE-6: handoff drift")
             if (
                 review.installation_id != app.installation_id
                 or review.installed != review.recorded.requested
             ):
                 raise RepositoryDenied("GATE-2: installation scope mismatch")
-            return Base(repository, review.handoff.default_branch, review.handoff.tip)
+            return (
+                Base(repository, review.handoff.default_branch, review.handoff.tip),
+                head,
+                snapshot.pulls,
+            )
         except ValidationError:
             reason = "GATE-1 through GATE-6: incomplete or unsafe evidence"
+        except InspectionUnavailable:
+            raise
         except RepositoryDenied as error:
             reason = str(error)
         raise InstallationStop(reason)
