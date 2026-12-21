@@ -12,9 +12,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from outpost.adapters.git import BundleError, git
 from outpost.adapters.github import GitHubApp
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
+from outpost.features.bundles import MAX_BASE_BYTES
 
-# Matches the largest base the offline handoff accepts (BUNDLE-5).
-MAX_BASE_BYTES = 16 << 20
 _NAME = re.compile(r"[A-Za-z0-9_.-]+")
 
 
@@ -211,6 +210,8 @@ class RepositoryPolicy:
             if git(path, "cat-file", "-t", base.sha) != b"commit\n":
                 raise RepositoryDenied("Expected a commit")
             git(path, "update-ref", ref, base.sha)
+            if git(path, "fsck", "--unreachable", "--no-progress"):
+                raise RepositoryDenied("Unexpected objects outside reviewed history")
             return Mirror(base, path)
         except (BundleError, RepositoryDenied, OSError):
             rmtree(path)

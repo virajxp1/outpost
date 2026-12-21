@@ -341,3 +341,19 @@ def test_transfer_limit(
     assert remote.calls == ["inspect", "fetch"] and not list(root.iterdir())
     monkeypatch.setattr(repositories, "MAX_BASE_BYTES", len(remote.bundle))
     assert POLICY.prepare(remote.app(), OWNER, REPO, root).base.branch == BRANCH
+
+
+# REPO-3
+def test_unreachable_object(tmp_path: Path, branch: tuple[Fixture, str]) -> None:
+    remote, sha = branch
+    source = tmp_path / "source"
+    blob = git(source, "hash-object", "-w", "--stdin", data=b"unrelated")
+    header = remote.bundle.split(b"\n\n", 1)[0] + b"\n\n"
+    remote.bundle = header + git(
+        source, "pack-objects", "--stdout", "--revs", data=sha.encode() + b"\n" + blob
+    )
+    root = tmp_path / "mirrors"
+    root.mkdir()
+    with pytest.raises(RepositoryDenied):
+        POLICY.prepare(remote.app(), OWNER, REPO, root)
+    assert not list(root.iterdir())
