@@ -40,10 +40,14 @@ class GitHubApp:
         try:
             return self._transport.inspect(self._token, repository)
         except Exception:
-            raise RepositoryDenied("Repository inspection failed") from None
+            # Leave the handler before raising to discard credential-bearing context.
+            pass
+        raise RepositoryDenied("Repository inspection failed")
 
     def fetch(self, repository: str, branch: str) -> bytes:
         try:
             return self._transport.fetch(self._token, repository, branch)
         except Exception:
-            raise RepositoryDenied("Repository transfer failed") from None
+            # Leave the handler before raising to discard credential-bearing context.
+            pass
+        raise RepositoryDenied("Repository transfer failed")

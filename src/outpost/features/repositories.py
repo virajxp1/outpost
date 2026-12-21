@@ -167,7 +167,7 @@ class RepositoryPolicy:
             raise RepositoryDenied("Missing or unsafe repository evidence") from None
         review.verify(owner, repository, app.installation_id)
         branch = review.default_branch
-        if branch.startswith("-") or "\0" in branch:
+        if branch == "HEAD" or branch.startswith("-") or "\0" in branch:
             raise RepositoryDenied("Invalid default branch")
         try:
             # An empty directory keeps Git from discovering a nearby repository.

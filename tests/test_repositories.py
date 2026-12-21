@@ -232,7 +232,9 @@ def test_wrong_base(tmp_path: Path, branch: tuple[Fixture, str]) -> None:
 
 
 # REPO-2
-@pytest.mark.parametrize("name", ["", "-f", "a:b", "../other", "a.lock", "a\0b"])
+@pytest.mark.parametrize(
+    "name", ["", "HEAD", "-f", "a:b", "../other", "a.lock", "a\0b"]
+)
 def test_invalid_branch(tmp_path: Path, name: str) -> None:
     remote = Fixture()
     remote.evidence.update(default_branch=name, environments=[])
@@ -298,6 +300,7 @@ def test_private_failure(
     with pytest.raises(RepositoryDenied) as exc:
         POLICY.prepare(remote.app(), OWNER, REPO, tmp_path)
     assert remote.calls[-1] == operation
+    assert exc.value.__context__ is None
     assert TOKEN not in "".join(traceback.format_exception(exc.value)) + caplog.text
     assert not list(tmp_path.iterdir())
 
