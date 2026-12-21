@@ -4,7 +4,7 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
-from support import Clock, core
+from support import Clock, accept, core
 from typer.testing import CliRunner
 
 from outpost.features.tasks import TaskEngine
@@ -81,6 +81,7 @@ def test_task_errors(tmp_path: Path) -> None:
 
 
 # CLI-3, CLI-4
+@pytest.mark.usefixtures("validation_cli")
 def test_shipping_status(tmp_path: Path) -> None:
     path = tmp_path / "queue.db"
     assert run_task(path, *SUBMIT, prompt="test").returncode == 0
@@ -88,7 +89,7 @@ def test_shipping_status(tmp_path: Path) -> None:
     task = engine.claim()
     assert task and task.session_id
     engine.signal(1, task.session_id, Signal.READY)
-    engine.signal(1, task.session_id, Signal.WORK_ACCEPTED)
+    accept(engine, 1, task.session_id)
     refused = run_task(path, "cancel", "1")
     assert refused.returncode == 1 and "SHIPPING" in refused.stderr
     url = "https://github.com/team/repo/pull/5"
@@ -114,7 +115,7 @@ def test_daily_budget(
 ) -> None:
     path = tmp_path / "queue.db"
     assert run_task(path, *SUBMIT, prompt="test").returncode == 0
-    engine = TaskEngine(path, capacity=1, clock=clock)
+    engine = TaskEngine(path, capacity=1, clock=clock, admit=lambda _: "a" * 40)
 
     # Freeze both sides of the usage query so midnight cannot split the test.
     monkeypatch.setattr(

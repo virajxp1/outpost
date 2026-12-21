@@ -41,7 +41,7 @@ class FakeDocker(Docker):
 
 def _engine(tmp_path: Path):
     engine = core(tmp_path / "probe.sqlite", capacity=1)
-    engine.submit(
+    engine.submit_probe(
         TaskRequest(
             repository="org/repo",
             prompt="probe",
@@ -209,6 +209,8 @@ def test_repair_reaches_shipping(tmp_path: Path) -> None:
         State.SHIPPING,
     ]
     assert engine.get(1).draft_url is None
+    assert engine.pending_publications() == []
+    assert engine.accepted_work(1) is None
 
 
 # PROBE-3

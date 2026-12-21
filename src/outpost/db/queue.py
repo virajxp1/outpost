@@ -3,6 +3,7 @@
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
@@ -21,10 +22,21 @@ class Task(SQLModel, table=True):
     last_contact: float | None = None
     restarted_at: float | None = None
     draft_url: str | None = None
+    base: str | None = None
+    probe: bool = False
 
     @property
     def request(self) -> TaskRequest:
         return TaskRequest.model_validate_json(self.request_json)
+
+
+class Artifact(SQLModel, table=True):
+    number: int = Field(primary_key=True, foreign_key="task.number")
+    final: bool = Field(primary_key=True)
+    key: str = Field(unique=True)
+    digest: str
+    size: int
+    tip: str
 
 
 class Event(SQLModel, table=True):
@@ -82,7 +94,7 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4):
+    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
@@ -115,6 +127,43 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
             sa.Column("digest", sa.LargeBinary, nullable=False),
         )
         connection.exec_driver_sql("PRAGMA user_version = 4")
+        version = 4
+    if version == 4:
+        # Existing rows have no trusted base. Never manufacture an assignment.
+        op.add_column("task", sa.Column("base", sa.String))
+        op.add_column(
+            "task",
+            sa.Column("probe", sa.Boolean, nullable=False, server_default=sa.false()),
+        )
+        connection.exec_driver_sql("""
+            CREATE TRIGGER immutable_assignment
+            BEFORE UPDATE OF number, request_json, session_id, base, probe ON task
+            WHEN OLD.session_id IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'immutable assignment'); END
+        """)
+        # Reusing a database path must not give a new queue ownership of old files.
+        op.create_table("artifact_store", sa.Column("id", sa.String, primary_key=True))
+        connection.exec_driver_sql(
+            "INSERT INTO artifact_store VALUES (?)", (uuid4().hex,)
+        )
+        op.create_table(
+            "artifact",
+            sa.Column(
+                "number", sa.Integer, sa.ForeignKey("task.number"), primary_key=True
+            ),
+            sa.Column("final", sa.Boolean, primary_key=True),
+            sa.Column("key", sa.String, nullable=False, unique=True),
+            sa.Column("digest", sa.String, nullable=False),
+            sa.Column("size", sa.Integer, nullable=False),
+            sa.Column("tip", sa.String, nullable=False),
+        )
+        connection.exec_driver_sql("PRAGMA user_version = 5")
+
+
+def _store_id(db: Session) -> UUID:
+    return UUID(
+        db.connection().exec_driver_sql("SELECT id FROM artifact_store").scalar_one()
+    )
 
 
 class Queue:
@@ -136,9 +185,11 @@ class Queue:
             poolclass=sa.pool.NullPool,
             hide_parameters=True,
         )
-        with self.write() as db:
+        with self._locked() as db:
             connection = db.connection()
             _migrate(connection, create=create)
+            self._store = _store_id(db)
+            self.work = path.with_name(f"{path.name}.work-{self._store.hex}")
             if capacity is not None:
                 saved = connection.exec_driver_sql(
                     "SELECT capacity FROM settings"
@@ -152,6 +203,15 @@ class Queue:
 
     @contextmanager
     def write(self) -> Generator[Session, None, None]:
+        with self._locked() as db:
+            # NullPool reopens by name. Never use cached capacity or clean files
+            # for a different database now occupying the same path.
+            if _store_id(db) != self._store:
+                raise ValueError("task database was replaced")
+            yield db
+
+    @contextmanager
+    def _locked(self) -> Generator[Session, None, None]:
         with Session(self.engine, expire_on_commit=False) as db, db.begin():
             connection = db.connection()
             connection.exec_driver_sql("PRAGMA foreign_keys = ON")

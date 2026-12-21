@@ -3,8 +3,9 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from legacy import SESSION, legacy_database
 from sqlalchemy.exc import IntegrityError
-from support import Clock, core
+from support import Clock, accept, core
 
 from outpost.features.tasks import SessionDenied, TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
@@ -124,6 +125,7 @@ def test_cannot_issue_after_deadline(engine: TaskEngine, clock: Clock) -> None:
     "exit_state",
     [State.CANCELLED, State.LOST, State.EXPIRED, State.FAILED, State.SHIPPING],
 )
+@pytest.mark.usefixtures("validation_cli")
 def test_exit_clears_credential(
     engine: TaskEngine, clock: Clock, tmp_path: Path, exit_state: State
 ) -> None:
@@ -143,7 +145,7 @@ def test_exit_clears_credential(
         case State.FAILED:
             engine.signal(1, session, Signal.FAILURE)
         case State.SHIPPING:
-            engine.signal(1, session, Signal.WORK_ACCEPTED)
+            accept(engine, 1, session, token)
         case _:
             pytest.fail("missing exit")
     assert engine.get(1).state == exit_state
@@ -168,15 +170,10 @@ def test_failed_rotation(engine: TaskEngine, tmp_path: Path) -> None:
 
 
 # SESSION-1
-def test_upgrade_without_grant(
-    engine: TaskEngine, tmp_path: Path, clock: Clock
-) -> None:
-    session = start(engine)
-    assert engine.reserve(1, session, 3)
+def test_upgrade_without_grant(tmp_path: Path, clock: Clock) -> None:
     path = tmp_path / "tasks.db"
-    with closing(sqlite3.connect(path)) as db:
-        db.execute("DROP TABLE credential")
-        db.execute("PRAGMA user_version = 3")
+    legacy_database(path, 3)
+    session = SESSION
     migrated = TaskEngine(path, clock=clock, create=False)
     with pytest.raises(SessionDenied):
         migrated.worker_contact(1, session, "0" * 64, Signal.READY)
