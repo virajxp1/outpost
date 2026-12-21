@@ -619,6 +619,12 @@ class TaskEngine:
                 .order_by(col(Task.number))
             ).all()
 
+    def _collection_open(self, exited_at: float) -> bool:
+        elapsed = self._clock() - exited_at
+        if elapsed < 0:
+            raise TaskConflict("clock precedes session exit")
+        return elapsed < 60
+
     def select_recovery(self, number: int) -> str | None:
         """Select verified work within 60s. Retry delivery only for that digest."""
         with self._queue.write() as db:
@@ -632,12 +638,12 @@ class TaskEngine:
                     Event.number == number, Event.state == task.state
                 )
             ).one()
-            if not 0 <= self._clock() - at < 60:
+            if not self._collection_open(at):
                 return None
             work = self._work(db, task, final=False)
             if work is None and db.get(Artifact, (number, False)) is not None:
                 raise OSError("checkpoint unavailable")
-            if work is None or not 0 <= self._clock() - at < 60:
+            if work is None or not self._collection_open(at):
                 return None
             task.recovery_digest = work.digest
             return work.digest

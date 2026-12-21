@@ -91,7 +91,7 @@ class Runner:
             if task.state in (State.LOST, State.EXPIRED) and not task.recovered:
                 try:
                     digest = self.engine.select_recovery(task.number)
-                except OSError:
+                except (OSError, TaskConflict):
                     _log.warning("Checkpoint unavailable for task %d", task.number)
                     continue
                 if digest is None:

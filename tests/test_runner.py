@@ -156,7 +156,7 @@ def test_restart_cleanup(tmp_path: Path, clock: Clock) -> None:
 
 
 # TASK-17
-@pytest.mark.parametrize("delay", [0, 59, 60])
+@pytest.mark.parametrize("delay", [-1, 0, 59, 60])
 def test_recovery_window(tmp_path: Path, clock: Clock, delay: int) -> None:
     path = tmp_path / "q"
     engine = core(path, 1, clock=clock)
@@ -173,6 +173,9 @@ def test_recovery_window(tmp_path: Path, clock: Clock, delay: int) -> None:
     clock.now += delay
     runner = Runner(core(path, 1, clock=clock), fake)
     runner.tick()
+    if delay < 0:
+        assert not fake.recovered and fake.deleted == [sid]
+        clock.now = 60
     runner.tick()
     assert fake.recovered == ([engine.checkpoint(1)] if delay < 60 else [])
     assert not fake.published and engine.get(1).state == State.EXPIRED
