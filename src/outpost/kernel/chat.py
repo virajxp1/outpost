@@ -106,3 +106,27 @@ def parse_chat(payload: object, approved_tools: str) -> tuple[str, int, str]:
         )
     except (ValueError, RecursionError):
         raise ValueError("Unsupported chat request") from None
+
+
+class _StreamCall(_Call):
+    index: int = Field(ge=0, le=0)
+
+
+class _ToolDelta(_Strict):
+    role: Literal["assistant"]
+    tool_calls: list[_StreamCall] = Field(min_length=1, max_length=1)
+
+
+class _TextDelta(_Strict):
+    role: Literal["assistant"]
+    content: str = Field(min_length=1)
+
+
+def check_delta(delta: object, finish: str | None) -> None:
+    if finish == "stop":
+        _TextDelta.model_validate(delta)
+    elif finish == "tool_calls":
+        tool = _ToolDelta.model_validate(delta)
+        _check_arguments(tool.tool_calls[0].function)
+    else:
+        raise ValueError

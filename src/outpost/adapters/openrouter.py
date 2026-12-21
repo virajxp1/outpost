@@ -8,7 +8,7 @@ from threading import Event, Thread
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from outpost.kernel.chat import unique_fields
+from outpost.kernel.chat import check_delta, unique_fields
 
 
 class _Usage(BaseModel):
@@ -16,15 +16,45 @@ class _Usage(BaseModel):
 
 
 class _Choice(BaseModel):
-    model_config = ConfigDict(strict=True)
+    model_config = ConfigDict(strict=True, extra="forbid")
     index: int = Field(ge=0, le=0)
     delta: dict[str, object]
     finish_reason: str | None
 
 
 class _Chunk(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    id: str
+    object: str
+    created: int
+    model: str
     choices: list[_Choice] = Field(min_length=1, max_length=1)
     usage: _Usage | None = None
+
+
+class _Billing(BaseModel):
+    usage: _Usage | None = None
+
+
+@dataclass(frozen=True)
+class Withheld:
+    cost_cents: int
+
+
+def _safe(chunks: list[object], model: str) -> bool:
+    try:
+        first, last = map(_Chunk.model_validate, chunks)
+        start, end = first.choices[0], last.choices[0]
+        check_delta(start.delta, end.finish_reason)
+        return (
+            first.id == last.id
+            and first.model == last.model == model
+            and first.object == last.object == "chat.completion.chunk"
+            and start.finish_reason is None
+            and not end.delta
+        )
+    except (ValueError, RecursionError):
+        return False
 
 
 def reported_cents(usd: object) -> int:
@@ -37,12 +67,15 @@ def reported_cents(usd: object) -> int:
     return int(amount.quantize(Decimal(".01"), rounding=ROUND_CEILING) * 100)
 
 
-def _completion(events: Iterable[str]) -> dict[str, object]:
+def _completion(events: Iterable[str], model: str) -> dict[str, object] | Withheld:
+    chunks: list[object] = []
     parts: list[str] = []
     cost = None
     for event in events:
         parts.append(event)
         if event == "data: [DONE]\n\n" and cost is not None:
+            if not _safe(chunks, model):
+                return Withheld(cost)
             return {"text": "".join(parts), "cost_cents": cost}
         if (
             cost is not None
@@ -50,13 +83,13 @@ def _completion(events: Iterable[str]) -> dict[str, object]:
             or not event.endswith("\n\n")
         ):
             raise ValueError("invalid stream")
-        chunk = _Chunk.model_validate(
-            json.loads(event[6:], parse_float=Decimal, object_pairs_hook=unique_fields)
+        chunk = json.loads(
+            event[6:], parse_float=Decimal, object_pairs_hook=unique_fields
         )
-        if chunk.usage is not None:
-            if chunk.choices[0].finish_reason not in ("stop", "tool_calls"):
-                raise ValueError("invalid finish")
-            cost = reported_cents(chunk.usage.cost)
+        chunks.append(chunk)
+        usage = _Billing.model_validate(chunk).usage
+        if usage is not None:
+            cost = reported_cents(usage.cost)
     raise ValueError("incomplete stream")
 
 
@@ -71,7 +104,9 @@ class OpenRouter:
     count_input: Callable[[str], int]
     transport: Callable[[str, Event], Iterable[str]]
 
-    def send(self, encoded: str, check: Callable[[], None]) -> dict[str, object]:
+    def send(
+        self, encoded: str, check: Callable[[], None]
+    ) -> dict[str, object] | Withheld:
         body = json.loads(encoded)
         body["provider"] = {
             "only": [self.provider],
@@ -94,7 +129,7 @@ class OpenRouter:
         watcher = Thread(target=watch)
         watcher.start()
         try:
-            return _completion(self.transport(json.dumps(body), abort))
+            return _completion(self.transport(json.dumps(body), abort), body["model"])
         finally:
             finished.set()
             watcher.join()

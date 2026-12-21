@@ -207,3 +207,27 @@ def test_invalid_cost(engine: TaskEngine, route: OpenRouter, cost: str) -> None:
     with pytest.raises(ValueError):
         gateway(engine, replace(route, transport=send)).complete(*access, request(2))
     assert engine.spent_today() == 2
+
+
+# GATE-6
+@pytest.mark.parametrize("change", ["tool", "arguments", "error", "empty"])
+def test_unsafe_reply_is_charged_but_withheld(
+    engine: TaskEngine, route: OpenRouter, change: str
+) -> None:
+    access = start(engine)
+
+    def send(body: str, abort: Event) -> Iterable[str]:
+        first, final, done = events(0)
+        if change == "tool":
+            first = first.replace('"edit"', '"write"')
+        elif change == "arguments":
+            first = first.replace("oldString", "unknown")
+        elif change == "error":
+            first = first.replace('{"id"', '{"error":{},"id"')
+        else:
+            return events(2)[1:]
+        return [first, final, done]
+
+    with pytest.raises(ModelRefused):
+        gateway(engine, replace(route, transport=send)).complete(*access, request(0))
+    assert engine.spent_today() == 1

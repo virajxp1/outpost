@@ -6,7 +6,7 @@ from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from outpost.adapters.openrouter import OpenRouter
+from outpost.adapters.openrouter import OpenRouter, Withheld
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import parse_chat
 from outpost.kernel.tasks import MAX_INT32, within
@@ -131,7 +131,11 @@ class Gateway:
 
         # No writer lock during delivery. Interrupted or invalid results leave
         # the original reservation outstanding for reconciliation.
-        result = _Completion.model_validate(route.send(request))
+        reply = route.send(request)
+        if isinstance(reply, Withheld):
+            self._engine.settle(reservation, reply.cost_cents)
+            raise ModelRefused
+        result = _Completion.model_validate(reply)
         self._engine.settle(reservation, result.cost_cents)
         # Settle even if the task ended in flight, but withhold the result.
         self._engine.check_worker(number, session_id, token)
