@@ -62,6 +62,23 @@ successful claim. Keep the database on a local disk in an owner-only directory.
 Prompts are stored in plaintext. Session IDs correlate requests and confer no
 authentication.
 
+### Queue driver
+
+Construct one [runner](../../src/outpost/features/runner.py) before serving.
+Its constructor runs restart recovery. Each tick sweeps, retries exits and
+pending publication, then attempts one launch. The loop waits one second
+between ticks. The CLI does not start it. Adapters must bound their calls
+because slow operations delay subsequent ticks.
+
+A managed claim records ownership before compute can start. The session ID
+identifies the resource even if creation never returns. Never relaunch an
+interrupted claim. Let contact and expiry checks decide its outcome.
+Use idempotent effects keyed by session, including deletion of absent compute
+and scheduling recovery. An effect can repeat after a crash before its
+acknowledgement. Cleanup retains a physical slot until acknowledged.
+The backend reports confirmed costs only. Unknown charges remain reserved.
+Only offline fixtures implement the backend.
+
 ### Assignment and accepted files
 
 Admission and [Git validation](../spec/bundles.md) run outside SQLite
@@ -75,6 +92,9 @@ removes only unreferenced files in that queue's store before serving traffic.
 Readers check the file size, digest, tip and ref and use those exact bytes.
 See the [handoff rules](../spec/tasks.md) for access and recovery.
 
+Schema 6 leaves existing sessions under their original owner's control.
+Schema 7 pins the verified checkpoint digest before scheduling recovery.
+Retries can deliver that same work after the collection deadline.
 Stop writers before upgrading. Use SQLite backup to save the database,
 restore it to a separate path and check integrity and balances there before
 rollout. To roll back before serving new work, restore that backup with the

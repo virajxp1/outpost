@@ -1,4 +1,4 @@
-"""SQLite fixtures captured from the v1–v4 engines with a fixed clock and IDs.
+"""SQLite fixtures captured from the v1–v6 engines with a fixed clock and IDs.
 
 The releases share the same starting queue. Keep the SQL independent of the
 current models and migrations so a change to either cannot change the input.
@@ -69,8 +69,38 @@ INSERT INTO credential VALUES (
 """
 
 
+# e50f1c5: assigned session with its own work store.
+_V5 = """
+PRAGMA user_version = 5;
+ALTER TABLE task ADD COLUMN base VARCHAR;
+ALTER TABLE task ADD COLUMN probe BOOLEAN DEFAULT 0 NOT NULL;
+UPDATE task SET base='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' WHERE number=1;
+CREATE TRIGGER immutable_assignment
+    BEFORE UPDATE OF number, request_json, session_id, base, probe ON task
+    WHEN OLD.session_id IS NOT NULL
+    BEGIN SELECT RAISE(ABORT, 'immutable assignment'); END;
+CREATE TABLE artifact_store (id VARCHAR NOT NULL PRIMARY KEY);
+INSERT INTO artifact_store VALUES ('346bc8e519c24090a93ce654f6b9964c');
+CREATE TABLE artifact (
+    number INTEGER NOT NULL, final BOOLEAN NOT NULL, "key" VARCHAR NOT NULL,
+    digest VARCHAR NOT NULL, size INTEGER NOT NULL, tip VARCHAR NOT NULL,
+    PRIMARY KEY (number, final), FOREIGN KEY(number) REFERENCES task (number),
+    UNIQUE ("key")
+);
+"""
+
+
+_V6 = """
+PRAGMA user_version = 6;
+ALTER TABLE task ADD COLUMN managed BOOLEAN DEFAULT 0 NOT NULL;
+ALTER TABLE task ADD COLUMN cleaned BOOLEAN DEFAULT 0 NOT NULL;
+ALTER TABLE task ADD COLUMN recovered BOOLEAN DEFAULT 0 NOT NULL;
+UPDATE task SET managed=1 WHERE number=1;
+"""
+
+
 def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None:
-    assert 1 <= version <= 4 and (not shipping or version >= 2)
+    assert 1 <= version <= 6 and (not shipping or version >= 2)
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript(_V1)
         db.execute(
@@ -81,12 +111,12 @@ def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None
             "INSERT INTO event VALUES "
             "(1,1,'QUEUED',0.0),(2,1,'STARTING',0.0),(3,2,'QUEUED',0.0)"
         )
-        for additions in (_V2, _V3, _V4)[: version - 1]:
+        for additions in (_V2, _V3, _V4, _V5, _V6)[: version - 1]:
             db.executescript(additions)
         if shipping:
             db.executescript("""
                 UPDATE task SET state='SHIPPING', last_contact=1.0 WHERE number=1;
                 INSERT INTO event VALUES (4,1,'RUNNING',1.0),(5,1,'SHIPPING',2.0);
             """)
-            if version == 4:
+            if version >= 4:
                 db.execute("DELETE FROM credential")

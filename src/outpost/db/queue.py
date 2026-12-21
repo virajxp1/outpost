@@ -24,6 +24,10 @@ class Task(SQLModel, table=True):
     draft_url: str | None = None
     base: str | None = None
     probe: bool = False
+    managed: bool = False
+    cleaned: bool = False
+    recovered: bool = False
+    recovery_digest: str | None = None
 
     @property
     def request(self) -> TaskRequest:
@@ -94,7 +98,7 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5):
+    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5, 6, 7):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
@@ -158,6 +162,23 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
             sa.Column("tip", sa.String, nullable=False),
         )
         connection.exec_driver_sql("PRAGMA user_version = 5")
+        version = 5
+    _migrate_runner(connection, op, version)
+
+
+def _migrate_runner(connection: sa.Connection, op: Operations, version: int) -> None:
+    if version == 5:
+        # Legacy sessions were never launched by the queue driver.
+        for name in ("managed", "cleaned", "recovered"):
+            op.add_column(
+                "task",
+                sa.Column(name, sa.Boolean, nullable=False, server_default=sa.false()),
+            )
+        connection.exec_driver_sql("PRAGMA user_version = 6")
+        version = 6
+    if version == 6:
+        op.add_column("task", sa.Column("recovery_digest", sa.String))
+        connection.exec_driver_sql("PRAGMA user_version = 7")
 
 
 def _store_id(db: Session) -> UUID:

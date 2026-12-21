@@ -252,9 +252,9 @@ class TaskEngine:
         budget = _daily_budget(db)
         if budget is None:
             raise ValueError("claim requires a daily budget")
-        active = (
-            select(func.count()).select_from(Task).where(col(Task.state).in_(_ACTIVE))
-        )
+        occupied = col(Task.state).in_(_ACTIVE)
+        occupied |= col(Task.managed) & ~col(Task.cleaned)
+        active = select(func.count()).select_from(Task).where(occupied)
         if (
             db.exec(active).one() >= self._capacity
             or _total_cents(db, _on_day(now)) >= budget
@@ -267,7 +267,7 @@ class TaskEngine:
             .limit(1)
         ).first()
 
-    def claim(self, *, probe: bool = False) -> Task | None:
+    def claim(self, *, probe: bool = False, managed: bool = False) -> Task | None:
         """Resolve a fresh base outside the lock. Never transfer it to another job."""
         with self._queue.write() as db:
             candidate = self._candidate(db, self._clock())
@@ -293,6 +293,7 @@ class TaskEngine:
                 or task.request_json != candidate.request_json
             ):
                 return None
+            task.managed = managed
             task.base = base
             return _transition(db, task, State.STARTING, now)
 
@@ -322,6 +323,15 @@ class TaskEngine:
             # behind another writer is never older than what that writer saved.
             now = self._clock()
             return _apply_signal(db, task, signal, now, observed_at)
+
+    def launch_failed(self, number: int, session_id: str) -> None:
+        """Close an ambiguous launch even if the clock regressed during I/O."""
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if task.session_id != session_id or task.state not in _ACTIVE:
+                return
+            now = max(self._clock(), _report_floor(task, include_contact=True))
+            _transition(db, task, _due(task, now) or State.FAILED, now)
 
     def issue_token(self, number: int, session_id: str) -> SecretStr:
         """Trusted bootstrap. Each successful issue replaces the previous token."""
@@ -394,7 +404,9 @@ class TaskEngine:
             budget = _reservation_budget(db)
             return _reserve(db, task, cents, budget, self._clock())
 
-    def settle(self, reservation_id: int, cents: int) -> None:
+    def settle(
+        self, reservation_id: int, cents: int, *, number: int | None = None
+    ) -> None:
         """Record reported cost, even after the task closes."""
         if not within(cents, 0, MAX_INT32):
             raise ValueError("invalid cents")
@@ -404,7 +416,9 @@ class TaskEngine:
                 if _valid_rowid(reservation_id)
                 else None
             )
-            if reservation is None:
+            if reservation is None or (
+                number is not None and number != reservation.number
+            ):
                 raise ReservationNotFound
             if reservation.settled_cents not in (None, cents):
                 raise ReservationConflict("reservation already settled")
@@ -597,3 +611,62 @@ class TaskEngine:
             ):
                 raise ValueError("invalid draft URL for this repository")
             return _transition(db, task, State.SUCCEEDED, self._clock(), draft_url)
+
+    def pending_exits(self) -> Sequence[Task]:
+        """A session ID is the durable compute key, even across a launch crash."""
+        with Session(self._queue.engine) as db:
+            recovery = col(Task.state).in_((State.LOST, State.EXPIRED)) & ~col(
+                Task.recovered
+            )
+            return db.exec(
+                select(Task)
+                .where(
+                    col(Task.managed),
+                    col(Task.state).not_in(_ACTIVE),
+                    ~col(Task.cleaned) | recovery,
+                )
+                .order_by(col(Task.number))
+            ).all()
+
+    def _collection_open(self, exited_at: float) -> bool:
+        elapsed = self._clock() - exited_at
+        if elapsed < 0:
+            raise TaskConflict("clock precedes session exit")
+        return elapsed < 60
+
+    def select_recovery(self, number: int) -> str | None:
+        """Select verified work within 60s. Retry delivery only for that digest."""
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if task.state not in (State.LOST, State.EXPIRED) or task.recovered:
+                return None
+            if task.recovery_digest is not None:
+                return task.recovery_digest
+            at = db.exec(
+                select(Event.at).where(
+                    Event.number == number, Event.state == task.state
+                )
+            ).one()
+            if not self._collection_open(at):
+                return None
+            work = self._work(db, task, final=False)
+            if work is None and db.get(Artifact, (number, False)) is not None:
+                raise OSError("checkpoint unavailable")
+            if work is None or not self._collection_open(at):
+                return None
+            task.recovery_digest = work.digest
+            return work.digest
+
+    def mark_recovered(self, number: int) -> None:
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if task.state not in (State.LOST, State.EXPIRED):
+                raise TaskConflict("no recovery due")
+            task.recovered = True
+
+    def mark_cleaned(self, number: int) -> None:
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if not task.managed or task.state in _ACTIVE:
+                raise TaskConflict("no cleanup due")
+            task.cleaned = True
