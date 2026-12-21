@@ -119,6 +119,7 @@ class Core:
         chat_routes: Mapping[str, OpenRouter] | None = None,
     ) -> None:
         key = _owner_key(owner_token)
+        path = path.resolve()
         self.owner = _surface()
         self.worker = _surface()
 

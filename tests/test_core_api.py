@@ -92,7 +92,9 @@ def test_scoped_exchange(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> No
 def test_private_failure(tmp_path: Path) -> None:
     remote = Fixture()
     key = "a" * 32
-    core = Core(tmp_path / "db", SecretStr(key), POLICY, remote.app(), Fake(), {})
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path / "db")
+    core = Core(alias, SecretStr(key), POLICY, remote.app(), Fake(), {})
     owner = TestClient(core.owner)
     task = dict(
         repository=REPO, prompt="secret", budget_cents=10, time_limit_seconds=120
