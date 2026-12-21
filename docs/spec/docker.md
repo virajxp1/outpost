@@ -47,3 +47,35 @@ isolates Git processing. The probe's buffered transport accepts no live input.
 | --- | --- | --- |
 | DOCKER-3 | Use the same isolation with an 8 MiB temporary filesystem at /tmp. Stream bytes only to an active coding worker. Clean up after a timeout. | [test_coding_worker](../../tests/test_docker.py), [test_repair_requires_coding_worker](../../tests/test_docker.py), [test_repair_timeout](../../tests/test_docker.py) |
 | PROBE-3 | After authenticated contact require one commit on the assigned base, a 64 KiB bundle limit and the exact expected tree. Never run returned code on the host. Require cleanup and session access before entering SHIPPING. Reject failures and preserve cancellation. Discard the queue without publishing. | [test_repair_reaches_shipping](../../tests/test_probe.py), [test_repair_failure](../../tests/test_probe.py), [test_cancel_during_repair](../../tests/test_probe.py) |
+
+## Repository devcontainers
+
+The [launcher](../../src/outpost/adapters/compute/devcontainer.py) takes a
+regular-file snapshot from the caller. The directory loader is for trusted
+fixtures only. Run `uv run --locked --extra core python scripts/check_devcontainer.py`
+with the same cached Alpine digest as the readiness probe.
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| DEV-1 | Reject unsafe paths, unknown settings, unapproved images and unsupported build instructions before launch. | [test_snapshot_paths, test_reject_options, test_only_approved_base, test_build_policy](../../tests/test_devcontainer.py) |
+| DEV-2 | Isolate each session, restrict contact to core-initiated exec streams, invalidate the handle and reconcile both labels on exit including uncertain creation. | [test_session](../../tests/test_devcontainer.py), [check](../../scripts/check_devcontainer.py) |
+
+Accept exactly one of `.devcontainer.json` and `.devcontainer/devcontainer.json`
+(JSON with comments, unique keys). Use either the exact cached Alpine
+`image` in the [fixture Dockerfile](../../tests/fixtures/devcontainer/Dockerfile)
+or `"build": {"dockerfile": "Dockerfile"}` beside the config. The first line
+must be that pinned FROM. Each subsequent line is a shell RUN in the
+populated workspace. Only workspace changes persist between commands.
+This subset creates no image layers and never invokes a Docker builder.
+Allow an optional display name and a postCreateCommand string or argv.
+No variable substitution, mounts, privileges, environment forwarding or
+additional settings. Config and Dockerfile each have a 64 KiB limit.
+
+Stream at most 2,000 files (32 MiB total content) into a fresh 128 MiB
+/workspace tmpfs. Use UID and GID 65534, read-only root, no capabilities,
+no new privileges, no network, one CPU, 512 MiB memory with no extra swap,
+128 processes and a 1,800 second sleep deadline. Each exec permits 60 seconds
+of host waiting and 1 MiB stdout. Exit the context to cancel the session.
+The core chooses the command and reply bytes. The fixture exchanges a
+synthetic request and response over stdout and stdin. No listener runs.
+The probe's late-creation and shared-kernel limitations also apply here.

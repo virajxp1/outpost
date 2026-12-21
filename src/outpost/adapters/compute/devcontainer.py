@@ -1,0 +1,291 @@
+"""Run a bounded repository snapshot in a disposable local devcontainer."""
+
+import io
+import json
+import os
+import select
+import subprocess
+import tarfile
+from collections.abc import Generator, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryFile
+from time import monotonic
+from typing import cast
+
+from outpost.adapters.compute.docker import ALPINE, Docker, DockerError
+
+MAX_FILES = 2000
+MAX_BYTES = 32 << 20
+MAX_CONFIG_BYTES = 64 << 10
+CONFIG_PATHS = (".devcontainer/devcontainer.json", ".devcontainer.json")
+_KEYS = {"name", "image", "build", "postCreateCommand"}
+
+
+class DevcontainerError(ValueError):
+    """The repository asks for a setting outside the supported subset."""
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Repository files held in memory: path, bytes and executable bit."""
+
+    files: tuple[tuple[str, bytes, bool], ...]
+
+    def __post_init__(self) -> None:
+        if len(self.files) > MAX_FILES:
+            raise DevcontainerError("too many files")
+        if sum(len(data) for _, data, _ in self.files) > MAX_BYTES:
+            raise DevcontainerError("snapshot too large")
+        seen: set[str] = set()
+        for path, _, _ in self.files:
+            _relative(path)
+            if path in seen or any(
+                path.startswith(f"{p}/") or p.startswith(f"{path}/") for p in seen
+            ):
+                raise DevcontainerError(f"duplicate path: {path}")
+            seen.add(path)
+
+    @classmethod
+    def of(cls, files: Mapping[str, bytes]) -> "Snapshot":
+        return cls(tuple((path, data, False) for path, data in sorted(files.items())))
+
+    @classmethod
+    def from_directory(cls, root: Path) -> "Snapshot":
+        """Load a test fixture. Production snapshots come from a base bundle."""
+        files: list[tuple[str, bytes, bool]] = []
+        for path in sorted(root.rglob("*")):
+            if path.is_symlink():
+                raise DevcontainerError("symbolic links are not supported")
+            if path.is_file():
+                relative = path.relative_to(root).as_posix()
+                files.append(
+                    (relative, path.read_bytes(), path.stat().st_mode & 0o100 != 0)
+                )
+        return cls(tuple(files))
+
+    def get(self, path: str) -> bytes | None:
+        return next((data for name, data, _ in self.files if name == path), None)
+
+    def tar(self) -> bytes:
+        """Return a tar of regular files with fixed ownership."""
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for path, data, executable in self.files:
+                info = tarfile.TarInfo(path)
+                info.size = len(data)
+                info.mode = 0o755 if executable else 0o644
+                tar.addfile(info, io.BytesIO(data))
+        return buffer.getvalue()
+
+
+@dataclass(frozen=True)
+class Devcontainer:
+    commands: tuple[tuple[str, ...], ...]
+
+
+def _relative(path: str) -> str:
+    parts = PurePosixPath(path).parts
+    if (
+        not path
+        or len(path.encode()) > 1024
+        or path.startswith("/")
+        or "\\" in path
+        or "\0" in path
+        or any(part in (".", "..") for part in path.split("/"))
+        or "/".join(parts) != path
+    ):
+        raise DevcontainerError(f"invalid path: {path!r}")
+    return path
+
+
+def _text(value: object, field: str, *, limit: int = 4096) -> str:
+    if not isinstance(value, str) or not value or len(value) > limit:
+        raise DevcontainerError(f"{field} must be a non-empty string")
+    if "${" in value:
+        raise DevcontainerError(f"{field}: variable substitution is not supported")
+    if any(ord(char) < 32 and char not in "\t\n" for char in value):
+        raise DevcontainerError(f"{field}: control characters are not supported")
+    return value
+
+
+def _strip_comments(text: str) -> str:
+    """Remove JSONC comments outside strings. Trailing commas stay invalid."""
+    out: list[str] = []
+    index, quoted = 0, False
+    while index < len(text):
+        char = text[index]
+        if quoted:
+            out.append(char)
+            if char == "\\":
+                out.append(text[index + 1 : index + 2])
+                index += 1
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+            out.append(char)
+        elif text.startswith("//", index):
+            end = text.find("\n", index)
+            index = len(text) if end < 0 else end
+            continue
+        elif text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            if end < 0:
+                raise DevcontainerError("unterminated comment")
+            out.append(" ")
+            index = end + 2
+            continue
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise DevcontainerError(f"duplicate key: {key}")
+        result[key] = value
+    return result
+
+
+def _config(snapshot: Snapshot) -> tuple[str, dict[str, object]]:
+    found = [(p, d) for p in CONFIG_PATHS if (d := snapshot.get(p)) is not None]
+    if len(found) != 1:
+        raise DevcontainerError("expected exactly one devcontainer.json")
+    path, data = found[0]
+    if len(data) > MAX_CONFIG_BYTES:
+        raise DevcontainerError("devcontainer.json too large")
+    try:
+        config = json.loads(_strip_comments(data.decode()), object_pairs_hook=_unique)
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise DevcontainerError("invalid devcontainer.json") from None
+    if not isinstance(config, dict):
+        raise DevcontainerError("devcontainer.json must be an object")
+    settings = cast(dict[str, object], config)
+    if settings.keys() - _KEYS:
+        raise DevcontainerError("unsupported devcontainer setting")
+    return path, settings
+
+
+def _command(value: object) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return ("/bin/sh", "-c", _text(value, "postCreateCommand"))
+    if isinstance(value, list):
+        args = cast(list[object], value)
+        if 0 < len(args) <= 64:
+            return tuple(_text(item, "postCreateCommand") for item in args)
+    raise DevcontainerError("postCreateCommand must be a string or string list")
+
+
+def _setup(snapshot: Snapshot, path: str, build: object) -> Iterator[tuple[str, ...]]:
+    if build != {"dockerfile": "Dockerfile"}:
+        raise DevcontainerError("expected adjacent Dockerfile")
+    data = snapshot.get(str(PurePosixPath(path).with_name("Dockerfile")))
+    if not data or len(data) > MAX_CONFIG_BYTES:
+        raise DevcontainerError("missing or oversized Dockerfile")
+    try:
+        lines = data.decode().splitlines()
+    except UnicodeError:
+        raise DevcontainerError("invalid Dockerfile") from None
+    if lines[0] != f"FROM {ALPINE}":
+        raise DevcontainerError("unapproved base")
+    for line in lines[1:]:
+        if (
+            not line.startswith("RUN ")
+            or line[4:].lstrip().startswith(("--", "["))
+            or line.endswith("\\")
+        ):
+            raise DevcontainerError("expected single-line shell RUN")
+        yield _command(line[4:])
+
+
+def parse(snapshot: Snapshot) -> Devcontainer:
+    path, config = _config(snapshot)
+    if ("image" in config) == ("build" in config):
+        raise DevcontainerError("set exactly one of image or build")
+    if "image" in config and config["image"] != ALPINE:
+        raise DevcontainerError("unapproved image")
+    commands = (
+        list(_setup(snapshot, path, config["build"])) if "build" in config else []
+    )
+    if "postCreateCommand" in config:
+        commands.append(_command(config["postCreateCommand"]))
+    return Devcontainer(tuple(commands))
+
+
+def _exec(command: list[str], data: bytes) -> bytes:
+    """Bound even a noisy or stalled repository command on the host."""
+    deadline = monotonic() + 60
+    try:
+        with TemporaryFile() as upload:
+            upload.write(data)
+            upload.seek(0)
+            with subprocess.Popen(
+                command, stdin=upload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            ) as process:
+                try:
+                    assert process.stdout is not None
+                    fd = process.stdout.fileno()
+                    output = bytearray()
+                    while monotonic() < deadline:
+                        if not select.select(
+                            [fd], [], [], max(0, deadline - monotonic())
+                        )[0]:
+                            break
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            if process.wait(timeout=deadline - monotonic()) == 0:
+                                return bytes(output)
+                            break
+                        output.extend(chunk)
+                        if len(output) > 1 << 20:
+                            break
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+    except (OSError, subprocess.SubprocessError):
+        raise DockerError("devcontainer transport failed") from None
+    raise DockerError("command failed or exceeded limits")
+
+
+@dataclass
+class Worker:
+    host: str
+    container_id: str
+    active: bool = True
+
+    def run(self, command: tuple[str, ...], *, data: bytes = b"") -> bytes:
+        if not self.active:
+            raise DockerError("inactive session")
+        return _exec(
+            [
+                "docker",
+                "--host",
+                self.host,
+                "exec",
+                "-i",
+                "-w",
+                "/workspace",
+                self.container_id,
+                *command,
+            ],
+            data,
+        )
+
+
+@contextmanager
+def launch(snapshot: Snapshot) -> Generator[Worker]:
+    config = parse(snapshot)
+    with Docker().devcontainer() as (host, cid):
+        worker = Worker(host, cid)
+        try:
+            worker.run(("tar", "-xf", "-"), data=snapshot.tar())
+            for command in config.commands:
+                worker.run(command)
+            yield worker
+        finally:
+            worker.active = False
