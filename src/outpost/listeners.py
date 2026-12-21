@@ -1,7 +1,9 @@
 """Run both HTTP surfaces and one queue loop in the same process."""
 
 import ssl
+from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from hashlib import sha256
 from hmac import compare_digest
 from http.client import HTTPSConnection
@@ -76,6 +78,19 @@ def _server(app: FastAPI, cert: Path | None = None, key: Path | None = None) -> 
     )
 
 
+@contextmanager
+def _startup(started: Future[tuple[int, int]] | None) -> Generator[None]:
+    try:
+        yield
+    except BaseException as exc:
+        if started is not None and not started.done():
+            started.set_exception(exc)
+        raise
+    finally:
+        if started is not None:
+            started.cancel()  # No effect once started or failed.
+
+
 def serve(
     owner: FastAPI,
     worker: FastAPI,
@@ -89,33 +104,34 @@ def serve(
     started: Future[tuple[int, int]] | None = None,
 ) -> None:
     """Bind both endpoints before dispatch. Stop all three if any exits."""
-    address = _private(address)
-    if not cert.is_file() or not key.is_file():
-        raise ValueError("TLS certificate and key files required")
-    with socket() as local, socket() as private, ThreadPoolExecutor(3) as pool:
-        local.bind(("127.0.0.1", owner_port))
-        private.bind((address, worker_port))
-        servers = [_server(owner), _server(worker, cert, key)]
-        jobs = [
-            pool.submit(server.run, [sock])
-            for server, sock in zip(servers, (local, private), strict=True)
-        ]
-        try:
+    with _startup(started):
+        address = _private(address)
+        if not cert.is_file() or not key.is_file():
+            raise ValueError("TLS certificate and key files required")
+        with socket() as local, socket() as private, ThreadPoolExecutor(3) as pool:
+            local.bind(("127.0.0.1", owner_port))
+            private.bind((address, worker_port))
+            servers = [_server(owner), _server(worker, cert, key)]
+            jobs = [
+                pool.submit(server.run, [sock])
+                for server, sock in zip(servers, (local, private), strict=True)
+            ]
+            try:
+                for job in jobs:
+                    job.add_done_callback(lambda _: stop.set())
+                while not stop.wait(0.01):
+                    if all(server.started for server in servers):
+                        if started is not None:
+                            started.set_result(
+                                (local.getsockname()[1], private.getsockname()[1])
+                            )
+                        jobs.append(pool.submit(runner.run, stop))
+                        jobs[-1].add_done_callback(lambda _: stop.set())
+                        stop.wait()
+                        break
+            finally:
+                stop.set()
+                for server in servers:
+                    server.should_exit = True
             for job in jobs:
-                job.add_done_callback(lambda _: stop.set())
-            while not stop.wait(0.01):
-                if all(server.started for server in servers):
-                    if started is not None:
-                        started.set_result(
-                            (local.getsockname()[1], private.getsockname()[1])
-                        )
-                    jobs.append(pool.submit(runner.run, stop))
-                    jobs[-1].add_done_callback(lambda _: stop.set())
-                    stop.wait()
-                    break
-        finally:
-            stop.set()
-            for server in servers:
-                server.should_exit = True
-        for job in jobs:
-            job.result()
+                job.result()

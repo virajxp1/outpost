@@ -108,6 +108,7 @@ def test_private_only(address: str) -> None:
 # API-1
 def test_tls_required(tmp_path: Path) -> None:
     loop = Loop()
+    started = Future[tuple[int, int]]()
     with pytest.raises(ValueError, match="TLS"):
         serve(
             FastAPI(),
@@ -119,5 +120,8 @@ def test_tls_required(tmp_path: Path) -> None:
             Event(),
             0,
             0,
+            started,
         )
+    with pytest.raises(ValueError, match="TLS"):
+        started.result(timeout=0)
     assert not loop.started.is_set()
