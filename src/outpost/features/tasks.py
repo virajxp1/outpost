@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from io import BytesIO, FileIO
 from math import floor
 from pathlib import Path
 from time import time
@@ -12,8 +13,8 @@ from pydantic import SecretStr
 from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, func, select, update
 
-from outpost.db.queue import Event, Queue, Reservation, Task
-from outpost.features import sessions
+from outpost.db.queue import Artifact, Event, Queue, Reservation, Task
+from outpost.features import handoff, sessions
 from outpost.features.sessions import SessionDenied
 from outpost.kernel.tasks import (
     MAX_INT32,
@@ -110,17 +111,21 @@ def _transition(
     return task
 
 
+def _report_floor(task: Task, *, include_contact: bool) -> float:
+    floors = (
+        task.claimed_at,
+        task.restarted_at,
+        task.last_contact if include_contact else None,
+    )
+    return max(t for t in floors if t is not None)
+
+
 def _apply_signal(
     db: Session, task: Task, signal: Signal, now: float, observed_at: float | None
 ) -> Task:
     received = now if observed_at is None else observed_at
     contact = signal in _CONTACT
-    floors = (
-        task.claimed_at,
-        task.restarted_at,
-        task.last_contact if contact else None,
-    )
-    latest = max(t for t in floors if t is not None)
+    latest = _report_floor(task, include_contact=contact)
     if not latest <= received <= now:
         raise TaskConflict("stale or future session report")
     due = _due(task, now)
@@ -199,16 +204,30 @@ class TaskEngine:
         capacity: int | None = None,
         clock: Callable[[], float] = time,
         create: bool = True,
+        admit: Callable[[TaskRequest], str | None] | None = None,
     ) -> None:
         """With create=False, open only an existing Outpost database."""
         self._queue = Queue(path, capacity, create=create)
         self._capacity = capacity
         self._clock = clock
+        self._admit = admit
+
+    def submit_probe(self, request: TaskRequest) -> Task:
+        """A disposable fixture is never eligible for ordinary dispatch."""
+        return self._submit(request, probe=True)
+
+    def assignment(self, number: int) -> handoff.Assignment | None:
+        return handoff.assignment(self.get(number))
 
     def submit(self, request: TaskRequest) -> Task:
+        return self._submit(request, probe=False)
+
+    def _submit(self, request: TaskRequest, *, probe: bool) -> Task:
         request = TaskRequest.model_validate(request)
         with self._queue.write() as db:
-            task = Task(request_json=request.model_dump_json(), state=State.QUEUED)
+            task = Task(
+                request_json=request.model_dump_json(), state=State.QUEUED, probe=probe
+            )
             db.add(task)
             db.flush()
             db.add(Event(number=task.number, state=task.state, at=self._clock()))
@@ -227,32 +246,54 @@ class TaskEngine:
                 .order_by(col(Event.sequence))
             ).all()
 
-    def claim(self) -> Task | None:
+    def _candidate(self, db: Session, now: float) -> Task | None:
         if self._capacity is None:
             raise ValueError("claim requires a configured capacity")
+        budget = _daily_budget(db)
+        if budget is None:
+            raise ValueError("claim requires a daily budget")
+        active = (
+            select(func.count()).select_from(Task).where(col(Task.state).in_(_ACTIVE))
+        )
+        if (
+            db.exec(active).one() >= self._capacity
+            or _total_cents(db, _on_day(now)) >= budget
+        ):
+            return None
+        return db.exec(
+            select(Task)
+            .where(Task.state == State.QUEUED)
+            .order_by(col(Task.number))
+            .limit(1)
+        ).first()
+
+    def claim(self, *, probe: bool = False) -> Task | None:
+        """Resolve a fresh base outside the lock. Never transfer it to another job."""
         with self._queue.write() as db:
-            # Every started session must be able to spend, or be refused.
-            budget = _daily_budget(db)
-            if budget is None:
-                raise ValueError("claim requires a daily budget")
-            active = (
-                select(func.count())
-                .select_from(Task)
-                .where(col(Task.state).in_(_ACTIVE))
-            )
-            if db.exec(active).one() >= self._capacity:
+            candidate = self._candidate(db, self._clock())
+            if candidate is None or candidate.probe != probe:
                 return None
+            # Both checkpoint and final validation require a supported Git root.
+            if not within(candidate.number, 1, MAX_INT32 - 1):
+                return None
+            if probe:
+                return _transition(db, candidate, State.STARTING, self._clock())
+        if self._admit is None:
+            return None
+        base = self._admit(candidate.request)
+        if type(base) is not str or not re.fullmatch("[0-9a-f]{40}", base):
+            return None
+        with self._queue.write() as db:
             now = self._clock()
-            if _total_cents(db, _on_day(now)) >= budget:
+            task = self._candidate(db, now)
+            if (
+                task is None
+                or task.probe
+                or task.number != candidate.number
+                or task.request_json != candidate.request_json
+            ):
                 return None
-            task = db.exec(
-                select(Task)
-                .where(Task.state == State.QUEUED)
-                .order_by(col(Task.number))
-                .limit(1)
-            ).first()
-            if task is None:
-                return None
+            task.base = base
             return _transition(db, task, State.STARTING, now)
 
     def cancel(self, number: int) -> Task:
@@ -273,6 +314,10 @@ class TaskEngine:
         """Apply a trusted report. A due timeout wins over a late report."""
         with self._queue.write() as db:
             task = _active_session(db, number, session_id)
+            if signal == Signal.WORK_ACCEPTED and (
+                not task.probe or task.base is not None
+            ):
+                raise TaskConflict("use accept_work for assigned sessions")
             # Read the clock under the writer lock so a report that waited
             # behind another writer is never older than what that writer saved.
             now = self._clock()
@@ -395,6 +440,7 @@ class TaskEngine:
     def restart(self) -> None:
         """Call once on core restart, before processing signals or sweeping."""
         with self._queue.write() as db:
+            handoff.recover(db, self._queue.work)
             db.exec(
                 update(Task)
                 .where(col(Task.state).in_(_ACTIVE))
@@ -412,13 +458,120 @@ class TaskEngine:
                 if (due := _due(task, now)) is not None
             ]
 
+    def accept_work(
+        self,
+        number: int,
+        session_id: str,
+        token: str,
+        stream: BytesIO | FileIO,
+        *,
+        max_bytes: int,
+        max_commits: int,
+    ) -> Task:
+        """Validate the final worker bundle and atomically close the session."""
+        return self._save(
+            number, session_id, token, stream, max_bytes, max_commits, final=True
+        )
+
+    def save_checkpoint(
+        self,
+        number: int,
+        session_id: str,
+        token: str,
+        stream: BytesIO | FileIO,
+        *,
+        max_bytes: int,
+        max_commits: int,
+    ) -> Task:
+        """Keep the latest validated checkpoint without accepting it for publication."""
+        return self._save(
+            number, session_id, token, stream, max_bytes, max_commits, final=False
+        )
+
+    def _save(
+        self,
+        number: int,
+        session_id: str,
+        token: str,
+        stream: BytesIO | FileIO,
+        max_bytes: int,
+        max_commits: int,
+        *,
+        final: bool,
+    ) -> Task:
+        self.check_worker(number, session_id, token)
+        task = self.get(number)
+        assigned = handoff.assignment(task)
+        if (
+            task.state != State.RUNNING
+            or assigned is None
+            or assigned.session_id != session_id
+        ):
+            raise SessionDenied
+        record = handoff.stage(
+            self._queue.work,
+            assigned,
+            stream,
+            final=final,
+            max_bytes=max_bytes,
+            max_commits=max_commits,
+        )
+        with self._queue.write() as db:
+            task = _worker_session(db, number, session_id, token)
+            if task.state != State.RUNNING or handoff.assignment(task) != assigned:
+                raise SessionDenied
+            if handoff.read(self._queue.work, assigned, record) is None:
+                raise TaskConflict("staged work missing or corrupt")
+            now = self._clock()
+            if not _report_floor(task, include_contact=True) <= now:
+                raise SessionDenied
+            due = _due(task, now)
+            if due is not None:
+                _transition(db, task, due, now)
+                previous = None
+            else:
+                previous = db.exec(
+                    select(Artifact.key).where(
+                        Artifact.number == number, col(Artifact.final) == final
+                    )
+                ).one_or_none()
+                db.merge(record)
+                if final:
+                    _transition(db, task, State.SHIPPING, now)
+        # Never unlink on ambiguous commit. Restart handles any leftovers.
+        if due is not None:
+            raise SessionDenied
+        if previous:
+            handoff.discard(self._queue.work, previous)
+        return task
+
+    def _work(self, db: Session, task: Task, *, final: bool) -> handoff.Work | None:
+        assigned = handoff.assignment(task)
+        record = db.get(Artifact, (task.number, final))
+        if assigned is None or record is None:
+            return None
+        return handoff.read(self._queue.work, assigned, record)
+
+    def checkpoint(self, number: int) -> handoff.Work | None:
+        """Core-only access. Never promote a checkpoint to a publication."""
+        # Serialize selection and read with replacement of the previous file.
+        with self._queue.write() as db:
+            return self._work(db, _get(db, number), final=False)
+
+    def accepted_work(self, number: int) -> handoff.Work | None:
+        with Session(self._queue.engine) as db:
+            return self._work(db, _get(db, number), final=True)
+
     def pending_publications(self) -> Sequence[Task]:
         with Session(self._queue.engine) as db:
-            return db.exec(
+            pending = db.exec(
                 select(Task)
                 .where(Task.state == State.SHIPPING)
                 .order_by(col(Task.number))
-            ).all()
+            )
+            return [
+                task for task in pending if self._work(db, task, final=True) is not None
+            ]
 
     def finish_publication(self, number: int, draft_url: str | None) -> Task:
         """Record a verified draft or a definitive failure. Leave retries pending."""
@@ -434,6 +587,8 @@ class TaskEngine:
                 return task
             if task.state != State.SHIPPING:
                 raise TaskConflict("task is not shipping")
+            if self._work(db, task, final=True) is None:
+                raise TaskConflict("accepted work missing or corrupt")
             if draft_url is None:
                 return _transition(db, task, State.FAILED, self._clock())
             repo = re.escape(task.request.repository)

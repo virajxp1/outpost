@@ -1,0 +1,92 @@
+"""SQLite fixtures captured from the v1–v4 engines with a fixed clock and IDs.
+
+The releases share the same starting queue. Keep the SQL independent of the
+current models and migrations so a change to either cannot change the input.
+"""
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+SESSION = "123456781234423492341234567890ab"
+
+# 0e3bc17: submit, claim, then submit another request at capacity.
+_V1 = """
+PRAGMA application_id = 0x4F555450;
+PRAGMA user_version = 1;
+CREATE TABLE task (
+    number INTEGER NOT NULL, request_json VARCHAR NOT NULL, state VARCHAR NOT NULL,
+    session_id VARCHAR, claimed_at FLOAT, PRIMARY KEY (number), UNIQUE (session_id)
+);
+CREATE INDEX queue_order ON task (state, number);
+CREATE TABLE event (
+    sequence INTEGER NOT NULL, number INTEGER NOT NULL, state VARCHAR NOT NULL,
+    at FLOAT NOT NULL, PRIMARY KEY (sequence),
+    FOREIGN KEY(number) REFERENCES task (number)
+);
+CREATE INDEX task_history ON event (number, sequence);
+CREATE TABLE settings (capacity INTEGER NOT NULL);
+INSERT INTO settings VALUES (1);
+"""
+_REQUEST = (
+    '{"repository":"team/repo","prompt":"test",'
+    '"time_limit_seconds":600,"budget_cents":10}'
+)
+
+# f461fed
+_V2 = """
+PRAGMA user_version = 2;
+ALTER TABLE task ADD COLUMN last_contact FLOAT;
+ALTER TABLE task ADD COLUMN restarted_at FLOAT;
+ALTER TABLE task ADD COLUMN draft_url VARCHAR;
+"""
+
+# 58cbf7c: one settled reservation and one still open.
+_V3 = """
+PRAGMA user_version = 3;
+CREATE TABLE reservation (
+    id INTEGER NOT NULL, number INTEGER NOT NULL, cents INTEGER NOT NULL,
+    settled_cents INTEGER, day VARCHAR NOT NULL, PRIMARY KEY (id),
+    FOREIGN KEY(number) REFERENCES task (number)
+);
+CREATE INDEX ix_reservation_number ON reservation (number);
+CREATE INDEX ix_reservation_day ON reservation (day);
+CREATE TABLE budget (daily_cents INTEGER NOT NULL);
+INSERT INTO budget VALUES (100);
+INSERT INTO reservation VALUES (1,1,4,2,'1970-01-01'),(2,1,1,NULL,'1970-01-01');
+"""
+
+# 1365aae: digest for a synthetic token consisting of 64 "a" characters.
+_V4 = """
+PRAGMA user_version = 4;
+CREATE TABLE credential (
+    number INTEGER NOT NULL, digest BLOB NOT NULL, PRIMARY KEY (number),
+    FOREIGN KEY(number) REFERENCES task (number)
+);
+INSERT INTO credential VALUES (
+    1,X'FFE054FE7AE0CB6DC65C3AF9B61D5209F439851DB43D0BA5997337DF154668EB'
+);
+"""
+
+
+def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None:
+    assert 1 <= version <= 4 and (not shipping or version >= 2)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript(_V1)
+        db.execute(
+            "INSERT INTO task VALUES (1,?,'STARTING',?,0.0),(2,?,'QUEUED',NULL,NULL)",
+            (_REQUEST, SESSION, _REQUEST.replace("test", "next")),
+        )
+        db.execute(
+            "INSERT INTO event VALUES "
+            "(1,1,'QUEUED',0.0),(2,1,'STARTING',0.0),(3,2,'QUEUED',0.0)"
+        )
+        for additions in (_V2, _V3, _V4)[: version - 1]:
+            db.executescript(additions)
+        if shipping:
+            db.executescript("""
+                UPDATE task SET state='SHIPPING', last_contact=1.0 WHERE number=1;
+                INSERT INTO event VALUES (4,1,'RUNNING',1.0),(5,1,'SHIPPING',2.0);
+            """)
+            if version == 4:
+                db.execute("DELETE FROM credential")

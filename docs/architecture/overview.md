@@ -60,6 +60,26 @@ successful claim. Keep the database on a local disk in an owner-only directory.
 Prompts are stored in plaintext. Session IDs correlate requests and confer no
 authentication.
 
+### Assignment and accepted files
+
+Admission and [Git validation](../spec/bundles.md) run outside SQLite
+transactions. The claim commits the base beside the requested repository and
+session ID. The task number determines the root and ref for each new task.
+The [handoff](../../src/outpost/features/handoff.py) flushes a unique private
+file under `<database>.work-<store ID>` beside the resolved database. A row
+in SQLite selects each task's latest checkpoint and final result separately.
+The core verifies the staged bytes when committing the row. A restart
+removes only unreferenced files in that queue's store before serving traffic.
+Readers check the file size, digest, tip and ref and use those exact bytes.
+See the [handoff rules](../spec/tasks.md) for access and recovery.
+
+Stop writers before upgrading. Use SQLite backup to save the database,
+restore it to a separate path and check integrity and balances there before
+rollout. To roll back before serving new work, restore that backup with the
+previous engine. Keep the upgraded copy. Never restore over newer work or
+spend. For queues with artifacts, back up and restore the matching private
+directory alongside the database under the same names while stopped.
+
 ## Local compute
 
 The [Docker adapter](../../src/outpost/adapters/compute/docker.py) owns
@@ -144,8 +164,9 @@ a backstop. Infrastructure costs are separate.
   Once running, expect contact every five seconds. Mark the task lost after
   60 seconds of silence. Measure silence from the later of last contact and
   core restart. Heartbeats alone do not count as agent activity.
-- On a terminal exit, allow up to 60 seconds for a final bundle. Revoke access,
-  stop in-flight calls, settle reservations and delete compute even on failure.
+- On a terminal exit, revoke access immediately. Allow up to 60 seconds for
+  recovery of work already held by the core. Never reopen worker access.
+  Stop in-flight calls, settle reservations and delete compute even on failure.
   For expired or lost tasks, preserve the latest valid work on the task branch
   when available. A rejected bundle must never be published.
 - On restart, retry publication for tasks still shipping without duplicating

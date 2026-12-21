@@ -144,7 +144,7 @@ def docker_check(
             from outpost.features.sessions import SessionDenied
 
             engine.set_daily_budget(1)
-            engine.submit(
+            engine.submit_probe(
                 TaskRequest(
                     repository="local/probe",
                     prompt="Fix addition in sum.py" if code else "Check worker contact",
