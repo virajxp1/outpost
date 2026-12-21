@@ -246,15 +246,14 @@ class TaskEngine:
                 .order_by(col(Event.sequence))
             ).all()
 
-    def _candidate(self, db: Session, now: float, managed: bool) -> Task | None:
+    def _candidate(self, db: Session, now: float) -> Task | None:
         if self._capacity is None:
             raise ValueError("claim requires a configured capacity")
         budget = _daily_budget(db)
         if budget is None:
             raise ValueError("claim requires a daily budget")
         occupied = col(Task.state).in_(_ACTIVE)
-        if managed:
-            occupied |= col(Task.managed) & ~col(Task.cleaned)
+        occupied |= col(Task.managed) & ~col(Task.cleaned)
         active = select(func.count()).select_from(Task).where(occupied)
         if (
             db.exec(active).one() >= self._capacity
@@ -271,7 +270,7 @@ class TaskEngine:
     def claim(self, *, probe: bool = False, managed: bool = False) -> Task | None:
         """Resolve a fresh base outside the lock. Never transfer it to another job."""
         with self._queue.write() as db:
-            candidate = self._candidate(db, self._clock(), managed)
+            candidate = self._candidate(db, self._clock())
             if candidate is None or candidate.probe != probe:
                 return None
             # Both checkpoint and final validation require a supported Git root.
@@ -286,7 +285,7 @@ class TaskEngine:
             return None
         with self._queue.write() as db:
             now = self._clock()
-            task = self._candidate(db, now, managed)
+            task = self._candidate(db, now)
             if (
                 task is None
                 or task.probe
@@ -634,6 +633,8 @@ class TaskEngine:
             if not 0 <= self._clock() - at < 60:
                 return None
             work = self._work(db, task, final=False)
+            if work is None and db.get(Artifact, (number, False)) is not None:
+                raise OSError("checkpoint unavailable")
             return work if 0 <= self._clock() - at < 60 else None
 
     def mark_recovered(self, number: int) -> None:

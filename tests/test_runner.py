@@ -12,6 +12,8 @@ from outpost.features.sessions import SessionDenied
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskRequest
 
+pytestmark = pytest.mark.usefixtures("validation_cli")
+
 
 class Fake:
     def __init__(self) -> None:
@@ -228,6 +230,7 @@ def test_cleanup_retry(tmp_path: Path, clock: Clock) -> None:
     engine.cancel(1)
     runner.tick()
     assert fake.deleted == [sid] and len(fake.launches) == 1
+    assert engine.claim() is None
     runner.tick()
     assert fake.deleted == [sid, sid] and len(fake.launches) == 2
     assert engine.spent(1) == 4
@@ -250,3 +253,47 @@ def test_foreign_settlement(tmp_path: Path, clock: Clock) -> None:
     runner.tick()
     assert engine.spent(2) == 4
     assert fake.deleted == [fake.launches[0][0].session_id]
+
+
+# TASK-17
+def test_retry_checkpoint(tmp_path: Path, clock: Clock) -> None:
+    engine = core(tmp_path / "q", 1, clock=clock)
+    submit(engine)
+    fake = Fake()
+    runner = Runner(engine, fake)
+    runner.tick()
+    sid, token = fake.ready(engine)
+    engine.save_checkpoint(
+        1, sid, token, BytesIO(example_bundle()[2]), max_bytes=65536, max_commits=1
+    )
+    (file,) = tmp_path.rglob("*.bundle")
+    file.chmod(0)
+    clock.now = 60
+    runner.tick()
+    assert fake.deleted == [sid] and not fake.recovered
+    file.chmod(0o600)
+    clock.now += 1
+    runner.tick()
+    assert fake.recovered == [engine.checkpoint(1)]
+    assert engine.get(1).state == State.LOST
+
+
+# TASK-17
+def test_publication_quarantine(tmp_path: Path, clock: Clock) -> None:
+    class Interrupted(Fake):
+        def publish(self, work: Work) -> str:
+            (file,) = tmp_path.rglob("*.bundle")
+            file.chmod(0)
+            return super().publish(work)
+
+    engine = core(tmp_path / "q", 1, clock=clock)
+    submit(engine)
+    submit(engine)
+    fake = Interrupted()
+    runner = Runner(engine, fake)
+    runner.tick()
+    accept(engine, 1, *fake.ready(engine))
+    runner.tick()
+    runner.tick()
+    assert engine.get(1).state == State.SHIPPING
+    assert len(fake.published) == 1 and len(fake.launches) == 2

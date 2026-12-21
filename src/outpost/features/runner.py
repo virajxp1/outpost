@@ -118,4 +118,7 @@ class Runner:
             except OSError:
                 _log.warning("Publication pending for task %d", task.number)
                 continue
-            self.engine.finish_publication(task.number, url)
+            try:
+                self.engine.finish_publication(task.number, url)
+            except (TaskConflict, ValueError):
+                _log.error("Rejected publication result for task %d", task.number)
