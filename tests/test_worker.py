@@ -54,8 +54,9 @@ def test_session(failure: str) -> None:
 
         repair.side_effect = drive
         agent = server.return_value.__enter__.return_value
-        agent.kill.side_effect = killed.set
-        agent.exited.return_value = False
+        agent.configure_mock(
+            **{"kill.side_effect": killed.set, "exited.return_value": False}
+        )
         worker = launch.return_value.__enter__.return_value
         worker.run.side_effect = [
             b"RED",
