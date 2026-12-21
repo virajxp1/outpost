@@ -95,14 +95,9 @@ def _expanded(directory: Path, base: str | None = None) -> None:
         raise BundleError("Too much expanded data")
 
 
-def _validate(directory: Path, data: bytes, base: str, count: int) -> str:
-    match = _RESULT.match(data)
-    if not match:
-        raise BundleError("Expected a single result ref in a v2 bundle")
-    tip = match[1].decode("ascii")
-
+def index_pack(directory: Path, data: bytes, start: int) -> None:
+    """Index a bundle's pack and enforce intake limits in a fresh repository."""
     # Check the pack header before invoking index-pack.
-    start = match.end()
     if int.from_bytes(data[start + 8 : start + 12]) > _MAX_OBJECTS:
         raise BundleError("Too many objects")
     # File mode rejects trailing bytes that Git permits on a stream.
@@ -110,6 +105,15 @@ def _validate(directory: Path, data: bytes, base: str, count: int) -> str:
     pack.write_bytes(data[start:])
     git(directory, "index-pack", "--strict", "--threads=1", str(pack))
     _expanded(directory)
+
+
+def _validate(directory: Path, data: bytes, base: str, count: int) -> str:
+    match = _RESULT.match(data)
+    if not match:
+        raise BundleError("Expected a single result ref in a v2 bundle")
+    tip = match[1].decode("ascii")
+
+    index_pack(directory, data, match.end())
     _commit(directory, base)
     _commit(directory, tip)
     git(directory, "merge-base", "--is-ancestor", base, tip)

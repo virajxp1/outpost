@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from outpost.adapters.git import BundleError, git
+from outpost.adapters.git import BundleError, git, index_pack
 from outpost.adapters.github import GitHubApp
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
@@ -163,7 +163,9 @@ class RepositoryPolicy:
         try:
             review = _Review.model_validate(app.inspect(repository))
         except ValidationError:
-            raise RepositoryDenied("Missing or unsafe repository evidence") from None
+            review = None
+        if review is None:
+            raise RepositoryDenied("Missing or unsafe repository evidence")
         review.verify(owner, repository, app.installation_id)
         branch = review.default_branch
         if branch == "HEAD" or branch.startswith("-") or "\0" in branch:
@@ -202,11 +204,7 @@ class RepositoryPolicy:
                 "-b",
                 base.branch,
             )
-            # Index in file mode to reject trailing data. No credentials or
-            # remote configuration ever reach this offline repository.
-            pack = path / "objects/pack" / f"pack-{data[-20:].hex()}.pack"
-            pack.write_bytes(data[len(header) :])
-            git(path, "index-pack", "--strict", str(pack))
+            index_pack(path, data, len(header))
             if git(path, "cat-file", "-t", base.sha) != b"commit\n":
                 raise RepositoryDenied("Expected a commit")
             git(path, "update-ref", ref, base.sha)

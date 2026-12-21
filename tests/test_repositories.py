@@ -357,3 +357,30 @@ def test_unreachable_object(tmp_path: Path, branch: tuple[Fixture, str]) -> None
     with pytest.raises(RepositoryDenied):
         POLICY.prepare(remote.app(), OWNER, REPO, root)
     assert not list(root.iterdir())
+
+
+# REPO-4
+def test_private_evidence(tmp_path: Path) -> None:
+    remote = Fixture()
+    remote.evidence["token"] = TOKEN
+    with pytest.raises(RepositoryDenied) as exc:
+        POLICY.prepare(remote.app(), OWNER, REPO, tmp_path)
+    assert exc.value.__context__ is None
+    assert remote.calls == ["inspect"]
+
+
+# REPO-3
+@pytest.mark.parametrize("limit", ["_MAX_OBJECTS", "_MAX_EXPANDED"])
+def test_pack_limits(
+    tmp_path: Path,
+    branch: tuple[Fixture, str],
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+) -> None:
+    remote, _ = branch
+    monkeypatch.setattr(f"outpost.adapters.git.{limit}", 1)
+    root = tmp_path / "mirrors"
+    root.mkdir()
+    with pytest.raises(RepositoryDenied):
+        POLICY.prepare(remote.app(), OWNER, REPO, root)
+    assert not list(root.iterdir())
