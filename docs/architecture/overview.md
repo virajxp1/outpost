@@ -9,6 +9,8 @@ stores tasks and events locally. The [Docker check](../spec/docker.md)
 starts one short-lived container for a synthetic task.
 The [offline Git handoff](../spec/bundles.md) checks
 proposals in separate bare repositories. The
+[repository check](../spec/repositories.md) admits only the gated test
+repository and mirrors its default branch privately. The
 [validator](../../src/outpost/adapters/validation.py) spools a bounded upload
 privately and runs Git in a disposable, resource-limited container with no
 host mounts. Base export uses a separate container with read-only access

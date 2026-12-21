@@ -55,7 +55,7 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
         raise BundleError(f"Git {args[0]} failed") from None
 
 
-def _commit(directory: Path, oid: str) -> None:
+def require_commit(directory: Path, oid: str) -> None:
     if git(directory, "cat-file", "-t", oid) != b"commit\n":
         raise BundleError("Expected a commit")
 
@@ -95,14 +95,9 @@ def _expanded(directory: Path, base: str | None = None) -> None:
         raise BundleError("Too much expanded data")
 
 
-def _validate(directory: Path, data: bytes, base: str, count: int) -> str:
-    match = _RESULT.match(data)
-    if not match:
-        raise BundleError("Expected a single result ref in a v2 bundle")
-    tip = match[1].decode("ascii")
-
+def index_pack(directory: Path, data: bytes, start: int) -> None:
+    """Index a bundle's pack and enforce intake limits in a fresh repository."""
     # Check the pack header before invoking index-pack.
-    start = match.end()
     if int.from_bytes(data[start + 8 : start + 12]) > _MAX_OBJECTS:
         raise BundleError("Too many objects")
     # File mode rejects trailing bytes that Git permits on a stream.
@@ -110,8 +105,17 @@ def _validate(directory: Path, data: bytes, base: str, count: int) -> str:
     pack.write_bytes(data[start:])
     git(directory, "index-pack", "--strict", "--threads=1", str(pack))
     _expanded(directory)
-    _commit(directory, base)
-    _commit(directory, tip)
+
+
+def _validate(directory: Path, data: bytes, base: str, count: int) -> str:
+    match = _RESULT.match(data)
+    if not match:
+        raise BundleError("Expected a single result ref in a v2 bundle")
+    tip = match[1].decode("ascii")
+
+    index_pack(directory, data, match.end())
+    require_commit(directory, base)
+    require_commit(directory, tip)
     git(directory, "merge-base", "--is-ancestor", base, tip)
     commits = (
         git(
@@ -144,7 +148,7 @@ def _build(
     git(directory, "init", "--bare", "--template=", "--object-format=sha1")
     if source:
         (directory / "objects/info/alternates").write_text(source + "\n")
-        _commit(directory, base)
+        require_commit(directory, base)
         _expanded(directory, base)
         ref, tip = "refs/heads/base", base
     else:
