@@ -1,28 +1,36 @@
 """One queue with disjoint owner and worker HTTP surfaces."""
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
-from io import BytesIO
+from io import BytesIO, FileIO
 from pathlib import Path
 from secrets import compare_digest
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Lock
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import SecretStr, ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 from outpost.adapters.github import GitHubApp, InstallationStop, RepositoryDenied
 from outpost.adapters.openrouter import OpenRouter
-from outpost.features.bundles import MAX_BASE_BYTES, BundleError, export_base
+from outpost.features.bundles import (
+    MAX_BASE_BYTES,
+    MAX_COMMITS,
+    BundleError,
+    export_base,
+)
 from outpost.features.gateway import Gateway, ModelRefused, Route
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Backend, Runner
 from outpost.features.tasks import SessionDenied, TaskEngine
 from outpost.kernel.tasks import Signal, TaskConflict, TaskRequest
 
+RECEIVE_SECONDS = 30
 _JSON_LIMIT = 65536
 
 
@@ -37,15 +45,27 @@ def _bearer(request: Request) -> str:
     return values[0][7:]
 
 
-async def _body(request: Request, limit: int) -> bytes:
-    data = bytearray()
-    async for chunk in request.stream():
-        if len(data) + len(chunk) > limit:
-            raise HTTPException(413)
-        data.extend(chunk)
+async def _receive(request: Request, target: FileIO | BytesIO, limit: int) -> None:
     if request.query_params:
         raise HTTPException(400)
-    return bytes(data)
+    try:
+        async with asyncio.timeout(RECEIVE_SECONDS):
+            async for chunk in request.stream():
+                limit -= len(chunk)
+                if limit < 0:
+                    raise HTTPException(413)
+                if target.write(chunk) != len(chunk):
+                    raise OSError
+    except TimeoutError:
+        raise HTTPException(408) from None
+    except ClientDisconnect:
+        raise HTTPException(400) from None
+
+
+async def _body(request: Request, limit: int) -> bytes:
+    with BytesIO() as data:
+        await _receive(request, data, limit)
+        return data.getvalue()
 
 
 def _surface() -> FastAPI:
@@ -199,6 +219,21 @@ def _worker_posts(
         token = _bearer(request)
         args = (number, session, token)
         await run_in_threadpool(engine.check_worker, *args)
+        if action in ("checkpoint", "result"):
+            save = (
+                engine.save_checkpoint if action == "checkpoint" else engine.accept_work
+            )
+            with TemporaryFile(buffering=0) as stream:
+                await _receive(request, stream, limits[action])
+                stream.seek(0)
+                task = await run_in_threadpool(
+                    save,
+                    *args,
+                    stream,
+                    max_bytes=MAX_BASE_BYTES,
+                    max_commits=MAX_COMMITS,
+                )
+                return {"state": task.state}
         data = await _body(request, limits[action])
         if action == "model":
             try:
@@ -207,16 +242,10 @@ def _worker_posts(
                 raise HTTPException(422) from None
             text = await run_in_threadpool(gateway.complete, *args, payload)
             return {"text": text}
-        if action in ("ready", "heartbeat"):
-            state = await run_in_threadpool(
-                engine.worker_contact, *args, Signal[action.upper()]
-            )
-            return {"state": state}
-        save = engine.save_checkpoint if action == "checkpoint" else engine.accept_work
-        task = await run_in_threadpool(
-            save, *args, BytesIO(data), max_bytes=MAX_BASE_BYTES, max_commits=64
+        state = await run_in_threadpool(
+            engine.worker_contact, *args, Signal[action.upper()]
         )
-        return {"state": task.state}
+        return {"state": state}
 
 
 def _owner_key(owner_token: SecretStr) -> str:

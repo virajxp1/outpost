@@ -227,3 +227,56 @@ def test_provider_failure(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> N
     engine.revoke_token(1, sid)
     assert worker.post(path + "checkpoint", content=b"bad").status_code == 401
     assert engine.checkpoint(1) is None
+
+
+# API-3
+@pytest.mark.parametrize("disconnect", [True, False])
+def test_interrupted_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disconnect: bool
+) -> None:
+    import asyncio
+
+    from starlette.types import Message, Scope
+
+    from outpost.kernel.tasks import TaskRequest
+
+    backend = Fake()
+    core = Core(
+        tmp_path / "db", SecretStr("a" * 32), POLICY, Fixture().app(), backend, {}
+    )
+    engine = core.runner.engine
+    engine.set_daily_budget(100)
+    engine.submit(
+        TaskRequest(
+            repository=REPO, prompt="test", budget_cents=10, time_limit_seconds=120
+        )
+    )
+    core.runner.tick()
+    sid, token = backend.ready(engine)
+    monkeypatch.setattr("outpost.app.RECEIVE_SECONDS", 0.05)
+    path = f"/tasks/1/{sid}/checkpoint"
+    scope: Scope = dict(
+        type="http",
+        method="POST",
+        path=path,
+        query_string=b"",
+        headers=[(b"authorization", f"Bearer {token}".encode())],
+    )
+    sent: list[Message] = []
+    first = True
+
+    async def receive() -> Message:
+        nonlocal first
+        if first:
+            first = False
+            return dict(type="http.request", body=b"partial", more_body=True)
+        if not disconnect:
+            await asyncio.sleep(0.3)
+        return dict(type="http.disconnect")
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    asyncio.run(core.worker(scope, receive, send))
+    assert sent[0]["status"] == (400 if disconnect else 408)
+    assert engine.get(1).state == State.RUNNING and engine.checkpoint(1) is None

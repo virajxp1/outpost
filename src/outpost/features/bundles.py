@@ -8,6 +8,7 @@ from pathlib import Path
 from outpost.adapters.git import BundleError as BundleError
 from outpost.adapters.validation import run_validation
 
+MAX_COMMITS = 64
 MAX_BASE_BYTES = 16 << 20
 
 
@@ -54,7 +55,7 @@ def validate_result(
     if type(stream) not in (io.FileIO, io.BytesIO):
         raise BundleError("Expected an unbuffered bundle stream")
     _positive(number, 2**31 - 2)
-    _positive(max_commits, 64)
+    _positive(max_commits, MAX_COMMITS)
     data = run_validation(
         base, max_bytes, stream=stream, number=number, count=max_commits
     )
