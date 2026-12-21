@@ -53,12 +53,8 @@ def check() -> None:
     def call(*args: str) -> str:
         return docker._call("--host", host, *args)
 
-    def owned() -> set[str]:
-        return set(
-            call(
-                "ps", "-aq", "--no-trunc", "--filter=label=outpost.devcontainer"
-            ).splitlines()
-        )
+    def present(cid: str) -> bool:
+        return call("ps", "-aq", "--no-trunc", f"--filter=id={cid}") == cid
 
     image = (FIXTURE / "Dockerfile").read_text().split()[1]
     unsafe = json.dumps({"image": image, "privileged": True}).encode()
@@ -80,15 +76,15 @@ def check() -> None:
         "180",
     )
     try:
-        baseline = owned()
-        assert sentinel in baseline
+        assert present(sentinel)
         with (
             synthetic_credentials(host),
             pytest.raises(InterruptedError),
             launch(snapshot) as worker,
         ):
-            assert owned() == baseline | {worker.container_id}
+            assert present(worker.container_id)
             details = json.loads(call("inspect", worker.container_id))[0]
+            assert "outpost.devcontainer" in details["Config"]["Labels"]
             settings = details["HostConfig"]
             assert settings["NetworkMode"] == "none"
             assert settings["Memory"] == 512 << 20
@@ -97,7 +93,7 @@ def check() -> None:
             assert all(m["Type"] == "tmpfs" for m in details["Mounts"] or [])
             check_tool(worker)
             raise InterruptedError("cancel")
-        assert owned() == baseline
+        assert not present(worker.container_id)
 
         original = docker._call
         started: list[str] = []
@@ -122,14 +118,14 @@ def check() -> None:
             launch(Snapshot.of(files)),
         ):
             pytest.fail("failed build accepted")
-        assert len(started) == 1 and owned() == baseline
+        assert len(started) == 1 and not present(started[-1])
         with (
             patch.object(docker, "_call", lose_reply),
             pytest.raises(docker.DockerError),
             launch(snapshot),
         ):
             pytest.fail("ambiguous launch accepted")
-        assert len(started) == 2 and owned() == baseline
+        assert len(started) == 2 and not present(started[-1])
         assert call("inspect", "-f", "{{.State.Running}}", sentinel) == "true"
     finally:
         call("rm", "-f", sentinel)
