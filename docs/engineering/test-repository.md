@@ -69,9 +69,9 @@ any addition, deletion, moved tip, unexpected settings or access change,
 or incomplete verification. Repeat the checklist with fresh evidence
 before retrying.
 
-Connect only when every row reads Pass. Decline the connection when a
-setting is unknown, unverifiable or contradicts a row above: record the
-failed ID and the reason and leave the repository unconnected. A stop found
-before installing leaves the App uninstalled; fix the setting and restart
-the checklist or discard the repository. If any row fails or becomes unknown
-after installation, suspend or uninstall the App and withhold credentials.
+Connect only when every row reads Pass and the final checks pass.
+For any stop, record the reason and affected IDs. Before installation,
+leave the App uninstalled. For every stop after installation, including
+ref changes even if all rows still pass, immediately suspend or uninstall
+the App and withhold credentials. Resolve the cause before retrying or
+discard the repository.
