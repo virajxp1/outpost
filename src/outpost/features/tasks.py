@@ -281,9 +281,14 @@ class TaskEngine:
                 return None
             if probe:
                 return _transition(db, candidate, State.STARTING, self._clock())
-        if self._admit is None:
+        if self._admit is None or not self.retries.due(candidate.number):
             return None
-        base = self._admit(candidate.request)
+        try:
+            base = self._admit(candidate.request)
+        except OSError:
+            self.retries.failed(candidate.number)
+            raise
+        self.retries.clear(candidate.number)
         if type(base) is not str or not re.fullmatch(SHA1_PATTERN, base):
             return None
         with self._queue.write() as db:

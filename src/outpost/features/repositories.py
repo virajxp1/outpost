@@ -193,14 +193,15 @@ class _Review(_Preflight):
         The caller verifies the assigned branch's ancestry.
         """
         current = self.handoff.refs
+        reviewed = self.recorded.refs
         ours = {
             name: current[name]
             for name, tip in published.items()
-            if name in current and current[name].sha == tip
+            if name in current
+            and current[name].sha == tip
+            and (name not in reviewed or reviewed[name].sha != tip)
         }
-        expected = self.recorded.model_copy(
-            update={"refs": {**self.recorded.refs, **ours}}
-        )
+        expected = self.recorded.model_copy(update={"refs": {**reviewed, **ours}})
         head = None
         if ref is not None:
             grants = self.installed.permissions
@@ -273,7 +274,7 @@ class RepositoryPolicy:
         ref: str,
         *,
         final: bool,
-        published: Mapping[str, str] = _NONE,
+        published: Mapping[str, str],
     ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """The publisher must prove the returned task head against its bundle."""
         if not re.fullmatch(r"refs/heads/outpost/[1-9][0-9]*", ref):

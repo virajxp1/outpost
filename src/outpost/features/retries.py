@@ -1,4 +1,4 @@
-"""Pace repeated delivery attempts for each task."""
+"""Pace repeated admission and delivery attempts for each task."""
 
 from collections.abc import Callable
 from dataclasses import dataclass

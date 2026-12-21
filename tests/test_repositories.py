@@ -486,3 +486,16 @@ def test_settings_drift() -> None:
     _put(remote.evidence["handoff"], ["environments"], [])
     with pytest.raises(RepositoryDenied, match="withhold credentials"):
         POLICY.check(remote.app(), OWNER, REPO)
+
+
+# PUB-4
+def test_published_ref_keeps_its_review() -> None:
+    remote = Fixture()
+    ref, tip = "refs/heads/outpost/1", "d" * 40
+    for snapshot in remote.snapshots():
+        cast(dict[str, object], snapshot["refs"])[ref] = {"sha": tip, "workflows": []}
+    assert POLICY.check(remote.app(), OWNER, REPO, {ref: tip}).branch == BRANCH
+    workflow = {"events": ["push"], "permissions": "read", "jobs": ["read"]}
+    _put(remote.snapshots()[-1], ["refs", ref, "workflows"], [workflow])
+    with pytest.raises(RepositoryDenied, match="handoff drift"):
+        POLICY.check(remote.app(), OWNER, REPO, {ref: tip})

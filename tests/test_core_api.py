@@ -1,9 +1,10 @@
+from functools import partial
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from support import accept, proposal
+from support import Clock, accept, proposal
 from test_publication import Remote
 from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake
@@ -12,6 +13,7 @@ from outpost.adapters.git import git
 from outpost.app import Core
 from outpost.features.gateway import Route
 from outpost.features.handoff import Work
+from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import State
 
 
@@ -376,3 +378,27 @@ def test_outage_is_not_a_stop(tmp_path: Path) -> None:
     assert not (tmp_path / "db.installation-stop").exists()
     remote.fail_at = ""
     assert owner.post("/tasks", json=TASK).status_code == 201
+
+
+# API-4 TASK-15
+def test_admission_outage_backs_off(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("outpost.app.TaskEngine", partial(TaskEngine, clock=clock))
+    remote = Remote()
+    core, backend, owner = wired(tmp_path / "db", remote)
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    remote.fail_at = "inspect"
+    times: list[float] = []
+    for _ in range(60):
+        before = len(remote.calls)
+        core.runner.tick()
+        if len(remote.calls) > before:
+            times.append(clock.now)
+        clock.now += 1
+    assert times == [0, 1, 3, 7, 15, 31]
+    assert core.runner.engine.get(1).state == State.QUEUED
+    remote.fail_at = ""
+    clock.now += 300
+    core.runner.tick()
+    assert len(backend.launches) == 1

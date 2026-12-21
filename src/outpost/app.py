@@ -13,7 +13,11 @@ from pydantic import SecretStr, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from outpost.adapters.github import GitHubApp, RepositoryDenied
+from outpost.adapters.github import (
+    GitHubApp,
+    InspectionUnavailable,
+    RepositoryDenied,
+)
 from outpost.adapters.openrouter import OpenRouter
 from outpost.features.bundles import (
     MAX_BASE_BYTES,
@@ -101,6 +105,21 @@ def _surface() -> FastAPI:
     return app
 
 
+def _admission(
+    approve: Callable[[TaskRequest], str],
+) -> Callable[[TaskRequest], str | None]:
+    def admit(task: TaskRequest) -> str | None:
+        try:
+            return approve(task)
+        except InspectionUnavailable:
+            # Let the engine pace the retry and the runner log it.
+            raise OSError("Inspection unavailable") from None
+        except RepositoryDenied:
+            return None
+
+    return admit
+
+
 class Core:
     def __init__(
         self,
@@ -125,13 +144,7 @@ class Core:
                 published = engine.published(task.repository)
                 return policy.check(app, policy.owner, task.repository, published).sha
 
-        def admit(task: TaskRequest) -> str | None:
-            try:
-                return approve(task)
-            except RepositoryDenied:
-                return None
-
-        engine = TaskEngine(path, capacity=1, admit=admit)
+        engine = TaskEngine(path, capacity=1, admit=_admission(approve))
         self.runner = Runner(engine, backend)
         # The backend must delegate delivery here. It shares the stop above.
         self.publisher = Publisher(engine, policy, installation)
