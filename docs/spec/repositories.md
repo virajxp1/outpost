@@ -2,7 +2,8 @@
 
 The [core](../../src/outpost/features/repositories.py) checks the one
 configured disposable repository before it admits a task, transfers history
-or starts compute. It then resolves the protected default branch tip into a
+or starts compute. [Publication](publication.md) rechecks the same gates
+with the assigned task ref verified separately. It then resolves the protected default branch tip into a
 private bare mirror. The [GitHub App adapter](../../src/outpost/adapters/github.py)
 holds the installation credential and calls a separate authenticated
 transport. No live transport ships yet; tests use synthetic fixtures. Every

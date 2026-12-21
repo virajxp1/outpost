@@ -1,7 +1,7 @@
 """Core-only GitHub App boundary. No network transport is installed."""
 
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from pydantic import SecretStr
 
@@ -18,6 +18,10 @@ class InstallationStop(RepositoryDenied):
             f"{reason}. "
             "Immediately withhold credentials and suspend or uninstall the App"
         )
+
+
+class InspectionUnavailable(InstallationStop):
+    """Transient inspection failure."""
 
 
 class InstallationTransport(Protocol):
@@ -49,10 +53,12 @@ class GitHubApp:
     def inspect(self, repository: str) -> object:
         try:
             return self._transport.inspect(self._token, repository)
+        except OSError:
+            failure = InspectionUnavailable("Repository unavailable")
         except Exception:
             # Leave the handler before raising to discard credential-bearing context.
-            pass
-        raise RepositoryDenied("Repository inspection failed")
+            failure = RepositoryDenied("Repository inspection failed")
+        raise failure
 
     def fetch(self, repository: str, branch: str) -> bytes:
         try:
@@ -61,3 +67,68 @@ class GitHubApp:
             # Leave the handler before raising to discard credential-bearing context.
             pass
         raise InstallationStop("GATE-3: repository transfer failed")
+
+    def _writer(self) -> "PublicationTransport":
+        if not isinstance(self._transport, PublicationTransport):
+            raise RepositoryDenied("Publication unavailable")
+        return self._transport
+
+    def proposals(self, repository: str, ref: str) -> tuple["Pull", ...]:
+        try:
+            return self._writer().proposals(self._token, repository, ref)
+        except RepositoryDenied:
+            failure: Exception = RepositoryDenied("Pull inspection denied")
+        except Exception:
+            failure = OSError("Pull inspection unavailable")
+        raise failure
+
+    def apply(self, target: "Target", bundle: bytes | None) -> None:
+        try:
+            return self._writer().apply(self._token, target, bundle)
+        except RepositoryDenied:
+            failure: Exception = RepositoryDenied("Publication denied")
+        except Exception:
+            failure = OSError("Publication unavailable")
+        raise failure
+
+
+@dataclass(frozen=True)
+class Pull:
+    """One pull against the queried repository, including closed matches."""
+
+    head_repository: str
+    ref: str
+    tip: str
+    base: str
+    number: int
+    base_repository: str
+    draft: bool
+    open: bool
+
+
+@dataclass(frozen=True)
+class Target:
+    repository: str
+    default: str
+    base: str
+    ref: str
+    head: str | None
+    tip: str
+
+
+@runtime_checkable
+class PublicationTransport(Protocol):
+    def proposals(
+        self, token: SecretStr, repository: str, ref: str
+    ) -> tuple[Pull, ...]:
+        """Return all pulls for this source ref. Raise on incomplete reads."""
+        ...
+
+    def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
+        """Require unchanged protection, default and head, and no matching pull.
+
+        With bytes, fast-forward only the target ref. Otherwise create one
+        draft using fixed text. Raise OSError on races or ambiguous writes,
+        RepositoryDenied on definitive refusal. Never retry internally.
+        """
+        ...

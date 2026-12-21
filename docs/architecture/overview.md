@@ -77,7 +77,12 @@ Use idempotent effects keyed by session, including deletion of absent compute
 and scheduling recovery. An effect can repeat after a crash before its
 acknowledgement. Cleanup retains a physical slot until acknowledged.
 The backend reports confirmed costs only. Unknown charges remain reserved.
-Only offline fixtures implement the backend.
+Only offline fixtures implement the backend. Delegate publication and
+checkpoint delivery to the [publisher](../spec/publication.md). It checks
+the branch against the gated ref inventory and the committed bundle.
+The transport must condition each write on unchanged safeguards, default
+branch, task head and absence of a pull. The runner records the outcome
+after the publisher reads back the remote state.
 
 ### Assignment and accepted files
 

@@ -28,6 +28,10 @@ class BundleError(Exception):
     """The handoff failed. Never forward Git diagnostics from worker data."""
 
 
+class GitUnavailable(BundleError):
+    """Git could not run to completion. Retry without trusting any output."""
+
+
 def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
     try:
         return subprocess.run(
@@ -50,8 +54,10 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
             check=True,
         ).stdout
     except subprocess.TimeoutExpired:
-        raise BundleError("Validation timed out") from None
-    except (OSError, subprocess.SubprocessError):
+        raise GitUnavailable("Validation timed out") from None
+    except OSError:
+        raise GitUnavailable("Git unavailable") from None
+    except subprocess.SubprocessError:
         raise BundleError(f"Git {args[0]} failed") from None
 
 
