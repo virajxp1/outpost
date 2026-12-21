@@ -93,6 +93,8 @@ Readers check the file size, digest, tip and ref and use those exact bytes.
 See the [handoff rules](../spec/tasks.md) for access and recovery.
 
 Schema 6 leaves existing sessions under their original owner's control.
+Schema 7 pins the verified checkpoint digest before scheduling recovery.
+Retries can deliver that same work after the collection deadline.
 Stop writers before upgrading. Use SQLite backup to save the database,
 restore it to a separate path and check integrity and balances there before
 rollout. To roll back before serving new work, restore that backup with the

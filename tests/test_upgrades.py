@@ -20,7 +20,7 @@ def _copy_database(source: Path, target: Path) -> None:
         db.backup(copy)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6])
 def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None:
     path = tmp_path / "tasks.db"
     legacy_database(path, version)
@@ -35,8 +35,10 @@ def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None
     assert active.state == State.STARTING
     assert active.session_id == SESSION
     assert active.claimed_at == 0
-    assert not active.managed and not active.cleaned and not active.recovered
-    if version == 5:
+    assert active.recovery_digest is None
+    assert active.managed == (version == 6)
+    assert not active.cleaned and not active.recovered
+    if version >= 5:
         assert active.base == "a" * 40
     assert active.request == TaskRequest(
         repository="team/repo", prompt="test", budget_cents=10, time_limit_seconds=600
@@ -70,7 +72,7 @@ def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None
         assert list(db.iterdump()) == original
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert db.execute("PRAGMA user_version").fetchone() == (6,)
+        assert db.execute("PRAGMA user_version").fetchone() == (7,)
 
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4])

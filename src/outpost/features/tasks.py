@@ -620,11 +620,16 @@ class TaskEngine:
             ).all()
 
     def collect(self, number: int) -> handoff.Work | None:
-        """Only read previously committed bytes, within 60s of the exit."""
+        """Select verified work within 60s. Retry delivery only for that digest."""
         with self._queue.write() as db:
             task = _get(db, number)
             if task.state not in (State.LOST, State.EXPIRED) or task.recovered:
                 return None
+            if task.recovery_digest is not None:
+                selected = self._work(db, task, final=False)
+                if selected is None or selected.digest != task.recovery_digest:
+                    raise OSError("selected checkpoint unavailable")
+                return selected
             at = db.exec(
                 select(Event.at).where(
                     Event.number == number, Event.state == task.state
@@ -635,7 +640,10 @@ class TaskEngine:
             work = self._work(db, task, final=False)
             if work is None and db.get(Artifact, (number, False)) is not None:
                 raise OSError("checkpoint unavailable")
-            return work if 0 <= self._clock() - at < 60 else None
+            if work is None or not 0 <= self._clock() - at < 60:
+                return None
+            task.recovery_digest = work.digest
+            return work
 
     def mark_recovered(self, number: int) -> None:
         with self._queue.write() as db:

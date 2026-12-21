@@ -320,3 +320,38 @@ def test_admission_outage(tmp_path: Path, clock: Clock) -> None:
     assert fake.deleted == [sid] and len(fake.launches) == 1
     assert engine.get(1).state == State.LOST
     assert engine.get(2).state == State.QUEUED
+
+
+# TASK-17
+def test_recovery_delivery_after_cutoff(tmp_path: Path, clock: Clock) -> None:
+    class Interrupted(Fake):
+        def recover(self, work: Work) -> None:
+            if self.retry:
+                raise OSError
+            super().recover(work)
+
+    path = tmp_path / "q"
+    engine = core(path, 1, clock=clock)
+    submit(engine)
+    fake = Interrupted()
+    runner = Runner(engine, fake)
+    runner.tick()
+    sid, token = fake.ready(engine)
+    engine.save_checkpoint(
+        1, sid, token, BytesIO(example_bundle()[2]), max_bytes=65536, max_commits=1
+    )
+    expected = engine.checkpoint(1)
+    assert expected
+    clock.now = 60
+    assert engine.sweep()[0].state == State.LOST
+    clock.now += 59
+    fake.retry = True
+    runner.tick()
+    assert not fake.recovered and fake.deleted == [sid]
+    clock.now += 1
+    fake.retry = False
+    reopened = Runner(core(path, 1, clock=clock), fake)
+    reopened.tick()
+    reopened.tick()
+    assert fake.recovered == [expected]
+    assert engine.get(1).state == State.LOST
