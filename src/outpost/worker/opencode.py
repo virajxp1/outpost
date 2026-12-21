@@ -22,9 +22,11 @@ from typing import Any, cast
 
 from outpost.adapters.compute.devcontainer import Worker
 from outpost.adapters.compute.docker import OPENCODE_ROOT, DockerError
+from outpost.kernel.chat import unique_fields
 
 VERSION = "2.4.6"
 # The arm64 executable, identical in the image and the GitHub release archive.
+EXECUTABLE = f"{OPENCODE_ROOT}/usr/local/bin/opencode"
 SHA256 = "eba88cd0ad9a9ef3064538972f8fe581f3ddfb979233c37a698df57bd06a15c9"
 HOST = "127.0.0.1"
 API_PORT = 4096
@@ -36,25 +38,15 @@ LISTEN = "0A"
 ESTABLISHED = "01"
 
 _START = f"""
-set -e
-root={OPENCODE_ROOT}/usr
-printf '%s  %s\\n' {SHA256} "$root/local/bin/opencode" | sha256sum -c -s
 IFS= read -r OPENCODE_SERVER_PASSWORD
 IFS= read -r OPENCODE_CONFIG_CONTENT
 export OPENCODE_SERVER_PASSWORD OPENCODE_CONFIG_CONTENT
-export TMPDIR="$PWD" SHELL=/bin/sh LD_LIBRARY_PATH="$root/lib"
+export TMPDIR="$PWD" SHELL=/bin/sh LD_LIBRARY_PATH={OPENCODE_ROOT}/usr/lib
 export OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1
 export OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_PROJECT_CONFIG=1
 echo $$
-exec "$root/local/bin/opencode" serve --hostname {HOST} --port {API_PORT} </dev/null
+exec {EXECUTABLE} serve --hostname {HOST} --port {API_PORT} </dev/null
 """
-
-
-def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Duplicate JSON field")
-    return fields
 
 
 def config() -> dict[str, object]:
@@ -194,6 +186,9 @@ class Agent:
     process: subprocess.Popen[bytes]
     password: str
 
+    def exited(self) -> bool:
+        return self.process.poll() is not None
+
     def kill(self) -> None:
         self.process.kill()
         # The process or the whole container may already be gone.
@@ -222,7 +217,10 @@ class Agent:
             raise OSError(f"{path} returned {response.status}")
         if len(reply) > MAX_REPLY:
             raise OSError("Oversized OpenCode reply")
-        return json.loads(reply, object_pairs_hook=unique_fields)
+        try:
+            return json.loads(reply, object_pairs_hook=unique_fields)
+        except ValueError:
+            raise OSError("Invalid OpenCode reply") from None
 
     def wait_model_socket(self, state: str, *, present: bool = True) -> None:
         """Wait until the container's model port has, or has left, a TCP state."""
@@ -294,6 +292,9 @@ class Agent:
 @contextmanager
 def server(worker: Worker) -> Generator[Agent]:
     """Start the pinned executable. The launch must have mounted its image."""
+    digest = worker.run(("sha256sum", EXECUTABLE)).decode()
+    if digest.split()[:1] != [SHA256]:
+        raise OSError(f"Expected the SHA-256 of OpenCode {VERSION} for Linux arm64")
     password = secrets.token_urlsafe()
     with worker.stream(("sh", "-c", _START)) as process:
         # Pass both through stdin to keep them out of host process listings.
@@ -301,7 +302,7 @@ def server(worker: Worker) -> Generator[Agent]:
         pipe = BufferedReader(_Pipe(process, process))
         pid = pipe.readline(16).decode().strip()
         if not re.fullmatch("[1-9][0-9]*", pid):
-            raise OSError(f"Expected OpenCode {VERSION} for Linux arm64")
+            raise OSError("Expected the OpenCode process ID")
         agent = Agent(worker, pid, process, password)
         try:
             line = pipe.readline(512).decode().strip()

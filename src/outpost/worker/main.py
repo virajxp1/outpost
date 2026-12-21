@@ -27,7 +27,7 @@ type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
 
 
 @contextmanager
-def _contact(request: Request, agent: Agent) -> Generator[Callable[[], None]]:
+def contact(request: Request, agent: Agent) -> Generator[Callable[[], None]]:
     stop = Event()
     refused = Event()
 
@@ -38,12 +38,17 @@ def _contact(request: Request, agent: Agent) -> Generator[Callable[[], None]]:
     def heartbeat() -> None:
         due = monotonic() + INTERVAL
         while not stop.wait(max(0, due - monotonic())):
+            # Contact must not outlive the agent, even during a model call.
+            if agent.exited():
+                return
             try:
                 request("heartbeat", b"")
-            except Exception:
+            except PermissionError:
                 refused.set()
                 agent.kill()
                 return
+            except OSError:
+                pass  # The core decides how much silence ends the session.
             due += INTERVAL
             if due < monotonic():
                 due = monotonic() + INTERVAL
@@ -66,7 +71,10 @@ def run(
     started: Callable[[Agent], None] = lambda _: None,
     activity: Callable[[], None],
 ) -> None:
-    """Request must raise on denial and support concurrent, bounded calls."""
+    """Request must bound each call and support concurrent ones.
+
+    It raises PermissionError on denial and another OSError on lost transport.
+    """
 
     def model(body: bytes) -> bytes:
         activity()
@@ -84,7 +92,7 @@ def run(
                 raise OSError("expected failing fixture")
             with server(worker) as agent:
                 request("ready", b"")
-                with _contact(request, agent) as check:
+                with contact(request, agent) as check:
                     started(agent)
                     repair(agent, prompt, model)
                     check()

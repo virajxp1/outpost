@@ -6,20 +6,18 @@ from pathlib import Path
 
 from outpost.adapters.compute.devcontainer import Snapshot, launch
 from outpost.adapters.compute.docker import ALPINE
+from outpost.kernel.chat import unique_fields
 from outpost.worker.opencode import (
     ESTABLISHED,
     VERSION,
     messages,
+    require_success,
     server,
-    unique_fields,
 )
+from outpost.worker.repository import CONFIG, FIXTURE
 
 TRACE = Path(__file__).resolve().parents[1] / "tests/fixtures/opencode/trace.json"
-FIXTURE = {
-    ".devcontainer.json": json.dumps({"image": ALPINE}).encode(),
-    "answer.txt": b"wrong\n",
-    "test.sh": b"grep -qx right answer.txt && printf PASS\n",
-}
+REPOSITORY = FIXTURE | {CONFIG: json.dumps({"image": ALPINE}).encode()}
 
 
 def stream(i):
@@ -92,16 +90,13 @@ def record(worker):
             return capture(trace, body)
 
         task = agent.exchange("Fix answer.txt and run sh test.sh.", 3, reply)
-        idle, final, test, edit, _ = messages(agent.api, task, "succeeded")
+        rows = messages(agent.api, task, "succeeded")
+        require_success(rows)
+        idle, final, test, edit, _ = rows
         state = test["content"][0]["state"]
         answer = worker.run(("cat", "answer.txt")).decode()
-        if (
-            answer != "right\n"
-            or state["metadata"]["exit"] != 0
-            or state["metadata"]["truncated"]
-            or state["content"][0]["text"] != "PASS"
-        ):
-            raise RuntimeError("Expected a real edit and successful test")
+        if answer != "right\n":
+            raise RuntimeError("Expected a real edit")
         trace["result"] = {
             "outcome": idle["outcome"],
             "answer": answer,
@@ -131,7 +126,7 @@ def record(worker):
 
 
 if __name__ == "__main__":
-    with launch(Snapshot.of(FIXTURE), opencode=True) as container:
+    with launch(Snapshot.of(REPOSITORY), opencode=True) as container:
         recording = record(container)
     if TRACE.exists() and TRACE.read_text() != recording:
         raise SystemExit(

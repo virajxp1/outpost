@@ -8,11 +8,11 @@ Only the core validates the bundle, accepts work and removes the container.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
-| WORKER-1 | Start only the pinned executable inside the devcontainer. Require a completed answer edit, successful foreground test with PASS and successful idle outcome. Kill the agent on exit. | [test_server, test_pin_required and test_requires_tool_success](../../tests/test_worker_opencode.py) |
-| WORKER-2 | Report ready after setup. Send contact every five seconds while running, including blocked model calls. Report agent requests separately. Stop on denied contact. | [test_session](../../tests/test_worker.py) |
+| WORKER-1 | Verify the SHA-256 of the pinned executable, then start it inside the devcontainer. Require a completed answer edit, successful foreground test with PASS and successful idle outcome. Kill the agent on exit. | [test_server, test_checksum, test_pin_required and test_requires_tool_success](../../tests/test_worker_opencode.py) |
+| WORKER-2 | Report ready after setup. Send contact every five seconds while running, including blocked model calls. Report agent requests separately. Stop contact once the agent exits, even during a model call. Kill the agent on denied contact. Tolerate failed transport. | [test_session and test_contact_stops_with_agent](../../tests/test_worker.py) |
 | WORKER-3 | Import only the assigned base and regular fixture files. Reject setup hooks. Commit only the changed answer of at most 4096 bytes as a direct child of that base. Bound both bundles by the core byte limit. | [test_assigned_checkout, test_wrong_base and test_unsafe_tree](../../tests/test_worker_repository.py) |
 | WORKER-4 | Require the fixture test to fail before the edit. Require it to pass in the devcontainer on a fresh copy of the committed files. Submit the same bundle for checkpoint and result in that order. Stop on refusal. | [test_session](../../tests/test_worker.py) |
-| WORKER-5 | Accept one bounded, anonymous chat request at a time from the agent. Reject malformed requests and oversized or failed server replies. Stop within 15 seconds of silence and at once when the agent exits. | [test_model_request, test_bad_model_request, test_bad_reply and test_agent_death](../../tests/test_worker_opencode.py) |
+| WORKER-5 | Accept one bounded, anonymous chat request at a time from the agent. Reject malformed requests and oversized or failed server replies. While waiting for the agent, stop after 15 seconds of silence or when it exits. | [test_model_request, test_bad_model_request, test_bad_reply and test_agent_death](../../tests/test_worker_opencode.py) |
 
 Run the [integration check](../../scripts/check_worker.py) with local Docker,
 the validation images and the [pinned OpenCode image](../architecture/opencode.md).
@@ -23,8 +23,8 @@ uv run --locked --extra core python scripts/check_worker.py
 
 The check uses the core HTTP apps in process and a scripted upstream. It
 inspects the container for the running pinned executable and absence of a
-network, and matches the edit to the agent's own tool result. It
-checks the accepted parent and tip in SHIPPING, agent death followed by
-60 seconds of simulated silence (LOST), budget refusal (EXPIRED) and
-cancellation during final upload (CANCELLED). Every case requires denied
+network, and matches the edit to the agent's own tool result. It checks
+the accepted parent and tip in SHIPPING, agent death during a model call
+followed by 60 seconds of simulated silence (LOST), budget refusal (EXPIRED)
+and cancellation during final upload (CANCELLED). Every case requires denied
 token reuse and container removal. It does not publish.

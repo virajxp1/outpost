@@ -19,8 +19,9 @@ repository and mirrors its default branch privately. The
 privately and runs Git in a disposable, resource-limited container with no
 host mounts. Base export uses a separate container with read-only access
 to the trusted object directory. The optional scripted repair
-connects these checks. No cloud deployment or live model client runs yet. Installing and testing the command requires no GitHub App,
-cloud project or paid model access. The [roadmap](../product/roadmap.md)
+connects these checks. No cloud deployment or live model client runs yet.
+Installing and testing the command requires no GitHub App, cloud project
+or paid model access. The [roadmap](../product/roadmap.md)
 describes the path from local execution to phone controls.
 
 ## Design for the first task

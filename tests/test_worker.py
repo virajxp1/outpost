@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable
 from threading import Event
+from time import sleep
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -16,6 +17,7 @@ def test_session(failure: str) -> None:
     progress: list[str] = []
     pulse = Event()
     killed = Event()
+    base = Snapshot.of({"answer.txt": b"wrong\n", "test.sh": b"test"})
 
     def request(action: str, body: bytes) -> bytes:
         calls.append(action)
@@ -34,17 +36,13 @@ def test_session(failure: str) -> None:
         return b"base"
 
     with (
-        patch.object(main, "checkout") as checkout,
+        patch.object(main, "checkout", return_value=base) as checkout,
         patch.object(main, "server") as server,
         patch.object(main, "repair") as repair,
         patch.object(main, "proposal", return_value=b"bundle") as proposal,
         patch.object(main, "INTERVAL", 0.02),
     ):
         launch = MagicMock()
-
-        checkout.return_value = Snapshot.of(
-            {"answer.txt": b"wrong\n", "test.sh": b"test"}
-        )
 
         def drive(agent: object, prompt: str, model: Callable[[bytes], bytes]) -> None:
             assert prompt == "repair"
@@ -57,6 +55,7 @@ def test_session(failure: str) -> None:
         repair.side_effect = drive
         agent = server.return_value.__enter__.return_value
         agent.kill.side_effect = killed.set
+        agent.exited.return_value = False
         worker = launch.return_value.__enter__.return_value
         worker.run.side_effect = [
             b"RED",
@@ -90,3 +89,30 @@ def test_session(failure: str) -> None:
         assert "heartbeat" in calls
         checkout.assert_called_once()
         launch.return_value.__exit__.assert_called_once()
+
+
+# WORKER-2
+def test_contact_stops_with_agent() -> None:
+    beats: list[str] = []
+    beat = Event()
+    agent = MagicMock()
+    agent.exited.return_value = False
+
+    def request(action: str, body: bytes) -> bytes:
+        beats.append(action)
+        beat.set()
+        if len(beats) == 1:
+            raise OSError("temporary transport failure")
+        return b""
+
+    with patch.object(main, "INTERVAL", 0.02), main.contact(request, agent) as check:
+        for _ in range(2):  # A transport failure alone does not end contact.
+            assert beat.wait(2)
+            beat.clear()
+        agent.exited.return_value = True
+        sleep(0.1)  # Allow one heartbeat already past the check.
+        count = len(beats)
+        sleep(0.2)
+        assert len(beats) == count
+        check()
+    agent.kill.assert_not_called()

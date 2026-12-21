@@ -11,6 +11,7 @@ from outpost.worker import opencode
 from outpost.worker.opencode import Agent, require_success, server
 
 SERVE = "server listening on http://127.0.0.1:4096"
+DIGEST = "eba88cd0ad9a9ef3064538972f8fe581f3ddfb979233c37a698df57bd06a15c9"
 LISTENING = b"header\n 0: 0100007F:1001 00000000:0000 0A\n"
 
 
@@ -27,10 +28,13 @@ class Container:
 
     def __init__(self, serve: str, api: str = "", model: str = "") -> None:
         self.outputs = {"sh": serve, "nc": api, "nc -l": model}
+        self.digest = DIGEST
         self.commands: list[tuple[str, ...]] = []
 
     def run(self, command: tuple[str, ...]) -> bytes:
         self.commands.append(command)
+        if command[0] == "sha256sum":
+            return f"{self.digest}  {command[1]}\n".encode()
         return LISTENING
 
     @contextmanager
@@ -69,7 +73,7 @@ def test_server() -> None:
 @pytest.mark.parametrize(
     ("serve", "version", "error"),
     [
-        ("\n", "2.4.6", "Linux arm64"),
+        ("\n", "2.4.6", "process ID"),
         ("42\nserver listening on http://0.0.0.0:4096\n", "2.4.6", "loopback"),
         (f"42\n{SERVE}\n", "2.4.7", "version"),
     ],
@@ -78,6 +82,16 @@ def test_pin_required(serve: str, version: str, error: str) -> None:
     container = Container(serve, http(f'{{"version":"{version}"}}'))
     with pytest.raises(OSError, match=error), server(container.worker()):
         pytest.fail("unapproved server accepted")
+
+
+# WORKER-1
+def test_checksum() -> None:
+    container = Container(f"42\n{SERVE}\n", http('{"version":"2.4.6"}'))
+    container.digest = "0" * 64
+    with pytest.raises(OSError, match="SHA-256"), server(container.worker()):
+        pytest.fail("unapproved executable accepted")
+    # Verify the file that would run, before starting it.
+    assert container.commands == [("sha256sum", "/opt/opencode/usr/local/bin/opencode")]
 
 
 @contextmanager
@@ -91,6 +105,7 @@ def running(container: Container) -> Generator[Agent]:
     "reply",
     [
         "junk\r\n\r\n",
+        http("{"),
         http("{}", "500 Error"),
         http(" " * 65),
     ],
@@ -146,6 +161,7 @@ def test_agent_death() -> None:
     with running(container) as agent:
         agent.process.kill()
         agent.process.wait()
+        assert agent.exited()
         with pytest.raises(OSError, match="stopped"):
             agent.exchange("repair", 1, lambda _: b"")
 

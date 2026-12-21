@@ -21,6 +21,7 @@ from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
 from outpost.kernel.tasks import State, TaskRequest
 from outpost.worker.main import run
+from outpost.worker.opencode import EXECUTABLE
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from support_chat import TRACE  # noqa: E402
@@ -84,7 +85,7 @@ def inspect_agent(agent):
     assert mount["Type"] == "image" and not mount["RW"]
     assert mount["Name"] == docker.OPENCODE_IMAGE
     executable = worker.run(("readlink", f"/proc/{agent.pid}/exe")).decode().strip()
-    assert executable == f"{docker.OPENCODE_ROOT}/usr/local/bin/opencode"
+    assert executable == EXECUTABLE
     environment = worker.run(("cat", f"/proc/{agent.pid}/environ"))
     assert b"OUTPOST" not in environment and b"TOKEN" not in environment
     print(f"agent: PID {agent.pid} in container {worker.container_id[:12]}, no network")
@@ -136,7 +137,8 @@ def drive(core, backend, prompt, scenario, record):
         )
         if response.status_code != 200:
             record.refused.append((action, response.status_code))
-            raise PermissionError(action, response.status_code)
+            denied = response.status_code < 500
+            raise (PermissionError if denied else OSError)(action)
         if action == "heartbeat":
             record.beats.append(monotonic())
         return response.content
@@ -243,6 +245,10 @@ def provider(scenario, record):
         record.calls.append(json.loads(encoded))
         if scenario == "kill":
             kill_in_container(record.agents[0])
+            before = len(record.beats)
+            assert not abort.wait(6)
+            assert len(record.beats) == before
+            print("dead agent: no heartbeat during its model call")
         if scenario == "success" and index == 0:
             start = monotonic()
             before = len(record.activity)

@@ -7,12 +7,12 @@ from outpost.adapters.compute.devcontainer import Snapshot, parse
 from outpost.adapters.git import BundleError, git, index_pack, require_commit
 from outpost.features.bundles import MAX_BASE_BYTES
 
-_FIXTURE = {
+FIXTURE = {
     "answer.txt": b"wrong\n",
     "test.sh": b"grep -qx right answer.txt && printf PASS\n",
 }
 MAX_ANSWER = 4096
-_CONFIG = ".devcontainer.json"
+CONFIG = ".devcontainer.json"
 
 
 def checkout(repo: Path, data: bytes, base: str) -> Snapshot:
@@ -29,11 +29,11 @@ def checkout(repo: Path, data: bytes, base: str) -> Snapshot:
     index_pack(repo, data, len(header))
     require_commit(repo, base)
     entries = git(repo, "ls-tree", "-z", "--format=%(objectmode) %(path)", base)
-    expected = sorted([*_FIXTURE, _CONFIG])
+    expected = sorted([*FIXTURE, CONFIG])
     if entries != b"".join(f"100644 {name}\0".encode() for name in expected):
         raise BundleError("Expected regular fixture files only")
     files = {name: git(repo, "cat-file", "blob", f"{base}:{name}") for name in expected}
-    if any(files[name] != contents for name, contents in _FIXTURE.items()):
+    if any(files[name] != contents for name, contents in FIXTURE.items()):
         raise BundleError("Unexpected fixture contents")
     snapshot = Snapshot.of(files)
     if parse(snapshot).commands:
@@ -43,7 +43,7 @@ def checkout(repo: Path, data: bytes, base: str) -> Snapshot:
 
 def proposal(repo: Path, base: str, answer: bytes) -> bytes:
     """Commit only the agent's answer, preserving the rest of the base tree."""
-    if len(answer) > MAX_ANSWER or answer == _FIXTURE["answer.txt"]:
+    if len(answer) > MAX_ANSWER or answer == FIXTURE["answer.txt"]:
         raise BundleError("Expected a bounded change")
     git(repo, "read-tree", base)
     blob = git(repo, "hash-object", "-w", "--stdin", data=answer).decode().strip()
