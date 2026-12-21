@@ -1,14 +1,15 @@
-"""Local Docker lifecycle for the fixed offline worker probe."""
+"""Local Docker lifecycle for offline workers."""
 
 import os
 import re
 import subprocess
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
+from tempfile import TemporaryDirectory
 from time import sleep
 from uuid import uuid4
 
-_IMAGE = (
+ALPINE = (
     "alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 )
 CODE_IMAGE = (
@@ -54,15 +55,24 @@ class DockerError(Exception):
     """Docker could not start, verify or remove the local worker."""
 
 
+@contextmanager
+def client_environment() -> Generator[dict[str, str]]:
+    """Keep Docker CLI proxy credentials out of containers after socket lookup."""
+    with TemporaryDirectory() as config:
+        yield {"PATH": os.environ.get("PATH", os.defpath), "DOCKER_CONFIG": config}
+
+
 def _binary(*args: str, data: bytes, timeout: float = 15) -> bytes:
     try:
-        result = subprocess.run(
-            ["docker", *args],
-            input=data,
-            capture_output=True,
-            check=True,
-            timeout=timeout,
-        )
+        with client_environment() as env:
+            result = subprocess.run(
+                ["docker", *args],
+                env=env if "--host" in args else None,
+                input=data,
+                capture_output=True,
+                check=True,
+                timeout=timeout,
+            )
     except (OSError, subprocess.SubprocessError):
         raise DockerError("Docker command failed or timed out") from None
     return result.stdout
@@ -123,8 +133,53 @@ class Docker:
         if self._list(labels):
             raise DockerError("worker removal could not be confirmed")
 
+    def devcontainer(self) -> AbstractContextManager[tuple[str, str]]:
+        labels = (
+            f"outpost.devcontainer={uuid4().hex}",
+            f"outpost.session={uuid4().hex}",
+        )
+        return self._disposable(
+            labels,
+            "--pids-limit=128",
+            "--memory=512m",
+            "--memory-swap=512m",
+            "--cpus=1",
+            "--env=HOME=/workspace",
+            "--tmpfs=/workspace:rw,exec,nosuid,nodev,size=128m,mode=1777",
+            "--entrypoint=/bin/sleep",
+            ALPINE,
+            "1800",
+        )
+
+    @contextmanager
+    def _disposable(
+        self, labels: tuple[str, str], *options: str
+    ) -> Generator[tuple[str, str]]:
+        uncertain = True
+        try:
+            cid = self._run(
+                "run",
+                "--detach",
+                "--rm",
+                "--pull=never",
+                *(f"--label={label}" for label in labels),
+                "--network=none",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--user=65534:65534",
+                "--log-driver=none",
+                *options,
+            )
+            if not re.fullmatch("[0-9a-f]{64}", cid):
+                raise DockerError("invalid Docker container ID")
+            uncertain = False
+            yield self._host, cid
+        finally:
+            self._cleanup(labels, uncertain=uncertain)
+
     def worker(self, session_id: str) -> AbstractContextManager[str]:
-        return self._worker(session_id, _IMAGE)
+        return self._worker(session_id, ALPINE)
 
     def coding_worker(self, session_id: str) -> AbstractContextManager[str]:
         return self._worker(session_id, CODE_IMAGE)
@@ -135,38 +190,21 @@ class Docker:
         if not re.fullmatch("[0-9a-f]{32}", session_id):
             raise DockerError("invalid session ID")
         labels = (f"outpost.probe={uuid4().hex}", f"outpost.session={session_id}")
-        uncertain = True
-        try:
-            container = self._run(
-                "run",
-                "--detach",
-                "--rm",
-                "--pull=never",
-                "--network=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--user=65534:65534",
-                "--log-driver=none",
-                "--pids-limit=16",
-                "--memory=32m",
-                "--cpus=0.25",
-                *(f"--label={label}" for label in labels),
-                *(scratch if image == CODE_IMAGE else ()),
-                "--entrypoint=/bin/sleep",
-                image,
-                "120",
-            )
-            if not re.fullmatch("[0-9a-f]{64}", container):
-                raise DockerError("invalid Docker container ID")
-            uncertain = False
+        with self._disposable(
+            labels,
+            "--pids-limit=16",
+            "--memory=32m",
+            "--cpus=0.25",
+            *(scratch if image == CODE_IMAGE else ()),
+            "--entrypoint=/bin/sleep",
+            image,
+            "120",
+        ) as (_, container):
             self._active[container] = image
             try:
                 yield container
             finally:
                 del self._active[container]
-        finally:
-            self._cleanup(labels, uncertain=uncertain)
 
     def contact(self, container_id: str, token: str) -> str:
         if container_id not in self._active:
