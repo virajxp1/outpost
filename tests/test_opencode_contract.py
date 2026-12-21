@@ -2,7 +2,10 @@
 
 import hashlib
 import json
+import runpy
+import socket
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -225,3 +228,24 @@ def test_reject_changed_context(content: object) -> None:
         call["request"]["messages"][0]["content"] = content
     with pytest.raises(AssertionError):
         replay(trace)
+
+
+def test_capture_duplicate(tmp_path: Path) -> None:
+    script = TRACE.parents[3] / "scripts/record_opencode.py"
+    exchange = runpy.run_path(str(script))["exchange"]
+    trace = load_trace()
+    request = trace["calls"][0]["request"] | {"tools": trace["tools"]}
+    body = b'{"model":"unexpected",' + json.dumps(request).encode()[1:]
+    client, server = socket.socketpair()
+    with client, server:
+        client.settimeout(3)
+        client.sendall(
+            b"POST /v1/chat/completions HTTP/1.0\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        provider = SimpleNamespace(get_request=lambda: (server, ("localhost", 0)))
+        capture: dict[str, object] = {"calls": []}
+        with pytest.raises(ValueError, match="Duplicate JSON field"):
+            exchange(provider, capture, tmp_path)
+        assert capture == {"calls": []}
