@@ -101,7 +101,7 @@ def test_listeners(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
 # API-1
 @pytest.mark.parametrize("address", ["0.0.0.0", "8.8.8.8", "localhost", "224.0.0.1"])
 def test_private_only(address: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Worker address|Expected 4 octets"):
         serve(FastAPI(), FastAPI(), Loop(), address, Path(), Path(), Event(), 0, 0)
 
 
