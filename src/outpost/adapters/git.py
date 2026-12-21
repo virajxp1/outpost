@@ -55,7 +55,7 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
         raise BundleError(f"Git {args[0]} failed") from None
 
 
-def _commit(directory: Path, oid: str) -> None:
+def require_commit(directory: Path, oid: str) -> None:
     if git(directory, "cat-file", "-t", oid) != b"commit\n":
         raise BundleError("Expected a commit")
 
@@ -114,8 +114,8 @@ def _validate(directory: Path, data: bytes, base: str, count: int) -> str:
     tip = match[1].decode("ascii")
 
     index_pack(directory, data, match.end())
-    _commit(directory, base)
-    _commit(directory, tip)
+    require_commit(directory, base)
+    require_commit(directory, tip)
     git(directory, "merge-base", "--is-ancestor", base, tip)
     commits = (
         git(
@@ -148,7 +148,7 @@ def _build(
     git(directory, "init", "--bare", "--template=", "--object-format=sha1")
     if source:
         (directory / "objects/info/alternates").write_text(source + "\n")
-        _commit(directory, base)
+        require_commit(directory, base)
         _expanded(directory, base)
         ref, tip = "refs/heads/base", base
     else:

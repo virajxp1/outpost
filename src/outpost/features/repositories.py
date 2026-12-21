@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from outpost.adapters.git import BundleError, git, index_pack
+from outpost.adapters.git import BundleError, git, index_pack, require_commit
 from outpost.adapters.github import GitHubApp
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
@@ -205,8 +205,7 @@ class RepositoryPolicy:
                 base.branch,
             )
             index_pack(path, data, len(header))
-            if git(path, "cat-file", "-t", base.sha) != b"commit\n":
-                raise RepositoryDenied("Expected a commit")
+            require_commit(path, base.sha)
             git(path, "update-ref", ref, base.sha)
             if git(path, "fsck", "--unreachable", "--no-progress"):
                 raise RepositoryDenied("Unexpected objects outside reviewed history")
