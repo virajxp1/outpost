@@ -2,11 +2,10 @@
 
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from uuid import uuid4
 
 import pytest
 
@@ -64,19 +63,8 @@ def check() -> None:
     ):
         pytest.fail("unsafe configuration accepted")
 
-    sentinel = call(
-        "run",
-        "--detach",
-        "--network=none",
-        "--pull=never",
-        "--rm",
-        f"--label=outpost.devcontainer={uuid4().hex}",
-        image,
-        "sleep",
-        "180",
-    )
-    try:
-        assert present(sentinel)
+    with ExitStack() as cleanup:
+        sentinels: list[str] = []
         with (
             synthetic_credentials(host),
             pytest.raises(InterruptedError),
@@ -84,7 +72,22 @@ def check() -> None:
         ):
             assert present(worker.container_id)
             details = json.loads(call("inspect", worker.container_id))[0]
-            assert "outpost.devcontainer" in details["Config"]["Labels"]
+            # Each unrelated container matches exactly one cleanup filter.
+            labels = details["Config"]["Labels"]
+            for key in ("outpost.devcontainer", "outpost.session"):
+                sentinel = call(
+                    "run",
+                    "--detach",
+                    "--network=none",
+                    "--pull=never",
+                    "--rm",
+                    f"--label={key}={labels[key]}",
+                    image,
+                    "sleep",
+                    "180",
+                )
+                cleanup.callback(call, "rm", "-f", sentinel)
+                sentinels.append(sentinel)
             settings = details["HostConfig"]
             assert settings["NetworkMode"] == "none"
             assert settings["Memory"] == 512 << 20
@@ -126,9 +129,8 @@ def check() -> None:
         ):
             pytest.fail("ambiguous launch accepted")
         assert len(started) == 2 and not present(started[-1])
-        assert call("inspect", "-f", "{{.State.Running}}", sentinel) == "true"
-    finally:
-        call("rm", "-f", sentinel)
+        for sentinel in sentinels:
+            assert call("inspect", "-f", "{{.State.Running}}", sentinel) == "true"
     print(
         "PASS fixture, gateway, isolation, cancellation, failed build, "
         "lost reply, cleanup"
