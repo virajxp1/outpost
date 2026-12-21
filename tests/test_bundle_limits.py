@@ -1,7 +1,9 @@
 """Resource boundaries for the offline handoff."""
 
+import fcntl
 import io
 import os
+import resource
 import tempfile
 import time
 from pathlib import Path
@@ -183,3 +185,18 @@ def test_cleanup_after_timeout(
     calls = fake_validation_cli.read_text()
     assert '"rm", "--force"' in calls
     assert calls.count('"ps"') >= 3
+
+
+# BUNDLE-5
+@pytest.mark.usefixtures("validation_cli")
+def test_upload_descriptor(repo: Path) -> None:
+    base = commit(repo, "start")
+    tip = commit(repo, "end")
+    with tempfile.TemporaryFile() as upload:
+        upload.write(bundle(repo))
+        upload.seek(0)
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        minimum = 1024 if soft > 1024 or soft == resource.RLIM_INFINITY else 0
+        with io.FileIO(fcntl.fcntl(upload, fcntl.F_DUPFD, minimum)) as stream:
+            result = validate_result(stream, base, 1, max_bytes=100_000, max_commits=1)
+            assert result.tip == tip

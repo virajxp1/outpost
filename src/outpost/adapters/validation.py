@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import math
 import os
 import select
 import subprocess
@@ -27,13 +28,16 @@ def _remaining(deadline: float) -> float:
 
 
 def _chunks(stream: io.BytesIO | int, limit: int, deadline: float) -> Iterator[bytes]:
+    poller = select.poll()
+    if isinstance(stream, int):
+        poller.register(stream, select.POLLIN)
     while True:
         timeout = _remaining(deadline)
         size = min(64 << 10, limit + 1)
         if isinstance(stream, io.BytesIO):
             chunk = stream.read(size)
         else:
-            if not select.select([stream], [], [], timeout)[0]:
+            if not poller.poll(math.ceil(timeout * 1000)):
                 raise BundleError("Validation timed out")
             chunk = os.read(stream, size)
         if not chunk:

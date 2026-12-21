@@ -123,7 +123,7 @@ def server(root, provider_port):
                     response = http.getresponse()
                     if response.status != 200:
                         raise RuntimeError(f"{path} returned {response.status}")
-                    return json.load(response)
+                    return json.load(response, object_pairs_hook=unique_fields)
                 finally:
                     http.close()
 
@@ -204,13 +204,21 @@ def stream(i):
     return start + frame({}, reason) + "data: [DONE]\n\n"
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return fields
+
+
 def exchange(provider, trace, root, interrupt=None):
     # /prompt queues work, so we can service each POST synchronously.
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             if self.path != "/v1/chat/completions" or "Authorization" in self.headers:
                 raise RuntimeError("Expected an anonymous Chat Completions request")
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            request = json.loads(body, object_pairs_hook=unique_fields)
             system = request["messages"][0]
             system["content"] = re.sub(
                 r"Today's date: [^\n]+",

@@ -42,7 +42,8 @@ the macOS exchange only. Verify the target Linux build separately.
 The [trace](../../tests/fixtures/opencode/trace.json) stores provider POST
 bodies in order. Restore each request by adding the top-level `tools` array
 to `calls[i].request`. Responses are the exact SSE bodies sent by the fake.
-The recorder replaces the temporary directory and date in the system message
+The recorder rejects duplicate JSON fields in API responses and provider
+requests before normalization. It replaces the temporary directory and date in the system message
 and omits HTTP headers, local IDs and timings. `result` and `interrupt` contain
 selected observations from the server, filesystem and provider socket.
 
