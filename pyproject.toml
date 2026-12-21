@@ -15,8 +15,10 @@ outpost = "outpost.surfaces.cli:main"
 [project.optional-dependencies]
 core = [
     "alembic>=1.15,<2",
+    "fastapi>=0.168.4",
     "sqlalchemy>=2.1.10,<2.2",
     "sqlmodel>=0.0.24,<0.1",
+    "uvicorn>=0.58.0",
 ]
 
 [build-system]
@@ -26,6 +28,7 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "basedpyright>=1.31,<2",
+    "httpx2>=2.18.1",
     "pytest>=9,<10",
     "ruff>=0.14,<1",
 ]

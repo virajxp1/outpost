@@ -17,3 +17,25 @@ Model requests use the [model gateway](gateway.md) with the same token.
 The core must deliver the value of the returned `SecretStr` privately.
 If delivery fails, issue a replacement. Keep tokens out of logs, commands
 and task prompts. A session ID by itself grants no access.
+
+## Core HTTP surfaces
+
+Install the core extra. Construct [Core](../../src/outpost/app.py) with a
+private queue path, random owner bearer secret (at least 32 printable ASCII
+characters without spaces), repository policy, installation adapter, backend
+and approved routes. Set the daily budget before starting
+[serve](../../src/outpost/listeners.py) with the same core's owner, worker
+and runner, a private IPv4 address, certificate, key, stop event and two ports.
+Use one core per queue. Deliver the SHA-256 digest of the DER leaf privately
+with launch configuration. The fixture uses loopback and synthetic credentials.
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| API-1 | Bind owner HTTP to loopback and worker HTTPS to RFC 1918 or test loopback. Start one queue loop after both listeners start. Suppress access logs. The worker checks the leaf pin before sending credentials. | [test_listeners](../../tests/test_listeners.py), [test_private_only](../../tests/test_listeners.py), [test_tls_required](../../tests/test_listeners.py), [test_queue_listeners](../../tests/test_core_api.py) |
+| API-2 | Only owner POST /tasks accepts a TaskRequest. Check repository evidence before enqueue and again at claim. Return 201 and the number. Reject invalid bearer credentials with 401, denied policy with 403, invalid input with 422 and oversized JSON above 64 KiB with 413. | [test_private_failure](../../tests/test_core_api.py), [test_scoped_exchange](../../tests/test_core_api.py) |
+| API-3 | Require the matching active bearer token under /tasks/{number}/{session}/. GET base exports only the assigned reviewed history. POST ready and heartbeat take empty bodies. POST model accepts up to 64 KiB through the gateway. POST checkpoint and result accept raw bundles up to 16 MiB and 64 commits through TASK-12. Close the private upload on disconnect (400) or a 30 second receive timeout (408). Only a committed final result returns SHIPPING. Deny revoked credentials with 401, model refusal with 403 and invalid bundles with 422. Return 503 without provider diagnostics on unexpected failure. | [test_interrupted_upload](../../tests/test_core_api.py), [test_provider_failure](../../tests/test_core_api.py), [test_scoped_exchange](../../tests/test_core_api.py) |
+
+On an installation stop (REPO-5), serialize and block further installation
+access for this queue, including on restart. Immediately suspend or uninstall
+the App. Keep the adjacent `.installation-stop` marker until the operator
+has stopped the core and repeated preflight with a replacement installation.

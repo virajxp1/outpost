@@ -37,10 +37,10 @@ def core(path: Path, capacity: int, **options: Any) -> TaskEngine:
 def example_bundle() -> tuple[str, str, bytes]:
     """One real base and proposal shared by the offline lifecycle tests."""
     with TemporaryDirectory() as temp:
-        return _proposal(Path(temp))
+        return proposal(Path(temp))
 
 
-def _proposal(repo: Path) -> tuple[str, str, bytes]:
+def proposal(repo: Path) -> tuple[str, str, bytes]:
     git(repo, "init", "--template=", "--object-format=sha1", "-b", "result")
 
     def commit(message: str) -> str:

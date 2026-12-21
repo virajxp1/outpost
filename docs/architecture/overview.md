@@ -122,7 +122,7 @@ No publisher consumes this queue.
 The [session canary](../spec/sessions.md) exercises the in-process boundary
 that a future gateway will call. Use `worker_contact` for worker reports and the
 [model gateway](../spec/gateway.md) for model requests. Task signals, token issuance, budget reservations and publication
-remain trusted core operations. The local probe uses Docker exec streams. No network listener runs yet.
+remain trusted core operations. The local probe uses Docker exec streams. The [core HTTP surfaces](../spec/sessions.md#core-http-surfaces) share one queue and use separate sockets.
 
 The [credential store](../../src/outpost/features/sessions.py) generates
 32 random bytes with Python's secrets module and keeps the SHA-256 digest
