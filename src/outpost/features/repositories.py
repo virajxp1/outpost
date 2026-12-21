@@ -16,7 +16,13 @@ from outpost.adapters.git import (
     index_pack,
     require_commit,
 )
-from outpost.adapters.github import GitHubApp, InspectionUnavailable, InstallationStop
+from outpost.adapters.github import (
+    GitHubApp,
+    InspectionUnavailable,
+    InstallationStop,
+    Pull,
+    Snapshot,
+)
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
 
@@ -239,7 +245,7 @@ class RepositoryPolicy:
 
     def publication_head(
         self, app: GitHubApp, repository: str, ref: str, *, final: bool
-    ) -> tuple[Base, str | None]:
+    ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """The publisher must prove the returned task head against its bundle."""
         if not re.fullmatch(r"refs/heads/outpost/[1-9][0-9]*", ref):
             raise RepositoryDenied("Invalid publication ref")
@@ -247,12 +253,19 @@ class RepositoryPolicy:
 
     def _review(
         self, app: GitHubApp, owner: str, repository: str, ref: str | None, final: bool
-    ) -> tuple[Base, str | None]:
+    ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """Read the default and ref inventory from the same gated snapshot."""
         if owner != self.owner or repository != self.repository:
             raise RepositoryDenied("Owner or repository not allowed")
         try:
-            review = _Review.model_validate(app.inspect(repository))
+            snapshot = (
+                Snapshot(app.inspect(repository), ())
+                if ref is None
+                else app.snapshot(repository, ref)
+            )
+            if type(snapshot) is not Snapshot or type(snapshot.pulls) is not tuple:
+                raise RepositoryDenied("Missing publication inventory")
+            review = _Review.model_validate(snapshot.evidence)
             review.verify(owner, repository)
             expected, head = review.expected(ref, final)
             if review.handoff != expected:
@@ -262,9 +275,11 @@ class RepositoryPolicy:
                 or review.installed != review.recorded.requested
             ):
                 raise RepositoryDenied("GATE-2: installation scope mismatch")
-            return Base(
-                repository, review.handoff.default_branch, review.handoff.tip
-            ), head
+            return (
+                Base(repository, review.handoff.default_branch, review.handoff.tip),
+                head,
+                snapshot.pulls,
+            )
         except ValidationError:
             reason = "GATE-1 through GATE-6: incomplete or unsafe evidence"
         except InspectionUnavailable:

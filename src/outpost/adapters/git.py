@@ -57,7 +57,9 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
         raise GitUnavailable("Validation timed out") from None
     except OSError:
         raise GitUnavailable("Git unavailable") from None
-    except subprocess.SubprocessError:
+    except subprocess.CalledProcessError as error:
+        if error.returncode < 0:
+            raise GitUnavailable("Git interrupted") from None
         raise BundleError(f"Git {args[0]} failed") from None
 
 

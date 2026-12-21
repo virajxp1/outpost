@@ -59,15 +59,12 @@ class Publisher:
 
     def _observe(self, work: Work, final: bool) -> tuple[Target, tuple[Pull, ...]]:
         job = work.assignment
-        base, head = self.policy.publication_head(
+        base, head, pulls = self.policy.publication_head(
             self.app, job.repository, job.ref, final=final
         )
         if base.sha != job.base:
             raise RepositoryDenied("Default branch conflict")
         target = Target(job.repository, base.branch, base.sha, job.ref, head, work.tip)
-        pulls = self.app.proposals(job.repository, job.ref)
-        if type(pulls) is not tuple:
-            raise RepositoryDenied("Missing pull inventory")
         return target, pulls
 
     def _deliver(self, work: Work, *, final: bool) -> str | None:

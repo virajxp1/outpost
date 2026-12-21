@@ -1,5 +1,6 @@
 """Core-only GitHub App boundary. No network transport is installed."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
@@ -73,23 +74,20 @@ class GitHubApp:
             raise RepositoryDenied("Publication unavailable")
         return self._transport
 
-    def proposals(self, repository: str, ref: str) -> tuple["Pull", ...]:
+    def _call[T](self, operation: Callable[["PublicationTransport"], T]) -> T:
         try:
-            return self._writer().proposals(self._token, repository, ref)
-        except RepositoryDenied:
-            failure: Exception = RepositoryDenied("Pull inspection denied")
-        except Exception:
-            failure = OSError("Pull inspection unavailable")
-        raise failure
-
-    def apply(self, target: "Target", bundle: bytes | None) -> None:
-        try:
-            return self._writer().apply(self._token, target, bundle)
+            return operation(self._writer())
         except RepositoryDenied:
             failure: Exception = RepositoryDenied("Publication denied")
         except Exception:
             failure = OSError("Publication unavailable")
         raise failure
+
+    def snapshot(self, repository: str, ref: str) -> "Snapshot":
+        return self._call(lambda writer: writer.snapshot(self._token, repository, ref))
+
+    def apply(self, target: "Target", bundle: bytes | None) -> None:
+        self._call(lambda writer: writer.apply(self._token, target, bundle))
 
 
 @dataclass(frozen=True)
@@ -116,12 +114,19 @@ class Target:
     tip: str
 
 
+@dataclass(frozen=True)
+class Snapshot:
+    evidence: object = field(repr=False)
+    pulls: tuple[Pull, ...]
+
+
 @runtime_checkable
 class PublicationTransport(Protocol):
-    def proposals(
-        self, token: SecretStr, repository: str, ref: str
-    ) -> tuple[Pull, ...]:
-        """Return all pulls for this source ref. Raise on incomplete reads."""
+    def snapshot(self, token: SecretStr, repository: str, ref: str) -> Snapshot:
+        """Return coherent repository evidence and all pulls for this source ref.
+
+        Raise OSError if the view is incomplete or changes during collection.
+        """
         ...
 
     def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:

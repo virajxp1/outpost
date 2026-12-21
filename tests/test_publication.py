@@ -13,7 +13,7 @@ from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake, save_checkpoint
 
 from outpost.adapters.git import BundleError
-from outpost.adapters.github import Pull, Target
+from outpost.adapters.github import Pull, Snapshot, Target
 from outpost.features.handoff import Work
 from outpost.features.publication import Publisher
 from outpost.features.runner import Runner
@@ -42,12 +42,17 @@ class Remote(Fixture):
         refs = cast(dict[str, object], self.snapshots()[-1]["refs"])
         refs[REF] = {"sha": sha, "workflows": []}
 
-    def proposals(
-        self, token: SecretStr, repository: str, ref: str
-    ) -> tuple[Pull, ...]:
+    def snapshot(self, token: SecretStr, repository: str, ref: str) -> Snapshot:
         self.authenticate(token, repository, "list")
         assert ref == REF
-        return tuple(self.pulls)
+        if self.race == "read":
+            cast(dict[str, object], self.snapshots()[-1]["protection"])["active"] = (
+                False
+            )
+            self.pulls.append(
+                Pull(REPO, REF, example_bundle()[1], BRANCH, 8, REPO, True, True)
+            )
+        return Snapshot(deepcopy(self.inspect(token, repository)), tuple(self.pulls))
 
     def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
         self.authenticate(token, target.repository, "write")
@@ -241,12 +246,29 @@ def test_read_only(job: Job, grant: str) -> None:
 
 
 # PUB-2
-def test_git_unavailable(job: Job, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("killed", [True, False])
+def test_git_unavailable(
+    job: Job, monkeypatch: pytest.MonkeyPatch, killed: bool, tmp_path: Path
+) -> None:
     runner, remote, sid, token = job
     accept(runner.engine, 1, sid, token)
     with monkeypatch.context() as env:
-        env.setenv("PATH", "/nonexistent")
+        if killed:
+            executable = tmp_path / "git"
+            executable.write_text("#!/bin/sh\nkill -9 $$\n")
+            executable.chmod(0o700)
+        env.setenv("PATH", str(tmp_path))
         runner.tick()
     assert not remote.writes and runner.engine.get(1).state == State.SHIPPING
     runner.tick()
     assert runner.engine.get(1).state == State.SUCCEEDED
+
+
+# PUB-2
+def test_inconsistent_read(job: Job) -> None:
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    remote.move(example_bundle()[1])
+    remote.race = "read"
+    runner.tick()
+    assert runner.engine.get(1).state == State.FAILED and not remote.writes
