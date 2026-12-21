@@ -139,7 +139,7 @@ def require_success(rows: list[dict[str, Any]]) -> None:
             raise OSError("Expected a completed edit and successful test")
 
 
-class _Pipe(RawIOBase):
+class Pipe(RawIOBase):
     """Bound reads from a stream and stop once the agent exits."""
 
     def __init__(
@@ -154,11 +154,14 @@ class _Pipe(RawIOBase):
         return True
 
     def readinto(self, buffer: Any, /) -> int:
-        while not select.select([self._fd], [], [], 0.05)[0]:
-            if self._server.poll() is not None:
-                raise OSError("OpenCode stopped")
+        ready = False
+        while not ready:
+            # Check on every pass so a slow trickle cannot extend the deadline.
             if time.monotonic() > self._deadline:
-                raise TimeoutError("OpenCode stopped responding")
+                raise TimeoutError("OpenCode timed out")
+            ready = bool(select.select([self._fd], [], [], 0.05)[0])
+            if not ready and self._server.poll() is not None:
+                raise OSError("OpenCode stopped")
         data = os.read(self._fd, len(buffer))
         buffer[: len(data)] = data
         return len(data)
@@ -206,7 +209,7 @@ class Agent:
         # Keep stdin open. The server drops a half-closed connection.
         with self.worker.stream(("nc", HOST, str(API_PORT))) as client:
             _send(client, head.encode() + body)
-            pipe = BufferedReader(_Pipe(client, self.process))
+            pipe = BufferedReader(Pipe(client, self.process))
             response = HTTPResponse(cast(Any, _Channel(pipe)))
             try:
                 response.begin()
@@ -242,7 +245,7 @@ class Agent:
             yield listener
 
     def _receive(self, connection: subprocess.Popen[bytes]) -> bytes:
-        pipe = BufferedReader(_Pipe(connection, self.process))
+        pipe = BufferedReader(Pipe(connection, self.process))
         line = pipe.readline(MAX_REQUEST)
         try:
             headers = parse_headers(pipe)
@@ -299,7 +302,7 @@ def server(worker: Worker) -> Generator[Agent]:
     with worker.stream(("sh", "-c", _START)) as process:
         # Pass both through stdin to keep them out of host process listings.
         _send(process, f"{password}\n{json.dumps(config())}\n".encode())
-        pipe = BufferedReader(_Pipe(process, process))
+        pipe = BufferedReader(Pipe(process, process))
         pid = pipe.readline(16).decode().strip()
         if not re.fullmatch("[1-9][0-9]*", pid):
             raise OSError("Expected the OpenCode process ID")

@@ -18,7 +18,7 @@ from outpost.worker.repository import MAX_ANSWER, checkout, proposal
 
 INTERVAL = 5.0
 type Request = Callable[[str, bytes], bytes]
-_ANSWER = (
+READ_ANSWER = (
     f"[ -f answer.txt ] && [ ! -L answer.txt ] && head -c {MAX_ANSWER + 1} answer.txt"
 )
 # Test the committed files in a fresh directory, not the agent's working copy.
@@ -96,7 +96,7 @@ def run(
                     started(agent)
                     repair(agent, prompt, model)
                     check()
-                    answer = worker.run(("sh", "-c", _ANSWER))
+                    answer = worker.run(("sh", "-c", READ_ANSWER))
                     bundle = proposal(repo, base, answer)
                     files = {name: data for name, data, _ in snapshot.files}
                     tested = Snapshot.of(files | {"answer.txt": answer})

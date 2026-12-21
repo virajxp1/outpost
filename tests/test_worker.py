@@ -1,5 +1,7 @@
 import json
+import subprocess
 from collections.abc import Callable
+from pathlib import Path
 from threading import Event
 from time import sleep
 from unittest.mock import MagicMock, patch
@@ -106,6 +108,7 @@ def test_contact_stops_with_agent() -> None:
             raise OSError("temporary transport failure")
         return b""
 
+    assert main.INTERVAL == 5
     with patch.object(main, "INTERVAL", 0.02), main.contact(request, agent) as check:
         for _ in range(2):  # A transport failure alone does not end contact.
             assert beat.wait(2)
@@ -117,3 +120,39 @@ def test_contact_stops_with_agent() -> None:
         assert len(beats) == count
         check()
     agent.kill.assert_not_called()
+
+
+# WORKER-4
+def test_requires_failing_test() -> None:
+    calls: list[str] = []
+
+    def request(action: str, body: bytes) -> bytes:
+        calls.append(action)
+        return b""
+
+    launch = MagicMock()
+    launch.return_value.__enter__.return_value.run.return_value = b""
+    with (
+        patch.object(main, "checkout"),
+        patch.object(main, "server") as server,
+        pytest.raises(OSError, match="failing"),
+    ):
+        main.run(request, "sha", "repair", launch=launch, activity=lambda: None)
+    assert calls == ["base"]
+    server.assert_not_called()
+
+
+# WORKER-3
+@pytest.mark.parametrize("kind", ["file", "large", "symlink", "missing"])
+def test_read_answer(tmp_path: Path, kind: str) -> None:
+    answer = tmp_path / "answer.txt"
+    if kind == "symlink":
+        (tmp_path / "other").write_text("right\n")
+        answer.symlink_to("other")
+    elif kind != "missing":
+        answer.write_bytes(b"x" * (5000 if kind == "large" else 5))
+    result = subprocess.run(
+        ["sh", "-c", main.READ_ANSWER], cwd=tmp_path, capture_output=True, check=False
+    )
+    assert (result.returncode == 0) == (kind in ("file", "large"))
+    assert len(result.stdout) == {"file": 5, "large": 4097}.get(kind, 0)

@@ -2,6 +2,7 @@ import subprocess
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from io import BufferedReader
 from typing import Any, cast
 
 import pytest
@@ -156,13 +157,30 @@ def test_bad_model_request(request_text: str, monkeypatch: pytest.MonkeyPatch) -
 
 
 # WORKER-5
+def test_trickle(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(opencode, "TIMEOUT", 0.3)
+    script = "import time\nwhile True: print(end='x', flush=True); time.sleep(0.02)"
+    with (
+        subprocess.Popen(
+            [sys.executable, "-c", script], stdout=subprocess.PIPE, bufsize=0
+        ) as process,
+        BufferedReader(opencode.Pipe(process, process)) as pipe,
+    ):
+        try:
+            with pytest.raises(TimeoutError):
+                pipe.read(10_000)
+        finally:
+            process.kill()
+
+
+# WORKER-5
 def test_agent_death() -> None:
     container = Container("", http('{"data":{"id":"ses_1"}}'))
     with running(container) as agent:
         agent.process.kill()
         agent.process.wait()
         assert agent.exited()
-        with pytest.raises(OSError, match="stopped"):
+        with pytest.raises(OSError, match="OpenCode stopped$"):
             agent.exchange("repair", 1, lambda _: b"")
 
 
