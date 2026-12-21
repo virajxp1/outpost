@@ -1,163 +1,22 @@
 """Opt-in macOS capture. See docs/architecture/opencode.md for prerequisites."""
 
-import base64
-import hashlib
 import json
-import os
 import re
-import secrets
-import select
-import shutil
-import subprocess
 import tempfile
-import time
-from contextlib import contextmanager
-from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-VERSION = "2.4.6"
-SHA256 = "d70e06a81dd8649f8b7fec89a3064d1f4690b05f356b10df7f0beec3ce6a250f"
+from outpost.worker.opencode import (
+    HOST,
+    TIMEOUT,
+    VERSION,
+    messages,
+    process,
+    prompt,
+    unique_fields,
+)
+
 TRACE = Path(__file__).resolve().parents[1] / "tests/fixtures/opencode/trace.json"
-HOST = "127.0.0.1"
-TIMEOUT = 15
-
-
-def binary():
-    bundled = (
-        Path.home()
-        / "Library/Application Support/com.conductor.app/agent-binaries"
-        / "opencode"
-        / VERSION
-        / "opencode"
-    )
-    path = Path(os.environ.get("OPENCODE_BIN") or shutil.which("opencode") or bundled)
-    if not path.is_file():
-        raise SystemExit(f"Set OPENCODE_BIN to OpenCode {VERSION} for macOS arm64")
-    with path.open("rb") as file:
-        if hashlib.file_digest(file, "sha256").hexdigest() != SHA256:
-            raise SystemExit("Wrong OpenCode binary. Check OPENCODE_BIN and SHA-256")
-    return path.resolve()
-
-
-def config(port):
-    return {
-        "update": "disable",
-        "snapshots": False,
-        "formatter": False,
-        "lsp": False,
-        "agents": {"build": {"system": "Perform the requested edit and test."}},
-        "permissions": [
-            {"action": "*", "resource": "*", "effect": "deny"},
-            {"action": "edit", "resource": "answer.txt", "effect": "allow"},
-            {"action": "shell", "resource": "sh test.sh", "effect": "allow"},
-        ],
-        "providers": {
-            "fixture": {
-                "package": "@opencode/ai/providers/openai-compatible",
-                "settings": {"baseURL": f"http://{HOST}:{port}/v1"},
-                "models": {
-                    "synthetic": {
-                        "capabilities": {"tools": True},
-                        "limit": {"context": 65536, "output": 1024},
-                    }
-                },
-            }
-        },
-    }
-
-
-@contextmanager
-def server(root, provider_port):
-    # Only the fixture port can receive outbound connections from this tree.
-    profile = f"""
-        (version 1) (allow default) (deny network*)
-        (allow network-bind network-inbound (local ip "localhost:*"))
-        (allow network-outbound (remote ip "localhost:{provider_port}"))
-    """
-    password = secrets.token_urlsafe()
-    env = {
-        "HOME": str(root),
-        "TMPDIR": str(root),
-        "PATH": "/usr/bin:/bin",
-        "SHELL": "/bin/bash",
-        "OPENCODE_SERVER_PASSWORD": password,
-        "OPENCODE_DISABLE_MODELS_FETCH": "1",
-        "OPENCODE_DISABLE_AUTOUPDATE": "1",
-        "OPENCODE_DISABLE_CLAUDE_CODE": "1",
-        "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
-        "OPENCODE_CONFIG_CONTENT": json.dumps(config(provider_port)),
-    }
-    cmd = [
-        "/usr/bin/sandbox-exec",
-        "-p",
-        profile,
-        binary(),
-        "serve",
-        "--hostname",
-        HOST,
-        "--port",
-        "0",
-    ]
-    with subprocess.Popen(cmd, env=env, cwd=root, stdout=subprocess.PIPE) as proc:
-        try:
-            if not select.select([proc.stdout], [], [], TIMEOUT)[0]:
-                raise TimeoutError("OpenCode startup")
-            line = proc.stdout.readline().decode().strip()
-            match = re.fullmatch(r"server listening on http://127\.0\.0\.1:(\d+)", line)
-            if not match:
-                raise RuntimeError("OpenCode did not announce a loopback port")
-            auth = base64.b64encode(f"opencode:{password}".encode()).decode()
-
-            def api(path, data=None):
-                http = HTTPConnection(HOST, int(match[1]), timeout=TIMEOUT)
-                try:
-                    headers = {
-                        "Authorization": f"Basic {auth}",
-                        "Content-Type": "application/json",
-                    }
-                    body = json.dumps(data) if data is not None else None
-                    http.request(
-                        "POST" if body else "GET", "/api/" + path, body, headers
-                    )
-                    response = http.getresponse()
-                    if response.status != 200:
-                        raise RuntimeError(f"{path} returned {response.status}")
-                    return json.load(response, object_pairs_hook=unique_fields)
-                finally:
-                    http.close()
-
-            if api("info")["version"] != VERSION:
-                raise RuntimeError("Unexpected server version")
-            yield api
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=TIMEOUT)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-
-
-def prompt(api, text):
-    session = api(
-        "session",
-        {"title": "Example", "model": {"id": "synthetic", "providerID": "fixture"}},
-    )["data"]
-    path = "session/" + session["id"]
-    api(path + "/prompt", {"text": text})
-    return path
-
-
-def messages(api, path, outcome):
-    deadline = time.monotonic() + TIMEOUT
-    while time.monotonic() < deadline:
-        rows = api(path + "/message")["data"]
-        if rows and rows[0]["type"] == "idle":
-            if rows[0]["outcome"] != outcome:
-                raise RuntimeError("Unexpected session outcome")
-            return rows
-        time.sleep(0.05)
-    raise TimeoutError("Session did not return to idle")
 
 
 def stream(i):
@@ -202,13 +61,6 @@ def stream(i):
         start = frame({"role": "assistant", "tool_calls": [tool]})
         reason = "tool_calls"
     return start + frame({}, reason) + "data: [DONE]\n\n"
-
-
-def unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Duplicate JSON field")
-    return fields
 
 
 def exchange(provider, trace, root, interrupt=None):
@@ -256,7 +108,7 @@ def record(root):
     trace = {"version": VERSION, "calls": []}
     with (
         HTTPServer((HOST, 0), BaseHTTPRequestHandler) as provider,
-        server(root, provider.server_port) as api,
+        process(root, provider.server_port, "") as (api, _),
     ):
         provider.socket.settimeout(TIMEOUT)
         task = prompt(api, "Fix answer.txt and run sh test.sh.")

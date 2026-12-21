@@ -91,3 +91,17 @@ event and honor a cancellation event even during a blocked read. The core
 checks access every 50 ms during delivery. It buffers the reply before
 returning it, so callers receive no incremental output. Offline tests add
 synthetic costs to the recording. No network transport ships here.
+
+## Local worker boundary
+
+The [worker check](../spec/worker.md) runs this macOS pin on a private
+copy of the two known fixture files. It ignores project configuration and
+restricts outbound connections to the loopback provider bridge. The bridge
+passes requests through the scoped core model endpoint. Only the launcher
+holds the session token. Each provider request signals agent activity.
+The heartbeat thread never calls that callback.
+
+The repository devcontainer runs the test independently before and after
+the edit. The launcher retains the Docker context until the core requests
+deletion. Running OpenCode itself in Docker and accepting arbitrary
+repositories remain outside this fixture path.

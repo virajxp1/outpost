@@ -2,6 +2,9 @@
 
 ## Runnable surface
 
+The [local worker check](../spec/worker.md) connects the pinned agent to
+the core and verifies the proposed fixture answer inside Docker.
+
 The [CLI](../../src/outpost/surfaces/cli/__init__.py) reads its version from
 installed package metadata. [Contract tests](../../tests/test_cli.py) exercise
 the console script. The [offline task engine](../spec/tasks.md)
