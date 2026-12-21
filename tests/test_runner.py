@@ -355,3 +355,34 @@ def test_recovery_delivery_after_cutoff(tmp_path: Path, clock: Clock) -> None:
     reopened.tick()
     assert fake.recovered == [expected]
     assert engine.get(1).state == State.LOST
+
+
+# TASK-17
+def test_select_before_cleanup(tmp_path: Path, clock: Clock) -> None:
+    class SlowDelete(Fake):
+        def delete(self, session_id: str) -> None:
+            super().delete(session_id)
+            clock.now += 1
+
+    engine = core(tmp_path / "q", 2, clock=clock)
+    fake = SlowDelete()
+    runner = Runner(engine, fake)
+    for number in (1, 2):
+        submit(engine)
+        runner.tick()
+        job, secret = fake.launches[-1]
+        token = secret.get_secret_value()
+        engine.worker_contact(number, job.session_id, token, Signal.READY)
+        engine.save_checkpoint(
+            number,
+            job.session_id,
+            token,
+            BytesIO(example_bundle()[2]),
+            max_bytes=65536,
+            max_commits=1,
+        )
+    clock.now = 60
+    assert len(engine.sweep()) == 2
+    clock.now = 119
+    runner.tick()
+    assert [work.assignment.number for work in fake.recovered] == [1, 2]

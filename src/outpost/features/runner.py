@@ -83,17 +83,38 @@ class Runner:
                 pass  # A concurrent exit owns the outcome.
 
     def _exits(self) -> None:
-        for task in self.engine.pending_exits():
+        exits = self.engine.pending_exits()
+        # Pin every eligible digest before backend I/O can consume another
+        # session's window. Keep only one bundle in memory at a time.
+        selected: dict[int, str] = {}
+        for task in exits:
             if task.state in (State.LOST, State.EXPIRED) and not task.recovered:
                 try:
-                    work = self.engine.collect(task.number)
-                    if work is not None:
-                        self.backend.recover(work)
-                    self.engine.mark_recovered(task.number)
+                    digest = self.engine.select_recovery(task.number)
                 except OSError:
-                    _log.warning("Recovery pending for task %d", task.number)
+                    _log.warning("Checkpoint unavailable for task %d", task.number)
+                    continue
+                if digest is None:
+                    self.engine.mark_recovered(task.number)
+                else:
+                    selected[task.number] = digest
+        for task in exits:
+            if task.number in selected:
+                self._deliver(task.number, selected[task.number])
             if not task.cleaned:
                 self._cleanup(task)
+
+    def _deliver(self, number: int, digest: str) -> None:
+        work = self.engine.checkpoint(number)
+        if work is None or work.digest != digest:
+            _log.warning("Selected checkpoint unavailable for task %d", number)
+            return
+        try:
+            self.backend.recover(work)
+        except OSError:
+            _log.warning("Recovery pending for task %d", number)
+            return
+        self.engine.mark_recovered(number)
 
     def _cleanup(self, task: Task) -> None:
         assert task.session_id is not None
