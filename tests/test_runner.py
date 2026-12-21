@@ -297,3 +297,26 @@ def test_publication_quarantine(tmp_path: Path, clock: Clock) -> None:
     runner.tick()
     assert engine.get(1).state == State.SHIPPING
     assert len(fake.published) == 1 and len(fake.launches) == 2
+
+
+# TASK-15
+def test_admission_outage(tmp_path: Path, clock: Clock) -> None:
+    def admit(request: TaskRequest) -> str:
+        if request.prompt == "offline":
+            raise OSError
+        return example_bundle()[0]
+
+    engine = TaskEngine(tmp_path / "q", capacity=2, clock=clock, admit=admit)
+    engine.set_daily_budget(100)
+    submit(engine)
+    engine.submit(engine.get(1).request.model_copy(update={"prompt": "offline"}))
+    fake = Fake()
+    runner = Runner(engine, fake)
+    runner.tick()
+    sid, _ = fake.ready(engine)
+    runner.tick()
+    clock.now = 60
+    runner.tick()
+    assert fake.deleted == [sid] and len(fake.launches) == 1
+    assert engine.get(1).state == State.LOST
+    assert engine.get(2).state == State.QUEUED

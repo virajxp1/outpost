@@ -57,7 +57,11 @@ class Runner:
             self.engine.sweep()
             self._exits()
             self._publish()
-            task = self.engine.claim(managed=True)
+            try:
+                task = self.engine.claim(managed=True)
+            except OSError:
+                _log.warning("Admission unavailable, retrying next tick")
+                return
             if task is not None:
                 self._launch(task)
                 self._exits()
