@@ -65,9 +65,10 @@ Accept exactly one of `.devcontainer.json` and `.devcontainer/devcontainer.json`
 `image` in the [fixture Dockerfile](../../tests/fixtures/devcontainer/Dockerfile)
 or `"build": {"dockerfile": "Dockerfile"}` beside the config. The first line
 must be that pinned FROM. Each subsequent line is a shell RUN in the
-populated workspace. Only workspace changes persist between commands.
+populated workspace. Commands share the same container until teardown.
+Files, shared memory and background processes can persist between commands.
 This subset creates no image layers and never invokes a Docker builder.
-Allow an optional display name and a postCreateCommand string or argv.
+Ignore the optional name field. Accept a postCreateCommand string or argv.
 No variable substitution, mounts, privileges, environment forwarding or
 additional settings. Config and Dockerfile each have a 64 KiB limit.
 
