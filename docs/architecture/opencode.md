@@ -81,5 +81,13 @@ are covered. The fake supplies illustrative prompt, completion and total
 token counts. Replay checks them against OpenCode's input and output counts.
 They do not measure billable tokens or establish prices. An interrupted
 stream without valid settlement keeps its reservation under the
-[offline gateway contract](../spec/gateway.md). The gateway still accepts
-only its normalized text request.
+[offline gateway contract](../spec/gateway.md).
+
+For chat routes the core supplies a model-specific counter that must include
+message framing and tool schemas. The [adapter](../../src/outpost/adapters/openrouter.py)
+adds provider controls after counting. Its injected transport must deliver
+complete SSE events, include numeric USD `usage.cost` in the final choice
+event and honor a cancellation event even during a blocked read. The core
+checks access every 50 ms during delivery. It buffers the reply before
+returning it, so callers receive no incremental output. Offline tests add
+synthetic costs to the recording. No network transport ships here.

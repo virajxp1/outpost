@@ -142,7 +142,7 @@ devcontainer startup. Example policy values are three concurrent tasks,
 oldest first, a two-hour task limit, 15 minutes without agent activity and an
 eight-hour VM ceiling enforced by the cloud provider.
 
-The [offline gateway](../spec/gateway.md) accepts normalized text requests.
+The [offline gateway](../spec/gateway.md) accepts normalized text requests and the [OpenCode chat subset](opencode.md).
 The core supplies the approved routes, token counters and prices. It verifies
 session access before estimation, when reserving and before releasing a result.
 The reservation commit authorizes one send. Revocation after that point

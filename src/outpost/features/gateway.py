@@ -2,10 +2,13 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from outpost.adapters.openrouter import OpenRouter
 from outpost.features.tasks import TaskEngine
+from outpost.kernel.chat import parse_chat
 from outpost.kernel.tasks import MAX_INT32, within
 
 _MILLION = 1_000_000
@@ -71,14 +74,40 @@ class Route:
 
 
 class Gateway:
-    def __init__(self, engine: TaskEngine, routes: Mapping[str, Route]) -> None:
+    def __init__(
+        self,
+        engine: TaskEngine,
+        routes: Mapping[str, Route],
+        *,
+        chat_routes: Mapping[str, OpenRouter] | None = None,
+    ) -> None:
         self._engine = engine
         self._routes = dict(routes)
+        self._chat_routes = dict(chat_routes or {})
 
-    def complete(
-        self, number: int, session_id: str, token: str, payload: object
-    ) -> str:
-        self._engine.check_worker(number, session_id, token)
+    def _prepare(
+        self, payload: object, check: Callable[[], None]
+    ) -> tuple[Route, ModelRequest]:
+        if isinstance(payload, dict) and "messages" in payload:
+            body = cast(dict[str, object], payload)
+            name = body.get("model")
+            router = self._chat_routes.get(name) if isinstance(name, str) else None
+            if router is None or not router.provider.strip():
+                raise ModelRefused
+            try:
+                model, limit, encoded = parse_chat(body, router.approved_tools)
+            except ValueError:
+                raise ModelRefused from None
+            if model != name:
+                raise ModelRefused
+            return Route(
+                router.zero_retention,
+                router.max_output_tokens,
+                router.input_cents_per_million,
+                router.output_cents_per_million,
+                router.count_input,
+                lambda request: router.send(request.prompt, check),
+            ), ModelRequest(model=model, prompt=encoded, max_output_tokens=limit)
         try:
             request = ModelRequest.model_validate(payload)
         except ValidationError:
@@ -86,7 +115,15 @@ class Gateway:
         route = self._routes.get(request.model)
         if route is None or not request.prompt.strip():
             raise ModelRefused
+        return route, request
 
+    def complete(
+        self, number: int, session_id: str, token: str, payload: object
+    ) -> str:
+        self._engine.check_worker(number, session_id, token)
+        route, request = self._prepare(
+            payload, lambda: self._engine.check_worker(number, session_id, token)
+        )
         cents = route.estimate(request)
         reservation = self._engine.reserve_for_worker(number, session_id, token, cents)
         if reservation is None:
