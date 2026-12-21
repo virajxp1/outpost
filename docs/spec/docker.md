@@ -73,7 +73,9 @@ No variable substitution, mounts, privileges, environment forwarding or
 additional settings. Config and Dockerfile each have a 64 KiB limit.
 
 Stream at most 2,000 files (32 MiB total content) into a fresh 128 MiB
-/workspace tmpfs. Use UID and GID 65534, read-only root, no capabilities,
+executable /workspace tmpfs. After local socket discovery, run Docker with
+an empty client configuration to prevent automatic proxy credential injection.
+Use UID and GID 65534, read-only root, no capabilities,
 no new privileges, no network, one CPU, 512 MiB memory with no extra swap,
 128 processes and a 1,800 second sleep deadline. Each exec permits 60 seconds
 of host waiting and 1 MiB stdout. Exit the context to cancel the session.

@@ -14,7 +14,12 @@ from tempfile import TemporaryFile
 from time import monotonic
 from typing import cast
 
-from outpost.adapters.compute.docker import ALPINE, Docker, DockerError
+from outpost.adapters.compute.docker import (
+    ALPINE,
+    Docker,
+    DockerError,
+    client_environment,
+)
 
 MAX_FILES = 2000
 MAX_BYTES = 32 << 20
@@ -221,11 +226,15 @@ def _exec(command: list[str], data: bytes) -> bytes:
     """Bound even a noisy or stalled repository command on the host."""
     deadline = monotonic() + 60
     try:
-        with TemporaryFile() as upload:
+        with TemporaryFile() as upload, client_environment() as env:
             upload.write(data)
             upload.seek(0)
             with subprocess.Popen(
-                command, stdin=upload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+                command,
+                env=env,
+                stdin=upload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
             ) as process:
                 try:
                     assert process.stdout is not None

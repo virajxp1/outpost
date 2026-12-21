@@ -2,16 +2,48 @@
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
 from outpost.adapters.compute import docker
-from outpost.adapters.compute.devcontainer import DevcontainerError, Snapshot, launch
+from outpost.adapters.compute.devcontainer import (
+    DevcontainerError,
+    Snapshot,
+    Worker,
+    launch,
+)
 
 FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/devcontainer"
+
+
+@contextmanager
+def synthetic_credentials(host: str):
+    with TemporaryDirectory() as config:
+        proxy = {"default": {"httpProxy": "http://outpost-canary.invalid:8080"}}
+        Path(config, "config.json").write_text(json.dumps({"proxies": proxy}))
+        with patch.dict(
+            os.environ,
+            {
+                "GITHUB_TOKEN": "outpost-synthetic-canary",
+                "DOCKER_HOST": host,
+                "DOCKER_CONFIG": config,
+            },
+        ):
+            yield
+
+
+def check_tool(worker: Worker) -> None:
+    assert b"outpost-canary.invalid" not in worker.run(("env",))
+    request = worker.run(("./test.sh",))
+    assert request == b"GET /fixture\n"
+    assert worker.run(("sh", "test.sh", "reply"), data=b"stub-ok\n") == b"PASS\n"
+    with pytest.raises(docker.DockerError):
+        worker.run(("head", "-c", "1048577", "/dev/zero"))
 
 
 def check() -> None:
@@ -51,7 +83,7 @@ def check() -> None:
         baseline = owned()
         assert sentinel in baseline
         with (
-            patch.dict(os.environ, {"GITHUB_TOKEN": "outpost-synthetic-canary"}),
+            synthetic_credentials(host),
             pytest.raises(InterruptedError),
             launch(snapshot) as worker,
         ):
@@ -63,13 +95,7 @@ def check() -> None:
             assert settings["NanoCpus"] == 1_000_000_000
             assert settings["PidsLimit"] == 128
             assert all(m["Type"] == "tmpfs" for m in details["Mounts"] or [])
-            request = worker.run(("sh", "test.sh"))
-            assert request == b"GET /fixture\n"
-            assert (
-                worker.run(("sh", "test.sh", "reply"), data=b"stub-ok\n") == b"PASS\n"
-            )
-            with pytest.raises(docker.DockerError):
-                worker.run(("head", "-c", "1048577", "/dev/zero"))
+            check_tool(worker)
             raise InterruptedError("cancel")
         assert owned() == baseline
 

@@ -5,6 +5,7 @@ import re
 import subprocess
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
+from tempfile import TemporaryDirectory
 from time import sleep
 from uuid import uuid4
 
@@ -54,15 +55,24 @@ class DockerError(Exception):
     """Docker could not start, verify or remove the local worker."""
 
 
+@contextmanager
+def client_environment() -> Generator[dict[str, str]]:
+    """Keep Docker CLI proxy credentials out of containers after socket lookup."""
+    with TemporaryDirectory() as config:
+        yield {"PATH": os.environ.get("PATH", os.defpath), "DOCKER_CONFIG": config}
+
+
 def _binary(*args: str, data: bytes, timeout: float = 15) -> bytes:
     try:
-        result = subprocess.run(
-            ["docker", *args],
-            input=data,
-            capture_output=True,
-            check=True,
-            timeout=timeout,
-        )
+        with client_environment() as env:
+            result = subprocess.run(
+                ["docker", *args],
+                env=env if "--host" in args else None,
+                input=data,
+                capture_output=True,
+                check=True,
+                timeout=timeout,
+            )
     except (OSError, subprocess.SubprocessError):
         raise DockerError("Docker command failed or timed out") from None
     return result.stdout
@@ -135,7 +145,7 @@ class Docker:
             "--memory-swap=512m",
             "--cpus=1",
             "--env=HOME=/workspace",
-            "--tmpfs=/workspace:rw,nosuid,nodev,size=128m,mode=1777",
+            "--tmpfs=/workspace:rw,exec,nosuid,nodev,size=128m,mode=1777",
             "--entrypoint=/bin/sleep",
             ALPINE,
             "1800",

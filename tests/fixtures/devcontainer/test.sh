@@ -1,3 +1,4 @@
+#!/bin/sh
 set -eu
 test "$(id -u)" = 65534
 test "$(pwd)" = /workspace
