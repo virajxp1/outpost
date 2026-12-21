@@ -9,7 +9,7 @@ from pydantic import SecretStr
 from outpost.db.queue import Task
 from outpost.features.handoff import Assignment, Work, assignment
 from outpost.features.tasks import ReservationConflict, ReservationNotFound, TaskEngine
-from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
+from outpost.kernel.tasks import State, TaskConflict, TaskRequest
 
 _log = logging.getLogger(__name__)
 
@@ -77,10 +77,7 @@ class Runner:
             self.backend.launch(job, task.request, token)
         except OSError:
             _log.warning("Launch failed for task %d", task.number)
-            try:
-                self.engine.signal(task.number, job.session_id, Signal.FAILURE)
-            except TaskConflict:
-                pass  # A concurrent exit owns the outcome.
+            self.engine.launch_failed(task.number, job.session_id)
 
     def _exits(self) -> None:
         exits = self.engine.pending_exits()

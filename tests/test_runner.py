@@ -23,15 +23,12 @@ class Fake:
         self.published: list[Work] = []
         self.costs: dict[int, int] = {}
         self.crash = False
-        self.fail_launch = False
         self.retry = False
 
     def launch(
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
     ) -> None:
         self.launches.append((assignment, token))
-        if self.fail_launch:
-            raise OSError
 
     def stop_calls(self, session_id: str) -> dict[int, int]:
         return self.costs
@@ -182,15 +179,37 @@ def test_recovery_window(tmp_path: Path, clock: Clock, delay: int) -> None:
 
 
 # TASK-16
-def test_failed_launch(tmp_path: Path, clock: Clock) -> None:
+@pytest.mark.parametrize(
+    ("elapsed", "expected"),
+    [
+        (0, State.FAILED),
+        (-1, State.FAILED),
+        (360, State.LOST),
+        (3600, State.EXPIRED),
+        (1, State.CANCELLED),
+    ],
+)
+def test_failed_launch(
+    tmp_path: Path, clock: Clock, elapsed: int, expected: State
+) -> None:
+    class Failed(Fake):
+        def launch(
+            self, assignment: Assignment, request: TaskRequest, token: SecretStr
+        ) -> None:
+            super().launch(assignment, request, token)
+            clock.now += elapsed
+            if expected == State.CANCELLED:
+                engine.cancel(assignment.number)
+            raise OSError
+
+    clock.now = 100
     engine = core(tmp_path / "q", 1, clock=clock)
     submit(engine)
-    fake = Fake()
-    fake.fail_launch = True
+    fake = Failed()
     Runner(engine, fake).tick()
     job, secret = fake.launches[0]
     assert fake.deleted == [job.session_id]
-    assert engine.get(1).state == State.FAILED
+    assert engine.get(1).state == expected
     with pytest.raises(SessionDenied):
         engine.check_worker(1, job.session_id, secret.get_secret_value())
 

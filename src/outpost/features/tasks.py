@@ -324,6 +324,15 @@ class TaskEngine:
             now = self._clock()
             return _apply_signal(db, task, signal, now, observed_at)
 
+    def launch_failed(self, number: int, session_id: str) -> None:
+        """Close an ambiguous launch even if the clock regressed during I/O."""
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if task.session_id != session_id or task.state not in _ACTIVE:
+                return
+            now = max(self._clock(), _report_floor(task, include_contact=True))
+            _transition(db, task, _due(task, now) or State.FAILED, now)
+
     def issue_token(self, number: int, session_id: str) -> SecretStr:
         """Trusted bootstrap. Each successful issue replaces the previous token."""
         with self._queue.write() as db:
