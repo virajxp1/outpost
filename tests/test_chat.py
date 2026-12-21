@@ -1,18 +1,15 @@
 import json
-from pathlib import Path
 from typing import Any
 
 import pytest
+from support_chat import request as chat_request
 
 from outpost.kernel.chat import parse_chat
 
-TRACE = Path(__file__).parent / "fixtures/opencode/trace.json"
-
 
 def request(index: int) -> tuple[dict[str, Any], str]:
-    trace = json.loads(TRACE.read_text())
-    body = trace["calls"][index]["request"] | {"tools": trace["tools"]}
-    return body, json.dumps(trace["tools"], sort_keys=True)
+    body = chat_request(index)
+    return body, json.dumps(body["tools"], sort_keys=True)
 
 
 # GATE-5

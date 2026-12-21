@@ -7,18 +7,13 @@ from threading import Event
 import pytest
 from budget_cases import BUDGET_CASES
 from support import Clock, core
+from support_chat import TRACE, request
 from test_gateway import start
 
 from outpost.adapters.openrouter import OpenRouter
 from outpost.features.gateway import Gateway, ModelRefused
 from outpost.features.tasks import SessionDenied, TaskEngine
 from outpost.kernel.tasks import State
-
-TRACE = json.loads((Path(__file__).parent / "fixtures/opencode/trace.json").read_text())
-
-
-def request(index: int) -> dict[str, object]:
-    return TRACE["calls"][index]["request"] | {"tools": TRACE["tools"]}
 
 
 def events(index: int) -> list[str]:
@@ -210,7 +205,9 @@ def test_invalid_cost(engine: TaskEngine, route: OpenRouter, cost: str) -> None:
 
 
 # GATE-6
-@pytest.mark.parametrize("change", ["tool", "arguments", "error", "empty"])
+@pytest.mark.parametrize(
+    "change", ["tool", "arguments", "error", "empty", "lf", "cr", "nan"]
+)
 def test_unsafe_reply_is_charged_but_withheld(
     engine: TaskEngine, route: OpenRouter, change: str
 ) -> None:
@@ -222,6 +219,10 @@ def test_unsafe_reply_is_charged_but_withheld(
             first = first.replace('"edit"', '"write"')
         elif change == "arguments":
             first = first.replace("oldString", "unknown")
+        elif change in ("lf", "cr"):
+            first = first.replace("{", "{\n" if change == "lf" else "{\r", 1)
+        elif change == "nan":
+            final = final.replace('"prompt_tokens":100', '"prompt_tokens":NaN')
         elif change == "error":
             first = first.replace('{"id"', '{"error":{},"id"')
         else:

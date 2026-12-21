@@ -72,11 +72,14 @@ def _completion(
 ) -> dict[str, object] | Withheld:
     chunks: list[object] = []
     parts: list[str] = []
+    invalid_constants: list[str] = []
     cost = None
     for event in events:
         parts.append(event)
         if event == "data: [DONE]\n\n" and cost is not None:
-            if not _safe(chunks, model, allowed):
+            # JSON permits literal line breaks between fields. SSE does not.
+            multiline = any("\r" in part or "\n" in part[:-2] for part in parts)
+            if multiline or invalid_constants or not _safe(chunks, model, allowed):
                 return Withheld(cost)
             return {"text": "".join(parts), "cost_cents": cost}
         if (
@@ -86,7 +89,10 @@ def _completion(
         ):
             raise ValueError("invalid stream")
         chunk = json.loads(
-            event[6:], parse_float=Decimal, object_pairs_hook=unique_fields
+            event[6:],
+            parse_float=Decimal,
+            parse_constant=invalid_constants.append,
+            object_pairs_hook=unique_fields,
         )
         chunks.append(chunk)
         usage = _Billing.model_validate(chunk).usage
