@@ -246,16 +246,21 @@ def test_read_only(job: Job, grant: str) -> None:
 
 
 # PUB-2
-@pytest.mark.parametrize("killed", [True, False])
+@pytest.mark.parametrize("fault", ["signal", "missing", "fatal"])
 def test_git_unavailable(
-    job: Job, monkeypatch: pytest.MonkeyPatch, killed: bool, tmp_path: Path
+    job: Job, monkeypatch: pytest.MonkeyPatch, fault: str, tmp_path: Path
 ) -> None:
     runner, remote, sid, token = job
     accept(runner.engine, 1, sid, token)
     with monkeypatch.context() as env:
-        if killed:
+        if fault != "missing":
             executable = tmp_path / "git"
-            executable.write_text("#!/bin/sh\nkill -9 $$\n")
+            command = (
+                "kill -9 $$"
+                if fault == "signal"
+                else 'if [ "$5" = init ]; then exit 128; fi; exec /usr/bin/git "$@"'
+            )
+            executable.write_text(f"#!/bin/sh\n{command}\n")
             executable.chmod(0o700)
         env.setenv("PATH", str(tmp_path))
         runner.tick()

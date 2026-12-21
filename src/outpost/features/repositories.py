@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from outpost.adapters.git import (
+    SHA1_PATTERN,
     BundleError,
     GitUnavailable,
     git,
@@ -81,14 +82,14 @@ class _Environment(_Evidence):
 
 
 class _Ref(_Evidence):
-    sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    sha: str = Field(pattern=SHA1_PATTERN)
     workflows: list[_Workflow]
 
 
 class _Snapshot(_Evidence):
     repository: str
     default_branch: str
-    tip: str = Field(pattern=r"^[0-9a-f]{40}$")
+    tip: str = Field(pattern=SHA1_PATTERN)
     reviewed_revision: str
     complete: bool
     disposable: bool
