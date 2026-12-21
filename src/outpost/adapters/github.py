@@ -10,6 +10,16 @@ class RepositoryDenied(Exception):
     """No base may be issued. Never forward transport diagnostics."""
 
 
+class InstallationStop(RepositoryDenied):
+    """Operator action required. The fixture adapter never changes an installation."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(
+            f"{reason}. "
+            "Immediately withhold credentials and suspend or uninstall the App"
+        )
+
+
 class InstallationTransport(Protocol):
     """Authenticate both operations with the same installation credential."""
 
@@ -34,7 +44,7 @@ class GitHubApp:
             or self.installation_id <= 0
             or not self._token.get_secret_value().strip()
         ):
-            raise RepositoryDenied("Invalid installation credential")
+            raise InstallationStop("GATE-2: invalid installation credential")
 
     def inspect(self, repository: str) -> object:
         try:
@@ -50,4 +60,4 @@ class GitHubApp:
         except Exception:
             # Leave the handler before raising to discard credential-bearing context.
             pass
-        raise RepositoryDenied("Repository transfer failed")
+        raise InstallationStop("GATE-3: repository transfer failed")

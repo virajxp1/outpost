@@ -34,7 +34,7 @@ class Fixture:
         self.calls: list[str] = []
         self.bundle = b""
         self.fail_at = ""
-        self.evidence: dict[str, object] = {
+        snapshot: dict[str, object] = {
             "repository": REPO,
             "default_branch": BRANCH,
             "tip": sha,
@@ -44,9 +44,6 @@ class Fixture:
             "synthetic_history": True,
             "access": [OWNER],
             "requested": deepcopy(SCOPE),
-            "installed": deepcopy(SCOPE),
-            "installation_id": 17,
-            "credential_type": "installation",
             "protection": {
                 "branch": BRANCH,
                 "active": True,
@@ -58,13 +55,20 @@ class Fixture:
             "default_permissions": "read",
             "fork_write_tokens": False,
             "fork_secrets": False,
-            "workflows": [
-                {
-                    "events": ["push", "pull_request"],
-                    "permissions": "read",
-                    "jobs": ["read", "none"],
-                }
-            ],
+            "refs": {
+                "refs/heads/other": {"sha": "b" * 40, "workflows": []},
+                "refs/tags/other": {"sha": "c" * 40, "workflows": []},
+                f"refs/heads/{BRANCH}": {
+                    "sha": sha,
+                    "workflows": [
+                        {
+                            "events": ["push", "pull_request"],
+                            "permissions": "read",
+                            "jobs": ["read", "none"],
+                        }
+                    ],
+                },
+            },
             "repository_secrets": 0,
             "organization_secrets": 0,
             "environments": [
@@ -72,6 +76,21 @@ class Fixture:
                 {"secrets": 1, "selection": {"branches": [BRANCH], "tags": []}},
             ],
         }
+
+        self.evidence: dict[str, object] = {
+            "recorded": deepcopy(snapshot),
+            "before_install": deepcopy(snapshot),
+            "handoff": snapshot,
+            "installed": deepcopy(SCOPE),
+            "installation_id": 17,
+            "credential_type": "installation",
+        }
+
+    def snapshots(self) -> list[dict[str, object]]:
+        return [
+            cast(dict[str, object], self.evidence[key])
+            for key in ("recorded", "before_install", "handoff")
+        ]
 
     def app(self) -> GitHubApp:
         return GitHubApp(17, SecretStr(TOKEN), self)
@@ -148,25 +167,29 @@ def _put(row: object, parts: list[str], value: object) -> None:
         ("default_permissions", "write"),
         ("fork_write_tokens", True),
         ("fork_secrets", True),
-        ("workflows.0.permissions", "write"),
-        ("workflows.0.jobs", ["read", "write"]),
-        ("workflows.0.jobs", []),
-        ("workflows.0.jobs", ["unknown"]),
+        (f"refs.refs/heads/{BRANCH}.workflows.0.permissions", "write"),
+        (f"refs.refs/heads/{BRANCH}.workflows.0.jobs", ["read", "write"]),
+        (f"refs.refs/heads/{BRANCH}.workflows.0.jobs", []),
+        (f"refs.refs/heads/{BRANCH}.workflows.0.jobs", ["unknown"]),
         ("repository_secrets", 1),
         ("organization_secrets", 1),
         ("repository_secrets", False),
         ("environments.1.selection", None),
         ("environments.1.selection.tags", ["*"]),
         ("environments.1.selection.branches", [BRANCH, "other"]),
-        ("workflows.0.events", []),
-        ("workflows.0.events", ["push", "workflow_run"]),
-        ("workflows.0.events", ["pull_request_target"]),
-        ("workflows.0.events", ["issue_comment"]),
+        (f"refs.refs/heads/{BRANCH}.workflows.0.events", []),
+        (f"refs.refs/heads/{BRANCH}.workflows.0.events", ["push", "workflow_run"]),
+        (f"refs.refs/heads/{BRANCH}.workflows.0.events", ["pull_request_target"]),
+        (f"refs.refs/heads/{BRANCH}.workflows.0.events", ["issue_comment"]),
     ],
 )
 def test_refuse_before_fetch(tmp_path: Path, path: str, value: object) -> None:
     remote = Fixture()
-    _put(remote.evidence, path.split("."), value)
+    if path.split(".")[0] in remote.evidence:
+        _put(remote.evidence, path.split("."), value)
+    else:
+        for snapshot in remote.snapshots():
+            _put(snapshot, path.split("."), value)
     with pytest.raises(RepositoryDenied):
         POLICY.prepare(remote.app(), OWNER, REPO, tmp_path)
     assert remote.calls == ["inspect"] and not list(tmp_path.iterdir())
@@ -174,6 +197,12 @@ def test_refuse_before_fetch(tmp_path: Path, path: str, value: object) -> None:
 
 # REPO-2
 def test_missing_evidence(tmp_path: Path) -> None:
+    for field in Fixture().snapshots()[0]:
+        remote = Fixture()
+        del remote.snapshots()[-1][field]
+        with pytest.raises(RepositoryDenied):
+            POLICY.prepare(remote.app(), OWNER, REPO, tmp_path)
+        assert remote.calls == ["inspect"]
     for field in Fixture().evidence:
         remote = Fixture()
         del remote.evidence[field]
@@ -221,12 +250,14 @@ def test_wrong_base(tmp_path: Path, branch: tuple[Fixture, str]) -> None:
         original + b"junk",
     ):
         remote.bundle = bad
-        with pytest.raises(RepositoryDenied):
+        with pytest.raises(RepositoryDenied, match="withhold credentials"):
             POLICY.prepare(remote.app(), OWNER, REPO, root)
         assert not list(root.iterdir())
     remote.bundle = original
-    remote.evidence.update(tip="b" * 40, reviewed_revision="b" * 40)
-    with pytest.raises(RepositoryDenied):
+    for snapshot in remote.snapshots():
+        snapshot.update(tip="d" * 40, reviewed_revision="d" * 40)
+        _put(snapshot, ["refs", f"refs/heads/{BRANCH}", "sha"], "d" * 40)
+    with pytest.raises(RepositoryDenied, match="withhold credentials"):
         POLICY.prepare(remote.app(), OWNER, REPO, root)
     assert not list(root.iterdir())
 
@@ -237,8 +268,11 @@ def test_wrong_base(tmp_path: Path, branch: tuple[Fixture, str]) -> None:
 )
 def test_invalid_branch(tmp_path: Path, name: str) -> None:
     remote = Fixture()
-    remote.evidence.update(default_branch=name, environments=[])
-    cast(dict[str, object], remote.evidence["protection"])["branch"] = name
+    for snapshot in remote.snapshots():
+        snapshot.update(default_branch=name, environments=[])
+        _put(snapshot, ["protection", "branch"], name)
+        refs = cast(dict[str, object], snapshot["refs"])
+        refs[f"refs/heads/{name}"] = refs.pop(f"refs/heads/{BRANCH}")
     with pytest.raises(RepositoryDenied):
         POLICY.prepare(remote.app(), OWNER, REPO, tmp_path)
     assert remote.calls == ["inspect"] and not list(tmp_path.iterdir())
@@ -299,6 +333,7 @@ def test_private_failure(
     remote.fail_at = operation
     with pytest.raises(RepositoryDenied) as exc:
         POLICY.prepare(remote.app(), OWNER, REPO, tmp_path)
+    assert "withhold credentials and suspend or uninstall" in str(exc.value)
     assert remote.calls[-1] == operation
     assert exc.value.__context__ is None
     assert TOKEN not in "".join(traceback.format_exception(exc.value)) + caplog.text
@@ -384,3 +419,70 @@ def test_pack_limits(
     with pytest.raises(RepositoryDenied):
         POLICY.prepare(remote.app(), OWNER, REPO, root)
     assert not list(root.iterdir())
+
+
+# REPO-5
+@pytest.mark.parametrize("phase", ["before_install", "handoff"])
+@pytest.mark.parametrize("kind", ["heads", "tags"])
+@pytest.mark.parametrize("change", ["add", "delete", "move"])
+def test_inventory_drift(tmp_path: Path, phase: str, kind: str, change: str) -> None:
+    remote = Fixture()
+    snapshot = cast(dict[str, object], remote.evidence[phase])
+    refs = cast(dict[str, object], snapshot["refs"])
+    ref = f"refs/{kind}/other"
+    if change == "add":
+        refs[ref + "-new"] = refs[ref]
+    elif change == "delete":
+        del refs[ref]
+    else:
+        _put(refs, [ref, "sha"], "e" * 40)
+    if phase == "before_install":
+        with pytest.raises(RepositoryDenied, match="uninstalled"):
+            POLICY.preflight(remote.evidence["recorded"], snapshot)
+        assert not remote.calls
+    with pytest.raises(
+        RepositoryDenied, match="withhold credentials and suspend or uninstall"
+    ):
+        POLICY.prepare(remote.app(), OWNER, REPO, tmp_path)
+    assert remote.calls == ["inspect"] and not list(tmp_path.iterdir())
+
+
+# REPO-5
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("protection.active", False),
+        ("access", [OWNER, "other"]),
+        ("complete", False),
+        ("requested.selection", "all"),
+        ("refs.refs/heads/other.workflows", None),
+        (
+            "refs.refs/tags/other.workflows",
+            [{"events": ["workflow_run"], "permissions": "read", "jobs": ["read"]}],
+        ),
+        (
+            "refs.refs/heads/other.workflows",
+            [{"events": ["push"], "permissions": "read", "jobs": ["write"]}],
+        ),
+        ("refs.refs/tags/other.sha", "0" * 40),
+        ("refs.refs/tags/other.sha", "invalid"),
+    ],
+)
+def test_preflight(path: str, value: object) -> None:
+    remote = Fixture()
+    for phase in ("recorded", "before_install", "handoff"):
+        _put(remote.evidence[phase], path.split("."), value)
+    with pytest.raises(RepositoryDenied, match="uninstalled"):
+        POLICY.preflight(remote.evidence["recorded"], remote.evidence["before_install"])
+    assert not remote.calls
+    with pytest.raises(RepositoryDenied, match="withhold credentials"):
+        POLICY.check(remote.app(), OWNER, REPO)
+
+
+# REPO-5
+def test_settings_drift() -> None:
+    remote = Fixture()
+    POLICY.preflight(remote.evidence["recorded"], remote.evidence["before_install"])
+    _put(remote.evidence["handoff"], ["environments"], [])
+    with pytest.raises(RepositoryDenied, match="withhold credentials"):
+        POLICY.check(remote.app(), OWNER, REPO)

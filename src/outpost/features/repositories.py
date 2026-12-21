@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from outpost.adapters.git import BundleError, git, index_pack, require_commit
-from outpost.adapters.github import GitHubApp
+from outpost.adapters.github import GitHubApp, InstallationStop
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
 
@@ -68,7 +68,12 @@ class _Environment(_Evidence):
     selection: _Selection | None
 
 
-class _Review(_Evidence):
+class _Ref(_Evidence):
+    sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    workflows: list[_Workflow]
+
+
+class _Snapshot(_Evidence):
     repository: str
     default_branch: str
     tip: str = Field(pattern=r"^[0-9a-f]{40}$")
@@ -78,37 +83,28 @@ class _Review(_Evidence):
     synthetic_history: bool
     access: list[str]
     requested: _Scope
-    installed: _Scope
-    installation_id: int
-    credential_type: Literal["installation"]
     protection: _Protection
     default_permissions: Literal["read"]
     fork_write_tokens: bool
     fork_secrets: bool
-    workflows: list[_Workflow]
+    refs: dict[str, _Ref]
     repository_secrets: int
     organization_secrets: int
     environments: list[_Environment]
 
-    def verify(self, owner: str, repository: str, installation_id: int) -> None:
+    def verify(self, owner: str, repository: str) -> None:
         if (
             not self.complete
             or self.repository != repository
             or self.reviewed_revision != self.tip
             or self.tip == "0" * 40
         ):
-            raise RepositoryDenied("Incomplete or stale repository review")
+            raise RepositoryDenied("GATE-1 through GATE-6: incomplete or stale review")
         if not self.disposable or not self.synthetic_history or self.access != [owner]:
             raise RepositoryDenied(
                 "GATE-1: expected a disposable owner-only repository"
             )
-        if (
-            self.installation_id != installation_id
-            or self.installed != self.requested
-            or self.installed.account != repository.split("/")[0]
-            or self.installed.repositories != [repository]
-        ):
-            raise RepositoryDenied("GATE-2: installation scope mismatch")
+        self.verify_refs()
         rule = self.protection
         if (
             rule.branch != self.default_branch
@@ -131,6 +127,45 @@ class _Review(_Evidence):
             )
         ):
             raise RepositoryDenied("GATE-5: exposed secrets")
+
+    def verify_refs(self) -> None:
+        default = self.refs.get(f"refs/heads/{self.default_branch}")
+        if default is None or default.sha != self.tip:
+            raise RepositoryDenied("GATE-3: default branch missing or stale")
+        with TemporaryDirectory() as empty:
+            for name, ref in self.refs.items():
+                if (
+                    not name.startswith(("refs/heads/", "refs/tags/"))
+                    or name == "refs/heads/HEAD"
+                    or name.startswith("refs/heads/-")
+                    or "\0" in name
+                    or ref.sha == "0" * 40
+                ):
+                    raise RepositoryDenied("GATE-4/6: invalid ref inventory")
+                try:
+                    git(Path(empty), "check-ref-format", name)
+                except BundleError:
+                    raise RepositoryDenied("GATE-4/6: invalid ref name") from None
+
+
+class _Preflight(_Evidence):
+    recorded: _Snapshot
+    before_install: _Snapshot
+
+    def verify(self, owner: str, repository: str) -> None:
+        self.recorded.verify(owner, repository)
+        if self.recorded != self.before_install:
+            raise RepositoryDenied("GATE-1 through GATE-6: pre-install drift")
+        request = self.recorded.requested
+        if request.account != owner or request.repositories != [repository]:
+            raise RepositoryDenied("GATE-2: incorrect requested scope")
+
+
+class _Review(_Preflight):
+    handoff: _Snapshot
+    installed: _Scope
+    installation_id: int
+    credential_type: Literal["installation"]
 
 
 @dataclass(frozen=True)
@@ -156,27 +191,40 @@ class RepositoryPolicy:
         if not (_name(self.owner) and account == self.owner and _name(name)):
             raise RepositoryDenied("Repository must be OWNER/REPO for the owner")
 
+    def preflight(self, recorded: object, before_install: object) -> None:
+        """Check operator evidence before any installation or credential exists."""
+        try:
+            checks = _Preflight.model_validate(
+                {"recorded": recorded, "before_install": before_install}
+            )
+            checks.verify(self.owner, self.repository)
+            return
+        except ValidationError:
+            reason = "GATE-1 through GATE-6: incomplete or unsafe evidence"
+        except RepositoryDenied as error:
+            reason = str(error)
+        raise RepositoryDenied(f"{reason}. Leave the App uninstalled")
+
     def check(self, app: GitHubApp, owner: str, repository: str) -> Base:
         """Recheck all evidence without transferring history or admitting work."""
         if owner != self.owner or repository != self.repository:
             raise RepositoryDenied("Owner or repository not allowed")
         try:
             review = _Review.model_validate(app.inspect(repository))
+            review.verify(owner, repository)
+            if review.handoff != review.recorded:
+                raise RepositoryDenied("GATE-1 through GATE-6: handoff drift")
+            if (
+                review.installation_id != app.installation_id
+                or review.installed != review.recorded.requested
+            ):
+                raise RepositoryDenied("GATE-2: installation scope mismatch")
+            return Base(repository, review.handoff.default_branch, review.handoff.tip)
         except ValidationError:
-            review = None
-        if review is None:
-            raise RepositoryDenied("Missing or unsafe repository evidence")
-        review.verify(owner, repository, app.installation_id)
-        branch = review.default_branch
-        if branch == "HEAD" or branch.startswith("-") or "\0" in branch:
-            raise RepositoryDenied("Invalid default branch")
-        try:
-            # An empty directory keeps Git from discovering a nearby repository.
-            with TemporaryDirectory() as empty:
-                git(Path(empty), "check-ref-format", f"refs/heads/{branch}")
-        except BundleError:
-            raise RepositoryDenied("Invalid default branch") from None
-        return Base(repository, branch, review.tip)
+            reason = "GATE-1 through GATE-6: incomplete or unsafe evidence"
+        except RepositoryDenied as error:
+            reason = str(error)
+        raise InstallationStop(reason)
 
     def prepare(
         self, app: GitHubApp, owner: str, repository: str, root: Path
@@ -191,7 +239,7 @@ class RepositoryPolicy:
             or len(data) > MAX_BASE_BYTES
             or not data.startswith(header + b"PACK")
         ):
-            raise RepositoryDenied("Expected only the reviewed default branch")
+            raise InstallationStop("GATE-3: expected only the reviewed default branch")
 
         path = Path(mkdtemp(dir=root))
         try:
@@ -212,4 +260,4 @@ class RepositoryPolicy:
             return Mirror(base, path)
         except (BundleError, RepositoryDenied, OSError):
             rmtree(path)
-            raise RepositoryDenied("Invalid base transfer") from None
+            raise InstallationStop("GATE-3: invalid base transfer") from None
