@@ -60,7 +60,25 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def _check_arguments(function: _Function) -> None:
+class _Definition(BaseModel):
+    name: Literal["edit", "shell", "opencode_worktree_remove", "write"]
+
+
+class _Tool(BaseModel):
+    type: Literal["function"]
+    function: _Definition
+
+
+def tool_names(tools: list[dict[str, JsonValue]]) -> set[str]:
+    names = {_Tool.model_validate(tool).function.name for tool in tools}
+    if len(names) != len(tools):
+        raise ValueError
+    return names
+
+
+def _check_arguments(function: _Function, allowed: set[str]) -> None:
+    if function.name not in allowed:
+        raise ValueError
     fields = (
         {"path", "oldString", "newString"} if function.name == "edit" else {"command"}
     )
@@ -71,7 +89,9 @@ def _check_arguments(function: _Function) -> None:
         raise ValueError
 
 
-def _check_history(messages: list[_Text | _Assistant | _Result]) -> None:
+def _check_history(
+    messages: list[_Text | _Assistant | _Result], allowed: set[str]
+) -> None:
     for message, role in zip(messages[:2], ("system", "user"), strict=True):
         if (
             not isinstance(message, _Text)
@@ -87,7 +107,7 @@ def _check_history(messages: list[_Text | _Assistant | _Result]) -> None:
         if call.id in seen or call.id != result.tool_call_id:
             raise ValueError
         seen.add(call.id)
-        _check_arguments(call.function)
+        _check_arguments(call.function, allowed)
 
 
 def parse_chat(payload: object, approved_tools: str) -> tuple[str, int, str]:
@@ -98,7 +118,7 @@ def parse_chat(payload: object, approved_tools: str) -> tuple[str, int, str]:
             raise ValueError
         if json.dumps(chat.tools, sort_keys=True, allow_nan=False) != approved_tools:
             raise ValueError
-        _check_history(chat.messages)
+        _check_history(chat.messages, tool_names(chat.tools))
         return (
             chat.model,
             chat.max_completion_tokens,
@@ -122,11 +142,11 @@ class _TextDelta(_Strict):
     content: str = Field(min_length=1)
 
 
-def check_delta(delta: object, finish: str | None) -> None:
+def check_delta(delta: object, finish: str | None, allowed: set[str]) -> None:
     if finish == "stop":
         _TextDelta.model_validate(delta)
     elif finish == "tool_calls":
         tool = _ToolDelta.model_validate(delta)
-        _check_arguments(tool.tool_calls[0].function)
+        _check_arguments(tool.tool_calls[0].function, allowed)
     else:
         raise ValueError

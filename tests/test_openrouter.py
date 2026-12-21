@@ -231,3 +231,27 @@ def test_unsafe_reply_is_charged_but_withheld(
     with pytest.raises(ModelRefused):
         gateway(engine, replace(route, transport=send)).complete(*access, request(0))
     assert engine.spent_today() == 1
+
+
+# GATE-5, GATE-6
+def test_edit_only(engine: TaskEngine, route: OpenRouter) -> None:
+    access = start(engine)
+    tools = [t for t in TRACE["tools"] if t["function"]["name"] == "edit"]
+    calls: list[str] = []
+
+    def send(body: str, abort: Event) -> Iterable[str]:
+        calls.append(body)
+        return events(1)
+
+    client = gateway(
+        engine,
+        replace(
+            route, approved_tools=json.dumps(tools, sort_keys=True), transport=send
+        ),
+    )
+    with pytest.raises(ModelRefused):
+        client.complete(*access, request(2) | {"tools": tools})
+    assert not calls and engine.spent_today() == 0
+    with pytest.raises(ModelRefused):
+        client.complete(*access, request(0) | {"tools": tools})
+    assert len(calls) == engine.spent_today() == 1

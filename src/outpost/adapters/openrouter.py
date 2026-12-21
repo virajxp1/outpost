@@ -8,7 +8,7 @@ from threading import Event, Thread
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from outpost.kernel.chat import check_delta, unique_fields
+from outpost.kernel.chat import check_delta, tool_names, unique_fields
 
 
 class _Usage(BaseModel):
@@ -41,11 +41,11 @@ class Withheld:
     cost_cents: int
 
 
-def _safe(chunks: list[object], model: str) -> bool:
+def _safe(chunks: list[object], model: str, allowed: set[str]) -> bool:
     try:
         first, last = map(_Chunk.model_validate, chunks)
         start, end = first.choices[0], last.choices[0]
-        check_delta(start.delta, end.finish_reason)
+        check_delta(start.delta, end.finish_reason, allowed)
         return (
             first.id == last.id
             and first.model == last.model == model
@@ -67,14 +67,16 @@ def reported_cents(usd: object) -> int:
     return int(amount.quantize(Decimal(".01"), rounding=ROUND_CEILING) * 100)
 
 
-def _completion(events: Iterable[str], model: str) -> dict[str, object] | Withheld:
+def _completion(
+    events: Iterable[str], model: str, allowed: set[str]
+) -> dict[str, object] | Withheld:
     chunks: list[object] = []
     parts: list[str] = []
     cost = None
     for event in events:
         parts.append(event)
         if event == "data: [DONE]\n\n" and cost is not None:
-            if not _safe(chunks, model):
+            if not _safe(chunks, model, allowed):
                 return Withheld(cost)
             return {"text": "".join(parts), "cost_cents": cost}
         if (
@@ -129,7 +131,11 @@ class OpenRouter:
         watcher = Thread(target=watch)
         watcher.start()
         try:
-            return _completion(self.transport(json.dumps(body), abort), body["model"])
+            return _completion(
+                self.transport(json.dumps(body), abort),
+                body["model"],
+                tool_names(body["tools"]),
+            )
         finally:
             finished.set()
             watcher.join()
