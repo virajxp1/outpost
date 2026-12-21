@@ -122,6 +122,15 @@ async def cancel_transfer(core, path, auth, data):
     raise PermissionError("cancelled")
 
 
+def expected(scenario, record, error):
+    denied = isinstance(error, PermissionError)
+    if scenario == "kill":
+        return record.killed and not denied
+    return denied and str(error) == {"refuse": "model", "cancel": "cancelled"}.get(
+        scenario
+    )
+
+
 def drive(core, backend, prompt, scenario, record):
     """Run the worker over the core's HTTP surface and return a closed session."""
     job, token = backend.launches[0]
@@ -156,11 +165,15 @@ def drive(core, backend, prompt, scenario, record):
             launch=backend.boot,
             activity=lambda: record.activity.append(monotonic()),
         )
-    except (RuntimeError, OSError):
-        if scenario == "success":
+    except OSError as error:
+        if not expected(scenario, record, error):
             raise
     else:
         assert scenario == "success"
+    finally:
+        # The core hides provider failures from the worker. Surface them here.
+        if record.failure:
+            raise record.failure
     return job, lambda: client.post(path + "heartbeat").status_code
 
 
@@ -171,6 +184,8 @@ class Record:
     calls: list = field(default_factory=list)
     beats: list = field(default_factory=list)
     refused: list = field(default_factory=list)
+    killed: bool = False
+    failure: BaseException | None = None
 
 
 def check(root, backend, scenario):
@@ -241,6 +256,13 @@ def verify_result(scenario, engine, root, job, record, backend):
 
 def provider(scenario, record):
     def upstream(encoded, abort):
+        try:
+            return respond(encoded, abort)
+        except BaseException as error:
+            record.failure = error
+            raise
+
+    def respond(encoded, abort):
         index = len(record.calls)
         record.calls.append(json.loads(encoded))
         if scenario == "kill":
@@ -248,6 +270,7 @@ def provider(scenario, record):
             before = len(record.beats)
             assert not abort.wait(6)
             assert len(record.beats) == before
+            record.killed = True
             print("dead agent: no heartbeat during its model call")
         if scenario == "success" and index == 0:
             start = monotonic()

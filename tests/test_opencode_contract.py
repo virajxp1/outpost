@@ -235,6 +235,6 @@ def test_capture_duplicate() -> None:
     request = trace["calls"][0]["request"] | {"tools": trace["tools"]}
     body = b'{"model":"unexpected",' + json.dumps(request).encode()[1:]
     recording: dict[str, object] = {"calls": []}
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Duplicate JSON field"):
         capture(recording, body)
     assert recording == {"calls": []}

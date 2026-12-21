@@ -56,7 +56,7 @@ class _Chat(_Strict):
 def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     fields = dict(pairs)
     if len(fields) != len(pairs):
-        raise ValueError
+        raise ValueError("Duplicate JSON field")
     return fields
 
 
