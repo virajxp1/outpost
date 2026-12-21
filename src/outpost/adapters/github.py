@@ -25,6 +25,10 @@ class InspectionUnavailable(InstallationStop):
     """Transient inspection failure."""
 
 
+class TransportFault(Exception):
+    """The transport broke its contract. Carries only the error's type name."""
+
+
 class InstallationTransport(Protocol):
     """Authenticate both operations with the same installation credential."""
 
@@ -79,8 +83,10 @@ class GitHubApp:
             return operation(self._writer())
         except RepositoryDenied:
             failure: Exception = RepositoryDenied("Publication denied")
-        except Exception:
+        except OSError:
             failure = OSError("Publication unavailable")
+        except Exception as error:
+            failure = TransportFault(type(error).__name__)
         raise failure
 
     def snapshot(self, repository: str, ref: str) -> "Snapshot":

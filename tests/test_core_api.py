@@ -3,13 +3,15 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from support import proposal
+from support import accept, proposal
+from test_publication import Remote
 from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake
 
 from outpost.adapters.git import git
 from outpost.app import Core
 from outpost.features.gateway import Route
+from outpost.features.handoff import Work
 from outpost.kernel.tasks import State
 
 
@@ -280,3 +282,97 @@ def test_interrupted_upload(
     asyncio.run(core.worker(scope, receive, send))
     assert sent[0]["status"] == (400 if disconnect else 408)
     assert engine.get(1).state == State.RUNNING and engine.checkpoint(1) is None
+
+
+class Wired(Fake):
+    """Delegate delivery to the core's publisher, as a live backend must."""
+
+    core: Core
+
+    def publish(self, work: Work) -> str | None:
+        return self.core.publisher.publish(work)
+
+    def recover(self, work: Work) -> None:
+        self.core.publisher.recover(work)
+
+
+def wired(path: Path, remote: Remote) -> tuple[Core, Wired, TestClient]:
+    backend = Wired()
+    core = Core(path, SecretStr("a" * 32), POLICY, remote.app(), backend, {})
+    backend.core = core
+    core.runner.engine.set_daily_budget(100)
+    owner = TestClient(core.owner)
+    owner.headers["Authorization"] = "Bearer " + "a" * 32
+    return core, backend, owner
+
+
+TASK = dict(repository=REPO, prompt="test", budget_cents=10, time_limit_seconds=120)
+
+
+def shipping(path: Path, remote: Remote) -> tuple[Core, TestClient]:
+    core, backend, owner = wired(path, remote)
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    core.runner.tick()
+    accept(core.runner.engine, 1, *backend.ready(core.runner.engine))
+    return core, owner
+
+
+# API-4 PUB-4
+@pytest.mark.usefixtures("validation_cli")
+def test_admit_after_publication(tmp_path: Path) -> None:
+    remote = Remote()
+    core, owner = shipping(tmp_path / "db", remote)
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    core.runner.tick()
+    engine = core.runner.engine
+    assert engine.get(1).state == State.SUCCEEDED
+    assert engine.get(2).state == State.STARTING
+    assert owner.post("/tasks", json=TASK).status_code == 201
+
+
+# API-4
+@pytest.mark.usefixtures("validation_cli")
+def test_publisher_stop_blocks_core(tmp_path: Path) -> None:
+    remote = Remote()
+    core, owner = shipping(tmp_path / "db", remote)
+    remote.move("e" * 40, "refs/heads/new")
+    core.runner.tick()
+    assert core.runner.engine.get(1).state == State.FAILED
+    del remote.refs()["refs/heads/new"]
+    calls = remote.calls.copy()
+    assert owner.post("/tasks", json=TASK).status_code == 403
+    _, _, owner = wired(tmp_path / "db", remote)
+    assert owner.post("/tasks", json=TASK).status_code == 403
+    assert remote.calls == calls
+
+
+# API-4
+@pytest.mark.usefixtures("validation_cli")
+def test_core_stop_blocks_publisher(tmp_path: Path) -> None:
+    remote = Remote()
+    core, owner = shipping(tmp_path / "db", remote)
+    remote.move("e" * 40, "refs/heads/new")
+    assert owner.post("/tasks", json=TASK).status_code == 403
+    del remote.refs()["refs/heads/new"]
+    calls = remote.calls.copy()
+    core.runner.tick()
+    reopened, _, _ = wired(tmp_path / "db", remote)
+    reopened.runner.tick()
+    # Accepted work waits for the operator instead of failing.
+    assert reopened.runner.engine.get(1).state == State.SHIPPING
+    assert remote.calls == calls and not remote.writes
+    (tmp_path / "db.installation-stop").unlink()
+    restarted, _, _ = wired(tmp_path / "db", remote)
+    restarted.runner.tick()
+    assert restarted.runner.engine.get(1).state == State.SUCCEEDED
+
+
+# API-4
+def test_outage_is_not_a_stop(tmp_path: Path) -> None:
+    remote = Remote()
+    _, _, owner = wired(tmp_path / "db", remote)
+    remote.fail_at = "inspect"
+    assert owner.post("/tasks", json=TASK).status_code == 403
+    assert not (tmp_path / "db.installation-stop").exists()
+    remote.fail_at = ""
+    assert owner.post("/tasks", json=TASK).status_code == 201

@@ -84,6 +84,9 @@ The backend reports confirmed costs only. Unknown charges remain reserved.
 Only offline fixtures implement the backend. Delegate publication and
 checkpoint delivery to the [publisher](../spec/publication.md). It checks
 the branch against the gated ref inventory and the committed bundle.
+The core gives admission, base transfer and publication the same
+[installation](../../src/outpost/features/installation.py), so a stop in one
+blocks all three. The task database supplies the refs Outpost may have pushed.
 The transport must condition each write on unchanged safeguards, default
 branch, task head and absence of a pull. The runner records the outcome
 after the publisher reads back the remote state.

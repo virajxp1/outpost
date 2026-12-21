@@ -16,6 +16,7 @@ from sqlmodel import Session, col, func, select, update
 from outpost.adapters.git import SHA1_PATTERN
 from outpost.db.queue import Artifact, Event, Queue, Reservation, Task
 from outpost.features import handoff, sessions
+from outpost.features.retries import Retries
 from outpost.features.sessions import SessionDenied
 from outpost.kernel.tasks import (
     MAX_INT32,
@@ -212,6 +213,7 @@ class TaskEngine:
         self._capacity = capacity
         self._clock = clock
         self._admit = admit
+        self.retries = Retries(clock)
 
     def submit_probe(self, request: TaskRequest) -> Task:
         """A disposable fixture is never eligible for ordinary dispatch."""
@@ -585,8 +587,33 @@ class TaskEngine:
                 .order_by(col(Task.number))
             )
             return [
-                task for task in pending if self._work(db, task, final=True) is not None
+                task
+                for task in pending
+                if self.retries.due(task.number)
+                and self._work(db, task, final=True) is not None
             ]
+
+    def published(self, repository: str) -> dict[str, str]:
+        """Map each ref the core may have pushed to the only tip it would push.
+
+        A result becomes eligible in the transaction that enters SHIPPING and
+        a checkpoint once recovery pins it, both before any remote write.
+        """
+        with Session(self._queue.engine) as db:
+            rows = db.exec(
+                select(Task, Artifact).where(
+                    Artifact.number == Task.number,
+                    ~col(Task.probe),
+                    col(Artifact.final)
+                    | (col(Artifact.digest) == col(Task.recovery_digest)),
+                )
+            ).all()
+            return {
+                assigned.ref: artifact.tip
+                for task, artifact in rows
+                if (assigned := handoff.assignment(task)) is not None
+                and assigned.repository == repository
+            }
 
     def finish_publication(self, number: int, draft_url: str | None) -> Task:
         """Record a verified draft or a definitive failure. Leave retries pending."""
@@ -619,7 +646,7 @@ class TaskEngine:
             recovery = col(Task.state).in_((State.LOST, State.EXPIRED)) & ~col(
                 Task.recovered
             )
-            return db.exec(
+            exits = db.exec(
                 select(Task)
                 .where(
                     col(Task.managed),
@@ -627,7 +654,13 @@ class TaskEngine:
                     ~col(Task.cleaned) | recovery,
                 )
                 .order_by(col(Task.number))
-            ).all()
+            )
+            # Cleanup never waits for a delivery that is backing off.
+            return [
+                task
+                for task in exits
+                if not task.cleaned or self.retries.due(task.number)
+            ]
 
     def _collection_open(self, exited_at: float) -> bool:
         elapsed = self._clock() - exited_at
