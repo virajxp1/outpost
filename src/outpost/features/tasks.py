@@ -246,15 +246,16 @@ class TaskEngine:
                 .order_by(col(Event.sequence))
             ).all()
 
-    def _candidate(self, db: Session, now: float) -> Task | None:
+    def _candidate(self, db: Session, now: float, managed: bool) -> Task | None:
         if self._capacity is None:
             raise ValueError("claim requires a configured capacity")
         budget = _daily_budget(db)
         if budget is None:
             raise ValueError("claim requires a daily budget")
-        active = (
-            select(func.count()).select_from(Task).where(col(Task.state).in_(_ACTIVE))
-        )
+        occupied = col(Task.state).in_(_ACTIVE)
+        if managed:
+            occupied |= col(Task.managed) & ~col(Task.cleaned)
+        active = select(func.count()).select_from(Task).where(occupied)
         if (
             db.exec(active).one() >= self._capacity
             or _total_cents(db, _on_day(now)) >= budget
@@ -267,10 +268,10 @@ class TaskEngine:
             .limit(1)
         ).first()
 
-    def claim(self, *, probe: bool = False) -> Task | None:
+    def claim(self, *, probe: bool = False, managed: bool = False) -> Task | None:
         """Resolve a fresh base outside the lock. Never transfer it to another job."""
         with self._queue.write() as db:
-            candidate = self._candidate(db, self._clock())
+            candidate = self._candidate(db, self._clock(), managed)
             if candidate is None or candidate.probe != probe:
                 return None
             # Both checkpoint and final validation require a supported Git root.
@@ -285,7 +286,7 @@ class TaskEngine:
             return None
         with self._queue.write() as db:
             now = self._clock()
-            task = self._candidate(db, now)
+            task = self._candidate(db, now, managed)
             if (
                 task is None
                 or task.probe
@@ -293,6 +294,7 @@ class TaskEngine:
                 or task.request_json != candidate.request_json
             ):
                 return None
+            task.managed = managed
             task.base = base
             return _transition(db, task, State.STARTING, now)
 
@@ -394,7 +396,9 @@ class TaskEngine:
             budget = _reservation_budget(db)
             return _reserve(db, task, cents, budget, self._clock())
 
-    def settle(self, reservation_id: int, cents: int) -> None:
+    def settle(
+        self, reservation_id: int, cents: int, *, number: int | None = None
+    ) -> None:
         """Record reported cost, even after the task closes."""
         if not within(cents, 0, MAX_INT32):
             raise ValueError("invalid cents")
@@ -404,7 +408,9 @@ class TaskEngine:
                 if _valid_rowid(reservation_id)
                 else None
             )
-            if reservation is None:
+            if reservation is None or (
+                number is not None and number != reservation.number
+            ):
                 raise ReservationNotFound
             if reservation.settled_cents not in (None, cents):
                 raise ReservationConflict("reservation already settled")
@@ -597,3 +603,49 @@ class TaskEngine:
             ):
                 raise ValueError("invalid draft URL for this repository")
             return _transition(db, task, State.SUCCEEDED, self._clock(), draft_url)
+
+    def pending_exits(self) -> Sequence[Task]:
+        """A session ID is the durable compute key, even across a launch crash."""
+        with Session(self._queue.engine) as db:
+            recovery = col(Task.state).in_((State.LOST, State.EXPIRED)) & ~col(
+                Task.recovered
+            )
+            return db.exec(
+                select(Task)
+                .where(
+                    col(Task.managed),
+                    col(Task.state).not_in(_ACTIVE),
+                    ~col(Task.cleaned) | recovery,
+                )
+                .order_by(col(Task.number))
+            ).all()
+
+    def collect(self, number: int) -> handoff.Work | None:
+        """Only read previously committed bytes, within 60s of the exit."""
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if task.state not in (State.LOST, State.EXPIRED) or task.recovered:
+                return None
+            at = db.exec(
+                select(Event.at).where(
+                    Event.number == number, Event.state == task.state
+                )
+            ).one()
+            if not 0 <= self._clock() - at < 60:
+                return None
+            work = self._work(db, task, final=False)
+            return work if 0 <= self._clock() - at < 60 else None
+
+    def mark_recovered(self, number: int) -> None:
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if task.state not in (State.LOST, State.EXPIRED):
+                raise TaskConflict("no recovery due")
+            task.recovered = True
+
+    def mark_cleaned(self, number: int) -> None:
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if not task.managed or task.state in _ACTIVE:
+                raise TaskConflict("no cleanup due")
+            task.cleaned = True
