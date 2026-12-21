@@ -64,8 +64,54 @@ def test_session(monkeypatch: pytest.MonkeyPatch):
         "--pids-limit=128",
     } <= set(calls[0])
     assert "ps" in calls[-1]
+    assert not any("--mount" in arg for arg in calls[0])
     with pytest.raises(docker.DockerError):
         worker.run(("true",))
+    with pytest.raises(docker.DockerError), worker.stream(("true",)):
+        pytest.fail("inactive session opened a stream")
+
+
+# DEV-3
+def test_opencode_mount(monkeypatch: pytest.MonkeyPatch):
+    calls: list[tuple[str, ...]] = []
+
+    def call(*args: str, **kwargs: object) -> str:
+        calls.append(args)
+        return "a" * 64 if "run" in args else ""
+
+    monkeypatch.setenv("DOCKER_HOST", "unix:///fake")
+    monkeypatch.setattr(docker, "_call", call)
+    with docker.Docker().devcontainer() as _:
+        pass
+    plain = calls[0]
+    calls.clear()
+    with docker.Docker().devcontainer(opencode=True) as _:
+        pass
+    (mount,) = [arg for arg in calls[0] if "mount" in arg]
+    digest = "d5863713d6f656a7901a7778ad3a955f206075e0c4a46494db8ba302d2571478"
+    assert mount == (
+        "--mount=type=image,source=ghcr.io/anomalyco/opencode@sha256:"
+        f"{digest},target=/opt/opencode"
+    )
+    # Nothing else about the isolation changes.
+    rest = [arg for arg in calls[0] if arg != mount]
+    assert [a for a in rest if "label" not in a] == [
+        a for a in plain if "label" not in a
+    ]
+
+
+# DEV-3
+def test_stream(monkeypatch: pytest.MonkeyPatch):
+    def command(self: dev.Worker, args: tuple[str, ...]) -> list[str]:
+        return list(args)
+
+    monkeypatch.setattr(dev.Worker, "_command", command)
+    with dev.Worker("unix:///fake", "a" * 64).stream(("cat",)) as process:
+        assert process.stdin and process.stdout
+        for data in (b"one", b"two"):
+            process.stdin.write(data)
+            assert process.stdout.read(3) == data
+    assert process.poll() is not None
 
 
 # DEV-1

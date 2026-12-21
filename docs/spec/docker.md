@@ -59,6 +59,7 @@ with the same cached Alpine digest as the readiness probe.
 | --- | --- | --- |
 | DEV-1 | Reject invalid UTF-8 commands, unsafe paths, unknown settings, unapproved images and unsupported build instructions before launch. | [test_invalid_command_encoding, test_snapshot_paths, test_reject_options, test_only_approved_base, test_build_policy](../../tests/test_devcontainer.py) |
 | DEV-2 | Isolate each session, restrict contact to core-initiated exec streams, invalidate the handle and reconcile both labels on exit including uncertain creation. | [test_session](../../tests/test_devcontainer.py), [check](../../scripts/check_devcontainer.py) |
+| DEV-3 | On request, add the digest-pinned OpenCode image as a read-only mount at /opt/opencode and change no other setting. Hold an exec stream open in both directions until the caller leaves. Refuse streams after exit. | [test_opencode_mount, test_stream, test_session](../../tests/test_devcontainer.py) |
 
 Accept exactly one of `.devcontainer.json` and `.devcontainer/devcontainer.json`
 (JSON with comments, unique keys). Use either the exact cached Alpine
@@ -81,4 +82,6 @@ no new privileges, no network, one CPU, 512 MiB memory with no extra swap,
 of host waiting and 1 MiB stdout. Exit the context to cancel the session.
 The core chooses the command and reply bytes. The fixture exchanges a
 synthetic request and response over stdout and stdin. No listener runs.
+The optional OpenCode mount needs Docker 28 or later, which labels image mounts
+experimental. It exposes image content only, never a host path.
 The probe's late-creation and shared-kernel limitations also apply here.

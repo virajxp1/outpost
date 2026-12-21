@@ -11,31 +11,35 @@ UV_OFFLINE=1 uv run --locked --extra core pytest -q tests/test_opencode_contract
 
 ## Record with a real server
 
-Opt in on macOS arm64 with the standalone **OpenCode 2.4.6** executable.
-Its SHA-256 must be
-`d70e06a81dd8649f8b7fec89a3064d1f4690b05f356b10df7f0beec3ce6a250f`.
-Set `OPENCODE_BIN` to its absolute path, or use the matching executable on
-PATH. The [recorder](../../scripts/record_opencode.py) also looks for
-Conductor's bundled copy under
-`~/Library/Application Support/com.conductor.app/agent-binaries/opencode/2.4.6/opencode`.
-It never installs or updates OpenCode. With locked dependencies cached, run:
+Opt in on an arm64 host with local Docker 28 or later. The agent runs from
+the project's official **OpenCode 2.4.6** Alpine image, pinned by digest in
+the [Docker adapter](../../src/outpost/adapters/compute/docker.py). It holds
+the same executable as the `opencode-linux-arm64-musl` release archive and
+the C++ libraries missing from the devcontainer base. Pull it once. Nothing
+else downloads or updates OpenCode:
 
 ```sh
-export UV_OFFLINE=1
-uv run --locked --extra core python scripts/record_opencode.py
+docker pull ghcr.io/anomalyco/opencode@sha256:d5863713d6f656a7901a7778ad3a955f206075e0c4a46494db8ba302d2571478
 uv run --locked --extra core python scripts/record_opencode.py
 git diff --exit-code -- tests/fixtures/opencode/
 ```
 
-Each invocation checks the binary before launch and the version via
-`GET /api/info`. The recorder starts `serve --hostname 127.0.0.1 --port 0`
-with a temporary working directory, home, explicit environment and random
-server password. The macOS network profile permits outbound connections from
-OpenCode and its children only to the fake provider's loopback port. Model
-discovery downloads and updates are disabled. The client connects directly
-to loopback. No provider key is configured. A changed recording fails before
-overwriting the fixture. Live recording stays outside CI. This pin establishes
-the macOS exchange only. Verify the target Linux build separately.
+The [recorder](../../scripts/record_opencode.py) uses the
+[worker's own driver](../../src/outpost/worker/opencode.py) in a
+[repository devcontainer](../spec/docker.md#repository-devcontainers). Docker
+mounts the pinned image read-only at `/opt/opencode`. Before launch the
+container checks that the executable's SHA-256 is
+`eba88cd0ad9a9ef3064538972f8fe581f3ddfb979233c37a698df57bd06a15c9`.
+Other architectures fail this check. Record their exchange before adding a
+digest. The driver then checks the version via `GET /api/info`. A changed
+recording fails before overwriting the fixture. Live recording stays outside CI.
+
+The container has no network, so the driver carries HTTP over Docker exec
+streams. BusyBox `nc` connects to the server on loopback port 4096 and
+listens on port 4097 for one model request at a time. The next listener
+opens before each reply, so the agent never finds the port closed. A random
+server password and the configuration travel over stdin. Model discovery and
+updates are disabled. No provider key is configured.
 
 ## How to read the trace
 
@@ -43,7 +47,7 @@ The [trace](../../tests/fixtures/opencode/trace.json) stores provider POST
 bodies in order. Restore each request by adding the top-level `tools` array
 to `calls[i].request`. Responses are the exact SSE bodies sent by the fake.
 The recorder rejects duplicate JSON fields in API responses and provider
-requests before normalization. It replaces the temporary directory and date in the system message
+requests before normalization. It replaces the workspace path and date in the system message
 and omits HTTP headers, local IDs and timings. `result` and `interrupt` contain
 selected observations from the server, filesystem and provider socket.
 
@@ -59,7 +63,8 @@ selected observations from the server, filesystem and provider socket.
    The third reply ends with `stop` and the server reports `succeeded`.
 3. In a new session prompt with `{"text":"Cancel me."}`. After one text
    delta, leave the stream open. `POST /api/session/{id}/interrupt` with
-   `{}` returns `{"interrupted":true}`. Require EOF at the provider, an
+   `{}` returns `{"interrupted":true}`. Require the agent to close its
+   provider connection while the reply is still open (`provider_eof`), an
    `aborted` error and an `interrupted` idle outcome. There is no final usage
    or completion marker. This is evidence of local cancellation only.
 
@@ -92,16 +97,14 @@ checks access every 50 ms during delivery. It buffers the reply before
 returning it, so callers receive no incremental output. Offline tests add
 synthetic costs to the recording. No network transport ships here.
 
-## Local worker boundary
+## Worker boundary
 
-The [worker check](../spec/worker.md) runs this macOS pin on a private
-copy of the two known fixture files. It ignores project configuration and
-restricts outbound connections to the loopback provider bridge. The bridge
-passes requests through the scoped core model endpoint. Only the launcher
-holds the session token. Each provider request signals agent activity.
-The heartbeat thread never calls that callback.
+The [worker](../spec/worker.md) runs this pin inside the session's
+devcontainer, next to the repository files and tests. Its launcher process
+stays outside, holds the session token and passes each model request to the
+scoped core endpoint. The container receives neither the token nor a
+provider key. Each model request signals agent activity. The heartbeat
+thread never calls that callback.
 
-The repository devcontainer runs the test independently before and after
-the edit. The launcher retains the Docker context until the core requests
-deletion. Running OpenCode itself in Docker and accepting arbitrary
-repositories remain outside this fixture path.
+The core owns the container and requests its deletion. The worker accepts
+only the fixture repository. Arbitrary repositories remain outside this path.

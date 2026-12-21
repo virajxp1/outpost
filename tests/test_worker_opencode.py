@@ -1,17 +1,153 @@
-from pathlib import Path
+import subprocess
+import sys
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import Any, cast
 
 import pytest
 
-from outpost.worker.opencode import binary, require_success
+from outpost.adapters.compute.devcontainer import Worker
+from outpost.worker import opencode
+from outpost.worker.opencode import Agent, require_success, server
+
+SERVE = "server listening on http://127.0.0.1:4096"
+LISTENING = b"header\n 0: 0100007F:1001 00000000:0000 0A\n"
+
+
+def http(body: str, status: str = "200 OK") -> str:
+    return f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n{body}"
+
+
+def post(headers: str = "", path: str = "/v1/chat/completions") -> str:
+    return f"POST {path} HTTP/1.1\r\nContent-Length: 4\r\n{headers}\r\nchat"
+
+
+class Container:
+    """Replace each exec with a local process that emits a fixed output."""
+
+    def __init__(self, serve: str, api: str = "", model: str = "") -> None:
+        self.outputs = {"sh": serve, "nc": api, "nc -l": model}
+        self.commands: list[tuple[str, ...]] = []
+
+    def run(self, command: tuple[str, ...]) -> bytes:
+        self.commands.append(command)
+        return LISTENING
+
+    @contextmanager
+    def stream(self, command: tuple[str, ...]) -> Generator[subprocess.Popen[bytes]]:
+        self.commands.append(command)
+        key = "nc -l" if "-l" in command else command[0]
+        script = "import sys; print(end=sys.argv[1], flush=True); sys.stdin.read()"
+        with subprocess.Popen(
+            [sys.executable, "-c", script, self.outputs[key]],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+        ) as process:
+            try:
+                yield process
+            finally:
+                process.kill()
+
+    def worker(self) -> Worker:
+        return cast(Worker, cast(Any, self))
 
 
 # WORKER-1
-def test_pin_required(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    path = tmp_path / "opencode"
-    path.write_bytes(b"unapproved")
-    monkeypatch.setenv("OPENCODE_BIN", str(path))
-    with pytest.raises(OSError, match="SHA-256"):
-        binary()
+def test_server() -> None:
+    container = Container(f"42\n{SERVE}\n", http('{"version":"2.4.6"}'))
+    with server(container.worker()) as agent:
+        assert agent.pid == "42"
+        assert not any(
+            agent.password in arg for command in container.commands for arg in command
+        )
+    assert container.commands[-1] == ("kill", "-9", "42")
+    assert agent.process.poll() is not None
+
+
+# WORKER-1
+@pytest.mark.parametrize(
+    ("serve", "version", "error"),
+    [
+        ("\n", "2.4.6", "Linux arm64"),
+        ("42\nserver listening on http://0.0.0.0:4096\n", "2.4.6", "loopback"),
+        (f"42\n{SERVE}\n", "2.4.7", "version"),
+    ],
+)
+def test_pin_required(serve: str, version: str, error: str) -> None:
+    container = Container(serve, http(f'{{"version":"{version}"}}'))
+    with pytest.raises(OSError, match=error), server(container.worker()):
+        pytest.fail("unapproved server accepted")
+
+
+@contextmanager
+def running(container: Container) -> Generator[Agent]:
+    with container.stream(("sh",)) as process:
+        yield Agent(container.worker(), "42", process, "secret")
+
+
+# WORKER-5
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "junk\r\n\r\n",
+        http("{}", "500 Error"),
+        http(" " * 65),
+    ],
+)
+def test_bad_reply(reply: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(opencode, "MAX_REPLY", 64)
+    with running(Container("", reply)) as agent, pytest.raises(OSError):
+        agent.api("info")
+
+
+# WORKER-5
+def test_model_request() -> None:
+    seen: list[bytes] = []
+
+    def reply(body: bytes) -> bytes:
+        seen.append(body)
+        return b"stream"
+
+    container = Container("", http('{"data":{"id":"ses_1"}}'), post())
+    with running(container) as agent:
+        assert agent.exchange("repair", 2, reply) == "session/ses_1"
+    assert seen == [b"chat", b"chat"]
+    # The first listener opens before the prompt, the second before the reply.
+    execs = [c for c in container.commands if c[0] == "nc"]
+    assert ["-l" in command for command in execs] == [True, False, False, True]
+
+
+# WORKER-5
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        post("Authorization: Bearer x\r\n"),
+        post(path="/v1/models"),
+        post().replace("Content-Length: 4", "Content-Length: 65537"),
+        post().replace("Content-Length: 4", "Content-Length: x"),
+        "junk",
+    ],
+)
+def test_bad_model_request(request_text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(opencode, "TIMEOUT", 1)
+    container = Container("", http('{"data":{"id":"ses_1"}}'), request_text)
+
+    def reply(body: bytes) -> bytes:
+        pytest.fail("invalid request forwarded")
+
+    with running(container) as agent, pytest.raises(OSError):
+        agent.exchange("repair", 1, reply)
+
+
+# WORKER-5
+def test_agent_death() -> None:
+    container = Container("", http('{"data":{"id":"ses_1"}}'))
+    with running(container) as agent:
+        agent.process.kill()
+        agent.process.wait()
+        with pytest.raises(OSError, match="stopped"):
+            agent.exchange("repair", 1, lambda _: b"")
 
 
 # WORKER-1

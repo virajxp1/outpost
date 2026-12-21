@@ -1,4 +1,4 @@
-"""Expose only the recorded fixture to the local OpenCode process."""
+"""Admit only the recorded fixture and commit the agent's answer to it."""
 
 import re
 from pathlib import Path
@@ -11,10 +11,11 @@ _FIXTURE = {
     "answer.txt": b"wrong\n",
     "test.sh": b"grep -qx right answer.txt && printf PASS\n",
 }
+MAX_ANSWER = 4096
 _CONFIG = ".devcontainer.json"
 
 
-def checkout(root: Path, data: bytes, base: str) -> Snapshot:
+def checkout(repo: Path, data: bytes, base: str) -> Snapshot:
     """Import a trusted core export inside a fresh private temporary directory."""
     header = f"# v2 git bundle\n{base} refs/heads/base\n\n".encode()
     if (
@@ -23,7 +24,6 @@ def checkout(root: Path, data: bytes, base: str) -> Snapshot:
         or not data.startswith(header + b"PACK")
     ):
         raise BundleError("Expected only the assigned base")
-    repo = root.parent / "objects.git"
     repo.mkdir()
     git(repo, "init", "--bare", "--template=", "--object-format=sha1")
     index_pack(repo, data, len(header))
@@ -38,23 +38,15 @@ def checkout(root: Path, data: bytes, base: str) -> Snapshot:
     snapshot = Snapshot.of(files)
     if parse(snapshot).commands:
         raise BundleError("Fixture setup must not modify the test")
-    root.mkdir()
-    for name in _FIXTURE:
-        (root / name).write_bytes(files[name])
     return snapshot
 
 
-def proposal(root: Path, base: str) -> tuple[bytes, bytes]:
+def proposal(repo: Path, base: str, answer: bytes) -> bytes:
     """Commit only the agent's answer, preserving the rest of the base tree."""
-    answer = root / "answer.txt"
-    if answer.is_symlink() or not answer.is_file() or answer.stat().st_size > 4096:
-        raise BundleError("Invalid fixture answer")
-    contents = answer.read_bytes()
-    if contents == _FIXTURE["answer.txt"]:
-        raise BundleError("No change")
-    repo = root.parent / "objects.git"
+    if len(answer) > MAX_ANSWER or answer == _FIXTURE["answer.txt"]:
+        raise BundleError("Expected a bounded change")
     git(repo, "read-tree", base)
-    blob = git(repo, "hash-object", "-w", "--stdin", data=contents).decode().strip()
+    blob = git(repo, "hash-object", "-w", "--stdin", data=answer).decode().strip()
     git(repo, "update-index", "--cacheinfo", f"100644,{blob},answer.txt")
     tree = git(repo, "write-tree").decode().strip()
     tip = git(
@@ -75,4 +67,4 @@ def proposal(root: Path, base: str) -> tuple[bytes, bytes]:
     data = git(repo, "bundle", "create", "--version=2", "-", ref)
     if len(data) > MAX_BASE_BYTES:
         raise BundleError("Proposal too large")
-    return data, contents
+    return data

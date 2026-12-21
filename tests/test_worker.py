@@ -1,10 +1,11 @@
 import json
-from pathlib import Path
+from collections.abc import Callable
 from threading import Event
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from outpost.adapters.compute.devcontainer import Snapshot
 from outpost.worker import main
 
 
@@ -24,8 +25,9 @@ def test_session(failure: str) -> None:
             raise PermissionError
         if action == "model":
             assert body == b"chat"
-            assert pulse.wait(2)
-            assert not progress
+            assert progress == ["request"]
+            pulse.clear()
+            assert pulse.wait(2) and progress == ["request"]
             return json.dumps({"text": "stream"}).encode()
         if action in ("checkpoint", "result"):
             assert body == b"bundle"
@@ -34,29 +36,31 @@ def test_session(failure: str) -> None:
     with (
         patch.object(main, "checkout") as checkout,
         patch.object(main, "server") as server,
-        patch.object(main, "proposal", return_value=(b"bundle", b"right\n")),
+        patch.object(main, "repair") as repair,
+        patch.object(main, "proposal", return_value=b"bundle") as proposal,
         patch.object(main, "INTERVAL", 0.02),
     ):
         launch = MagicMock()
 
-        def drive(prompt: str) -> None:
+        checkout.return_value = Snapshot.of(
+            {"answer.txt": b"wrong\n", "test.sh": b"test"}
+        )
+
+        def drive(agent: object, prompt: str, model: Callable[[bytes], bytes]) -> None:
             assert prompt == "repair"
-            root, model, activity = server.call_args.args
-            Path(root).mkdir()
+            assert calls[-1] == "ready" and not progress
             assert model(b"chat") == b"stream"
             if failure == "heartbeat":
                 assert killed.wait(2)
                 raise PermissionError
-            activity()
-            Path(root, "answer.txt").write_bytes(b"right\n")
 
+        repair.side_effect = drive
         agent = server.return_value.__enter__.return_value
-        agent.run.side_effect = drive
         agent.kill.side_effect = killed.set
         worker = launch.return_value.__enter__.return_value
         worker.run.side_effect = [
             b"RED",
-            b"",
+            b"right\n",
             b"FAIL" if failure == "test" else b"PASS",
         ]
 
@@ -66,14 +70,18 @@ def test_session(failure: str) -> None:
                 "sha",
                 "repair",
                 launch=launch,
-                activity=lambda: progress.append("tool"),
+                activity=lambda: progress.append("request"),
             )
 
         if failure == "none":
             execute()
             assert "result" in calls
             assert calls.index("checkpoint") < calls.index("result")
-            assert progress == ["tool"]
+            assert proposal.call_args.args[2] == b"right\n"
+            # The tested tree holds the committed answer and the base test.
+            tested = Snapshot.of({"answer.txt": b"right\n", "test.sh": b"test"})
+            assert worker.run.call_args.kwargs["data"] == tested.tar()
+            server.assert_called_once_with(worker)
         else:
             with pytest.raises(OSError):
                 execute()

@@ -49,28 +49,14 @@ def fixture(path: Path, *, unsafe: str = "") -> tuple[str, bytes]:
 def test_assigned_checkout(tmp_path: Path) -> None:
     source = tmp_path / "source"
     base, data = fixture(source)
-    work = tmp_path / "work"
-    snapshot = checkout(work, data, base)
-    assert (
-        snapshot.get(".devcontainer.json")
-        == (source / ".devcontainer.json").read_bytes()
-    )
-    assert sorted(p.name for p in work.iterdir()) == ["answer.txt", "test.sh"]
-    assert (work / "answer.txt").read_bytes() == b"wrong\n"
-    with pytest.raises(BundleError):
-        proposal(work, base)
-    answer = work / "answer.txt"
-    answer.write_bytes(b"x" * 4097)
-    with pytest.raises(BundleError):
-        proposal(work, base)
-    answer.unlink()
-    answer.symlink_to(work / "test.sh")
-    with pytest.raises(BundleError):
-        proposal(work, base)
-    answer.unlink()
-    answer.write_text("right\n")
-    result, tested = proposal(work, base)
-    assert tested == b"right\n"
+    repo = tmp_path / "objects.git"
+    snapshot = checkout(repo, data, base)
+    for name in (".devcontainer.json", "answer.txt", "test.sh"):
+        assert snapshot.get(name) == (source / name).read_bytes()
+    for answer in (b"wrong\n", b"x" * 4097):
+        with pytest.raises(BundleError):
+            proposal(repo, base, answer)
+    result = proposal(repo, base, b"right\n")
     accepted = validate_result(
         io.BytesIO(result), base, 1, max_bytes=MAX_BASE_BYTES, max_commits=1
     )

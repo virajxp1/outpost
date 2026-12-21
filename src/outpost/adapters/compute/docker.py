@@ -16,6 +16,12 @@ CODE_IMAGE = (
     "mcr.microsoft.com/playwright@sha256:"
     "2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f"
 )
+# Official multi-platform Alpine build of OpenCode 2.4.6 with its C++ runtime.
+OPENCODE_IMAGE = (
+    "ghcr.io/anomalyco/opencode@sha256:"
+    "d5863713d6f656a7901a7778ad3a955f206075e0c4a46494db8ba302d2571478"
+)
+OPENCODE_ROOT = "/opt/opencode"
 _REPAIR = """
 cd /tmp
 export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
@@ -133,7 +139,11 @@ class Docker:
         if self._list(labels):
             raise DockerError("worker removal could not be confirmed")
 
-    def devcontainer(self) -> AbstractContextManager[tuple[str, str]]:
+    def devcontainer(
+        self, *, opencode: bool = False
+    ) -> AbstractContextManager[tuple[str, str]]:
+        # An image mount is always read-only and exposes no host path.
+        agent = f"--mount=type=image,source={OPENCODE_IMAGE},target={OPENCODE_ROOT}"
         labels = (
             f"outpost.devcontainer={uuid4().hex}",
             f"outpost.session={uuid4().hex}",
@@ -146,6 +156,7 @@ class Docker:
             "--cpus=1",
             "--env=HOME=/workspace",
             "--tmpfs=/workspace:rw,exec,nosuid,nodev,size=128m,mode=1777",
+            *((agent,) if opencode else ()),
             "--entrypoint=/bin/sleep",
             ALPINE,
             "1800",
