@@ -84,6 +84,20 @@ def sanitize(events):
                 yield ": redacted line\n"
 
 
+def _called_edit(chunks):
+    """A failed or cut-off reply also reports a cost and ends normally."""
+    choices = [choice for chunk in chunks for choice in chunk.get("choices", [])]
+    calls = [
+        call
+        for choice in choices
+        for call in choice.get("delta", {}).get("tool_calls") or []
+    ]
+    names = {name for call in calls if (name := call["function"].get("name"))}
+    ends = {end for choice in choices if (end := choice.get("finish_reason"))}
+    failed = any("error" in item for item in chunks + choices)
+    return not failed and names == {"edit"} and ends == {"tool_calls"}
+
+
 def model(args):
     if args.out.exists():
         raise FileExistsError(f"{args.out} exists. Choose a new file")
@@ -110,6 +124,8 @@ def model(args):
     costs = [c["usage"]["cost"] for c in chunks if c.get("usage")]
     if not costs or events[-1] != "data: [DONE]\n\n":
         raise ValueError("The stream has no reported cost or no end marker")
+    if not _called_edit(chunks):
+        raise ValueError(f"The model did not complete an edit call. See {args.out}")
     print(f"PASS model: {len(chunks)} chunks, {costs[-1]} USD, saved {args.out}")
 
 

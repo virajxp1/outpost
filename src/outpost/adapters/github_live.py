@@ -1,6 +1,7 @@
 """GitHub.com access as one short-lived App installation on one repository."""
 
 import json
+import logging
 import os
 import subprocess
 import time
@@ -137,8 +138,16 @@ def installation_token(
             raise InstallationStop("GATE-2: unexpected token permissions")
         check_repositories(token, repository)
         yield token
-    finally:
-        request(token, "/installation/token", "DELETE")
+    except BaseException:
+        try:
+            request(token, "/installation/token", "DELETE")
+        except (OSError, InstallationStop):
+            # Keep the first error, which can name a branch to delete.
+            logging.getLogger(__name__).error(
+                "GitHub token not revoked. Uninstall the App or wait one hour"
+            )
+        raise
+    request(token, "/installation/token", "DELETE")
 
 
 def retire(

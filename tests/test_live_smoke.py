@@ -21,10 +21,15 @@ from outpost.adapters.openrouter_live import LiveRouter
 
 SMOKE = script("live_smoke")
 KEY = "sk-or-v1-" + "0" * 40
+CALL = (
+    '"delta":{"role":"assistant","content":"hi","tool_calls":[{"index":0,'
+    '"id":"call-secret","type":"function","function":{"name":"edit",'
+    '"arguments":"{}"}}]},"finish_reason":"tool_calls"'
+)
 STREAM = (
     ": OPENROUTER PROCESSING\n\n"
     'data: {"id":"gen-secret","created":7,"model":"m","system_fingerprint":"fp-secret",'
-    '"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}\r\n\r\n'
+    f'"choices":[{{"index":0,{CALL}}}]}}\r\n\r\n'
     'data: {"id":"gen-secret","choices":[],"usage":{"cost":0.00002}}\n\n'
     "data: [DONE]\n\n"
 )
@@ -89,6 +94,30 @@ def test_model_saves_sanitized_stream(
         ("GET", "/api/v1/endpoints/zdr"),
         ("POST", "/api/v1/chat/completions"),
     ]
+
+
+# SMOKE-2
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ('"finish_reason":"tool_calls"', '"finish_reason":"error"'),
+        ('"finish_reason":"tool_calls"', '"finish_reason":"length"'),
+        ('"name":"edit"', '"name":"other"'),
+        ('"tool_calls":[', '"other":['),
+        ('"choices":[],', '"choices":[],"error":{"code":502},'),
+        ('"cost"', '"tokens"'),
+    ],
+)
+def test_unusable_reply_fails(paid: list[str], old: str, new: str) -> None:
+    changed = STREAM.replace(old, new)
+    assert changed != STREAM
+    server = Socket([Reply(key_info()), Reply(routes()), Reply(changed.encode())])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match="FAIL"),
+    ):
+        SMOKE.main(paid)
+    assert "data: " in Path(paid[-1]).read_text()  # The paid reply is still saved.
 
 
 # SMOKE-2
@@ -298,6 +327,13 @@ def test_failed_cleanup_names_the_branch(
     branch = next(name for name in remote.refs if name != "main")
     assert branch in str(stopped.value) and branch in capsys.readouterr().out
     assert remote.calls[-1] == "DELETE /installation/token"
+
+
+# SMOKE-5
+def test_failed_revocation_keeps_the_branch_name(remote: GitHub) -> None:
+    remote.deny = "DELETE "
+    with pytest.raises(SystemExit, match="Delete branch outpost/.*yourself"):
+        run_github(remote)
 
 
 # SMOKE-6
