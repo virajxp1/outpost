@@ -174,6 +174,26 @@ def test_malformed_choices_fail_cleanly(paid: list[str]) -> None:
 
 
 # SMOKE-2
+def test_text_answer_fails(paid: list[str]) -> None:
+    text = json.dumps(
+        {
+            "delta": {"role": "assistant", "content": "I did not edit."},
+            "finish_reason": "stop",
+        },
+        separators=(",", ":"),
+    )[1:-1]
+    changed = STREAM.replace(CALL, text)
+    assert changed != STREAM
+    server = Socket([Reply(key_info()), Reply(routes()), Reply(changed.encode())])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match="FAIL"),
+    ):
+        SMOKE.main(paid)
+    assert "data: " in Path(paid[-1]).read_text()
+
+
+# SMOKE-2
 def test_unknown_lines_are_redacted() -> None:
     events = [
         "event: user_123\ndata: {'broken\n\n",

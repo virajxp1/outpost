@@ -184,7 +184,7 @@ def _json_value(value: object) -> str:
     if isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError("Non-finite number")
-        return format(value, "f")
+        return str(value)
     if isinstance(value, float):
         return json.dumps(value, allow_nan=False)
     if isinstance(value, str):
@@ -275,3 +275,32 @@ def read_reply(
         return (reply.render(cost, allowed) if safe else None), cents
     except (ValueError, RecursionError):
         return None, cents
+
+
+def completed_edit(events: Iterable[str], model: str) -> bool:
+    """Whether a stream is one safe, complete edit tool call."""
+    try:
+        text, _ = read_reply(events, model, {"edit"})
+    except (ValueError, RecursionError):
+        return False
+    if text is None:
+        return False
+    parts = text.split("\n\n")
+    if len(parts) != 4 or parts[2] != "data: [DONE]" or parts[3] != "":
+        return False
+    try:
+        start = _parse(parts[0].removeprefix("data: "), [])
+        last = _parse(parts[1].removeprefix("data: "), [])
+        first_choice = cast(list[dict[str, object]], start["choices"])[0]
+        final_choice = cast(list[dict[str, object]], last["choices"])[0]
+        delta = cast(dict[str, object], first_choice["delta"])
+        calls = cast(list[dict[str, object]], delta.get("tool_calls") or [])
+        if len(calls) != 1:
+            return False
+        function = cast(dict[str, object], calls[0]["function"])
+        return (
+            function.get("name") == "edit"
+            and final_choice.get("finish_reason") == "tool_calls"
+        )
+    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+        return False

@@ -279,6 +279,26 @@ def test_decimal_cost_is_preserved() -> None:
 
 
 # GATE-7
+def test_decimal_cost_keeps_a_short_exponent() -> None:
+    raw = "1e-10000"
+    events = [
+        event.replace("0.0123", raw)
+        for event in [
+            *SPLIT,
+            chunk(EMPTY, "tool_calls"),
+            chunk(EMPTY, "tool_calls", usage=USAGE),
+            DONE,
+        ]
+    ]
+    reply = send(events)
+    assert isinstance(reply, dict) and reply["cost_cents"] == 1
+    text = reply["text"]
+    assert isinstance(text, str) and len(text) < 1000
+    last = json.loads(text.split("\n\n")[1][6:], parse_float=Decimal)
+    assert last["usage"]["cost"] == Decimal(raw)
+
+
+# GATE-7
 @pytest.mark.parametrize(
     "events",
     [
