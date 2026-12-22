@@ -34,6 +34,7 @@ class Container:
         self.outputs = {"sh": serve, "nc": api, "nc -l": model}
         self.digest = DIGEST
         self.commands: list[tuple[str, ...]] = []
+        self.open = 0
 
     def run(self, command: tuple[str, ...]) -> bytes:
         self.commands.append(command)
@@ -52,9 +53,11 @@ class Container:
             stdout=subprocess.PIPE,
             bufsize=0,
         ) as process:
+            self.open += key == "nc -l"
             try:
                 yield process
             finally:
+                self.open -= key == "nc -l"
                 process.kill()
 
     def worker(self) -> Worker:
@@ -121,8 +124,19 @@ def test_bad_reply(reply: str, error: str, monkeypatch: pytest.MonkeyPatch) -> N
 
 
 # WORKER-5
-def test_model_request() -> None:
+def test_model_request(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[bytes] = []
+    polls: list[int] = []
+
+    def api(agent: Agent, path: str, data: object = None) -> object:
+        if not path.endswith("/message"):
+            return agent_api(agent, path, data)
+        polls.append(container.open)
+        rows = [{"type": "idle", "outcome": "failed"}] if len(polls) > 2 else []
+        return {"data": rows}
+
+    agent_api = Agent.api
+    monkeypatch.setattr(Agent, "api", api)
 
     def reply(body: bytes) -> bytes:
         seen.append(body)
@@ -132,6 +146,8 @@ def test_model_request() -> None:
     with running(container) as agent:
         assert agent.exchange("repair", 2, reply) == "session/ses_1"
     assert seen == [b"chat", b"chat"]
+    # Closing the last reply before the agent is idle can lose it in transit.
+    assert polls == [2, 2, 2]
     # The first listener opens before the prompt, the second before the reply.
     execs = [c for c in container.commands if c[0] == "nc"]
     assert ["-l" in command for command in execs] == [True, False, False, True]

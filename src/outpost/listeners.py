@@ -41,12 +41,14 @@ def pinned_request(
     path: str,
     token: str,
     body: bytes = b"",
+    *,
+    timeout: float = 30,
 ) -> tuple[int, bytes]:
     """Trust exactly one DER leaf digest supplied privately by the launcher."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    client = HTTPSConnection(_private(address), port, context=context, timeout=30)
+    client = HTTPSConnection(_private(address), port, context=context, timeout=timeout)
     try:
         client.connect()
         client.auto_open = 0  # Never reconnect after verifying this socket.
@@ -79,7 +81,8 @@ def _server(app: FastAPI, cert: Path | None = None, key: Path | None = None) -> 
 
 
 @contextmanager
-def _startup(started: Future[tuple[int, int]] | None) -> Generator[None]:
+def startup(started: Future[tuple[int, int]] | None) -> Generator[None]:
+    """Always resolve the future, so a caller never waits on a failed start."""
     try:
         yield
     except BaseException as exc:
@@ -104,7 +107,7 @@ def serve(
     started: Future[tuple[int, int]] | None = None,
 ) -> None:
     """Bind both endpoints before dispatch. Stop all three if any exits."""
-    with _startup(started):
+    with startup(started):
         address = _private(address)
         if not cert.is_file() or not key.is_file():
             raise ValueError("TLS certificate and key files required")

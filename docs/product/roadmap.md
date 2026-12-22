@@ -19,7 +19,7 @@ checks the proposed commits and publishes one branch for review.
 **Pass when** the command returns a GitHub draft link, cancelling queued work
 starts no session, a budget refusal expires the task and worker loss produces
 `LOST`.
-The local canary must reject invalid session access, model requests and bundles.
+Run the [local canary](../spec/docker.md#local-end-to-end-canary) before a live trial.
 
 ## 2. Isolate each cloud session
 

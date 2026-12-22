@@ -1,13 +1,34 @@
 """Task inputs and state rules shared by the core and owner surfaces."""
 
+import re
 from enum import StrEnum
+from typing import Annotated, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    model_validator,
+)
 
 # Limits stored in SQLite stay within a signed 32-bit integer.
 MAX_INT32 = 2**31 - 1
 # Task numbers and reservation IDs are positive SQLite rowids.
 MAX_ROWID = 2**63 - 1
+
+
+def _reject_dot_segments(value: str) -> str:
+    if any(part in {".", ".."} for part in value.split("/")):
+        raise ValueError("repository names cannot be dot segments")
+    return value
+
+
+Repository = Annotated[
+    str,
+    Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"),
+    AfterValidator(_reject_dot_segments),
+]
 
 
 class TaskRequest(BaseModel):
@@ -19,17 +40,10 @@ class TaskRequest(BaseModel):
         str_strip_whitespace=True,
     )
 
-    repository: str = Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+    repository: Repository
     prompt: str = Field(min_length=1)
     time_limit_seconds: int = Field(gt=0, le=MAX_INT32)
     budget_cents: int = Field(gt=0, le=MAX_INT32)
-
-    @field_validator("repository")
-    @classmethod
-    def reject_dot_segments(cls, value: str) -> str:
-        if any(part in {".", ".."} for part in value.split("/")):
-            raise ValueError("repository names cannot be dot segments")
-        return value
 
 
 class State(StrEnum):
@@ -60,6 +74,42 @@ _NEXT = {
     State.RUNNING: {State.SHIPPING} | _ACTIVE_EXITS,
     State.SHIPPING: {State.SUCCEEDED, State.FAILED},
 }
+
+
+FINAL = frozenset(State) - _NEXT.keys()
+
+
+def is_draft_url(repository: str, url: str) -> bool:
+    """GitHub ignores ASCII case in the repository name."""
+    repo = re.escape(repository)
+    pattern = rf"https://github\.com/(?ai:{repo})/pull/[1-9][0-9]*"
+    return re.fullmatch(pattern, url) is not None
+
+
+class TaskView(BaseModel):
+    """What the owner may see of a task. Never add the prompt or session."""
+
+    model_config = ConfigDict(
+        strict=True, frozen=True, extra="forbid", hide_input_in_errors=True
+    )
+
+    number: int = Field(ge=1, le=MAX_ROWID)
+    state: State
+    repository: Repository
+    draft_url: str | None
+
+    @model_validator(mode="after")
+    def match_draft(self) -> Self:
+        """Only a success has a draft, and it belongs to the task's repository."""
+        if self.draft_url is None:
+            valid = self.state != State.SUCCEEDED
+        else:
+            valid = self.state == State.SUCCEEDED and is_draft_url(
+                self.repository, self.draft_url
+            )
+        if not valid:
+            raise ValueError("draft URL does not match the task")
+        return self
 
 
 def check_transition(current: State, target: State) -> None:

@@ -19,7 +19,10 @@ repository and mirrors its default branch privately. The
 privately and runs Git in a disposable, resource-limited container with no
 host mounts. Base export uses a separate container with read-only access
 to the trusted object directory. The optional scripted repair
-connects these checks. No cloud deployment or live model client runs yet.
+connects these checks. The [service](../../src/outpost/service.py) runs one
+core that starts local workers and returns drafts to the CLI. Only fake
+GitHub and model transports exist, so no command starts it for real work.
+No cloud deployment or live model client runs yet.
 Installing and testing the command requires no GitHub App, cloud project
 or paid model access. The [roadmap](../product/roadmap.md)
 describes the path from local execution to phone controls.
@@ -41,7 +44,7 @@ the intended boundaries under `src/outpost/` as capabilities are added.
 | Boundary | Responsibility |
 | --- | --- |
 | `kernel/` | Shared Pydantic models, event types, worker messages, the transition table and compute contract. No I/O or feature imports. |
-| `surfaces/cli/` | Owner commands. Use Typer when commands need dispatch. Leave decisions to the core. |
+| `surfaces/cli/` | Owner commands. Use Typer when commands need dispatch. Leave decisions to the core. The client for a running core imports only `kernel/`. |
 | `app.py` and `features/` | One FastAPI process wires the owner API, task queue, sessions, gateway, files, events and spending ledger. The owner listener binds to loopback. The worker listener uses a separate private address. |
 | `db/` | SQLModel with SQLite and Alembic. One core owns persistent writes. Atomically reserve budget and compare task states so simultaneous requests cannot claim the same capacity. |
 | `adapters/compute/` | Docker and Compute Engine implement create, delete and list operations. Both run the same contract tests. |
@@ -71,7 +74,9 @@ authentication.
 Construct one [runner](../../src/outpost/features/runner.py) before serving.
 Its constructor runs restart recovery. Each tick sweeps, retries exits and
 pending publication, then attempts one launch. The loop waits one second
-between ticks. The CLI does not start it. Adapters must bound their calls
+between ticks. The CLI does not start it. While a core serves the queue, an
+operating system lock beside the database refuses local commands and a second
+core. Adapters must bound their calls
 because slow operations delay subsequent ticks.
 
 A managed claim records ownership before compute can start. The session ID
@@ -81,8 +86,12 @@ Use idempotent effects keyed by session, including deletion of absent compute
 and scheduling recovery. An effect can repeat after a crash before its
 acknowledgement. Cleanup retains a physical slot until acknowledged.
 The backend reports confirmed costs only. Unknown charges remain reserved.
-Only offline fixtures implement the backend. Delegate publication and
-checkpoint delivery to the [publisher](../spec/publication.md). It checks
+[LocalCompute](../../src/outpost/features/local.py) runs each worker as a
+host process that owns one devcontainer. Stopping the core leaves it running,
+but only heartbeats survive lost contact. A model call or upload during a
+restart ends it, and the task becomes LOST. The core
+sends publication and checkpoint delivery to its
+[publisher](../spec/publication.md). It checks
 the branch against the gated ref inventory and the committed bundle.
 The core gives admission, base transfer and publication the same
 [installation](../../src/outpost/features/installation.py), so a stop in one

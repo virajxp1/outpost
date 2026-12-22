@@ -1,4 +1,4 @@
-"""Offline owner commands. Load the optional core only for local tasks."""
+"""Owner commands. Load the optional core only for a local database."""
 
 import sys
 from collections.abc import Generator
@@ -11,21 +11,37 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 from pydantic import ValidationError
 
-from outpost.kernel.tasks import MAX_INT32, TaskConflict, TaskRequest
+from outpost.kernel.tasks import MAX_INT32, State, TaskConflict, TaskRequest, TaskView
+from outpost.surfaces.cli.client import Client, ServiceError, read_token
 
 if TYPE_CHECKING:
-    from outpost.db.queue import Task
     from outpost.features.tasks import TaskEngine
 
 app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
 Database = Annotated[Path, typer.Option("--db", help="Path to a private SQLite file.")]
+LocalDatabase = Annotated[
+    Path | None,
+    typer.Option("--db", help="Private SQLite file. Use while no core runs."),
+]
+CoreUrl = Annotated[
+    str | None,
+    typer.Option("--core", help="Running core, as http://127.0.0.1:PORT."),
+]
+TokenFile = Annotated[
+    Path | None,
+    typer.Option(help="Private file with the owner token. Required with --core."),
+]
+Wait = Annotated[
+    bool,
+    typer.Option("--wait", help="Wait for the draft. Requires --core."),
+]
 
 
 @app.callback(invoke_without_command=True)
 def root(
     ctx: typer.Context, version_flag: Annotated[bool, typer.Option("--version")] = False
 ) -> None:
-    """Manage local Outpost tasks."""
+    """Manage Outpost tasks in a local database or a running core."""
     if version_flag:
         typer.echo(f"outpost {version('outpost')}")
         raise typer.Exit()
@@ -40,6 +56,7 @@ def _open(
     try:
         from sqlalchemy.exc import SQLAlchemyError
 
+        from outpost.db.lock import CoreRunning, owner_lock
         from outpost.features.tasks import TaskEngine, TaskNotFound
     except ModuleNotFoundError as error:
         typer.echo(
@@ -50,7 +67,10 @@ def _open(
     try:
         if not create and not path.is_file():
             raise TaskNotFound
-        yield TaskEngine(path, create=create, capacity=capacity)
+        with owner_lock(path):
+            yield TaskEngine(path, create=create, capacity=capacity)
+    except CoreRunning:
+        typer.echo("A core is using this database. Use --core instead.", err=True)
     except TaskNotFound:
         typer.echo("Task or database not found.", err=True)
     except TaskConflict as error:
@@ -64,19 +84,59 @@ def _open(
     raise typer.Exit(1)
 
 
-def _show(task: "Task") -> None:
+def _show(task: TaskView, *, err: bool = False) -> None:
     result = f" {task.draft_url}" if task.draft_url else ""
-    typer.echo(f"{task.number} {task.state} {task.request.repository}{result}")
+    typer.echo(f"{task.number} {task.state} {task.repository}{result}", err=err)
+
+
+def _client(
+    db: Path | None, core: str | None, token_file: Path | None, *, wait: bool = False
+) -> Client | None:
+    """Choose one queue. The core alone writes to the one it serves."""
+    if (db is None) == (core is None):
+        raise typer.BadParameter("Use either --db or --core")
+    if core is None:
+        if token_file is not None or wait:
+            raise typer.BadParameter("--token-file and --wait require --core")
+        return None
+    if token_file is None:
+        raise typer.BadParameter("--core requires --token-file")
+    try:
+        return Client(core, read_token(token_file))
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from None
+
+
+@contextmanager
+def _service() -> Generator[None]:
+    try:
+        yield
+    except ServiceError as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(1) from None
+
+
+def _finish(client: Client, number: int, repository: str | None = None) -> None:
+    """Exit 0 only with a draft, so a script can rely on the status alone."""
+    task = client.wait(number, repository)
+    _show(task)
+    if task.state != State.SUCCEEDED:
+        typer.echo("Task ended without a draft.", err=True)
+        raise typer.Exit(1)
 
 
 @app.command()
 def submit(
     repository: str,
-    db: Database,
-    seconds: Annotated[int, typer.Option()],
-    budget_cents: Annotated[int, typer.Option()],
+    seconds: Annotated[int, typer.Option(help="Time limit once started.")],
+    budget_cents: Annotated[int, typer.Option(help="Model spend limit.")],
+    db: LocalDatabase = None,
+    core: CoreUrl = None,
+    token_file: TokenFile = None,
+    wait: Wait = False,
 ) -> None:
     """Queue a task for OWNER/REPO. Read its prompt from standard input."""
+    client = _client(db, core, token_file, wait=wait)
     try:
         request = TaskRequest(
             repository=repository,
@@ -84,25 +144,61 @@ def submit(
             time_limit_seconds=seconds,
             budget_cents=budget_cents,
         )
+    except UnicodeDecodeError:
+        raise typer.BadParameter("Prompt must be UTF-8 text") from None
     except ValidationError as error:
         fields = ", ".join(str(item["loc"][0]) for item in error.errors())
         raise typer.BadParameter(f"Check task fields: {fields}") from error
-    with _open(db, create=True) as engine:
-        _show(engine.submit(request))
+    if client is None:
+        assert db is not None
+        with _open(db, create=True) as engine:
+            _show(engine.submit(request).view)
+        return
+    with _service():
+        task = client.submit(request)
+        _show(task, err=wait)
+        if wait:
+            _finish(client, task.number, task.repository)
 
 
 @app.command()
-def status(number: int, db: Database) -> None:
+def status(
+    number: int,
+    db: LocalDatabase = None,
+    core: CoreUrl = None,
+    token_file: TokenFile = None,
+    wait: Wait = False,
+) -> None:
     """Show the saved state and any draft link."""
-    with _open(db) as engine:
-        _show(engine.get(number))
+    client = _client(db, core, token_file, wait=wait)
+    if client is None:
+        assert db is not None
+        with _open(db) as engine:
+            _show(engine.get(number).view)
+        return
+    with _service():
+        if wait:
+            _finish(client, number)
+        else:
+            _show(client.status(number))
 
 
 @app.command()
-def cancel(number: int, db: Database) -> None:
+def cancel(
+    number: int,
+    db: LocalDatabase = None,
+    core: CoreUrl = None,
+    token_file: TokenFile = None,
+) -> None:
     """Cancel a queued or active task before shipping."""
-    with _open(db) as engine:
-        _show(engine.cancel(number))
+    client = _client(db, core, token_file)
+    if client is None:
+        assert db is not None
+        with _open(db) as engine:
+            _show(engine.cancel(number).view)
+        return
+    with _service():
+        _show(client.cancel(number))
 
 
 @app.command()

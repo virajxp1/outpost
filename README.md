@@ -6,12 +6,13 @@ gives each task a temporary machine running the repository's own environment.
 You decide what to merge.
 
 The [offline task engine](docs/spec/tasks.md) saves tasks locally. You can
-submit, inspect and cancel them. A [Docker check](docs/spec/docker.md) exercises a disposable
+submit, inspect and cancel them. A [running core](#return-a-draft-from-a-local-core)
+can run a fixture task and return a draft link. A [Docker check](docs/spec/docker.md) exercises a disposable
 worker. The [Git handoff](docs/spec/bundles.md) tests proposed commits in
 disposable repositories. Run `uv run --extra core pytest -q tests/test_bundles.py tests/test_bundle_limits.py`
 with Git installed to check accepted and refused bundles. See the
 [isolation check](docs/spec/bundles.md) for the real Docker run.
-Autonomous coding and draft publication remain on the [roadmap](docs/product/roadmap.md).
+Live GitHub and model connections remain on the [roadmap](docs/product/roadmap.md).
 
 ## Start here
 
@@ -48,6 +49,7 @@ uv run --locked --extra core outpost cancel 1 --db "$db"
 Expect `1 QUEUED team/repo` twice, then `1 CANCELLED team/repo`.
 Reuse the same database path and the number from submit for later commands.
 Only the trusted core API can claim work. No background worker starts here.
+While a core serves this database, these commands exit 1. Use `--core` then.
 
 ## Set the daily budget
 
@@ -61,6 +63,46 @@ uv run --locked --extra core outpost budget --db "$db"
 
 Usage includes pending reservations. Changing the limit retains today's
 charges. See the [spending rules](docs/spec/spending.md).
+
+## Return a draft from a local core
+
+This demo runs a real local worker against a fake GitHub and a recorded
+model. It makes no external calls and costs nothing. You need Docker, Git,
+OpenSSL and three pinned images. Skip any pull that is already cached.
+
+```sh
+docker pull alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+docker pull mcr.microsoft.com/playwright@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
+docker pull ghcr.io/anomalyco/opencode@sha256:d5863713d6f656a7901a7778ad3a955f206075e0c4a46494db8ba302d2571478
+uv run --locked --extra core python scripts/local_core.py "$(mktemp -d)/core"
+```
+
+The core prints its address and owner token file. In a second terminal, set
+them and submit the task. These commands do not need the `core` extra.
+
+```sh
+core=http://127.0.0.1:PORT
+token=/path/to/owner-token
+printf '%s\n' 'Fix answer.txt and run sh test.sh.' | uv run --locked outpost submit \
+  tester/sample --seconds 300 --budget-cents 500 --core "$core" --token-file "$token" --wait
+uv run --locked outpost status 1 --core "$core" --token-file "$token"
+uv run --locked outpost cancel 1 --core "$core" --token-file "$token"
+```
+
+Submit prints `1 QUEUED tester/sample` on stderr. After about 10 seconds it
+prints `1 SUCCEEDED tester/sample https://github.com/tester/sample/pull/8`.
+The link is fake. Cancel then exits 1 because the task has ended.
+
+| Option | Meaning |
+| --- | --- |
+| `--core` | Address of the core on this computer, as `http://127.0.0.1:PORT` |
+| `--token-file` | File with the owner token. Only you may have access (`chmod 600`) |
+| `--seconds`, `--budget-cents` | Time limit once started, and model spend limit in USD cents |
+| `--wait` | Wait for the result. Exit 0 only with a draft. Ctrl-C stops the wait, not the task |
+
+Without `--wait`, submit returns at once. Run `status NUMBER --wait` later to
+get the link. See the [CLI rules](docs/spec/cli.md) for errors. A core must be
+stopped before you change its daily budget.
 
 ## Check the local Docker worker
 

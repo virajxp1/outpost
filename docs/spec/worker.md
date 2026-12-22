@@ -4,7 +4,11 @@ The core gives [run](../../src/outpost/worker/main.py) a request function
 bound to one session, a container lease and a separate activity callback.
 It boots the repository devcontainer and drives OpenCode inside it over
 exec streams. The container has no network and never receives the token.
-Only the core validates the bundle, accepts work and removes the container.
+Only the core validates the bundle and accepts work.
+
+The core starts the worker as a separate process through
+[LocalCompute](../../src/outpost/features/local.py). A worker that finishes
+removes its own container. The core confirms removal in every case.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
@@ -12,7 +16,9 @@ Only the core validates the bundle, accepts work and removes the container.
 | WORKER-2 | Report ready after setup. Send contact every five seconds while running, including blocked model calls. Report agent requests separately. Stop contact once the agent exits, even during a model call. Kill the agent on denied contact. Tolerate failed transport. | [test_session and test_contact_stops_with_agent](../../tests/test_worker.py), [slow model call](../../scripts/check_worker.py) |
 | WORKER-3 | Import only the assigned base and regular fixture files. Reject setup hooks. Commit only the changed answer of at most 4096 bytes as a direct child of that base. Bound both bundles by the core byte limit. | [test_assigned_checkout, test_wrong_base and test_unsafe_tree](../../tests/test_worker_repository.py), [test_read_answer](../../tests/test_worker.py) |
 | WORKER-4 | Require the fixture test to fail before the edit. Require it to pass in the devcontainer on a fresh copy of the committed files. Submit the same bundle for checkpoint and result in that order. Stop on refusal. | [test_session and test_requires_failing_test](../../tests/test_worker.py) |
-| WORKER-5 | Accept one bounded, anonymous chat request at a time from the agent. Reject malformed requests and oversized or failed server replies. While waiting for the agent, allow 15 seconds for each request or reply and stop when it exits. | [test_model_request, test_bad_model_request, test_bad_reply, test_trickle and test_agent_death](../../tests/test_worker_opencode.py) |
+| WORKER-5 | Accept one bounded, anonymous chat request at a time from the agent. Reject malformed requests and oversized or failed server replies. While waiting for the agent, allow 15 seconds for each request or reply and stop when it exits. Keep the last reply open until the agent is idle. | [test_model_request, test_bad_model_request, test_bad_reply, test_trickle and test_agent_death](../../tests/test_worker_opencode.py) |
+| WORKER-6 | Start one process per session. Pass the address, certificate pin, token, assignment and prompt on standard input, never in arguments or the environment. Pass only the variables needed to find Git and Docker. Call the core over the pinned worker listener. A refusal ends the worker. So does a lost reply, except to a heartbeat. Never repeat a model request, which could bill twice. On failure print only the error type. | [test_private_launch, test_worker_requests and test_worker_entry](../../tests/test_local.py) |
+| WORKER-7 | On delete, kill the session's process group, then remove its container by session label and its private temporary directory. Allow for a container that appears late unless the worker exited cleanly. On close, attempt every session before reporting a failure. Retry only failed sessions. A restarted core can remove the container and temporary directory by session ID but lacks the process handle to kill a hung worker. The local canary retains that handle and kills its own hung worker. | [test_delete, test_close_retries_only_failed_sessions, test_stuck_worker_is_retried and test_remove_only_this_session](../../tests/test_local.py) |
 
 Run the [integration check](../../scripts/check_worker.py) with local Docker,
 the validation images and the [pinned OpenCode image](../architecture/opencode.md).
