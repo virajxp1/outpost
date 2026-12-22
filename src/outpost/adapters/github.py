@@ -66,7 +66,7 @@ class GitHubApp:
         except OSError:
             failure = InspectionUnavailable("Repository unavailable")
         except InstallationStop as error:
-            failure = RepositoryDenied(error.reason)
+            failure = InstallationStop(error.reason)
         except Exception:
             # Leave the handler before raising to discard credential-bearing context.
             failure = RepositoryDenied("Repository inspection failed")
