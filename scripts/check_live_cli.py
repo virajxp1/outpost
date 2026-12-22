@@ -18,7 +18,7 @@ from outpost.adapters import github_live
 from outpost.db.lock import owner_lock
 from outpost.features.installation import stop_marker
 from outpost.features.tasks import TaskEngine
-from outpost.kernel.tasks import State
+from outpost.kernel.tasks import FINAL, State
 
 PROMPT = "lib/add.sh must print the sum of its two arguments. Fix it."
 BUDGET_CENTS = 10
@@ -124,46 +124,78 @@ def _abandon(engine, number):
         engine.mark_recovered(number)
 
 
-def _remove(token, repository, refs):
-    for ref, tip in refs.items():
-        branch = ref.removeprefix("refs/heads/")
-        try:
-            github_live.retire(token, repository, branch, tip=tip)
-        except Exception as error:
-            raise live.SetupError(
-                f"Close the draft and delete branch {branch} on {repository} "
-                f"yourself. Cleanup failed: {live.explain(error)}"
-            ) from None
+def _unfinished(path):
+    """Tasks that a core would run or publish beside this check's own."""
+    if not path.exists():
+        return []
+    engine = TaskEngine(path, create=False)
+    numbers = range(1, _last(path) + 1)
+    return [n for n in numbers if engine.get(n).state not in FINAL]
+
+
+def _finish(app, root, repository, refs, number, output):
+    """Verify the draft if there is one. Remove every pushed branch regardless."""
+    names = ", ".join(ref.removeprefix("refs/heads/") for ref in refs)
+    print(f"Removing {names} from {repository}", flush=True)
+    proof = failure = None
+    try:
+        with github_live.installation_token(*app, repository) as token:
+            if output is not None:
+                try:
+                    proof = _verify(token, root, repository, number, output)
+                except BaseException as error:  # Ctrl-C must not skip removal.
+                    failure = error
+            for ref, tip in refs.items():
+                branch = ref.removeprefix("refs/heads/")
+                github_live.retire(token, repository, branch, tip=tip)
+    except Exception as error:
+        raise live.SetupError(
+            f"Close the draft and delete {names} on {repository} yourself. "
+            f"Cleanup failed: {live.explain(error)}"
+        ) from failure
+    if failure is not None:
+        raise failure
+    return proof
 
 
 def check(root):
     config = live.load(root)
     repository, path = config.repository, root / live.QUEUE
-    before = _last(path)
+    if unfinished := _unfinished(path):
+        raise live.SetupError(
+            f"Task {unfinished[0]} is unfinished. Serve the folder to finish it, or "
+            f"run outpost cancel {unfinished[0]} --db {path}"
+        )
+    number = _last(path) + 1
     app = (config.installation_id, config.app_id, root / live.APP_KEY)
-    output = None
+    output = proof = None
     try:
-        output = _serve(root, repository, before + 1)
+        output = _serve(root, repository, number)
     finally:
         # The core has stopped. Only this process can change the queue now.
-        numbers = range(before + 1, _last(path) + 1)
-        if numbers:
+        if _last(path) >= number:
             engine = TaskEngine(path, create=False)
-            pushed = engine.published(repository)
-            refs = {f"refs/heads/outpost/{number}" for number in numbers}
-            refs = {ref: tip for ref, tip in pushed.items() if ref in refs}
             with owner_lock(path):
-                for number in numbers:
-                    _abandon(engine, number)
+                for new in range(number, _last(path) + 1):
+                    _abandon(engine, new)
+            refs = {
+                ref: tip
+                for ref, tip in engine.published(repository).items()
+                if int(ref.rsplit("/", 1)[1]) >= number
+            }
             if refs:
-                print(f"Removing {', '.join(refs)} from {repository}", flush=True)
-                with github_live.installation_token(*app, repository) as token:
-                    try:
-                        if output is not None:
-                            proof = _verify(token, root, repository, before + 1, output)
-                    finally:
-                        _remove(token, repository, refs)
+                proof = _finish(app, root, repository, refs, number, output)
     print(f"PASS live task: {proof}. It is closed and its branch is deleted")
+
+
+def _causes(error):
+    """The last error first, then what led to it."""
+    texts = []
+    while error is not None:
+        if (text := live.explain(error)) not in texts:
+            texts.append(text)
+        error = error.__cause__ or error.__context__
+    return ". First error: ".join((texts[0], texts[-1]) if texts[1:] else texts)
 
 
 def main(argv=None):
@@ -177,9 +209,7 @@ def main(argv=None):
     try:
         check(args.directory.resolve())
     except Exception as error:
-        first = error.__context__
-        cause = f" First error: {live.explain(first)}." if first else ""
-        sys.exit(f"FAIL {live.explain(error)}.{cause}")
+        sys.exit(f"FAIL {_causes(error)}")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,8 @@
 
 These steps prepare one paid model request, one GitHub draft on a throwaway
 repository and then one real task that uses both. Do them in this order. You
-need a Mac or Linux computer with uv, Git and OpenSSL. The
+need an arm64 computer, such as a Mac with Apple silicon, with uv, Git, Docker
+and OpenSSL. The
 [live spec](../spec/live.md) says what each check does.
 
 Keep every secret in one private folder outside any Git checkout:
@@ -121,6 +122,13 @@ uv run --locked --extra core outpost serve ~/outpost-live --live
 printf '%s\n' 'Fix lib/add.sh' | uv run --locked outpost submit OWNER/REPO \
   --seconds 600 --budget-cents 10 --wait --core URL --token-file FILE
 ```
+
+The core stops after 50 minutes. To run it again:
+
+1. Close or merge the draft and delete its `outpost/` branch. The gate script
+   accepts only the default branch.
+2. If you closed it, delete `handoff.json` and record that file again. If you
+   merged it, the default branch moved, so delete and record all three files.
 
 Keep the folder as long as you use the repository, because it numbers the
 branches. If a run stops GitHub access, uninstall the App, find the cause,

@@ -16,7 +16,12 @@ from pathlib import Path
 from threading import Event
 from urllib.parse import quote
 
-from outpost.adapters.github_live import installation_token, request, retire
+from outpost.adapters.github_live import (
+    installation_token,
+    refuse_outpost,
+    request,
+    retire,
+)
 from outpost.adapters.openrouter import pinned
 from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
 from outpost.adapters.reply import completed_edit
@@ -157,8 +162,7 @@ def _create(token, repository, branch, default, sha):
 
 def github(args):
     repository = args.repo
-    if repository.lower() == "virajxp1/outpost":
-        raise ValueError("Outpost is never a target")
+    refuse_outpost(repository)
     # Real tasks use small numbers. No one else can hold a random name.
     branch = f"outpost/{2**64 + secrets.randbits(96)}"
     app = (args.installation_id, args.app_id, args.private_key_file)

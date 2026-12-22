@@ -29,7 +29,7 @@ from pydantic import (
 
 from outpost.adapters.compute.docker import DockerError, require_images
 from outpost.adapters.github import RepositoryDenied
-from outpost.adapters.github_live import installation
+from outpost.adapters.github_live import installation, refuse_outpost
 from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
 from outpost.db.lock import CoreRunning, owner_lock
@@ -75,8 +75,7 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def disposable(self) -> Self:
-        if self.repository.lower() == "virajxp1/outpost":
-            raise ValueError("Outpost is never a target")
+        refuse_outpost(self.repository)
         return self
 
     @property
@@ -94,11 +93,10 @@ def explain(error: BaseException) -> str:
             return f"Check live.json: {', '.join(sorted(fields)) or 'repository'}"
         case FileNotFoundError() if error.filename:
             return f"Missing {Path(os.fsdecode(error.filename)).name}"
-        case ConnectionError() | ValueError() if type(error) in (
-            ConnectionError,
-            ValueError,
-        ):
-            return str(error)  # Raised by the adapters with fixed text.
+        case OSError() if error.errno is None and error.args:
+            return str(error)  # The adapters raise these with fixed text.
+        case ValueError() if type(error) is ValueError:
+            return str(error)
         case _:
             return type(error).__name__
 
@@ -197,6 +195,7 @@ def run(root: Path, stop: Event, ready: Callable[[str], None]) -> None:
     route = _route(root, config)
     app = (config.installation_id, config.app_id, root / APP_KEY)
     started: Future[tuple[int, int]] = Future()
+    expires = time.time() + _RUN_SECONDS
     # Order matters: stop the core, then its workers, then revoke the token.
     with (
         TemporaryDirectory() as folder,
@@ -227,7 +226,10 @@ def run(root: Path, stop: Event, ready: Callable[[str], None]) -> None:
             )
             try:
                 ready(f"http://{_LOCAL}:{started.result(timeout=30)[0]}")
-                expired = not stop.wait(_RUN_SECONDS)
+                # Compare clock times, since a wait pauses while a laptop sleeps.
+                while not stop.wait(1) and time.time() < expires:
+                    pass
+                expired = not stop.is_set()
             finally:
                 stop.set()
                 core.result()

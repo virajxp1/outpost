@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from outpost import live
 from outpost.adapters import openrouter_live
+from outpost.adapters.compute import docker
 from outpost.adapters.compute.docker import DockerError
 from outpost.db.lock import core_lock
 from outpost.features.handoff import Assignment
@@ -115,7 +116,8 @@ def test_needs_approval(
     folder: Path, remote: GitHub, capsys: pytest.CaptureFixture[str]
 ) -> None:
     result = CliRunner().invoke(app, ["serve", str(folder)])
-    assert result.exit_code == 2 and "--live" in result.output
+    # A colored terminal splits the option name.
+    assert result.exit_code == 2 and "Real calls need" in result.output
     with pytest.raises(SystemExit) as stopped:
         CHECK.main([str(folder)])
     assert stopped.value.code == 2 and "--live" in capsys.readouterr().err
@@ -147,7 +149,10 @@ def test_one_draft_then_nothing(
 def test_failed_task_is_removed(folder: Path, remote: GitHub) -> None:
     base = dict(remote.refs)
     remote.deny = f"POST /repos/{REPO}/pulls"
-    with rehearsal(remote), pytest.raises(SystemExit, match="FAIL The core stopped"):
+    with (
+        rehearsal(remote),
+        pytest.raises(SystemExit, match="stopped GitHub|without a draft"),
+    ):
         CHECK.main([str(folder), "--live"])
     assert "DELETE /repos/tester/sample/git/refs/heads/outpost/1" in remote.calls
     assert remote.refs == base and not remote.pulls
@@ -166,7 +171,46 @@ def test_failed_removal_names_branch(folder: Path, remote: GitHub) -> None:
     remote.deny = "DELETE /repos/"
     with rehearsal(remote), pytest.raises(SystemExit) as failed:
         CHECK.main([str(folder), "--live"])
-    assert f"delete branch outpost/1 on {REPO}" in str(failed.value.code)
+    assert f"delete outpost/1 on {REPO} yourself" in str(failed.value.code)
+
+
+# LIVE-5
+def test_unreachable_cleanup_names_branch_and_cause(
+    folder: Path, remote: GitHub
+) -> None:
+    """The draft is refused, then GitHub is down for the cleanup."""
+
+    def finish(*args: Any) -> None:
+        remote.down = "POST /app/installations"
+        original(*args)
+
+    original = CHECK._finish
+    remote.deny = f"POST /repos/{REPO}/pulls"
+    with (
+        rehearsal(remote),
+        patch.object(CHECK, "_finish", finish),
+        pytest.raises(SystemExit) as failed,
+    ):
+        CHECK.main([str(folder), "--live"])
+    message = str(failed.value.code)
+    assert f"delete outpost/1 on {REPO} yourself" in message and "503" in message
+    assert "First error: The" in message
+
+
+# LIVE-4
+def test_refuses_unfinished_task(folder: Path, remote: GitHub) -> None:
+    task = TaskRequest(
+        repository=REPO, prompt="x", budget_cents=5, time_limit_seconds=60
+    )
+    engine = TaskEngine(folder / live.QUEUE)
+    engine.submit(task)
+    with rehearsal(remote) as model:
+        with pytest.raises(SystemExit, match="Task 1 is unfinished"):
+            CHECK.main([str(folder), "--live"])
+        assert not remote.calls and not model.requests
+        engine.cancel(1)
+        CHECK.main([str(folder), "--live"])
+    assert engine.get(2).state == State.SUCCEEDED
 
 
 def damage(folder: Path, name: str) -> None:
@@ -262,6 +306,41 @@ def test_stops_before_access_expires(folder: Path, remote: GitHub) -> None:
     ):
         live.run(folder, Event(), urls.append)
     assert len(urls) == 1 and remote.calls[-1] == "DELETE /installation/token"
+
+
+# LIVE-3
+def test_sleep_counts_towards_the_limit(folder: Path, remote: GitHub) -> None:
+    now = time.time()
+
+    def sleep_an_hour(url: str) -> None:
+        clock.time.return_value = now + 3600
+
+    with (
+        rehearsal(remote),
+        patch.object(live, "time") as clock,
+        pytest.raises(live.SetupError, match="Start again"),
+    ):
+        clock.time.return_value = now
+        live.run(folder, Event(), sleep_an_hour)
+
+
+# LIVE-2
+def test_images_need_arm64_and_a_pull() -> None:
+    def call(*args: str) -> str:
+        if args[2] == "image" and args[-1] == docker.CODE_IMAGE:
+            raise DockerError("no such image")
+        return arch
+
+    with (
+        patch.object(docker, "local_host", return_value="unix:///fake"),
+        patch.object(docker, "_call", call),
+    ):
+        arch = "arm64"
+        with pytest.raises(DockerError, match=f"pull {docker.CODE_IMAGE}"):
+            docker.require_images()
+        arch = "amd64"
+        with pytest.raises(DockerError, match="arm64"):
+            docker.require_images()
 
 
 # LIVE-3

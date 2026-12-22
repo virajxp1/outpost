@@ -109,6 +109,8 @@ def _session_label(session_id: str) -> str:
 def require_images() -> None:
     """Fail before a task starts, since nothing here pulls an image."""
     host = local_host()
+    if _call("--host", host, "version", "--format", "{{.Server.Arch}}") != "arm64":
+        raise DockerError("The pinned OpenCode needs an arm64 computer")
     for image in (ALPINE, CODE_IMAGE, OPENCODE_IMAGE):
         try:
             _call("--host", host, "image", "inspect", image)

@@ -92,6 +92,7 @@ class GitHub:
         self.fail = ""
         self.stale = 0  # Listings that still miss recent changes.
         self.deny = ""
+        self.down = ""
         self.source = Path()
         self.tags: list[str] = []
         self.suspended: str | None = None
@@ -104,6 +105,8 @@ class GitHub:
         self.calls.append(call)
         if self.deny and self.deny in call:
             raise InstallationStop("denied")
+        if self.down and self.down in call:
+            raise OSError("GitHub answered HTTP 503")
         listing = call.endswith("/pulls") or "/matching-refs/" in call
         if method == "GET" and listing and self.stale:
             self.stale -= 1
