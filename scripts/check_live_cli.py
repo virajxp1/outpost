@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from outpost import live
 from outpost.adapters import github_live
-from outpost.db.lock import owner_lock
+from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.installation import stop_marker
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import FINAL, State
@@ -31,7 +31,9 @@ class Interrupted(Exception):
 
 
 def _interrupt(number, frame):
+    global _STOPPING
     if not _STOPPING:
+        _STOPPING = True
         raise Interrupted("Stopped by signal")
 
 
@@ -76,7 +78,9 @@ def _serve(root, repository, number):
     """Run the core for one task and return the command's output."""
     stop, url = Event(), Future()
     with ThreadPoolExecutor(1) as pool:
-        core = pool.submit(live.run, root, stop, url.set_result)
+        core = pool.submit(
+            lambda: live.run(root, stop, url.set_result, locked=True)
+        )
         try:
             wait((core, url), return_when=FIRST_COMPLETED)
             if core.done():
@@ -134,7 +138,12 @@ def _unfinished(path):
         return []
     engine = TaskEngine(path, create=False)
     numbers = range(1, engine.last_number() + 1)
-    return [n for n in numbers if engine.get(n).state not in FINAL]
+    return [
+        n
+        for n in numbers
+        if ((task := engine.get(n)).state not in FINAL)
+        or (task.state in (State.LOST, State.EXPIRED) and not task.recovered)
+    ]
 
 
 def _finish(app, root, repository, refs, number, output):
@@ -168,10 +177,8 @@ def _finish(app, root, repository, refs, number, output):
     return proof
 
 
-def check(root):
+def _check_locked(root, config, repository, path):
     global _STOPPING
-    config = live.load(root)
-    repository, path = config.repository, root / live.QUEUE
     if unfinished := _unfinished(path):
         raise live.SetupError(
             f"Task {unfinished[0]} is unfinished. Serve the folder to finish it, or "
@@ -187,30 +194,30 @@ def check(root):
     app = (config.installation_id, config.app_id, root / live.APP_KEY)
     output = proof = None
     failure = None
+    cleanup_error = abandon_error = None
     try:
         output = _serve(root, repository, number)
     except BaseException as error:
         failure = error
-    cleanup_error = abandon_error = None
-    if _last(path) >= number:
-        _STOPPING = True  # A second signal must not abort cleanup.
-        engine = TaskEngine(path, create=False)
-        refs = {
-            ref: tip
-            for ref, tip in engine.published(repository).items()
-            if int(ref.rsplit("/", 1)[1]) >= number
-        }
-        try:
-            with owner_lock(path):
+    finally:
+        _STOPPING = True  # Signals must not skip or abort cleanup.
+        if _last(path) >= number and not isinstance(failure, CoreRunning):
+            engine = TaskEngine(path, create=False)
+            refs = {
+                ref: tip
+                for ref, tip in engine.published(repository).items()
+                if int(ref.rsplit("/", 1)[1]) >= number
+            }
+            try:
                 for new in range(number, _last(path) + 1):
                     _abandon(engine, new)
-        except Exception as error:
-            abandon_error = error
-        if refs:
-            try:
-                proof = _finish(app, root, repository, refs, number, output)
-            except BaseException as error:
-                cleanup_error = error
+            except Exception as error:
+                abandon_error = error
+            if refs:
+                try:
+                    proof = _finish(app, root, repository, refs, number, output)
+                except BaseException as error:
+                    cleanup_error = error
     if cleanup_error is not None:
         if failure is not None and cleanup_error is not failure:
             raise cleanup_error from failure
@@ -222,6 +229,13 @@ def check(root):
     if failure is not None:
         raise failure
     print(f"PASS live task: {proof}. It is closed and its branch is deleted")
+
+
+def check(root):
+    config = live.load(root)
+    repository, path = config.repository, root / live.QUEUE
+    with core_lock(path):
+        _check_locked(root, config, repository, path)
 
 
 def _causes(error):

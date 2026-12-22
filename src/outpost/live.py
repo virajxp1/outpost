@@ -5,18 +5,19 @@ This process holds both service credentials. Workers never receive them.
 
 import json
 import os
+import re
 import secrets
 import stat
 import subprocess
 import time
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing, suppress
+from concurrent.futures import Future
+from contextlib import closing, nullcontext, suppress
 from hashlib import sha256
 from pathlib import Path
 from ssl import PEM_cert_to_DER_cert
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, Thread
 from typing import Annotated, Any, Self
 
 from pydantic import (
@@ -54,6 +55,9 @@ _EVIDENCE_SECONDS = 3600
 # The one installation token lasts an hour. Stop while it can still be revoked.
 _RUN_SECONDS = 3000
 _MAX_OUTPUT_TOKENS = 1024
+_TOKEN = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[a-z]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b"
+)
 Amount = Annotated[int, Field(gt=0, le=MAX_INT32)]
 
 
@@ -85,20 +89,24 @@ class Settings(BaseModel):
         return RepositoryPolicy(self.repository.split("/")[0], self.repository)
 
 
+def _redact(text: str) -> str:
+    return _TOKEN.sub("<redacted>", text)
+
+
 def explain(error: BaseException) -> str:
     """Name the cause with fixed text and field names, never values."""
     match error:
         case SetupError() | RepositoryDenied() | CoreRunning() | DockerError():
-            return str(error)
+            return _redact(str(error))
         case ValidationError():
             fields = {".".join(map(str, item["loc"])) for item in error.errors()}
             return f"Check live.json: {', '.join(sorted(fields)) or 'repository'}"
         case FileNotFoundError() if error.filename:
             return f"Missing {Path(os.fsdecode(error.filename)).name}"
         case OSError() if error.errno is None and error.args:
-            return str(error)  # The adapters raise these with fixed text.
+            return _redact(str(error))  # Adapters raise these with fixed text.
         case ValueError() if type(error) is ValueError:
-            return str(error)
+            return _redact(str(error))
         case _:
             return type(error).__name__
 
@@ -122,8 +130,11 @@ def _evidence(root: Path, policy: RepositoryPolicy) -> dict[str, Any]:
     policy.preflight(found["recorded"], found["before_install"])
     if found["handoff"] != found["recorded"]:
         raise SetupError("handoff.json differs from recorded.json")
-    if time.time() - (root / "handoff.json").stat().st_mtime > _EVIDENCE_SECONDS:
-        raise SetupError("handoff.json is over an hour old. Record it again")
+    age = time.time() - (root / "handoff.json").stat().st_mtime
+    if age < 0 or age > _EVIDENCE_SECONDS:
+        raise SetupError(
+            "handoff.json is over an hour old or from the future. Record it again"
+        )
     return found
 
 
@@ -154,21 +165,27 @@ def _key(path: Path) -> None:
 
 def _owner(root: Path) -> SecretStr:
     path = root / OWNER_TOKEN
-    if path.exists() and path.stat().st_size == 0:
-        path.unlink()
-    if not path.exists():
-        temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    if path.is_symlink():
+        return _secret(path)
+    if path.exists():
         try:
-            with os.fdopen(fd, "w") as file:
-                file.write(secrets.token_hex(32) + "\n")
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(temporary, path)
-        except BaseException:
-            with suppress(OSError):
-                temporary.unlink()
-            raise
+            return _secret(path)
+        except SetupError:
+            if path.is_dir():
+                raise
+            path.unlink()
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as file:
+            file.write(secrets.token_hex(32) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink()
+        raise
     return _secret(path)
 
 
@@ -208,7 +225,9 @@ def _route(root: Path, config: Settings) -> OpenRouter:
     )
 
 
-def run(root: Path, stop: Event, ready: Callable[[str], None]) -> None:
+def run(
+    root: Path, stop: Event, ready: Callable[[str], None], *, locked: bool = False
+) -> None:
     """Serve until stop is set. Call ready with the owner URL once it answers."""
     config = load(root)
     policy = config.policy
@@ -216,53 +235,121 @@ def run(root: Path, stop: Event, ready: Callable[[str], None]) -> None:
     _key(root / APP_KEY)
     require_images()
     path = root / QUEUE
+    if stop.is_set():
+        raise SetupError("Stopped before starting")
     if stop_marker(path).exists():
         raise SetupError("An earlier run stopped GitHub access. See the setup steps")
     # Hold the queue before any service call, so a second core cannot race us.
-    with core_lock(path):
-        owner = _owner(root)
-        route = _route(root, config)
-        TaskEngine(path).set_daily_budget(config.daily_cents)
-        app = (config.installation_id, config.app_id, root / APP_KEY)
-        started: Future[tuple[int, int]] = Future()
-        expires = time.time() + _RUN_SECONDS
-        # Order matters: stop the core, then its workers, then revoke the token.
-        with (
-            TemporaryDirectory() as folder,
-            installation(*app, evidence) as github,
-            ThreadPoolExecutor(1) as pool,
-        ):
-            cert, key, pin = _certificate(Path(folder))
-            backend = LocalCompute(
-                lambda: (_LOCAL, started.result()[1]), pin, live_model=config.model
+    lock = nullcontext() if locked else core_lock(path)
+    with lock:
+        _run_locked(root, config, policy, evidence, path, stop, ready)
+
+
+def _start_core(
+    path: Path,
+    owner: SecretStr,
+    policy: RepositoryPolicy,
+    github: Any,
+    backend: LocalCompute,
+    route: OpenRouter,
+    cert: Path,
+    key: Path,
+    stop: Event,
+    started: Future[tuple[int, int]],
+    model: str,
+) -> Future[None]:
+    core: Future[None] = Future()
+
+    def serve_core() -> None:
+        if not core.set_running_or_notify_cancel():
+            return
+        try:
+            run_core(
+                path,
+                owner,
+                policy,
+                github,
+                backend,
+                {},
+                chat_routes={model: route},
+                address=_LOCAL,
+                cert=cert,
+                key=key,
+                stop=stop,
+                owner_port=0,
+                worker_port=0,
+                started=started,
+                locked=True,
             )
-            with closing(backend):
-                core = pool.submit(
-                    run_core,
-                    path,
-                    owner,
-                    policy,
-                    github,
-                    backend,
-                    {},
-                    chat_routes={config.model: route},
-                    address=_LOCAL,
-                    cert=cert,
-                    key=key,
-                    stop=stop,
-                    owner_port=0,
-                    worker_port=0,
-                    started=started,
-                    locked=True,
-                )
+        except BaseException as error:
+            core.set_exception(error)
+        else:
+            core.set_result(None)
+
+    Thread(target=serve_core, daemon=True).start()
+    return core
+
+
+def _wait_core(core: Future[None]) -> None:
+    try:
+        core.result(timeout=30)
+    except TimeoutError:
+        raise SetupError("The core did not stop in time") from None
+
+
+def _run_locked(
+    root: Path,
+    config: Settings,
+    policy: RepositoryPolicy,
+    evidence: dict[str, Any],
+    path: Path,
+    stop: Event,
+    ready: Callable[[str], None],
+) -> None:
+    if stop.is_set():
+        raise SetupError("Stopped before starting")
+    owner = _owner(root)
+    route = _route(root, config)
+    if stop.is_set():
+        raise SetupError("Stopped before starting")
+    TaskEngine(path).set_daily_budget(config.daily_cents)
+    app = (config.installation_id, config.app_id, root / APP_KEY)
+    started: Future[tuple[int, int]] = Future()
+    expires = time.time() + _RUN_SECONDS
+    # Order matters: stop the core, then its workers, then revoke the token.
+    with TemporaryDirectory() as folder, installation(*app, evidence) as github:
+        if stop.is_set():
+            raise SetupError("Stopped before starting")
+        cert, key, pin = _certificate(Path(folder))
+        backend = LocalCompute(
+            lambda: (_LOCAL, started.result()[1]), pin, live_model=config.model
+        )
+        with closing(backend):
+            core = _start_core(
+                path,
+                owner,
+                policy,
+                github,
+                backend,
+                route,
+                cert,
+                key,
+                stop,
+                started,
+                config.model,
+            )
+            try:
                 try:
-                    ready(f"http://{_LOCAL}:{started.result(timeout=30)[0]}")
-                    # Compare clock times, since a wait pauses while a laptop sleeps.
-                    while not stop.wait(1) and time.time() < expires:
-                        pass
-                    expired = not stop.is_set()
-                finally:
-                    stop.set()
-                    core.result()
+                    port = started.result(timeout=30)[0]
+                except TimeoutError:
+                    raise SetupError("The core did not start in time") from None
+                ready(f"http://{_LOCAL}:{port}")
+                # Compare clock times, since a wait pauses while a laptop sleeps.
+                while not stop.wait(1) and time.time() < expires:
+                    pass
+                expired = not stop.is_set()
+            finally:
+                stop.set()
+                _wait_core(core)
     if expired:
         raise SetupError("Stopped before GitHub access expired. Start again")

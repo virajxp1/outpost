@@ -7,6 +7,7 @@ from typing import Any
 
 from outpost.adapters.compute.docker import ALPINE
 from outpost.adapters.git import git
+from outpost.worker.repository import TEST_COMMAND
 
 FILES = {
     ".devcontainer.json": json.dumps({"image": ALPINE}),
@@ -38,7 +39,7 @@ def replies(path: str) -> dict[str, Any]:
     """The agent's own record of one edit and one passing test, newest first."""
     shell = {
         "status": "completed",
-        "input": {"command": "sh test.sh"},
+        "input": {"command": TEST_COMMAND},
         "metadata": {"exit": 0, "truncated": False},
         "content": [{"type": "text", "text": "PASS"}],
     }

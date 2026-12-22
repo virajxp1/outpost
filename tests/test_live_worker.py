@@ -16,7 +16,6 @@ from outpost.worker import main, opencode
 from outpost.worker.repository import (
     MAX_REQUEST,
     MAX_TEXT,
-    TEST_COMMAND,
     checkout,
     editable,
 )

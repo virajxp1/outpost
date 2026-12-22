@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 from threading import Event, Thread
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -394,6 +395,27 @@ def test_folder_must_be_real_directory(folder: Path, tmp_path: Path) -> None:
         live.load(link)
 
 
+# LIVE-2
+def test_future_handoff_is_refused(folder: Path, remote: GitHub) -> None:
+    path = folder / "handoff.json"
+    future = time.time() + 3600
+    os.utime(path, (future, future))
+    refuse(folder, remote, "over an hour old")
+
+
+# LIVE-2
+def test_router_key_symlink_is_refused(
+    folder: Path, remote: GitHub, tmp_path: Path
+) -> None:
+    path = folder / "router-key"
+    target = tmp_path / "key"
+    target.touch(mode=0o600)
+    target.write_text(path.read_text())
+    path.unlink()
+    path.symlink_to(target)
+    refuse(folder, remote, "readable only by you")
+
+
 # LIVE-3
 def test_owner_token_recovers_empty(folder: Path) -> None:
     path = folder / live.OWNER_TOKEN
@@ -403,6 +425,83 @@ def test_owner_token_recovers_empty(folder: Path) -> None:
     second = live._owner(folder)  # pyright: ignore[reportPrivateUsage]
     assert first.get_secret_value() == second.get_secret_value()
     assert path.stat().st_size > 0
+
+
+# LIVE-3
+def test_owner_token_recovers_garbage(folder: Path) -> None:
+    path = folder / live.OWNER_TOKEN
+    path.write_text("not a token\n")
+    token = live._owner(folder)  # pyright: ignore[reportPrivateUsage]
+    assert token.get_secret_value() == live._owner(folder).get_secret_value()  # pyright: ignore[reportPrivateUsage]
+
+
+# LIVE-4
+def test_refuses_unrecovered_task(folder: Path, remote: GitHub) -> None:
+    path = folder / live.QUEUE
+    engine = TaskEngine(path)
+    engine.submit(
+        TaskRequest(repository=REPO, prompt="x", budget_cents=5, time_limit_seconds=60)
+    )
+    lost = SimpleNamespace(state=State.LOST, recovered=False)
+    with (
+        rehearsal(remote) as model,
+        patch.object(CHECK.TaskEngine, "get", return_value=lost),
+        pytest.raises(SystemExit, match="Task 1 is unfinished"),
+    ):
+        CHECK.main([str(folder), "--live"])
+    assert not remote.calls and not model.requests
+
+
+# LIVE-5
+def test_verify_failure_removes_branch(folder: Path, remote: GitHub) -> None:
+    base = dict(remote.refs)
+
+    def broken(*args: Any) -> str:
+        raise OSError(f"verification leaked {KEY}")
+
+    with (
+        rehearsal(remote),
+        patch.object(CHECK, "_verify", broken),
+        pytest.raises(SystemExit) as stopped,
+    ):
+        CHECK.main([str(folder), "--live"])
+    message = str(stopped.value)
+    assert "redacted" in message and KEY not in message
+    assert remote.refs == base and [p["state"] for p in remote.pulls] == ["closed"]
+
+
+# LIVE-5
+def test_cleanup_spares_absent_ref(
+    folder: Path, remote: GitHub, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original = TaskEngine.published
+
+    def published(self: TaskEngine, repository: str) -> dict[str, str]:
+        return original(self, repository) | {"refs/heads/outpost/99": "c" * 40}
+
+    with (
+        rehearsal(remote),
+        patch.object(CHECK.TaskEngine, "published", published),
+    ):
+        CHECK.main([str(folder), "--live"])
+    assert "PASS live task" in capsys.readouterr().out
+    assert list(remote.refs) == [remote.default]
+
+
+# LIVE-3
+def test_check_holds_queue_lock(folder: Path, remote: GitHub) -> None:
+    original = CHECK._serve
+
+    def serve(*args: Any) -> str:
+        with pytest.raises(CoreRunning), core_lock(folder / live.QUEUE):
+            pass
+        return original(*args)
+
+    with (
+        rehearsal(remote),
+        patch.object(CHECK, "_serve", serve),
+    ):
+        CHECK.main([str(folder), "--live"])
 
 
 # LIVE-3
