@@ -33,7 +33,7 @@ def _scratch(session_id: str) -> Path:
 
 
 class LocalCompute:
-    """A stopped core leaves its workers. A new core removes them by session ID."""
+    """A restarted core can remove containers by session ID but cannot kill workers."""
 
     def __init__(
         self,
@@ -105,5 +105,14 @@ class LocalCompute:
 
     def close(self) -> None:
         """Remove this process's workers. Skip it to leave them running."""
+        failure: OSError | None = None
         for session_id in list(self._workers):
-            self.delete(session_id)
+            try:
+                self.delete(session_id)
+            except OSError as error:
+                if failure is None:
+                    failure = error
+                else:
+                    failure.add_note(f"Additional worker cleanup failure: {error}")
+        if failure is not None:
+            raise failure

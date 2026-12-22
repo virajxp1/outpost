@@ -85,3 +85,18 @@ synthetic request and response over stdout and stdin. No listener runs.
 The optional OpenCode mount needs Docker 28 or later, which labels image mounts
 experimental. It exposes image content only, never a host path.
 The probe's late-creation and shared-kernel limitations also apply here.
+
+## Local end-to-end canary
+
+With the [three demo images](../../README.md#return-a-draft-from-a-local-core)
+cached, run `uv run --locked --extra core python scripts/check_local.py`.
+This opt-in check uses disposable queues, loopback listeners, real Git and
+local Docker. It advances the runner one tick at a time. The provider and
+GitHub are fixtures. No live credentials are needed. Each check prints its
+result and a failed assertion stops the run.
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| CANARY-1 | Approve an exact two-cent reservation. Refuse an active overrun of either limit with EXPIRED and zero forwards. An exhausted day leaves the next task QUEUED. Cancelling it starts no session and creates no ref. | [test_budget](../../tests/test_local_canary.py), [budget](../../scripts/check_local.py) |
+| CANARY-2 | Reject mismatched session and task access, model overrides and malformed or protected results. Require the expected refusal code and no forward or push. | [test_missing_or_wrong_refusal](../../tests/test_local_canary.py), [attack](../../scripts/check_local.py) |
+| CANARY-3 | Return one mock draft for the tested OpenCode edit. After restart keep a silent session running at 59 seconds, then mark it LOST at 60. Push only its verified checkpoint without a draft and retain the unknown charge. Check credential denial and removal of the process, container and scratch directory for each session. See [WORKER-7](worker.md) for process ownership. | [normal and cleanup](../../scripts/local_fixture.py), [restart](../../scripts/check_local.py), [test_restart_grace](../../tests/test_task_lifecycle.py), [test_close_retries_only_failed_sessions](../../tests/test_local.py) |
