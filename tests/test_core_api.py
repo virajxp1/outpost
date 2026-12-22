@@ -402,3 +402,33 @@ def test_admission_outage_backs_off(
     clock.now += 300
     core.runner.tick()
     assert len(backend.launches) == 1
+
+
+# API-4 REPO-5
+@pytest.mark.usefixtures("validation_cli")
+@pytest.mark.parametrize("temporary", [True, False])
+def test_base_transfer_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, temporary: bool
+) -> None:
+    remote = Remote()
+    core, _ = shipping(tmp_path / "db", remote)
+    engine = core.runner.engine
+    engine.submit(engine.get(1).request)
+    engine.mark_cleaned(1)
+    task = engine.claim(managed=True)
+    assert task is not None and task.session_id is not None
+    token = engine.issue_token(2, task.session_id).get_secret_value()
+    worker = TestClient(core.worker)
+    worker.headers["Authorization"] = "Bearer " + token
+    path = f"/tasks/2/{task.session_id}/base"
+
+    def fail(token: SecretStr, repository: str, branch: str) -> bytes:
+        raise ConnectionResetError if temporary else ValueError
+
+    monkeypatch.setattr(remote, "fetch", fail)
+    assert worker.get(path).status_code == 403
+    assert (tmp_path / "db.installation-stop").exists() is not temporary
+    core.runner.tick()
+    # Only a real stop may hold back the other task's accepted work.
+    expected = State.SUCCEEDED if temporary else State.SHIPPING
+    assert engine.get(1).state == expected
