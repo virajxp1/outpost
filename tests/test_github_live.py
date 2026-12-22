@@ -103,10 +103,15 @@ def test_refuse_unrelated_history(
     other = tmp_path / "other"
     other.mkdir()
     git(other, "init", "--template=", "--object-format=sha1", "-b", "outpost/1")
+    base = github.refs[github.default]
+    git(other, "fetch", str(github.source), github.default)
+    git(other, "update-ref", "refs/heads/base", base)
     author = ("-c", "user.name=x", "-c", "user.email=x@example.org")
     git(other, *author, "commit", "--allow-empty", "-m", "unrelated")
     tip = git(other, "rev-parse", "HEAD").decode().strip()
-    bundle = git(other, "bundle", "create", "--version=2", "-", REF)
+    full = git(other, "bundle", "create", "--version=2", "-", REF, "refs/heads/base")
+    # Keep the base object in the pack while declaring only the unrelated tip.
+    bundle = f"# v2 git bundle\n{tip} {REF}\n\n".encode() + full[full.index(b"PACK") :]
     app.snapshot(REPO, REF)
     with pytest.raises(TransportFault):
         app.apply(target(github, tip, None), bundle)
@@ -170,6 +175,15 @@ def test_inspect_stop_latches(
     assert marker.exists()
 
 
+def test_policy_stop_names_gate_once(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp, tmp_path: Path
+) -> None:
+    remote[0].protected = False
+    with pytest.raises(InstallationStop, match="GATE-3: missing protection") as caught:
+        POLICY.prepare(app, OWNER, REPO, tmp_path)
+    assert str(caught.value).count("Immediately withhold") == 1
+
+
 def connect(reply: Reply) -> Socket:
     server = Socket([reply])
     with patch.object(github_live, "HTTPSConnection", server):
@@ -195,6 +209,13 @@ def test_request() -> None:
         (Reply(b"", 403, Retry_After="60"), OSError),
         (Reply(b"", 403, X_RateLimit_Remaining="0"), OSError),
         (Reply(b'{"message":"secondary rate limit"}', 403), OSError),
+        (
+            Reply(
+                b'{"message":"You have triggered an abuse detection mechanism."}',
+                403,
+            ),
+            OSError,
+        ),
         (Reply(b'{"message":"Forbidden"}', 403), InstallationStop),
         (Reply(b'{"a": '), OSError),
         (Reply(b"", 403, X_RateLimit_Remaining="9"), InstallationStop),
@@ -281,15 +302,19 @@ def test_only_the_confirmed_tip(
 
 
 # PUB-7
+@pytest.mark.parametrize("change", ["sha", "ref"])
 def test_draft_reply_must_match_head(
-    remote: tuple[GitHub, str, bytes], app: GitHubApp
+    remote: tuple[GitHub, str, bytes], app: GitHubApp, change: str
 ) -> None:
     github, tip, _ = remote
     original = github.draft
 
     def draft(body: Any) -> dict[str, Any]:
         pull = original(body)
-        pull["head"]["sha"] = "c" * 40
+        if change == "sha":
+            pull["head"]["sha"] = "c" * 40
+        else:
+            pull["head"]["ref"] = "other"
         return pull
 
     github.refs["outpost/1"] = tip
@@ -297,6 +322,76 @@ def test_draft_reply_must_match_head(
     with patch.object(github, "draft", draft), pytest.raises(OSError):
         app.apply(target(github, tip, tip), None)
     assert github.pulls[0]["state"] == "closed"
+
+
+# PUB-7
+def test_snapshot_must_match_apply_ref(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp
+) -> None:
+    github, tip, bundle = remote
+    app.snapshot(REPO, REF)
+    other = Target(
+        REPO,
+        github.default,
+        github.refs[github.default],
+        "refs/heads/outpost/2",
+        None,
+        tip,
+    )
+    data = bundle.replace(b"outpost/1", b"outpost/2")
+    with pytest.raises(OSError):
+        app.apply(other, data)
+    assert "outpost/2" not in github.refs and not github.pulls
+
+
+# REPO-7
+@pytest.mark.parametrize(
+    "route", ["/app/installations/17", "/installation/repositories"]
+)
+def test_malformed_installation_reply(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp, route: str
+) -> None:
+    github = remote[0]
+    read = github.read
+
+    def broken(path: str, query: dict[str, list[str]]) -> Any:
+        if path == route:
+            return None
+        return read(path, query)
+
+    with (
+        patch.object(github, "read", broken),
+        pytest.raises(InstallationStop, match="GATE-2"),
+    ):
+        app.inspect(REPO)
+
+
+# REPO-7
+def test_malformed_token_reply(remote: tuple[GitHub, str, bytes]) -> None:
+    github = remote[0]
+    write = github.write
+
+    def broken(method: str, route: str, body: Any) -> Any:
+        if method == "POST" and route.endswith("access_tokens"):
+            return {"token": 5}
+        return write(method, route, body)
+
+    with (
+        patch.object(github, "write", broken),
+        offline(github),
+        pytest.raises(InstallationStop, match="GATE-2"),
+        github_live.installation_token(17, 3, Path(), REPO),
+    ):
+        pytest.fail("connected")
+
+
+# REPO-7
+def test_network_missing_git(tmp_path: Path) -> None:
+    with (
+        patch.object(github_live.subprocess, "run", side_effect=FileNotFoundError),
+        pytest.raises(OSError, match="Git transfer unavailable"),
+    ):
+        github_live._network(tmp_path, SecretStr("t"), "fetch")  # pyright: ignore[reportPrivateUsage]
 
 
 # REPO-7

@@ -65,6 +65,8 @@ class GitHubApp:
             return self._transport.inspect(self._token, repository)
         except OSError:
             failure = InspectionUnavailable("Repository unavailable")
+        except InspectionUnavailable:
+            raise
         except InstallationStop as error:
             failure = InstallationStop(error.reason)
         except Exception:

@@ -30,6 +30,7 @@ from outpost.adapters.github import (
 )
 
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
+_LIMITS = "GATE-2: expected one reviewed branch and exact write grants"
 _SUCCESS = {"GET": 200, "POST": 201, "PUT": 201, "PATCH": 200, "DELETE": 204}
 _REPLY_BYTES = 2 << 20
 # GitHub can take a few seconds to list a change.
@@ -103,7 +104,16 @@ def request(
         )
         if status == 403 and not limited:
             body_bytes = response.read(_REPLY_BYTES + 1)
-            limited = b"rate limit" in body_bytes.lower()
+            text = body_bytes.lower()
+            limited = any(
+                phrase in text
+                for phrase in (
+                    b"rate limit",
+                    b"secondary rate",
+                    b"abuse detection",
+                    b"too many requests",
+                )
+            )
         if status >= 500 or status == 429 or repeated or limited:
             raise OSError(f"GitHub answered HTTP {status} to {method}")
         if status != _SUCCESS[method]:
@@ -141,12 +151,28 @@ def installed_scope(
     installation_id: int, app_id: int, key: Path, repository: str
 ) -> dict[str, Any]:
     """GATE-2: read the actual installation and require the minimum grants."""
-    info = request(_jwt(app_id, key), f"/app/installations/{installation_id}")
+    raw = request(_jwt(app_id, key), f"/app/installations/{installation_id}")
+    if not isinstance(raw, dict):
+        raise InstallationStop("GATE-2: malformed installation reply")
+    info = cast(dict[str, Any], raw)
+    account = info.get("account")
+    admin = cast(dict[str, Any], account) if isinstance(account, dict) else {}
+    login = admin.get("login")
+    selection = info.get("repository_selection")
+    permissions = info.get("permissions")
+    if (
+        "suspended_at" not in info
+        or not isinstance(login, str)
+        or not isinstance(selection, str)
+        or not isinstance(permissions, dict)
+    ):
+        raise InstallationStop("GATE-2: malformed installation reply")
+    grants = cast(dict[str, Any], permissions)
     scope = {
-        "account": info["account"]["login"],
-        "selection": info["repository_selection"],
+        "account": login,
+        "selection": selection,
         "repositories": [repository],
-        "permissions": info["permissions"],
+        "permissions": grants,
     }
     expected = {
         "account": repository.split("/")[0],
@@ -193,9 +219,15 @@ def installation_token(
             "GitHub token reply was lost. Uninstall the App or wait one hour"
         )
         raise
-    token = SecretStr(issued["token"])
+    if not isinstance(issued, dict):
+        raise InstallationStop("GATE-2: malformed token reply")
+    issued_data = cast(dict[str, Any], issued)
+    value, permissions = issued_data.get("token"), issued_data.get("permissions")
+    if not isinstance(value, str) or not value:
+        raise InstallationStop("GATE-2: malformed token reply")
+    token = SecretStr(value)
     try:
-        if issued["permissions"] != GRANTS:
+        if permissions != GRANTS:
             raise InstallationStop("GATE-2: unexpected token permissions")
         check_repositories(token, repository)
         yield token
@@ -361,6 +393,7 @@ class _Transport:
     key: Path = field(repr=False)
     evidence: dict[str, Any] = field(repr=False)
     previous: Snapshot | None = None
+    previous_key: tuple[str, str] | None = None
 
     def inspect(self, token: SecretStr, repository: str) -> dict[str, Any]:
         installed = installed_scope(self.number, self.app_id, self.key, repository)
@@ -439,7 +472,7 @@ class _Transport:
         )
         pulls = request(token, f"/repos/{repository}/pulls?{params}")
         if type(pulls) is not list:
-            raise InstallationStop("Missing pulls")
+            raise InstallationStop("GATE-3: missing pulls")
         try:
             result = tuple(
                 Pull(
@@ -455,10 +488,11 @@ class _Transport:
                 for p in cast(list[dict[str, Any]], pulls)
             )
         except (KeyError, TypeError):
-            raise InstallationStop("Malformed pull reply") from None
+            raise InstallationStop("GATE-3: malformed pull reply") from None
         if evidence != self.inspect(token, repository):
             raise OSError("Inconsistent inventory")
         self.previous = Snapshot(evidence, result)
+        self.previous_key = (repository, ref)
         return self.previous
 
     def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
@@ -467,6 +501,7 @@ class _Transport:
             not re.fullmatch(r"refs/heads/outpost/[1-9][0-9]*", target.ref)
             or target.ref == "refs/heads/" + target.default
             or not previous
+            or self.previous_key != (target.repository, target.ref)
             or previous.pulls
             or previous != self.snapshot(token, target.repository, target.ref)
         ):
@@ -482,14 +517,14 @@ class _Transport:
             raise InstallationStop("GATE-3: conflicting target")
         if bundle is None:
             if target.head != target.tip:
-                raise InstallationStop("Unverified draft head")
+                raise InstallationStop("GATE-3: unverified draft head")
             _open_draft(token, target)
             return
         try:
             with _workspace() as path:
                 header = f"# v2 git bundle\n{target.tip} {target.ref}\n\n".encode()
                 if not bundle.startswith(header + b"PACK"):
-                    raise InstallationStop("Unexpected publication artifact")
+                    raise InstallationStop("GATE-3: unexpected publication artifact")
                 index_pack(path, bundle, len(header))
                 require_commit(path, target.tip)
                 require_commit(path, target.head or target.base)
@@ -512,6 +547,30 @@ class _Transport:
             raise OSError("Git transfer unavailable") from None
 
 
+def _draft_ok(pull: dict[str, Any], target: Target) -> bool:
+    number, head, base = pull.get("number"), pull.get("head"), pull.get("base")
+    if (
+        pull.get("draft") is not True
+        or pull.get("state") != "open"
+        or type(number) is not int
+        or number < 1
+        or not isinstance(head, dict)
+        or not isinstance(base, dict)
+    ):
+        return False
+    head_data, base_data = cast(dict[str, Any], head), cast(dict[str, Any], base)
+    head_repo, base_repo = head_data.get("repo"), base_data.get("repo")
+    return (
+        head_data.get("sha") == target.tip
+        and head_data.get("ref") == target.ref.removeprefix("refs/heads/")
+        and isinstance(head_repo, dict)
+        and cast(dict[str, Any], head_repo).get("full_name") == target.repository
+        and base_data.get("ref") == target.default
+        and isinstance(base_repo, dict)
+        and cast(dict[str, Any], base_repo).get("full_name") == target.repository
+    )
+
+
 def _open_draft(token: SecretStr, target: Target) -> None:
     created = request(
         token,
@@ -524,21 +583,14 @@ def _open_draft(token: SecretStr, target: Target) -> None:
             base=target.default,
         ),
     )
-    if not isinstance(created, dict):
-        raise OSError("Unconfirmed draft")
-    pull = cast(dict[str, Any], created)
-    number, head = pull.get("number"), pull.get("head")
-    if (
-        pull.get("draft") is not True
-        or pull.get("state") != "open"
-        or type(number) is not int
-        or not isinstance(head, dict)
-        or cast(dict[str, Any], head).get("sha") != target.tip
-    ):
+    if isinstance(created, dict) and _draft_ok(cast(dict[str, Any], created), target):
+        return
+    if isinstance(created, dict):
+        number = cast(dict[str, Any], created).get("number")
         if type(number) is int:
             with suppress(OSError, InstallationStop):
                 _close(token, f"/repos/{target.repository}", number)
-        raise OSError("Unconfirmed draft")
+    raise OSError("GATE-3: unconfirmed draft")
 
 
 @contextmanager
@@ -581,7 +633,7 @@ def _network(path: Path, token: SecretStr, *args: str) -> None:
             check=True,
             timeout=30,
         )
-    except subprocess.SubprocessError:
+    except (OSError, subprocess.SubprocessError):
         raise OSError("Git transfer unavailable") from None
 
 
@@ -596,22 +648,18 @@ def installation(
         or raw != evidence.get("recorded")
         or raw != evidence.get("before_install")
     ):
-        raise InstallationStop("Expected one reviewed branch and exact write grants")
+        raise InstallationStop(_LIMITS)
     review = cast(dict[str, Any], raw)
     try:
         ref = f"refs/heads/{review['default_branch']}"
         repository = review["repository"]
         if not isinstance(repository, str) or "/" not in repository:
-            raise InstallationStop(
-                "Expected one reviewed branch and exact write grants"
-            )
+            raise InstallationStop(_LIMITS)
         if (
             review["refs"] != {ref: {"sha": review["tip"], "workflows": []}}
             or review["requested"]["permissions"] != GRANTS
         ):
-            raise InstallationStop(
-                "Expected one reviewed branch and exact write grants"
-            )
+            raise InstallationStop(_LIMITS)
         from outpost.features.repositories import RepositoryPolicy
 
         policy = RepositoryPolicy(repository.split("/")[0], repository)
@@ -621,9 +669,7 @@ def installation(
     except RepositoryDenied as error:
         raise InstallationStop(str(error)) from None
     except (KeyError, TypeError):
-        raise InstallationStop(
-            "Expected one reviewed branch and exact write grants"
-        ) from None
+        raise InstallationStop(_LIMITS) from None
     with installation_token(installation_id, app_id, key, repository) as token:
         transport = _Transport(installation_id, app_id, key, evidence)
         yield GitHubApp(installation_id, token, transport)
