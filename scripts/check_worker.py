@@ -31,14 +31,23 @@ from test_runner import Fake  # noqa: E402
 from test_worker_repository import fixture  # noqa: E402
 
 
-def repository(root):
+class Unpublished(Fixture):
+    """Keep accepted work in SHIPPING. This check never publishes."""
+
+    def snapshot(self, token, repository, ref):
+        raise OSError
+
+    apply = snapshot
+
+
+def repository(root, remote=Unpublished):
     base, _ = fixture(root)
     git(root, "branch", BRANCH, base)
-    remote = Fixture(base)
+    remote = remote(base)
     remote.bundle = git(
         root, "bundle", "create", "--version=2", "-", f"refs/heads/{BRANCH}"
     )
-    return remote.app()
+    return remote
 
 
 class Local(Fake):
@@ -55,9 +64,6 @@ class Local(Fake):
     def delete(self, session_id):
         self.stack.close()
         super().delete(session_id)
-
-    def publish(self, work):
-        raise OSError("no publication in this check")
 
     def present(self):
         return (
@@ -195,7 +201,7 @@ def check(root, backend, scenario):
         root / "queue",
         SecretStr("a" * 32),
         POLICY,
-        repository(source),
+        repository(source).app(),
         backend,
         {},
         chat_routes={"synthetic": provider(scenario, record)},

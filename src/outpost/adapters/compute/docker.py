@@ -100,6 +100,12 @@ def local_host(*, timeout: float = 15) -> str:
     return host
 
 
+def _session_label(session_id: str) -> str:
+    if not re.fullmatch("[0-9a-f]{32}", session_id):
+        raise DockerError("invalid session ID")
+    return f"outpost.session={session_id}"
+
+
 class Docker:
     def __init__(self) -> None:
         self._host = local_host()
@@ -140,13 +146,13 @@ class Docker:
             raise DockerError("worker removal could not be confirmed")
 
     def devcontainer(
-        self, *, opencode: bool = False
+        self, *, opencode: bool = False, session_id: str | None = None
     ) -> AbstractContextManager[tuple[str, str]]:
         # An image mount is always read-only and exposes no host path.
         agent = f"--mount=type=image,source={OPENCODE_IMAGE},target={OPENCODE_ROOT}"
         labels = (
             f"outpost.devcontainer={uuid4().hex}",
-            f"outpost.session={uuid4().hex}",
+            _session_label(session_id or uuid4().hex),
         )
         return self._disposable(
             labels,
@@ -161,6 +167,11 @@ class Docker:
             ALPINE,
             "1800",
         )
+
+    def remove_devcontainer(self, session_id: str, *, uncertain: bool) -> None:
+        """Remove a session's container after its worker process is gone."""
+        labels = ("outpost.devcontainer", _session_label(session_id))
+        self._cleanup(labels, uncertain=uncertain)
 
     @contextmanager
     def _disposable(
@@ -198,9 +209,7 @@ class Docker:
     @contextmanager
     def _worker(self, session_id: str, image: str) -> Generator[str, None, None]:
         scratch = ("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=8m,mode=1777",)
-        if not re.fullmatch("[0-9a-f]{32}", session_id):
-            raise DockerError("invalid session ID")
-        labels = (f"outpost.probe={uuid4().hex}", f"outpost.session={session_id}")
+        labels = (f"outpost.probe={uuid4().hex}", _session_label(session_id))
         with self._disposable(
             labels,
             "--pids-limit=16",
