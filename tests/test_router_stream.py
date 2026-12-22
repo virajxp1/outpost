@@ -115,9 +115,40 @@ SPLIT = [
         [SPLIT[0], *(p.replace('"type"', '"id": "toolu_1", "type"') for p in SPLIT[1:])]
         + end("tool_calls"),
         [part.replace("\n", "\r\n") for part in [*SPLIT, *end("tool_calls")]],
+        [part.replace("\n", "\r") for part in [*SPLIT, *end("tool_calls")]],
+        [
+            chunk(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "toolu_1",
+                            "type": "function",
+                            "function": {},
+                        }
+                    ],
+                }
+            ),
+            chunk(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "type": "function",
+                            "function": {"name": "edit", "arguments": EDIT},
+                        }
+                    ],
+                }
+            ),
+            *end("tool_calls"),
+        ],
     ],
     ids=(
-        "whole split comment text nulls dated dashed openai null-end repeated-id crlf"
+        "whole split comment text nulls dated dashed openai null-end repeated-id "
+        "crlf cr deferred-name"
     ).split(),
 )
 def test_tool_call_shapes(events: list[str]) -> None:
@@ -160,6 +191,23 @@ def test_split_text() -> None:
         ["data: [1]\n\n", *SPLIT, *end("tool_calls")],
         ["event: x\ndata: {}\n\n", *SPLIT, *end("tool_calls")],
         end("stop"),
+        [chunk(EMPTY).replace('"content": ""', '"content": NaN'), *SPLIT]
+        + end("tool_calls"),
+        [SPLIT[0].replace('"toolu_1"', "NaN"), *SPLIT[1:], *end("tool_calls")],
+        [
+            chunk(tool(name="edit", arguments=EDIT)).replace('"gen-1"', "NaN"),
+            *end("tool_calls"),
+        ],
+        [
+            chunk(
+                {
+                    "role": "assistant",
+                    "content": "hi",
+                    "tool_calls": [{"index": 0, "type": "function", "function": {}}],
+                }
+            ),
+            *end("stop"),
+        ],
     ],
 )
 def test_charged_but_withheld(events: list[str]) -> None:
@@ -173,11 +221,20 @@ def test_charged_but_withheld(events: list[str]) -> None:
         [*SPLIT, *end("tool_calls")[:-1]],
         [*SPLIT, chunk(EMPTY, "tool_calls"), DONE],
         [*SPLIT, *end("tool_calls")[:-1], *end("tool_calls")],
+        [*SPLIT, *end("tool_calls")[:-1], "data: {broken\n\n", DONE],
         [*SPLIT, chunk(EMPTY, "tool_calls", usage={"cost": None}), DONE],
         [*SPLIT, chunk(EMPTY, "tool_calls", usage=[1]), DONE],
         [],
     ],
-    ids=["no end", "no usage", "two usages", "no cost", "bad usage", "empty"],
+    ids=[
+        "no end",
+        "no usage",
+        "two usages",
+        "trailing malformed",
+        "no cost",
+        "bad usage",
+        "empty",
+    ],
 )
 def test_unknown_charge(events: list[str]) -> None:
     with pytest.raises(ValueError):

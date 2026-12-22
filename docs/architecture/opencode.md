@@ -79,13 +79,15 @@ selected observations from the server, filesystem and provider socket.
 | `stream`, `stream_options.include_usage` | Both true. These control delivery and reporting. Each complete stream has a single choice at index zero, one assistant delta, an empty delta with `tool_calls` or `stop` and usage, then `data: [DONE]` with a blank line. |
 
 Replay covers only these single-line `data: ` events with LF delimiters.
-The gateway [joins other stream shapes](../spec/gateway.md) into this format. Unknown fields, other tool arguments, malformed events and
-truncated completions fail replay. The deliberate interrupt is checked
-separately. No images, parallel calls, split arguments or reasoning fields
-are covered. The fake supplies illustrative prompt, completion and total
-token counts. Replay checks them against OpenCode's input and output counts.
-They do not measure billable tokens or establish prices. An interrupted
-stream without valid settlement keeps its reservation under the
+The gateway [joins other stream shapes](../spec/gateway.md) into this format.
+Unknown fields, other tool arguments, malformed events and truncated
+completions fail replay. The deliberate interrupt is checked separately.
+Images, parallel calls and reasoning fields remain out of scope; split
+arguments are accepted through the gateway join. The fake supplies
+illustrative prompt, completion and total token counts. Replay checks them
+against OpenCode's input and output counts. They do not measure billable
+tokens or establish prices. An interrupted stream without valid settlement
+keeps its reservation under the
 [offline gateway contract](../spec/gateway.md).
 
 For chat routes the core supplies a model-specific counter that must include

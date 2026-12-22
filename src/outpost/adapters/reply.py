@@ -33,8 +33,8 @@ class _Call(_Wire):
     function: _Function
 
 
-class _Delta(BaseModel):
-    model_config = ConfigDict(strict=True, extra="allow", hide_input_in_errors=True)
+class _Delta(_Wire):
+    model_config = ConfigDict(extra="allow")
     role: str | None = None
     content: str | None = None
     tool_calls: list[_Call] | None = Field(default=None, max_length=1)
@@ -88,11 +88,6 @@ def _data(event: str) -> str | None:
     return "\n".join(parts) if parts else None
 
 
-def _keep_invalid(name: str) -> object:
-    """Fail the field that holds NaN or Infinity, but still read the cost."""
-    return name
-
-
 @dataclass
 class _Reply:
     """Join the parts of one text reply or one tool call."""
@@ -136,11 +131,17 @@ class _Reply:
             raise ValueError("reply continues after its end")
         self.content += delta.content or ""
         for call in calls:
+            if not (call.function.name or call.function.arguments or call.id):
+                raise ValueError("empty tool call")
             # Some providers repeat the ID on every part.
             if call.function.name or call.id not in (None, self.call_id):
-                if self.name:
+                if self.name and (
+                    call.function.name
+                    or (call.id is not None and call.id != self.call_id)
+                ):
                     raise ValueError("second tool call")
-                self.call_id, self.name = call.id or "", call.function.name or ""
+                self.call_id = call.id or self.call_id
+                self.name = call.function.name or self.name
             self.arguments += call.function.arguments
         self.finish = choice.finish_reason or self.finish
 
@@ -149,7 +150,7 @@ class _Reply:
         if self.first is None:
             raise ValueError("empty reply")
         delta: dict[str, object] = {"role": "assistant"}
-        if self.name or self.arguments:
+        if self.call_id or self.name or self.arguments:
             # The replayed history has no place for text beside a tool call.
             function = {"name": self.name, "arguments": self.arguments}
             call = {"index": 0, "id": self.call_id, "type": "function"}
@@ -168,27 +169,48 @@ class _Reply:
         final = {"index": 0, "delta": nothing, "finish_reason": self.finish}
         usage = {"cost": cost} | self.usage.model_dump()
         return (
-            _event(head | {"choices": [start]})
-            + _event(head | {"choices": [final], "usage": usage})
+            event(head | {"choices": [start]})
+            + event(head | {"choices": [final], "usage": usage})
             + "data: [DONE]\n\n"
         )
 
 
-def _event(value: object) -> str:
+def event(value: object) -> str:
     text = json.dumps(value, separators=(",", ":"), default=float)
     return f"data: {text}\n\n"
 
 
-def _parse(data: str) -> dict[str, object]:
+def _parse(data: str, invalid: list[str]) -> dict[str, object]:
     value: object = json.loads(
         data,
         parse_float=Decimal,
-        parse_constant=_keep_invalid,
+        parse_constant=invalid.append,
         object_pairs_hook=unique_fields,
     )
     if not isinstance(value, dict):
         raise ValueError("expected an object")
     return cast(dict[str, object], value)
+
+
+def _consume(reply: "_Reply", data: str) -> tuple[bool, object, int | None]:
+    invalid: list[str] = []
+    try:
+        chunk = _parse(data, invalid)
+    except (ValueError, RecursionError):
+        return False, None, None
+    usage = chunk.get("usage")
+    cost: object = None
+    cents: int | None = None
+    if usage is not None:
+        cost = _Cost.model_validate(usage).cost
+        cents = reported_cents(cost)
+    safe = not invalid
+    if safe:
+        try:
+            reply.add(chunk)
+        except (ValueError, RecursionError):
+            safe = False
+    return safe, cost, cents
 
 
 def read_reply(
@@ -201,26 +223,24 @@ def read_reply(
     reply, safe = _Reply(model), True
     cost: object = None
     cents: int | None = None
-    for event in events:
+    for event_text in events:
         try:
-            data = _data(event)
-            if data == "[DONE]":
-                break
-            if data is None:
-                continue
-            chunk = _parse(data)
+            data = _data(event_text)
         except (ValueError, RecursionError):
+            if cents is not None:
+                raise ValueError("stream continues after its usage") from None
             safe = False  # Keep reading, since the cost comes last.
+            continue
+        if data == "[DONE]":
+            break
+        if data is None:
             continue
         if cents is not None:
             raise ValueError("stream continues after its usage")
-        if chunk.get("usage") is not None:
-            cost = _Cost.model_validate(chunk["usage"]).cost
-            cents = reported_cents(cost)
-        try:
-            reply.add(chunk)
-        except ValueError:
-            safe = False
+        current_safe, found_cost, found_cents = _consume(reply, data)
+        safe = safe and current_safe
+        if found_cents is not None:
+            cost, cents = found_cost, found_cents
     else:
         raise ValueError("incomplete stream")
     if cents is None:
