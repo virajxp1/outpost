@@ -12,7 +12,6 @@ from test_runner import Fake
 from outpost.adapters.git import git
 from outpost.app import Core
 from outpost.features.gateway import Route
-from outpost.features.handoff import Work
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import State
 
@@ -191,6 +190,26 @@ def test_queue_listeners(tmp_path: Path) -> None:
             job.result(timeout=10)
 
 
+# API-5
+def test_owner_view(tmp_path: Path) -> None:
+    core, _, owner = wired(tmp_path / "db", Remote())
+    assert owner.post("/tasks", json=dict(TASK, prompt="secret")).status_code == 201
+    core.runner.tick()
+    view = dict(number=1, state="STARTING", repository=REPO, draft_url=None)
+    assert owner.get("/tasks/1").json() == view
+    for path in ("/tasks/1", "/tasks/1/cancel"):
+        method = "POST" if path.endswith("cancel") else "GET"
+        for headers in ({"Authorization": "Bearer " + "b" * 32}, {"Authorization": ""}):
+            assert owner.request(method, path, headers=headers).status_code == 401
+        missing = path.replace("1", "9" * 30)
+        assert owner.request(method, missing).status_code == 404
+        assert TestClient(core.worker).request(method, path).status_code in (401, 404)
+    assert core.runner.engine.get(1).state == State.STARTING
+    for _ in range(2):
+        cancelled = owner.post("/tasks/1/cancel")
+        assert cancelled.json() == view | {"state": "CANCELLED"}
+
+
 # API-3
 def test_provider_failure(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     from outpost.features.gateway import ModelRequest
@@ -286,22 +305,9 @@ def test_interrupted_upload(
     assert engine.get(1).state == State.RUNNING and engine.checkpoint(1) is None
 
 
-class Wired(Fake):
-    """Delegate delivery to the core's publisher, as a live backend must."""
-
-    core: Core
-
-    def publish(self, work: Work) -> str | None:
-        return self.core.publisher.publish(work)
-
-    def recover(self, work: Work) -> None:
-        self.core.publisher.recover(work)
-
-
-def wired(path: Path, remote: Remote) -> tuple[Core, Wired, TestClient]:
-    backend = Wired()
+def wired(path: Path, remote: Remote) -> tuple[Core, Fake, TestClient]:
+    backend = Fake()
     core = Core(path, SecretStr("a" * 32), POLICY, remote.app(), backend, {})
-    backend.core = core
     core.runner.engine.set_daily_budget(100)
     owner = TestClient(core.owner)
     owner.headers["Authorization"] = "Bearer " + "a" * 32

@@ -28,8 +28,9 @@ REF = "refs/heads/outpost/1"
 
 
 class Remote(Fixture):
-    def __init__(self) -> None:
-        super().__init__(example_bundle()[0])
+    def __init__(self, base: str | None = None) -> None:
+        self.base = base or example_bundle()[0]
+        super().__init__(self.base)
         self.pulls: list[Pull] = []
         self.writes: list[str] = []
         self.crash = ""
@@ -66,7 +67,7 @@ class Remote(Fixture):
     def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
         self.authenticate(token, target.repository, "write")
         ref, tip = target.ref, target.tip
-        assert (target.default, target.base) == (BRANCH, example_bundle()[0])
+        assert (target.default, target.base) == (BRANCH, self.base)
         if self.race == "protection":
             cast(dict[str, object], self.snapshots()[-1]["protection"])["active"] = (
                 False

@@ -10,7 +10,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlmodel import Field, Session, SQLModel
 
-from outpost.kernel.tasks import MAX_INT32, State, TaskRequest, within
+from outpost.kernel.tasks import MAX_INT32, State, TaskRequest, TaskView, within
 
 
 class Task(SQLModel, table=True):
@@ -32,6 +32,15 @@ class Task(SQLModel, table=True):
     @property
     def request(self) -> TaskRequest:
         return TaskRequest.model_validate_json(self.request_json)
+
+    @property
+    def view(self) -> TaskView:
+        return TaskView(
+            number=self.number,
+            state=self.state,
+            repository=self.request.repository,
+            draft_url=self.draft_url,
+        )
 
 
 class Artifact(SQLModel, table=True):

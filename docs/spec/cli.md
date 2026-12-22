@@ -1,17 +1,23 @@
 # Command-line entry point
 
-The installed `outpost` command lets the owner manage [local tasks](tasks.md)
-without an account. Task commands require the optional `core` extra and an
-explicit `--db` path. See the [example](../../README.md).
+The installed `outpost` command lets the owner manage [tasks](tasks.md) in one
+of two places. With `--db PATH` it opens a local database and needs the
+optional `core` extra. With `--core URL` it calls the
+[owner API](sessions.md#core-http-surfaces) of a running core and needs no
+extra. See the [examples](../../README.md).
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
 | CLI-1 | When invoked with `--version`, the command prints `outpost` and the installed distribution version, then exits with status 0. | [test_installed_version](../../tests/test_cli.py) |
 | CLI-2 | When given an unknown command, the CLI names the unexpected argument on standard error and exits with status 2. | [test_rejects_unknown_commands](../../tests/test_cli.py) |
 | CLI-3 | Read the prompt from stdin on submit. Create new database files with owner-only access. On submit, status or cancel, print the number, state, repository and draft URL if available. Keep prompts out of output. | [test_owner_commands](../../tests/test_cli.py), [test_shipping_status](../../tests/test_cli.py) |
-| CLI-4 | Reject invalid task input with status 2 before opening storage. Report missing tasks, storage errors and conflicts on stderr with status 1. A lookup of a missing file creates no database. Status and cancel never initialize an existing file that is not an Outpost database. | [test_task_errors](../../tests/test_cli.py), [test_shipping_status](../../tests/test_cli.py) |
+| CLI-4 | Reject invalid task input, including a prompt that is not UTF-8, with status 2 before opening storage. Report missing tasks, storage errors and conflicts on stderr with status 1. A lookup of a missing file creates no database. Status and cancel never initialize an existing file that is not an Outpost database. | [test_task_errors](../../tests/test_cli.py), [test_shipping_status](../../tests/test_cli.py), [test_prompt_encoding](../../tests/test_cli_flow.py) |
 | CLI-5 | With no arguments or with --help, show commands and exit successfully. | [test_help](../../tests/test_cli.py) |
 | CLI-6 | `budget --db PATH` shows the shared daily limit or unset and today's UTC usage in USD cents, including unsettled reservations. Adding `--set-cents N` initializes a private database if needed, sets the limit for every process and retains charges. | [test_daily_budget](../../tests/test_cli.py), [test_budget_errors](../../tests/test_cli.py) |
 | CLI-7 | Reject limits outside the [spending rules](spending.md) with exit 2 before opening storage. Reading a missing or foreign database exits 1 without initializing it. | [test_budget_errors](../../tests/test_cli.py) |
 | CLI-8 | `docker-check` uses the core extra and a private temporary database. Report success only after the [worker probe](docker.md) and cleanup. On Docker failure exit 1 with a diagnostic and no token or traceback. | [test_probe_command](../../tests/test_probe.py), [test_missing_docker](../../tests/test_probe.py) |
 | CLI-9 | With `docker-check --code`, report the [scripted repair](docker.md) only after verification and cleanup. Exit 1 on invalid results without printing worker output. | [test_code_option](../../tests/test_probe.py) |
+| CLI-10 | With `--core` and `--token-file`, submit, status and cancel act on the running core and print the CLI-3 line. Submit requires `--seconds` and `--budget-cents` and reads the prompt from stdin. Send the token to 127.0.0.1 only, ignoring proxy settings and redirects. Cancel a queued task before any session starts. | [test_service_commands, test_cancel_before_claim_and_while_shipping, test_cancel_running and test_service_mode_needs_no_core_extra](../../tests/test_cli_flow.py) |
+| CLI-11 | With `--wait`, submit and status poll every second until the task ends. Print one line on stdout: the saved outcome, with the draft URL only for SUCCEEDED. Exit 0 only for SUCCEEDED, otherwise 1. Submit shows the task number on stderr first. Continue through lost contact of up to 60 seconds. Interrupting stops only the wait. | [test_submit_and_wait, test_no_draft, test_outage and test_draft_from_local_core](../../tests/test_cli_flow.py) |
+| CLI-12 | Exit 1 with a fixed message when the core refuses, is unavailable or sends an unexpected reply. Name the current state on a cancellation conflict. Refuse a reply for another task or repository, or a draft URL that does not match both. Never print the reply, prompt or token. Never repeat a submission. After a lost reply, warn that the task may be queued. | [test_untrusted_reply, test_wait_checks_submitted_repository, test_error_status, test_lost_submission and test_cancel_before_claim_and_while_shipping](../../tests/test_cli_flow.py) |
+| CLI-13 | Exit 2 before any request or storage access unless exactly one of `--db` and `--core` is given. Require `--token-file` with `--core`, and `--core` with `--wait`. Accept only `http://127.0.0.1:PORT`. The token file must be a regular file that only its owner can access and hold a valid [owner secret](sessions.md#core-http-surfaces). | [test_service_options and test_token_file](../../tests/test_cli_flow.py) |

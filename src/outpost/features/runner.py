@@ -14,7 +14,7 @@ from outpost.kernel.tasks import State, TaskConflict, TaskRequest
 _log = logging.getLogger(__name__)
 
 
-class Backend(Protocol):
+class Compute(Protocol):
     """Use session ID as idempotency key. Raise OSError for retryable I/O."""
 
     def launch(
@@ -30,6 +30,10 @@ class Backend(Protocol):
     def delete(self, session_id: str) -> None:
         """Ensure the resource is absent, including after ambiguous creation."""
         ...
+
+
+class Backend(Compute, Protocol):
+    """Compute plus delivery. The core supplies its own publisher for delivery."""
 
     def recover(self, work: Work) -> None:
         """Schedule core-held partial work without creating a draft."""

@@ -313,9 +313,12 @@ class Worker:
 
 
 @contextmanager
-def launch(snapshot: Snapshot, *, opencode: bool = False) -> Generator[Worker]:
+def launch(
+    snapshot: Snapshot, *, opencode: bool = False, session_id: str | None = None
+) -> Generator[Worker]:
+    """With a session ID, the core can remove the container by itself."""
     config = parse(snapshot)
-    with Docker().devcontainer(opencode=opencode) as (host, cid):
+    with Docker().devcontainer(opencode=opencode, session_id=session_id) as (host, cid):
         worker = Worker(host, cid)
         try:
             worker.run(("tar", "-xf", "-"), data=snapshot.tar())

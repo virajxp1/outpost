@@ -1,0 +1,53 @@
+"""Serve one queue as its only writer."""
+
+from collections.abc import Mapping
+from concurrent.futures import Future
+from pathlib import Path
+from threading import Event
+
+from pydantic import SecretStr
+
+from outpost.adapters.github import GitHubApp
+from outpost.adapters.openrouter import OpenRouter
+from outpost.app import Core
+from outpost.db.lock import core_lock
+from outpost.features.gateway import Route
+from outpost.features.repositories import RepositoryPolicy
+from outpost.features.runner import Compute
+from outpost.listeners import serve
+
+
+def run_core(
+    path: Path,
+    owner_token: SecretStr,
+    policy: RepositoryPolicy,
+    github: GitHubApp,
+    compute: Compute,
+    routes: Mapping[str, Route],
+    *,
+    chat_routes: Mapping[str, OpenRouter] | None = None,
+    address: str,
+    cert: Path,
+    key: Path,
+    stop: Event,
+    owner_port: int,
+    worker_port: int,
+    started: Future[tuple[int, int]] | None = None,
+) -> None:
+    """Take the queue before restart recovery and keep it until both ports close."""
+    with core_lock(path):
+        core = Core(
+            path, owner_token, policy, github, compute, routes, chat_routes=chat_routes
+        )
+        serve(
+            core.owner,
+            core.worker,
+            core.runner,
+            address,
+            cert,
+            key,
+            stop,
+            owner_port,
+            worker_port,
+            started,
+        )

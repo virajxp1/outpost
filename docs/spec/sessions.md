@@ -22,20 +22,22 @@ and task prompts. A session ID by itself grants no access.
 
 Install the core extra. Construct [Core](../../src/outpost/app.py) with a
 private queue path, random owner bearer secret (at least 32 printable ASCII
-characters without spaces), repository policy, installation adapter, backend
-and approved routes. Set the daily budget before starting
-[serve](../../src/outpost/listeners.py) with the same core's owner, worker
-and runner, a private IPv4 address, certificate, key, stop event and two ports.
-Use one core per queue. Deliver the SHA-256 digest of the DER leaf privately
+characters without spaces), repository policy, installation adapter, compute
+adapter and approved routes. Set the daily budget, then start it with
+[run_core](../../src/outpost/service.py), a private IPv4 address, certificate,
+key, stop event and two ports. Deliver the SHA-256 digest of the DER leaf privately
 with launch configuration. The fixture uses loopback and synthetic credentials.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
 | API-1 | Bind owner HTTP to loopback and worker HTTPS to RFC 1918 or test loopback. Start one queue loop after both listeners start. Suppress access logs. The worker checks the leaf pin before sending credentials. | [test_listeners](../../tests/test_listeners.py), [test_private_only](../../tests/test_listeners.py), [test_tls_required](../../tests/test_listeners.py), [test_queue_listeners](../../tests/test_core_api.py) |
-| API-2 | Only owner POST /tasks accepts a TaskRequest. Check repository evidence before enqueue and again at claim. Return 201 and the number. Reject invalid bearer credentials with 401, denied policy with 403, invalid input with 422 and oversized JSON above 64 KiB with 413. | [test_private_failure](../../tests/test_core_api.py), [test_scoped_exchange](../../tests/test_core_api.py) |
+| API-2 | Only owner POST /tasks submits a TaskRequest. Check repository evidence before enqueue and again at claim. Return 201 and the number. Reject invalid bearer credentials with 401, denied policy with 403, invalid input with 422 and oversized JSON above 64 KiB with 413. | [test_private_failure](../../tests/test_core_api.py), [test_scoped_exchange](../../tests/test_core_api.py) |
 | API-3 | Require the matching active bearer token under /tasks/{number}/{session}/. GET base exports only the assigned reviewed history. POST ready and heartbeat take empty bodies. POST model accepts up to 64 KiB through the gateway. POST checkpoint and result accept raw bundles up to 16 MiB and 64 commits through TASK-12. Close the private upload on disconnect (400) or a 30 second receive timeout (408). Only a committed final result returns SHIPPING. Deny revoked credentials with 401, model refusal with 403 and invalid bundles with 422. Return 503 without provider diagnostics on unexpected failure. | [test_interrupted_upload](../../tests/test_core_api.py), [test_provider_failure](../../tests/test_core_api.py), [test_scoped_exchange](../../tests/test_core_api.py) |
 | API-4 | Serialize admission, base transfer and [publication](publication.md) through one installation. When any of them hits an installation stop (REPO-5), block all further installation access for this queue, including on restart. Keep other accepted work and pinned checkpoints pending meanwhile. A temporary inspection or base transfer failure (OSError from the transport) denies an owner or worker request without a stop. At claim it leaves the task queued under TASK-15. | [test_publisher_stop_blocks_core](../../tests/test_core_api.py), [test_core_stop_blocks_publisher](../../tests/test_core_api.py), [test_outage_is_not_a_stop](../../tests/test_core_api.py), [test_admission_outage_backs_off](../../tests/test_core_api.py), [test_base_transfer_failure](../../tests/test_core_api.py) |
+| API-5 | Owner GET /tasks/{number} returns only the number, state, repository and draft URL. POST /tasks/{number}/cancel applies TASK-5 and returns the same fields. Require the owner token for both. Return 404 for an unknown task and 409 when the state forbids cancellation, including SHIPPING. | [test_owner_view](../../tests/test_core_api.py), [test_cancel_before_claim_and_while_shipping](../../tests/test_cli_flow.py) |
+| API-6 | While `run_core` serves a queue, it is the only writer. It takes an exclusive lock on the adjacent `.core-lock` file before restart recovery and holds it until both listeners close. Refuse a second core and every local `--db` command meanwhile. The lock ends with the process. The file stays. | [test_core_is_only_writer and test_lock_follows_links](../../tests/test_cli_flow.py) |
 
-A live backend must delegate `publish` and `recover` to `Core.publisher`.
+The core sends every accepted result and pinned checkpoint through its own
+[publisher](publication.md). A compute adapter never delivers work.
 On an installation stop, immediately suspend or uninstall the App. Keep the adjacent `.installation-stop` marker until the operator
 has stopped the core and repeated preflight with a replacement installation.

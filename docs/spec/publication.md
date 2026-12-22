@@ -9,7 +9,7 @@ requests write access. Preserve the original review evidence. Only
 the assigned task ref (PUB-2) and refs Outpost published itself (PUB-4) can
 differ from the reviewed inventory. Construct the publisher with the
 queue's shared [installation](../../src/outpost/features/installation.py).
-[Core](sessions.md#core-http-surfaces) exposes one that already shares it.
+[Core](sessions.md#core-http-surfaces) wires its own to the queue driver.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |

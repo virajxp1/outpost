@@ -3,6 +3,7 @@
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from io import BytesIO, FileIO
 from pathlib import Path
 from secrets import compare_digest
@@ -26,12 +27,14 @@ from outpost.features.bundles import (
     export_base,
 )
 from outpost.features.gateway import Gateway, ModelRefused, Route
+from outpost.features.handoff import Assignment, Work
 from outpost.features.installation import Installation
 from outpost.features.publication import Publisher
 from outpost.features.repositories import RepositoryPolicy
-from outpost.features.runner import Backend, Runner
-from outpost.features.tasks import SessionDenied, TaskEngine
-from outpost.kernel.tasks import Signal, TaskConflict, TaskRequest
+from outpost.features.runner import Compute, Runner
+from outpost.features.tasks import SessionDenied, TaskEngine, TaskNotFound
+from outpost.kernel.owner import owner_key
+from outpost.kernel.tasks import Signal, TaskConflict, TaskRequest, TaskView
 
 RECEIVE_SECONDS = 30
 _JSON_LIMIT = 65536
@@ -94,6 +97,10 @@ def _surface() -> FastAPI:
     async def refused(request: Request, exc: Exception) -> Response:
         return Response(status_code=403)
 
+    @app.exception_handler(TaskNotFound)
+    async def missing(request: Request, exc: Exception) -> Response:
+        return Response(status_code=404)
+
     @app.exception_handler(BundleError)
     async def invalid(request: Request, exc: Exception) -> Response:
         return Response(status_code=422)
@@ -120,6 +127,31 @@ def _admission(
     return admit
 
 
+@dataclass(frozen=True)
+class _Backend:
+    """Every delivery goes through the core's publisher and its shared stop."""
+
+    compute: Compute
+    publisher: Publisher
+
+    def launch(
+        self, assignment: Assignment, request: TaskRequest, token: SecretStr
+    ) -> None:
+        self.compute.launch(assignment, request, token)
+
+    def stop_calls(self, session_id: str) -> dict[int, int]:
+        return self.compute.stop_calls(session_id)
+
+    def delete(self, session_id: str) -> None:
+        self.compute.delete(session_id)
+
+    def recover(self, work: Work) -> None:
+        self.publisher.recover(work)
+
+    def publish(self, work: Work) -> str | None:
+        return self.publisher.publish(work)
+
+
 class Core:
     def __init__(
         self,
@@ -127,12 +159,12 @@ class Core:
         owner_token: SecretStr,
         policy: RepositoryPolicy,
         github: GitHubApp,
-        backend: Backend,
+        compute: Compute,
         routes: Mapping[str, Route],
         *,
         chat_routes: Mapping[str, OpenRouter] | None = None,
     ) -> None:
-        key = _owner_key(owner_token)
+        key = owner_key(owner_token)
         path = path.resolve()
         self.owner = _surface()
         self.worker = _surface()
@@ -145,24 +177,11 @@ class Core:
                 return policy.check(app, policy.owner, task.repository, published).sha
 
         engine = TaskEngine(path, capacity=1, admit=_admission(approve))
-        self.runner = Runner(engine, backend)
-        # The backend must delegate delivery here. It shares the stop above.
         self.publisher = Publisher(engine, policy, installation)
+        self.runner = Runner(engine, _Backend(compute, self.publisher))
         gateway = Gateway(engine, routes, chat_routes=chat_routes)
 
-        @self.owner.post("/tasks", status_code=201)
-        async def submit(request: Request) -> dict[str, int]:
-            if not compare_digest(_bearer(request), key):
-                raise HTTPException(401)
-            try:
-                task = TaskRequest.model_validate_json(
-                    await _body(request, _JSON_LIMIT)
-                )
-            except ValidationError:
-                raise HTTPException(422) from None
-            await run_in_threadpool(approve, task)
-            queued = await run_in_threadpool(engine.submit, task)
-            return {"number": queued.number}
+        _owner_routes(self.owner, engine, key, approve)
 
         prefix = "/tasks/{number:int}/{session}/"
 
@@ -193,6 +212,35 @@ class Core:
             )
 
         _worker_posts(self.worker, engine, gateway, prefix)
+
+
+def _owner_routes(
+    app: FastAPI, engine: TaskEngine, key: str, approve: Callable[[TaskRequest], str]
+) -> None:
+    def owner_only(request: Request) -> None:
+        if not compare_digest(_bearer(request), key):
+            raise HTTPException(401)
+
+    @app.get("/tasks/{number:int}")
+    def status(number: int, request: Request) -> TaskView:
+        owner_only(request)
+        return engine.get(number).view
+
+    @app.post("/tasks/{number:int}/cancel")
+    def cancel(number: int, request: Request) -> TaskView:
+        owner_only(request)
+        return engine.cancel(number).view
+
+    @app.post("/tasks", status_code=201)
+    async def submit(request: Request) -> dict[str, int]:
+        owner_only(request)
+        try:
+            task = TaskRequest.model_validate_json(await _body(request, _JSON_LIMIT))
+        except ValidationError:
+            raise HTTPException(422) from None
+        await run_in_threadpool(approve, task)
+        queued = await run_in_threadpool(engine.submit, task)
+        return {"number": queued.number}
 
 
 def _worker_posts(
@@ -241,10 +289,3 @@ def _worker_posts(
             engine.worker_contact, *args, Signal[action.upper()]
         )
         return {"state": state}
-
-
-def _owner_key(owner_token: SecretStr) -> str:
-    key = owner_token.get_secret_value()
-    if len(key) < 32 or not key.isascii() or not key.isprintable() or " " in key:
-        raise ValueError("Expected a private owner bearer secret")
-    return key

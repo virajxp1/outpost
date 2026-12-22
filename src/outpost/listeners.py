@@ -41,12 +41,14 @@ def pinned_request(
     path: str,
     token: str,
     body: bytes = b"",
+    *,
+    timeout: float = 30,
 ) -> tuple[int, bytes]:
     """Trust exactly one DER leaf digest supplied privately by the launcher."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    client = HTTPSConnection(_private(address), port, context=context, timeout=30)
+    client = HTTPSConnection(_private(address), port, context=context, timeout=timeout)
     try:
         client.connect()
         client.auto_open = 0  # Never reconnect after verifying this socket.

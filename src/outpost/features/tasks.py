@@ -26,6 +26,7 @@ from outpost.kernel.tasks import (
     TaskConflict,
     TaskRequest,
     check_transition,
+    is_draft_url,
     timeout,
     within,
 )
@@ -638,10 +639,7 @@ class TaskEngine:
                 raise TaskConflict("accepted work missing or corrupt")
             if draft_url is None:
                 return _transition(db, task, State.FAILED, self._clock())
-            repo = re.escape(task.request.repository)
-            if not re.fullmatch(
-                rf"https://github\.com/(?ai:{repo})/pull/[1-9][0-9]*", draft_url
-            ):
+            if not is_draft_url(task.request.repository, draft_url):
                 raise ValueError("invalid draft URL for this repository")
             return _transition(db, task, State.SUCCEEDED, self._clock(), draft_url)
 
