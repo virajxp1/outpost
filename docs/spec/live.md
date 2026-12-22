@@ -34,18 +34,20 @@ with the [CLI](cli.md) and reviews the drafts.
 | ID | Behavior | Verification |
 | --- | --- | --- |
 | LIVE-1 | Without `--live`, the command and the check exit 2 before any connection. | [test_needs_approval](../../tests/test_live_core.py) |
-| LIVE-2 | Before contacting a service, require a private folder with valid settings, both keys, matching gate records, a handoff record at most one hour old, an arm64 Docker server with the pinned images and a free queue. Refuse Outpost itself and a queue whose GitHub access was stopped. Then apply SMOKE-3 to the key and route before any GitHub access. Name the cause and exit 1. Never print a secret. | [test_unsafe_setup, test_missing_file, test_missing_images, test_images_need_arm64_and_a_pull, test_one_core, test_failed_task_is_removed, test_uncapped_key](../../tests/test_live_core.py) |
-| LIVE-3 | Set the daily limit from the settings, serve on loopback and print the options for the CLI. Use one installation token for the whole run. Stop after 50 minutes of clock time, on Ctrl-C or on SIGTERM. Then remove running workers and revoke the token. Queued tasks wait for the next run. | [test_serve_command, test_stops_before_access_expires, test_sleep_counts_towards_the_limit, test_one_draft_then_nothing](../../tests/test_live_core.py) |
-| LIVE-4 | The [check](../../scripts/check_live_cli.py) refuses to start beside an unfinished task. It then submits one with the installed command. Pass only if the open draft holds the tested commit, the default branch is unchanged, the worker is gone and the spend is settled within 10 cents. | [test_one_draft_then_nothing, test_refuses_unfinished_task](../../tests/test_live_core.py) |
-| LIVE-5 | On success, failure, Ctrl-C or SIGTERM the check stops the core, ends its task, closes its draft and deletes its branch. It leaves a branch with anyone else's commit alone. If removal fails, it names the branch and the first error. | [test_one_draft_then_nothing, test_failed_task_is_removed, test_failed_removal_names_branch, test_unreachable_cleanup_names_branch_and_cause](../../tests/test_live_core.py) |
+| LIVE-2 | Before contacting a service, require a private folder with valid settings, both keys, matching gate records, a handoff record at most one hour old, an arm64 Docker server with the pinned images and a free queue held for the run. Refuse Outpost itself and a queue whose GitHub access was stopped. Then apply SMOKE-3 to the key and route before any GitHub access. Name the cause and exit 1. Never print a secret. | [test_unsafe_setup, test_missing_file, test_missing_images, test_images_need_arm64_and_a_pull, test_one_core, test_lock_before_services, test_failed_task_is_removed, test_uncapped_key, test_folder_must_be_real_directory](../../tests/test_live_core.py) |
+| LIVE-3 | Set the daily limit from the settings, serve on loopback and print the options for the CLI. Use one installation token for the whole run. Stop after 50 minutes of clock time, on Ctrl-C or on SIGTERM. Then remove running workers and revoke the token. Queued tasks wait for the next run. | [test_serve_command, test_stops_before_access_expires, test_sleep_counts_towards_the_limit, test_owner_token_recovers_empty, test_one_draft_then_nothing](../../tests/test_live_core.py) |
+| LIVE-4 | The [check](../../scripts/check_live_cli.py) refuses to start beside an unfinished task or when the daily limit cannot cover another check. It then submits one with the installed command. Pass only if the open draft holds the tested commit, the default branch is unchanged, the worker is gone and the spend is settled within 10 cents. | [test_one_draft_then_nothing, test_refuses_unfinished_task, test_daily_limit_below_budget, test_daily_limit_exhausted](../../tests/test_live_core.py) |
+| LIVE-5 | On success, failure, Ctrl-C or SIGTERM the check stops the core, ends its task, closes its draft and deletes its branch. It leaves a branch with anyone else's commit alone. If removal fails, it names the branch and the first error. | [test_one_draft_then_nothing, test_failed_task_is_removed, test_failed_removal_names_branch, test_unreachable_cleanup_names_branch_and_cause, test_cleanup_runs_when_abandon_fails, test_signal_cleanup_completes](../../tests/test_live_core.py) |
 
 The core reads branches, tags and whether the default branch is protected
 before each GitHub write. It cannot read the approval rule, Actions, secrets
 or collaborators, so a change to those during a run goes unnoticed.
 
 The [rehearsal](../../scripts/rehearse_live.py) runs the same check with real
-Docker workers and OpenCode. Both services are in memory. Run it after a
-change to this path:
+Docker workers and OpenCode. Both services are in memory; a connection that
+bypasses the stand-in fails before reaching the network
+([test_rehearsal_refuses_real_connections](../../tests/test_live_core.py)).
+Run it after a change to this path:
 
 ```sh
 uv run --locked --extra core python scripts/rehearse_live.py

@@ -438,6 +438,22 @@ class TaskEngine:
             _get(db, number)
             return _total_cents(db, col(Reservation.number) == number)
 
+    def reservations(self, number: int) -> tuple[int, int]:
+        """Return settled and unsettled reservation counts for one task."""
+        with Session(self._queue.engine) as db:
+            _get(db, number)
+            rows = db.exec(
+                select(Reservation).where(col(Reservation.number) == number)
+            ).all()
+        settled = sum(1 for row in rows if row.settled_cents is not None)
+        return settled, len(rows) - settled
+
+    def last_number(self) -> int:
+        """Highest task number, or zero for an empty queue."""
+        with Session(self._queue.engine) as db:
+            value = db.exec(select(func.max(Task.number))).one()
+        return int(value or 0)
+
     def spent_today(self) -> int:
         with Session(self._queue.engine) as db:
             return _total_cents(db, _on_day(self._clock()))

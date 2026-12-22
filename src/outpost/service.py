@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from concurrent.futures import Future
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 
@@ -33,9 +34,11 @@ def run_core(
     owner_port: int,
     worker_port: int,
     started: Future[tuple[int, int]] | None = None,
+    locked: bool = False,
 ) -> None:
     """Take the queue before restart recovery and keep it until both ports close."""
-    with startup(started), core_lock(path):
+    lock = nullcontext() if locked else core_lock(path)
+    with startup(started), lock:
         core = Core(
             path, owner_token, policy, github, compute, routes, chat_routes=chat_routes
         )

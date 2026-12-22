@@ -29,7 +29,6 @@ from outpost.adapters.openrouter import pinned
 from outpost.adapters.openrouter_live import LiveRouter
 
 SMOKE = script("live_smoke")
-KEY = "sk-or-v1-" + "0" * 40
 ARGS = '{"path":"answer.txt","oldString":"wrong","newString":"right"}'
 CALL = json.dumps(
     {

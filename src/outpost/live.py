@@ -6,11 +6,12 @@ This process holds both service credentials. Workers never receive them.
 import json
 import os
 import secrets
+import stat
 import subprocess
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 from hashlib import sha256
 from pathlib import Path
 from ssl import PEM_cert_to_DER_cert
@@ -32,7 +33,8 @@ from outpost.adapters.github import RepositoryDenied
 from outpost.adapters.github_live import installation, refuse_outpost
 from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
-from outpost.db.lock import CoreRunning, owner_lock
+from outpost.db.lock import CoreRunning, core_lock
+from outpost.features.handoff import private_directory
 from outpost.features.installation import stop_marker
 from outpost.features.local import LocalCompute
 from outpost.features.repositories import RepositoryPolicy
@@ -109,8 +111,7 @@ def _json(path: Path) -> Any:
 
 
 def load(root: Path) -> Settings:
-    info = root.stat()
-    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+    if not private_directory(root):
         raise SetupError(f"Only you may have access to {root.name} (chmod 700)")
     return Settings.model_validate(_json(root / "live.json"))
 
@@ -136,11 +137,38 @@ def _secret(path: Path) -> SecretStr:
         ) from None
 
 
+def _key(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise SetupError(f"Missing {path.name}") from None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise SetupError(
+            f"{path.name} must be a regular file readable only by you (chmod 600)"
+        )
+
+
 def _owner(root: Path) -> SecretStr:
     path = root / OWNER_TOKEN
+    if path.exists() and path.stat().st_size == 0:
+        path.unlink()
     if not path.exists():
-        path.touch(mode=0o600)
-        path.write_text(secrets.token_hex(32) + "\n")
+        temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w") as file:
+                file.write(secrets.token_hex(32) + "\n")
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            with suppress(OSError):
+                temporary.unlink()
+            raise
     return _secret(path)
 
 
@@ -185,53 +213,56 @@ def run(root: Path, stop: Event, ready: Callable[[str], None]) -> None:
     config = load(root)
     policy = config.policy
     evidence = _evidence(root, policy)
-    (root / APP_KEY).lstat()  # Report a missing file before any request.
+    _key(root / APP_KEY)
     require_images()
-    owner, path = _owner(root), root / QUEUE
+    path = root / QUEUE
     if stop_marker(path).exists():
         raise SetupError("An earlier run stopped GitHub access. See the setup steps")
-    with owner_lock(path):
+    # Hold the queue before any service call, so a second core cannot race us.
+    with core_lock(path):
+        owner = _owner(root)
+        route = _route(root, config)
         TaskEngine(path).set_daily_budget(config.daily_cents)
-    route = _route(root, config)
-    app = (config.installation_id, config.app_id, root / APP_KEY)
-    started: Future[tuple[int, int]] = Future()
-    expires = time.time() + _RUN_SECONDS
-    # Order matters: stop the core, then its workers, then revoke the token.
-    with (
-        TemporaryDirectory() as folder,
-        installation(*app, evidence) as github,
-        ThreadPoolExecutor(1) as pool,
-    ):
-        cert, key, pin = _certificate(Path(folder))
-        backend = LocalCompute(
-            lambda: (_LOCAL, started.result()[1]), pin, live_model=config.model
-        )
-        with closing(backend):
-            core = pool.submit(
-                run_core,
-                path,
-                owner,
-                policy,
-                github,
-                backend,
-                {},
-                chat_routes={config.model: route},
-                address=_LOCAL,
-                cert=cert,
-                key=key,
-                stop=stop,
-                owner_port=0,
-                worker_port=0,
-                started=started,
+        app = (config.installation_id, config.app_id, root / APP_KEY)
+        started: Future[tuple[int, int]] = Future()
+        expires = time.time() + _RUN_SECONDS
+        # Order matters: stop the core, then its workers, then revoke the token.
+        with (
+            TemporaryDirectory() as folder,
+            installation(*app, evidence) as github,
+            ThreadPoolExecutor(1) as pool,
+        ):
+            cert, key, pin = _certificate(Path(folder))
+            backend = LocalCompute(
+                lambda: (_LOCAL, started.result()[1]), pin, live_model=config.model
             )
-            try:
-                ready(f"http://{_LOCAL}:{started.result(timeout=30)[0]}")
-                # Compare clock times, since a wait pauses while a laptop sleeps.
-                while not stop.wait(1) and time.time() < expires:
-                    pass
-                expired = not stop.is_set()
-            finally:
-                stop.set()
-                core.result()
+            with closing(backend):
+                core = pool.submit(
+                    run_core,
+                    path,
+                    owner,
+                    policy,
+                    github,
+                    backend,
+                    {},
+                    chat_routes={config.model: route},
+                    address=_LOCAL,
+                    cert=cert,
+                    key=key,
+                    stop=stop,
+                    owner_port=0,
+                    worker_port=0,
+                    started=started,
+                    locked=True,
+                )
+                try:
+                    ready(f"http://{_LOCAL}:{started.result(timeout=30)[0]}")
+                    # Compare clock times, since a wait pauses while a laptop sleeps.
+                    while not stop.wait(1) and time.time() < expires:
+                        pass
+                    expired = not stop.is_set()
+                finally:
+                    stop.set()
+                    core.result()
     if expired:
         raise SetupError("Stopped before GitHub access expired. Start again")

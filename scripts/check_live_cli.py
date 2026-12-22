@@ -5,13 +5,13 @@ It pays for model calls and writes to the disposable repository. Needs --live.
 
 import argparse
 import signal
-import sqlite3
 import subprocess
 import sys
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
+from urllib.parse import quote
 
 from outpost import live
 from outpost.adapters import github_live
@@ -23,13 +23,22 @@ from outpost.kernel.tasks import FINAL, State
 PROMPT = "lib/add.sh must print the sum of its two arguments. Fix it."
 BUDGET_CENTS = 10
 SECONDS = 600
+_STOPPING = False
+
+
+class Interrupted(Exception):
+    """The owner stopped the check."""
+
+
+def _interrupt(number, frame):
+    if not _STOPPING:
+        raise Interrupted("Stopped by signal")
 
 
 def _last(path):
     if not path.exists():
         return 0
-    with sqlite3.connect(path) as db:
-        return db.execute("SELECT coalesce(max(number), 0) FROM task").fetchone()[0]
+    return TaskEngine(path, create=False).last_number()
 
 
 def _submit(root, repository, url, core):
@@ -90,15 +99,10 @@ def _verify(token, root, repository, number, output):
     pull = github_live.request(
         token, f"/repos/{repository}/pulls/{task.draft_url.split('/')[-1]}"
     )
-    default = pull["base"]["ref"]
+    default = quote(pull["base"]["ref"], safe="")
     base = github_live.request(token, f"/repos/{repository}/branches/{default}")
     cents = engine.spent(number)
-    with sqlite3.connect(path) as db:
-        query = "SELECT count(*) FROM reservation WHERE number=? AND settled_cents "
-        calls, unsettled = (
-            db.execute(query + test, (number,)).fetchone()[0]
-            for test in ("IS NOT NULL", "IS NULL")
-        )
+    calls, unsettled = engine.reservations(number)
     checks = {
         "result": output == f"{number} SUCCEEDED {repository} {task.draft_url}\n",
         "open draft": pull["draft"] is True and pull["state"] == "open",
@@ -129,7 +133,7 @@ def _unfinished(path):
     if not path.exists():
         return []
     engine = TaskEngine(path, create=False)
-    numbers = range(1, _last(path) + 1)
+    numbers = range(1, engine.last_number() + 1)
     return [n for n in numbers if engine.get(n).state not in FINAL]
 
 
@@ -137,7 +141,7 @@ def _finish(app, root, repository, refs, number, output):
     """Verify the draft if there is one. Remove every pushed branch regardless."""
     names = ", ".join(ref.removeprefix("refs/heads/") for ref in refs)
     print(f"Removing {names} from {repository}", flush=True)
-    proof = failure = None
+    proof = failure = cleanup_error = None
     try:
         with github_live.installation_token(*app, repository) as token:
             if output is not None:
@@ -147,7 +151,13 @@ def _finish(app, root, repository, refs, number, output):
                     failure = error
             for ref, tip in refs.items():
                 branch = ref.removeprefix("refs/heads/")
-                github_live.retire(token, repository, branch, tip=tip)
+                try:
+                    github_live.retire(token, repository, branch, tip=tip)
+                except Exception as error:
+                    if cleanup_error is None:
+                        cleanup_error = error
+            if cleanup_error is not None:
+                raise cleanup_error
     except Exception as error:
         raise live.SetupError(
             f"Close the draft and delete {names} on {repository} yourself. "
@@ -159,6 +169,7 @@ def _finish(app, root, repository, refs, number, output):
 
 
 def check(root):
+    global _STOPPING
     config = live.load(root)
     repository, path = config.repository, root / live.QUEUE
     if unfinished := _unfinished(path):
@@ -166,25 +177,50 @@ def check(root):
             f"Task {unfinished[0]} is unfinished. Serve the folder to finish it, or "
             f"run outpost cancel {unfinished[0]} --db {path}"
         )
+    if config.daily_cents < BUDGET_CENTS:
+        raise live.SetupError(f"The daily limit must be at least {BUDGET_CENTS} cents")
+    if path.exists() and TaskEngine(path, create=False).spent_today() + BUDGET_CENTS > (
+        config.daily_cents
+    ):
+        raise live.SetupError("The daily limit cannot cover another check today")
     number = _last(path) + 1
     app = (config.installation_id, config.app_id, root / live.APP_KEY)
     output = proof = None
+    failure = None
     try:
         output = _serve(root, repository, number)
-    finally:
-        # The core has stopped. Only this process can change the queue now.
-        if _last(path) >= number:
-            engine = TaskEngine(path, create=False)
+    except BaseException as error:
+        failure = error
+    cleanup_error = abandon_error = None
+    if _last(path) >= number:
+        _STOPPING = True  # A second signal must not abort cleanup.
+        engine = TaskEngine(path, create=False)
+        refs = {
+            ref: tip
+            for ref, tip in engine.published(repository).items()
+            if int(ref.rsplit("/", 1)[1]) >= number
+        }
+        try:
             with owner_lock(path):
                 for new in range(number, _last(path) + 1):
                     _abandon(engine, new)
-            refs = {
-                ref: tip
-                for ref, tip in engine.published(repository).items()
-                if int(ref.rsplit("/", 1)[1]) >= number
-            }
-            if refs:
+        except Exception as error:
+            abandon_error = error
+        if refs:
+            try:
                 proof = _finish(app, root, repository, refs, number, output)
+            except BaseException as error:
+                cleanup_error = error
+    if cleanup_error is not None:
+        if failure is not None and cleanup_error is not failure:
+            raise cleanup_error from failure
+        raise cleanup_error
+    if abandon_error is not None:
+        if failure is not None:
+            raise failure from abandon_error
+        raise abandon_error
+    if failure is not None:
+        raise failure
     print(f"PASS live task: {proof}. It is closed and its branch is deleted")
 
 
@@ -199,16 +235,19 @@ def _causes(error):
 
 
 def main(argv=None):
+    global _STOPPING
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("directory", type=Path, help="private folder with live.json")
     parser.add_argument(
         "--live", action="store_true", required=True, help="approve paid, real calls"
     )
     args = parser.parse_args(argv)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    _STOPPING = False
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, _interrupt)
     try:
         check(args.directory.resolve())
-    except Exception as error:
+    except (Exception, KeyboardInterrupt) as error:
         sys.exit(f"FAIL {_causes(error)}")
 
 
