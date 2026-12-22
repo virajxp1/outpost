@@ -63,7 +63,7 @@ class _Protection(_Evidence):
     branch: str
     active: bool
     require_pull_request: bool
-    # Contents write can merge a pull request that needs no approval.
+    # Contents write can merge, but the App cannot approve its own pull request.
     required_approvals: int
     # Otherwise it could add a commit after the owner's approval, then merge.
     dismiss_stale_approvals: bool
