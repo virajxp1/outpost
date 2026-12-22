@@ -488,6 +488,22 @@ def test_retire_already_clean(remote: GitHub) -> None:
 
 
 # SMOKE-5
+def test_retire_tip_survives_stale_listing(remote: GitHub) -> None:
+    remote.refs["outpost/1"] = "b" * 40
+    remote.stale = 4
+    with (
+        patch.object(github_live, "request", remote),
+        patch.object(github_live.time, "sleep"),
+    ):
+        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
+    assert "outpost/1" not in remote.refs
+    assert any(
+        call.startswith("DELETE /repos/tester/sample/git/refs/heads/outpost/1")
+        for call in remote.calls
+    )
+
+
+# SMOKE-5
 def test_close_refused_still_deletes_branch(remote: GitHub) -> None:
     remote.deny = "PATCH /repos/tester/sample/pulls"
     with pytest.raises(SystemExit, match="Delete branch outpost/.*yourself"):

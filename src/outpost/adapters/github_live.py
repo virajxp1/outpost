@@ -223,9 +223,8 @@ def _confirm_cleanup(
             if tip is not None and not seen <= {tip}:
                 raise InstallationStop("Another change is on Outpost's branch")
             if not opened and not refs:
-                confirmed = deleted or not verified
-                empty = empty + 1 if confirmed else 0
-                if confirmed and empty == _EMPTY_LISTINGS:
+                empty = empty + 1 if deleted else 0
+                if deleted and empty == _EMPTY_LISTINGS:
                     return
                 continue
             empty = 0
@@ -237,6 +236,8 @@ def _confirm_cleanup(
                 raise close_error
         except OSError:
             empty = 0
+    if tip is not None and not verified:
+        return
     raise OSError("GitHub did not confirm the cleanup")
 
 
