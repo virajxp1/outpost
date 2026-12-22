@@ -21,10 +21,44 @@ a pass.
 | --- | --- | --- | --- |
 | GATE-1 | Throwaway repository | The repository was created only for this test. A history check over the full clone shows only synthetic commits, and the collaborator and access lists name only the test owner. Nothing is lost if the repository is deleted. | The history or access checks show real code, other collaborators or a second purpose. |
 | GATE-2 | App limited to one repository | Pre-install: the install screen selects the correct account and "Only select repositories" naming exactly `OWNER/REPO`, and the requested grants cover only this repository's Contents, Pull requests and the mandatory read-only Metadata — no unrelated organization access, and no Administration, Workflows or other grants. Apply the final checks below. Install once only if all other rows pass. Post-install, before any handoff: the installation page confirms exactly the requested repositories and permissions, and the credential handed to Outpost is that installation's. [Installation grants access immediately](https://docs.github.com/en/apps/using-github-apps/reviewing-and-modifying-installed-github-apps), so verify at once; on any mismatch or unknown, withhold the credential and suspend or uninstall the installation. | Pre-install: the screen or the requested grants cover another repository or unrelated organization access, request Administration or Workflows write, or the only credential available is broader than the installation, such as a personal access token. Post-install: the actual scope or credential mismatches the request or cannot be verified — withhold the credential, suspend or uninstall the installation, and stop. |
-| GATE-3 | Protected default branch | Settings → Branches or the active rulesets name the actual default branch, and a rule protects it: merge through a pull request, no force pushes, no deletion, and no bypass actor, including the Outpost App. | Protection is missing on the actual default branch, or a rule exists that the App or another actor bypasses. |
+| GATE-3 | Protected default branch | Settings → Branches or the active rulesets name the actual default branch, and a rule protects it: merge through a pull request with at least one approval, no force pushes, no deletion, and no bypass actor, including administrators and the Outpost App. [Contents write also permits merging](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps), and a pull request's author [cannot approve it](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/reviewing-changes-in-pull-requests/approving-a-pull-request-with-required-reviews). | Protection is missing on the actual default branch, no approval is required, or a rule exists that the App or another actor bypasses. |
 | GATE-4 | Read-only workflow token | "Workflow permissions" is the read-only default, and every workflow and job `permissions:` key in `.github/workflows/*` resolves to read-only or none. Where the fork policy applies, fork runs receive neither write tokens nor secrets. | A workflow or job requests any write scope, an effective scope cannot be resolved from the reviewed files and settings, or a fork run may receive a write token or secrets. |
 | GATE-5 | Secrets limited to the default branch | Under "Secrets and variables → Actions" there are zero repository secrets and zero accessible organization secrets; verified zero secrets passes. Every secret-bearing environment restricts deployments to "Selected branches and tags" naming exactly the default branch and zero tags; environments without secrets may remain unrestricted. | Any repository or accessible organization secret exists; a secret-bearing environment has no deployment restriction, or its selection names another branch or any tag. |
 | GATE-6 | No risky triggers | Inspect every event in every `.github/workflows/*.yml` and `*.yaml` file. A conservative sample policy is `on: [push, pull_request]` and nothing else. | Any workflow declares `pull_request_target` or `workflow_run`, which stops unconditionally even when mixed with other events, or any other or unknown event, such as `issue_comment`. These triggers can run with greater privileges on data a contributor controls. |
+
+## Check the settings with a script
+
+Use a public repository without workflows, secrets, environments or tags.
+The App cannot read protection, Actions or secret settings, and must not be
+given that access. This [script](../../scripts/check_gates.py) reads them
+through your own [GitHub CLI](https://cli.github.com/) login and changes
+nothing.
+
+1. In the repository open **Settings**, **Branches**, **Add classic branch
+   protection rule**. Enter the default branch name.
+2. Turn on **Require a pull request before merging**, **Require approvals**
+   with 1, and **Do not allow bypassing the above settings**. Leave force
+   pushes and deletions off. Click **Create**.
+3. Record the evidence. Confirm that every listed commit is synthetic:
+
+   ```sh
+   uv run --locked python scripts/check_gates.py OWNER/REPO --disposable \
+     --out ~/outpost-live/recorded.json
+   ```
+
+4. Repeat it right before you install the App, and again right before
+   Outpost gets the credential. Both must match the first file:
+
+   ```sh
+   uv run --locked python scripts/check_gates.py OWNER/REPO --disposable \
+     --out ~/outpost-live/before_install.json --same-as ~/outpost-live/recorded.json
+   uv run --locked python scripts/check_gates.py OWNER/REPO --disposable \
+     --out ~/outpost-live/handoff.json --same-as ~/outpost-live/recorded.json
+   ```
+
+The files are the evidence for every row except GATE-2, which you check on
+the App's install page. A repository the script refuses needs the manual
+form below.
 
 Resolve effective `GITHUB_TOKEN` permissions with
 [how permissions are calculated for a workflow job](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#how-permissions-are-calculated-for-a-workflow-job),

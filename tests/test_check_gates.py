@@ -1,0 +1,156 @@
+import json
+import subprocess
+from pathlib import Path
+from subprocess import CompletedProcess
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from support_live import BASE, script
+from test_repositories import OWNER, REPO
+
+GATES = script("check_gates")
+ROOT = f"repos/{REPO}"
+
+
+def settings() -> dict[str, Any]:
+    empty = {"total_count": 0}
+    return {
+        ROOT: {
+            "full_name": REPO,
+            "private": False,
+            "fork": False,
+            "owner": {"type": "User"},
+            "default_branch": "main",
+        },
+        f"{ROOT}/branches": [{"name": "main", "commit": {"sha": BASE}}],
+        f"{ROOT}/tags": [],
+        f"{ROOT}/git/trees/{BASE}": {"truncated": False, "tree": [{"path": "a.sh"}]},
+        f"{ROOT}/commits": [{"sha": BASE, "commit": {"message": "one\x1b[2J\n\ntwo"}}],
+        f"{ROOT}/collaborators": [{"login": OWNER}],
+        f"{ROOT}/invitations": [],
+        f"{ROOT}/keys": [],
+        f"{ROOT}/branches/main/protection": {
+            "enforce_admins": {"enabled": True},
+            "required_pull_request_reviews": {"required_approving_review_count": 1},
+            "allow_force_pushes": {"enabled": False},
+            "allow_deletions": {"enabled": False},
+        },
+        f"{ROOT}/actions/permissions/workflow": {
+            "default_workflow_permissions": "read",
+            "can_approve_pull_request_reviews": False,
+        },
+        f"{ROOT}/environments": dict(empty),
+        f"{ROOT}/actions/secrets": dict(empty),
+        f"{ROOT}/dependabot/secrets": dict(empty),
+        f"{ROOT}/codespaces/secrets": dict(empty),
+    }
+
+
+def run(remote: dict[str, Any], out: Path, *extra: str) -> None:
+    real: Any = subprocess.run
+
+    def gh(command: list[str], **options: Any) -> CompletedProcess[Any]:
+        if command[0] == "git":  # The policy checks ref names with Git.
+            return real(command, **options)
+        assert command[:4] == ["gh", "api", "--method", "GET"]
+        path = command[-1].split("?")[0]
+        if path not in remote:
+            error = "gh: secret detail (HTTP 404)\n"
+            return CompletedProcess(command, 1, "", error)
+        return CompletedProcess(command, 0, json.dumps(remote[path]), "")
+
+    with patch.object(GATES.subprocess, "run", gh):
+        GATES.main([REPO, "--disposable", "--out", str(out), *extra])
+
+
+# REPO-6
+def test_records_evidence(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    first, second = tmp_path / "recorded.json", tmp_path / "handoff.json"
+    run(settings(), first)
+    run(settings(), second, "--same-as", str(first))
+    assert first.read_bytes() == second.read_bytes()
+    printed = capsys.readouterr().out
+    assert "PASS" in printed and "one\\x1b[2J" in printed and "\x1b" not in printed
+    moved = settings()
+    moved[f"{ROOT}/branches"][0]["commit"]["sha"] = "b" * 40
+    moved[f"{ROOT}/git/trees/{'b' * 40}"] = moved[f"{ROOT}/git/trees/{BASE}"]
+    third = tmp_path / "third.json"
+    with pytest.raises(SystemExit, match="differ"):
+        run(moved, third, "--same-as", str(first))
+    assert not third.exists()
+
+
+PROTECTION = f"{ROOT}/branches/main/protection"
+REVIEWS = "required_pull_request_reviews"
+
+CASES: list[tuple[str, Any, str]] = [
+    (ROOT, {"private": True}, "GATE-1"),
+    (ROOT, {"fork": True}, "GATE-1"),
+    (ROOT, {"owner": {"type": "Organization"}}, "GATE-1"),
+    (f"{ROOT}/collaborators", [{"login": OWNER}, {"login": "x"}], "GATE-1"),
+    (f"{ROOT}/invitations", [{}], "GATE-1"),
+    (f"{ROOT}/keys", [{}], "GATE-1"),
+    (PROTECTION, None, "HTTP 404"),
+    (PROTECTION, {REVIEWS: None}, "GATE-3"),
+    (PROTECTION, {REVIEWS: {"required_approving_review_count": 0}}, "GATE-3"),
+    (PROTECTION, {"enforce_admins": {"enabled": False}}, "GATE-3"),
+    (PROTECTION, {"allow_force_pushes": {"enabled": True}}, "GATE-3"),
+    (PROTECTION, {"allow_deletions": {"enabled": True}}, "GATE-3"),
+    (
+        PROTECTION,
+        {
+            REVIEWS: {
+                "required_approving_review_count": 1,
+                "bypass_pull_request_allowances": {"apps": [{"slug": "outpost"}]},
+            }
+        },
+        "GATE-3",
+    ),
+    (f"{ROOT}/tags", [{}], "GATE-4"),
+    (f"{ROOT}/branches", [{"name": "main"}, {"name": "x"}], "GATE-4"),
+    (f"{ROOT}/git/trees/{BASE}", {"tree": [{"path": ".github/a.yml"}]}, "GATE-4"),
+    (f"{ROOT}/git/trees/{BASE}", {"truncated": True}, "GATE-4"),
+    (
+        f"{ROOT}/actions/permissions/workflow",
+        {"default_workflow_permissions": "write"},
+        "GATE-1 through GATE-6",
+    ),
+    (
+        f"{ROOT}/actions/permissions/workflow",
+        {"can_approve_pull_request_reviews": True},
+        "GATE-4",
+    ),
+    (f"{ROOT}/environments", {"total_count": 1}, "GATE-5"),
+    (f"{ROOT}/actions/secrets", {"total_count": 1}, "GATE-5"),
+    (f"{ROOT}/dependabot/secrets", {"total_count": 1}, "GATE-5"),
+    (f"{ROOT}/codespaces/secrets", {"total_count": 1}, "GATE-5"),
+]
+
+
+# REPO-6
+@pytest.mark.parametrize(
+    ("path", "change", "gate"),
+    CASES,
+)
+def test_unsafe_setting(tmp_path: Path, path: str, change: Any, gate: str) -> None:
+    remote = settings()
+    if change is None:
+        del remote[path]
+    elif isinstance(change, dict):
+        remote[path].update(change)
+    else:
+        remote[path] = change
+    out = tmp_path / "evidence.json"
+    with pytest.raises(SystemExit) as stopped:
+        run(remote, out)
+    message = str(stopped.value)
+    assert message.startswith("STOP") and gate in message and "secret d" not in message
+    assert not out.exists()
+
+
+# REPO-6
+def test_needs_confirmation(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        GATES.main([REPO, "--out", "x"])
+    assert stopped.value.code == 2 and "--disposable" in capsys.readouterr().err

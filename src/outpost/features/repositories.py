@@ -63,6 +63,8 @@ class _Protection(_Evidence):
     branch: str
     active: bool
     require_pull_request: bool
+    # Contents write can merge a pull request that needs no approval.
+    required_approvals: int
     force_pushes: bool
     deletions: bool
     bypass_actors: list[str]
@@ -126,6 +128,7 @@ class _Snapshot(_Evidence):
             rule.branch != self.default_branch
             or not rule.active
             or not rule.require_pull_request
+            or rule.required_approvals < 1
             or rule.force_pushes
             or rule.deletions
             or rule.bypass_actors

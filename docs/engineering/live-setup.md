@@ -50,8 +50,9 @@ request refuses a higher price.
    branches on GitHub Free
    [need a public repository](https://docs.github.com/en/rest/branches/branch-protection).
    Add no workflows, secrets, environments or collaborators.
-2. Complete the [test repository checklist](test-repository.md). It says when
-   to install the App below.
+2. Protect the default branch and
+   [record the evidence](test-repository.md#check-the-settings-with-a-script).
+   Record it again before step 5 and before step 6.
 3. Create the App. Click your picture, then **Settings**, **Developer
    settings**, **GitHub Apps**, **New GitHub App**.
    - Enter any name and your repository's address as the homepage.
