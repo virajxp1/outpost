@@ -7,6 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from support_chat import request
+from support_live import script
+from test_openrouter import events
 
 from outpost.adapters.compute.docker import ALPINE
 from outpost.adapters.git import BundleError, git
@@ -263,6 +265,15 @@ def test_instructions_and_request_are_bounded() -> None:
     body["messages"][-1]["content"] = "x" * MAX_REQUEST
     with pytest.raises(ValueError, match="too large"):
         live_chat(json.dumps(body).encode(), "vendor/model")
+
+
+# WORKER-8
+def test_live_event_maps_the_recorded_edit() -> None:
+    check = script("check_worker")
+    text = "".join(check.live_event(event) for event in events(0))
+    assert "$1 - $2" in text and "$1 + $2" in text
+    assert "wrong" not in text and "right" not in text
+    assert "/workspace/lib/add.sh" in text and check.LIVE_MODEL in text
 
 
 # WORKER-8

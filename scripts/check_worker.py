@@ -33,6 +33,8 @@ from test_repositories import BRANCH, POLICY, REPO, Fixture  # noqa: E402
 from test_runner import Fake  # noqa: E402
 from test_worker_repository import fixture  # noqa: E402
 
+LIVE_FILE = next(name for name in FILES if name.startswith("lib/"))
+
 
 class Unpublished(Fixture):
     """Keep accepted work in SHIPPING. This check never publishes."""
@@ -219,9 +221,8 @@ def check(root, backend, scenario):
     )
     engine = core.runner.engine
     engine.set_daily_budget(500)
-    live_file = "lib/add.sh"
     prompt = (
-        f"Fix {live_file} and run {TEST_COMMAND}."
+        f"Fix {LIVE_FILE} and run {TEST_COMMAND}."
         if scenario == "live"
         else f"Fix {ANSWER} and run {TEST_COMMAND}."
     )
@@ -265,7 +266,7 @@ def verify_result(scenario, engine, root, job, record, backend):
     if scenario == "live":
         assert work
         git(root, "bundle", "unbundle", "-", data=work.data)
-        assert git(root, "show", work.tip + ":lib/add.sh") == FIXED
+        assert git(root, "show", work.tip + ":" + LIVE_FILE) == FIXED
         assert backend.worker.run(("sh", "test.sh")) == b"PASS"
         print("repository task: one edit through the narrowed tools")
         return
@@ -287,12 +288,13 @@ def verify_result(scenario, engine, root, job, record, backend):
 
 def live_event(event):
     """Point the recorded edit at the ordinary repository."""
-    old = FILES["lib/add.sh"].split("$((", 1)[1].rsplit("))", 1)[0]
+    old = FILES[LIVE_FILE].split("$((", 1)[1].rsplit("))", 1)[0]
     new = FIXED.decode().split("$((", 1)[1].rsplit("))", 1)[0]
     for old_text, new_text in (
         (f'"model":"{MODEL}"', f'"model":"{LIVE_MODEL}"'),
-        (ANSWER, "/workspace/lib/add.sh"),
-        (old, new),
+        (ANSWER, f"/workspace/{LIVE_FILE}"),
+        ("wrong", old),
+        ("right", new),
     ):
         event = event.replace(old_text, new_text)
     return event
