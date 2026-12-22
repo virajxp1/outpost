@@ -20,8 +20,11 @@ def http(body: str, status: str = "200 OK") -> str:
     return f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n{body}"
 
 
-def post(headers: str = "", path: str = "/v1/chat/completions") -> str:
-    return f"POST {path} HTTP/1.1\r\nContent-Length: 4\r\n{headers}\r\nchat"
+def post(
+    headers: str = "", path: str = "/v1/chat/completions", body: str = "chat"
+) -> str:
+    head = f"POST {path} HTTP/1.1\r\nContent-Length: {len(body)}\r\n"
+    return f"{head}{headers}\r\n{body}"
 
 
 class Container:
@@ -103,17 +106,17 @@ def running(container: Container) -> Generator[Agent]:
 
 # WORKER-5
 @pytest.mark.parametrize(
-    "reply",
+    ("reply", "error"),
     [
-        "junk\r\n\r\n",
-        http("{"),
-        http("{}", "500 Error"),
-        http(" " * 65),
+        ("junk\r\n\r\n", "Invalid"),
+        (http("{"), "Invalid"),
+        (http("{}", "500 Error"), "returned 500"),
+        (http("{}" + " " * 63), "Oversized"),
     ],
 )
-def test_bad_reply(reply: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bad_reply(reply: str, error: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(opencode, "MAX_REPLY", 64)
-    with running(Container("", reply)) as agent, pytest.raises(OSError):
+    with running(Container("", reply)) as agent, pytest.raises(OSError, match=error):
         agent.api("info")
 
 
@@ -140,7 +143,8 @@ def test_model_request() -> None:
     [
         post("Authorization: Bearer x\r\n"),
         post(path="/v1/models"),
-        post().replace("Content-Length: 4", "Content-Length: 65537"),
+        post(body="x" * 65537),
+        post(body=""),
         post().replace("Content-Length: 4", "Content-Length: x"),
         "junk",
     ],
