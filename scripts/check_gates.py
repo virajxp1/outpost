@@ -6,15 +6,18 @@ read most of them, and must not get the permission to.
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote
 
+from outpost.adapters.git import protected_path
 from outpost.adapters.github_live import GRANTS
 from outpost.features.repositories import RepositoryDenied, RepositoryPolicy
 
 _PAGE = 100
+_STATUS = re.compile(r"\(HTTP (\d+)\)\s*$")
 
 
 def read(path):
@@ -25,7 +28,8 @@ def read(path):
     except subprocess.TimeoutExpired:
         raise RepositoryDenied(f"Cannot read {path} (no answer)") from None
     if done.returncode:
-        status = done.stderr.strip().rpartition("(")[2].rstrip(")")
+        match = _STATUS.search(done.stderr)
+        status = f"HTTP {match.group(1)}" if match else "no status"
         raise RepositoryDenied(f"Cannot read {path} ({status})")
     return json.loads(done.stdout)
 
@@ -52,14 +56,12 @@ def check_contents(root, repo):
     stop_if(rows(f"{root}/tags"), "GATE-4/6: expected no tags")
     tip = branches[0]["commit"]["sha"]
     tree = read(f"{root}/git/trees/{tip}?recursive=1")
-    unsafe = [
-        item["path"]
-        for item in tree["tree"]
-        if item["path"].split("/")[0] in (".github", ".gitmodules")
-    ]
+    unsafe = [item["path"] for item in tree["tree"] if protected_path(item["path"])]
     stop_if(tree["truncated"] or unsafe, "GATE-4/6: remove .github and .gitmodules")
+    commits = rows(f"{root}/commits")
+    stop_if(not commits, "GATE-1: expected at least one commit")
     print("Every commit must be synthetic:")
-    for item in rows(f"{root}/commits"):
+    for item in commits:
         title = item["commit"]["message"].splitlines()[:1]
         print(f"  {item['sha'][:12]} {ascii(''.join(title))}")
     return tip
@@ -68,42 +70,86 @@ def check_contents(root, repo):
 def check_access(root, owner):
     """No other person, invitation or deploy key may reach the repository."""
     people = [item["login"] for item in rows(f"{root}/collaborators")]
-    others = rows(f"{root}/invitations") or rows(f"{root}/keys")
-    stop_if(others, "GATE-1: remove invitations and deploy keys")
+    invitations = rows(f"{root}/invitations")
+    keys = rows(f"{root}/keys")
+    stop_if(invitations, "GATE-1: remove invitations")
+    stop_if(keys, "GATE-1: remove deploy keys")
     stop_if(people != [owner], "GATE-1: expected only the owner to have access")
     return people
+
+
+def _admin_bypass(rule):
+    admin = rule.get("enforce_admins")
+    enabled = admin.get("enabled") if isinstance(admin, dict) else None
+    if type(enabled) is not bool:
+        raise RepositoryDenied("GATE-3: in the branch protection rule, cannot read enforce_admins")
+    return [] if enabled else ["administrators"]
+
+
+def _enabled(rule, key):
+    setting = rule.get(key)
+    enabled = setting.get("enabled") if isinstance(setting, dict) else None
+    if type(enabled) is not bool:
+        raise RepositoryDenied(f"GATE-3: in the branch protection rule, cannot read {key}")
+    return enabled
 
 
 def protection(root, branch):
     """Read the classic rule. A missing rule stops with HTTP 404."""
     rule = read(f"{root}/branches/{quote(branch, safe='')}/protection")
-    review = rule.get("required_pull_request_reviews") or {}
-    bypass = [
-        name
-        for group in (review.get("bypass_pull_request_allowances") or {}).values()
-        for name in (item.get("login") or item.get("slug") for item in group)
-    ]
-    if not rule["enforce_admins"]["enabled"]:
-        bypass.append("administrators")
+    found = rule.get("required_pull_request_reviews")
+    if found is not None and not isinstance(found, dict):
+        raise RepositoryDenied(
+            "GATE-3: in the branch protection rule, cannot read required pull requests"
+        )
+    review = found or {}
     approvals = review.get("required_approving_review_count", 0)
+    if type(approvals) is not int or approvals < 0:
+        raise RepositoryDenied(
+            "GATE-3: in the branch protection rule, cannot read required approvals"
+        )
+    allowances = review.get("bypass_pull_request_allowances") or {}
+    if not isinstance(allowances, dict):
+        raise RepositoryDenied(
+            "GATE-3: in the branch protection rule, cannot read bypass allowances"
+        )
+    bypass = _admin_bypass(rule)
+    for group in allowances.values():
+        if not isinstance(group, list):
+            raise RepositoryDenied(
+                "GATE-3: in the branch protection rule, cannot read bypass allowances"
+            )
+        for item in group:
+            if not isinstance(item, dict):
+                raise RepositoryDenied(
+                    "GATE-3: in the branch protection rule, cannot read bypass allowances"
+                )
+            name = item.get("login") or item.get("slug")
+            if not isinstance(name, str) or not name:
+                raise RepositoryDenied(
+                    "GATE-3: in the branch protection rule, cannot read bypass allowances"
+                )
+            bypass.append(name)
+    force = _enabled(rule, "allow_force_pushes")
+    deletions = _enabled(rule, "allow_deletions")
     for wrong, fix in (
         (not review, "require a pull request"),
         (approvals < 1, "require 1 approval"),
-        (not review.get("dismiss_stale_reviews"), "dismiss stale approvals"),
+        (review.get("dismiss_stale_reviews") is not True, "dismiss stale approvals"),
         (bypass, "do not allow bypassing"),
-        (rule["allow_force_pushes"]["enabled"], "turn off force pushes"),
-        (rule["allow_deletions"]["enabled"], "turn off deletions"),
+        (force, "turn off force pushes"),
+        (deletions, "turn off deletions"),
     ):
         stop_if(wrong, f"GATE-3: in the branch protection rule, {fix}")
     return {
         "branch": branch,
         "active": True,
-        "require_pull_request": True,
+        "require_pull_request": bool(review),
         "required_approvals": approvals,
-        "dismiss_stale_approvals": True,
-        "force_pushes": False,
-        "deletions": False,
-        "bypass_actors": [],
+        "dismiss_stale_approvals": review.get("dismiss_stale_reviews") is True,
+        "force_pushes": force,
+        "deletions": deletions,
+        "bypass_actors": bypass,
     }
 
 

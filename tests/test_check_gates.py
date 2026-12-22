@@ -105,6 +105,7 @@ CASES: list[tuple[str, Any, str]] = [
     (PROTECTION, {"enforce_admins": {"enabled": False}}, "bypassing"),
     (PROTECTION, {"allow_force_pushes": {"enabled": True}}, "GATE-3"),
     (PROTECTION, {"allow_deletions": {"enabled": True}}, "GATE-3"),
+    (PROTECTION, {"allow_deletions": None}, "GATE-3"),
     (
         PROTECTION,
         {
@@ -119,7 +120,14 @@ CASES: list[tuple[str, Any, str]] = [
     (f"{ROOT}/tags", [{}], "GATE-4"),
     (f"{ROOT}/branches", [{"name": "main"}, {"name": "x"}], "GATE-4"),
     (f"{ROOT}/git/trees/{BASE}", {"tree": [{"path": ".github/a.yml"}]}, "GATE-4"),
+    (f"{ROOT}/git/trees/{BASE}", {"tree": [{"path": ".GitHub/a.yml"}]}, "GATE-4"),
+    (
+        f"{ROOT}/git/trees/{BASE}",
+        {"tree": [{"path": "vendor/.gitmodules"}]},
+        "GATE-4",
+    ),
     (f"{ROOT}/git/trees/{BASE}", {"truncated": True}, "GATE-4"),
+    (f"{ROOT}/commits", [], "GATE-1"),
     (
         f"{ROOT}/actions/permissions/workflow",
         {"default_workflow_permissions": "write"},
@@ -163,6 +171,31 @@ def test_needs_confirmation(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as stopped:
         GATES.main([REPO, "--out", "x"])
     assert stopped.value.code == 2 and "--disposable" in capsys.readouterr().err
+
+
+def test_stderr_without_status_is_not_quoted(tmp_path: Path) -> None:
+    failed = CompletedProcess(["gh"], 1, "", "gh: token abc123 failed\n")
+    with (
+        patch.object(GATES.subprocess, "run", return_value=failed),
+        pytest.raises(SystemExit) as stopped,
+    ):
+        GATES.main([REPO, "--disposable", "--out", str(tmp_path / "x")])
+    message = str(stopped.value)
+    assert "no status" in message and "abc123" not in message
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        (f"{ROOT}/invitations", "invitations"),
+        (f"{ROOT}/keys", "deploy keys"),
+    ],
+)
+def test_access_problems_named(tmp_path: Path, path: str, text: str) -> None:
+    remote = settings()
+    remote[path] = [{}]
+    with pytest.raises(SystemExit, match=text):
+        run(remote, tmp_path / "x")
 
 
 # REPO-6
