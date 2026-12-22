@@ -21,6 +21,12 @@ covers the following cases.
 - Workflow files must pass [actionlint](https://github.com/rhysd/actionlint)
   (expressions, contexts and job syntax). `make check` skips this step locally
   when actionlint isn't installed, and CI requires the checksum-verified binary.
+- [Workflow policy](../../scripts/check_workflows.rb) enforces Outpost's
+  [GATE-4 and GATE-6 rules](test-repository.md) on its own workflows:
+  least-privilege `permissions`, full-SHA action pins, no `pull_request_target`
+  or `workflow_run` triggers, no secrets in `pull_request` jobs, a job timeout
+  and workflow concurrency. [Tests](../../scripts/test_check_workflows.rb)
+  cover each rule.
 
 These checks cover the repository. Reviewers still verify the evidence for
 each acceptance criterion. A requirement ID alone cannot prove test coverage.

@@ -10,6 +10,8 @@ check:
 	ruby scripts/check.rb
 	ruby scripts/test_check_spec.rb
 	ruby scripts/check_spec.rb
+	ruby scripts/check_workflows.rb
+	ruby scripts/test_check_workflows.rb
 	@if [ "$$CI" = true ] || command -v actionlint >/dev/null; then \
 		actionlint; \
 	else \
