@@ -14,6 +14,7 @@ from typing import Any
 from pydantic import SecretStr
 
 _REPLY_BYTES = 1 << 20
+_LIST_BYTES = 16 << 20
 _REPLY_SECONDS = 300
 MAX_KEY_USD = 1
 # A one-day key plus an hour of slack for clock differences.
@@ -74,6 +75,23 @@ def check_key(key: SecretStr) -> None:
         raise ValueError("Set the key to expire in one day")
     if datetime.fromisoformat(expires) - datetime.now(UTC) > _MAX_KEY_AGE:
         raise ValueError("Set the key to expire in one day")
+
+
+def check_route(key: SecretStr, model: str, provider: str) -> None:
+    """Free check that the provider keeps nothing for this model.
+
+    By default an account lets a zero-retention request reach a provider that
+    keeps prompts for safety. The request itself cannot rule that out.
+    """
+    with _reply(key, "GET", "endpoints/zdr", None, Event()) as reply:
+        rows: list[Any] = json.loads(reply.read(_LIST_BYTES))["data"]
+    routes = [
+        row
+        for row in rows
+        if row["model_id"] == model and f"{row['tag']}/".startswith(f"{provider}/")
+    ]
+    if not routes or any(row["safety_retention"] is not False for row in routes):
+        raise ValueError(f"{provider} is not listed as zero retention for {model}")
 
 
 @dataclass(frozen=True)

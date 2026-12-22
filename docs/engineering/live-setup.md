@@ -15,7 +15,7 @@ mkdir -m 700 ~/outpost-live
 1. Open [OpenRouter privacy settings](https://openrouter.ai/settings/privacy).
    Turn on zero data retention for every model group. For Safety Retention
    choose **ZDR only**. Without it, OpenRouter
-   [still allows providers that keep flagged prompts](https://openrouter.ai/docs/guides/features/zdr).
+   [still allows providers that keep prompts to detect abuse](https://openrouter.ai/docs/guides/features/zdr).
 2. Open [Credits](https://openrouter.ai/settings/credits). Add the smallest
    amount and leave auto top-up off. The balance is the most you can lose.
    Add no provider keys of your own, because a key limit
@@ -41,7 +41,8 @@ mkdir -m 700 ~/outpost-live
 The script uses `anthropic/claude-haiku-5.5` on `amazon-bedrock` with reasoning off. On
 2026-12-22 the [zero-retention list](https://openrouter.ai/api/v1/endpoints/zdr)
 showed it without safety retention at $0.10 per million input tokens and
-$0.50 per million output tokens. The request refuses a higher price.
+$0.50 per million output tokens. The script checks the list again and the
+request refuses a higher price.
 
 ## GitHub check
 

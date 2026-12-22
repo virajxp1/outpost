@@ -78,12 +78,20 @@ class GitHub:
         self.pulls: list[dict[str, Any]] = []
         self.calls: list[str] = []
         self.fail = ""
+        self.stale = 0  # Listings that still miss recent changes.
+        self.deny = ""
 
     def __call__(
         self, auth: SecretStr, path: str, method: str = "GET", body: Any = None
     ) -> Any:
         call = f"{method} {urlsplit(path).path}"
         self.calls.append(call)
+        if self.deny and self.deny in call:
+            raise InstallationStop("denied")
+        listing = call.endswith("/pulls") or "/matching-refs/" in call
+        if method == "GET" and listing and self.stale:
+            self.stale -= 1
+            return []
         result = self.answer(method, path, body)
         # The write took effect, but its reply was lost.
         if self.fail and self.fail in call:
@@ -148,6 +156,8 @@ class GitHub:
                 self.refs[body["branch"]] = TIP
                 return {"commit": {"sha": TIP}}
             case "DELETE", "/git/refs/heads/outpost":
+                if route.removeprefix("/git/refs/heads/") not in self.refs:
+                    raise OSError("422")
                 del self.refs[route.removeprefix("/git/refs/heads/")]
             case _:
                 raise InstallationStop(f"Unexpected {method} {route}")

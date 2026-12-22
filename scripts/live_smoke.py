@@ -16,7 +16,7 @@ from urllib.parse import quote
 from outpost.adapters.github import RepositoryDenied
 from outpost.adapters.github_live import installation_token, request, retire
 from outpost.adapters.openrouter import pinned
-from outpost.adapters.openrouter_live import LiveRouter, check_key
+from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
 from outpost.surfaces.cli.client import read_token
 
 MODEL = "anthropic/claude-haiku-5.5"
@@ -87,8 +87,15 @@ def sanitize(events):
 def model(args):
     if args.out.exists():
         raise FileExistsError(f"{args.out} exists. Choose a new file")
-    key = read_token(args.key_file)
+    try:
+        key = read_token(args.key_file)
+    except ValueError:
+        raise ValueError(
+            f"{args.key_file} must hold the OpenRouter key and be readable only "
+            "by you (chmod 600)"
+        ) from None
     check_key(key)
+    check_route(key, MODEL, PROVIDER)
     body = json.dumps(REQUEST | {"provider": pinned(PROVIDER)})
     # Claim the file first, so a paid reply always has a place to go.
     with args.out.open("x") as out:
@@ -97,6 +104,8 @@ def model(args):
             events.extend(LiveRouter(key, *PRICES)(body, Event()))
         finally:
             out.writelines(sanitize(events))
+            if not events:  # Nothing was delivered, so allow the same command.
+                args.out.unlink()
     chunks = [json.loads(e[6:]) for e in events if e.startswith("data: {")]
     costs = [c["usage"]["cost"] for c in chunks if c.get("usage")]
     if not costs or events[-1] != "data: [DONE]\n\n":
@@ -104,14 +113,19 @@ def model(args):
     print(f"PASS model: {len(chunks)} chunks, {costs[-1]} USD, saved {args.out}")
 
 
-def _create(token, repository, branch):
-    """Commit one new text file on a new branch and open a draft for it."""
+def _base(token, repository):
     root = f"/repos/{repository}"
     default = request(token, root)["default_branch"]
     base = request(token, f"{root}/branches/{quote(default)}")
     if base["protected"] is not True:
         raise ValueError("Protect the default branch first")
-    ref = {"ref": f"refs/heads/{branch}", "sha": base["commit"]["sha"]}
+    return default, base["commit"]["sha"]
+
+
+def _create(token, repository, branch, default, sha):
+    """Commit one new text file on a new branch and open a draft for it."""
+    root = f"/repos/{repository}"
+    ref = {"ref": f"refs/heads/{branch}", "sha": sha}
     request(token, f"{root}/git/refs", "POST", ref)
     file = {
         "message": "Check draft creation",
@@ -135,10 +149,23 @@ def github(args):
     branch = f"outpost/{2**64 + secrets.randbits(96)}"
     app = (args.installation_id, args.app_id, args.private_key_file)
     with installation_token(*app, repository) as token:
+        base = _base(token, repository)
+        print(f"Using branch {branch} on {repository}", flush=True)
+        number, failure = None, None
         try:
-            number = _create(token, repository, branch)
+            number = _create(token, repository, branch, *base)
+        except (OSError, ValueError, KeyError, TypeError, RepositoryDenied) as error:
+            failure = error
         finally:
-            retire(token, repository, branch)
+            try:
+                retire(token, repository, branch, number=number)
+            except (OSError, KeyError, TypeError, RepositoryDenied) as error:
+                raise ValueError(
+                    f"Delete branch {branch} on {repository} yourself. "
+                    f"Cleanup failed: {error}. First error: {failure}"
+                ) from None
+        if failure is not None:
+            raise failure
     url = f"https://github.com/{repository}/pull/{number}"
     print(f"PASS github: {url} opened as a draft, closed, branch deleted")
 

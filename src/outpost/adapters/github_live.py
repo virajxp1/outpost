@@ -6,7 +6,7 @@ import subprocess
 import time
 from base64 import urlsafe_b64encode
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from typing import Any
@@ -20,7 +20,8 @@ GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
 _SUCCESS = {"GET": 200, "POST": 201, "PUT": 201, "PATCH": 200, "DELETE": 204}
 _REPLY_BYTES = 2 << 20
 # GitHub can take a few seconds to list a change.
-_DELAYS = (0, 1, 2, 4, 8)
+_DELAYS = (0, 1, 2, 4, 8, 8)
+_EMPTY_LISTINGS = 3
 
 
 def _encode(value: bytes) -> bytes:
@@ -141,32 +142,50 @@ def installation_token(
 
 
 def retire(
-    token: SecretStr, repository: str, branch: str, tip: str | None = None
+    token: SecretStr,
+    repository: str,
+    branch: str,
+    *,
+    tip: str | None = None,
+    number: int | None = None,
 ) -> None:
-    """Close this branch's drafts and delete it. Return once GitHub lists neither.
+    """Close this branch's drafts and delete it, then confirm that both are gone.
 
     Pass tip unless the branch name is random, to spare anyone else's commits.
     """
     root = f"/repos/{repository}"
+    path = f"{root}/git/refs/heads/{quote(branch)}"
+    if tip is None:
+        # A listing can lag behind the write, so act on the names first.
+        with suppress(OSError):
+            if number is not None:
+                _close(token, root, number)
+        with suppress(OSError):
+            request(token, path, "DELETE")
     head = f"{repository.split('/')[0]}:{branch}"
     pulls = f"{root}/pulls?{urlencode({'state': 'open', 'head': head})}"
+    empty = 0
     for delay in _DELAYS:
         time.sleep(delay)
         try:
             opened = request(token, pulls)
             found = request(token, f"{root}/git/matching-refs/heads/{quote(branch)}")
             refs = [item for item in found if item["ref"] == f"refs/heads/{branch}"]
-            if not opened and not refs:
+            empty = 0 if opened or refs else empty + 1
+            if empty == _EMPTY_LISTINGS:
                 return
             seen = {item["head"]["sha"] for item in opened}
             seen |= {item["object"]["sha"] for item in refs}
-            if tip is not None and seen != {tip}:
+            if tip is not None and not seen <= {tip}:
                 raise InstallationStop("Another change is on Outpost's branch")
             for pull in opened:
-                path = f"{root}/pulls/{pull['number']}"
-                request(token, path, "PATCH", {"state": "closed"})
+                _close(token, root, pull["number"])
             if refs:
-                request(token, f"{root}/git/refs/heads/{quote(branch)}", "DELETE")
+                request(token, path, "DELETE")
         except OSError:
-            continue
+            empty = 0
     raise OSError("GitHub did not confirm the cleanup")
+
+
+def _close(token: SecretStr, root: str, number: int) -> None:
+    request(token, f"{root}/pulls/{number}", "PATCH", {"state": "closed"})

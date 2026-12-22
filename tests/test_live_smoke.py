@@ -36,6 +36,12 @@ def key_info(**change: object) -> bytes:
     return json.dumps({"data": info | change}).encode()
 
 
+def routes(**change: object) -> bytes:
+    route = {"model_id": SMOKE.MODEL, "tag": SMOKE.PROVIDER, "safety_retention": False}
+    other = {"model_id": "x/y", "tag": "openai", "safety_retention": True}
+    return json.dumps({"data": [other, route | change]}).encode()
+
+
 @pytest.fixture
 def paid(tmp_path: Path) -> list[str]:
     path = tmp_path / "key"
@@ -67,7 +73,7 @@ def test_needs_approval(args: list[str], capsys: pytest.CaptureFixture[str]) -> 
 def test_model_saves_sanitized_stream(
     paid: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    server = Socket([Reply(key_info()), Reply(STREAM.encode())])
+    server = Socket([Reply(key_info()), Reply(routes()), Reply(STREAM.encode())])
     with patch.object(openrouter_live, "HTTPSConnection", server):
         SMOKE.main(paid)
         with pytest.raises(SystemExit):  # Never pay to overwrite a saved reply.
@@ -78,11 +84,11 @@ def test_model_saves_sanitized_stream(
     assert "secret" not in saved and saved.count('"id-1"') == 2
     assert '"content": "hi"' in saved and '"cost": 2e-05' in saved
     assert "2e-05 USD" in capsys.readouterr().out
-    assert [row[:2] for row in server.requests][:2] == [
+    assert [row[:2] for row in server.requests] == [
         ("GET", "/api/v1/key"),
+        ("GET", "/api/v1/endpoints/zdr"),
         ("POST", "/api/v1/chat/completions"),
     ]
-    assert [row[0] for row in server.requests].count("POST") == 1
 
 
 # SMOKE-2
@@ -112,6 +118,47 @@ def test_uncapped_key(paid: list[str], change: dict[str, object]) -> None:
     ):
         SMOKE.main(paid)
     assert len(server.requests) == 1 and not Path(paid[-1]).exists()
+
+
+# SMOKE-3
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"tag": "openai"},
+        {"tag": "amazon-bedrock-other"},
+        {"model_id": "x/z"},
+        {"safety_retention": True},
+        {"tag": "amazon-bedrock/us-east-2", "safety_retention": True},
+    ],
+)
+def test_route_that_may_keep_prompts(
+    paid: list[str], change: dict[str, object]
+) -> None:
+    server = Socket([Reply(key_info()), Reply(routes(**change))])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match="zero retention"),
+    ):
+        SMOKE.main(paid)
+    assert not server.replies and not Path(paid[-1]).exists()
+
+
+# SMOKE-2
+def test_rejected_request_can_be_repeated(paid: list[str]) -> None:
+    server = Socket([Reply(key_info()), Reply(routes()), Reply(b"", 402)])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match="HTTP 402"),
+    ):
+        SMOKE.main(paid)
+    assert not Path(paid[-1]).exists()
+
+
+# SMOKE-3
+def test_shared_key_file(paid: list[str]) -> None:
+    Path(paid[3]).chmod(0o644)
+    with pytest.raises(SystemExit, match="OpenRouter key"):
+        SMOKE.main(paid)
 
 
 ROUTER = LiveRouter(SecretStr(KEY), 10, 50)
@@ -228,6 +275,31 @@ def test_lost_write_is_cleaned_up(remote: GitHub, write: str) -> None:
     assert remote.calls[-1] == "DELETE /installation/token"
 
 
+# SMOKE-5
+@pytest.mark.parametrize("fail", ["", "POST /repos", f"POST /repos/{REPO}/pulls"])
+@pytest.mark.parametrize("stale", range(1, 5))
+def test_cleanup_survives_stale_listing(remote: GitHub, stale: int, fail: str) -> None:
+    remote.stale, remote.fail = stale, fail
+    if fail:
+        with pytest.raises(SystemExit, match="lost"):
+            run_github(remote)
+    else:
+        run_github(remote)
+    assert set(remote.refs) == {"main"}
+
+
+# SMOKE-5
+def test_failed_cleanup_names_the_branch(
+    remote: GitHub, capsys: pytest.CaptureFixture[str]
+) -> None:
+    remote.deny, remote.fail = "DELETE /repos", f"POST /repos/{REPO}/pulls"
+    with pytest.raises(SystemExit, match="yourself.*denied.*lost") as stopped:
+        run_github(remote)
+    branch = next(name for name in remote.refs if name != "main")
+    assert branch in str(stopped.value) and branch in capsys.readouterr().out
+    assert remote.calls[-1] == "DELETE /installation/token"
+
+
 # SMOKE-6
 @pytest.mark.parametrize("change", ["grant", "repository", "unprotected"])
 def test_unsafe_installation(remote: GitHub, change: str) -> None:
@@ -258,7 +330,7 @@ def test_retire_spares_other_commits(remote: GitHub) -> None:
         patch.object(github_live, "request", remote),
         pytest.raises(InstallationStop),
     ):
-        github_live.retire(SecretStr("issued"), REPO, "outpost/1", "b" * 40)
+        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
     assert "outpost/1" in remote.refs
 
 
