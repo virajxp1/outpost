@@ -6,6 +6,8 @@ github  Open one draft on the disposable repository, then remove it.
 
 import argparse
 import json
+import os
+import re
 import secrets
 import sys
 from base64 import b64encode
@@ -15,8 +17,12 @@ from urllib.parse import quote
 
 from outpost.adapters.github_live import installation_token, request, retire
 from outpost.adapters.openrouter import pinned
-from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
-from outpost.kernel.chat import check_delta
+from outpost.adapters.openrouter_live import (
+    LiveRouter,
+    check_key,
+    check_route,
+    completed_edit,
+)
 from outpost.surfaces.cli.client import read_token
 
 MODEL = "anthropic/claude-haiku-5.5"
@@ -71,7 +77,10 @@ def sanitize(events):
     """Keep the framing and field shapes. Drop identifiers and unknown text."""
     ids = {}
     for event in events:
-        for line in event.splitlines():
+        lines = re.split(r"\r\n|\r|\n", event)
+        if lines and lines[-1] == "":
+            lines.pop()
+        for line in lines:
             if not line.startswith("data: "):
                 if line in ("", ": OPENROUTER PROCESSING"):
                     yield line + "\n"
@@ -90,70 +99,8 @@ def sanitize(events):
                 yield ": redacted line\n"
 
 
-def _called_edit(chunks):
-    """A failed or cut-off reply also reports a cost and ends normally."""
-    name = call_id = arguments = ""
-    finish = None
-    for chunk in chunks:
-        if not isinstance(chunk, dict) or "error" in chunk:
-            return False
-        choices = chunk.get("choices", [])
-        if type(choices) is not list:
-            return False
-        for choice in choices:
-            if not isinstance(choice, dict) or "error" in choice:
-                return False
-            delta = choice.get("delta")
-            if not isinstance(delta, dict):
-                return False
-            calls = delta.get("tool_calls") or []
-            if type(calls) is not list:
-                return False
-            for call in calls:
-                function = call.get("function") if isinstance(call, dict) else None
-                if not isinstance(function, dict):
-                    return False
-                if function.get("name"):
-                    if name and function["name"] != name:
-                        return False
-                    name = function["name"]
-                if isinstance(call.get("id"), str) and call["id"]:
-                    call_id = call["id"]
-                part = function.get("arguments")
-                if part is not None:
-                    if not isinstance(part, str):
-                        return False
-                    arguments += part
-            reason = choice.get("finish_reason")
-            if reason is not None:
-                if not isinstance(reason, str) or (finish and reason != finish):
-                    return False
-                finish = reason
-    if name != "edit" or finish != "tool_calls" or not call_id:
-        return False
-    try:
-        check_delta(
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "index": 0,
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": arguments},
-                    }
-                ],
-            },
-            finish,
-            {"edit"},
-        )
-    except (ValueError, RecursionError):
-        return False
-    return True
-
-
 def model(args):
-    if args.out.exists():
+    if os.path.lexists(args.out):
         raise FileExistsError(f"{args.out} exists. Choose a new file")
     try:
         key = read_token(args.key_file)
@@ -178,7 +125,7 @@ def model(args):
     costs = [c["usage"]["cost"] for c in chunks if c.get("usage")]
     if not costs or events[-1] != "data: [DONE]\n\n":
         raise ValueError("The stream has no reported cost or no end marker")
-    if not _called_edit(chunks):
+    if not completed_edit(chunks):
         raise ValueError(f"The model did not complete an edit call. See {args.out}")
     print(f"PASS model: {len(chunks)} chunks, {costs[-1]} USD, saved {args.out}")
 

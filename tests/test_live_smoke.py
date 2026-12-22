@@ -173,10 +173,23 @@ def test_unknown_lines_are_redacted() -> None:
         "event: user_123\ndata: {'broken\n\n",
         'data: {"user":"u_1"}\n\n',
         '{"content":"secret@example.com"}\n\n',
+        'data: {"content":"a\u2028b"}\n\n',
     ]
     saved = "".join(SMOKE.sanitize(events))
     assert "user_123" not in saved and "broken" not in saved and "u_1" not in saved
-    assert "secret" not in saved
+    assert "secret" not in saved and 'data: {"content": "a\\u2028b"}' in saved
+
+
+# SMOKE-2
+def test_existing_output_symlink_is_refused(paid: list[str], tmp_path: Path) -> None:
+    out = Path(paid[-1])
+    out.symlink_to(tmp_path / "missing")
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", side_effect=AssertionError),
+        patch.object(github_live, "HTTPSConnection", side_effect=AssertionError),
+        pytest.raises(SystemExit, match="exists"),
+    ):
+        SMOKE.main(paid)
 
 
 # SMOKE-3
@@ -189,6 +202,9 @@ def test_unknown_lines_are_redacted() -> None:
         {"limit_reset": "daily"},
         {"expires_at": None},
         {"expires_at": "2999-01-01T00:00:00Z"},
+        {"expires_at": "2000-01-01T00:00:00Z"},
+        {"expires_at": "2999-01-01T00:00:00"},
+        {"expires_at": (datetime.now(UTC) + timedelta(hours=25)).isoformat()},
     ],
 )
 def test_uncapped_key(paid: list[str], change: dict[str, object]) -> None:
@@ -302,6 +318,26 @@ def test_cancel_unblocks_read() -> None:
             abort.set()
             assert shut.wait(5)
             raise IncompleteRead(b"")
+
+    server = Socket([Blocked(b"")])
+    server.on_shutdown = shut.set
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(ConnectionError),
+    ):
+        list(ROUTER(BODY, abort))
+    assert server.closed == 1
+
+
+# SMOKE-4
+def test_cancel_ending_at_eof_fails() -> None:
+    abort, shut = Event(), Event()
+
+    class Blocked(Reply):
+        def readline(self, size: int | None = -1, /) -> bytes:
+            abort.set()
+            assert shut.wait(5)
+            return b""
 
     server = Socket([Blocked(b"")])
     server.on_shutdown = shut.set
@@ -429,6 +465,38 @@ def test_truncated_listing_names_branch(remote: GitHub) -> None:
         pytest.raises(SystemExit, match="Delete branch outpost/.*yourself"),
     ):
         run_github(remote)
+
+
+# SMOKE-5
+def test_lost_token_mint_warns(
+    remote: GitHub, caplog: pytest.LogCaptureFixture
+) -> None:
+    remote.fail = "POST /app/installations/17/access_tokens"
+    with pytest.raises(SystemExit, match="lost"):
+        run_github(remote)
+    assert "Uninstall the App or wait one hour" in caplog.text
+
+
+# SMOKE-5
+def test_retire_already_clean(remote: GitHub) -> None:
+    with (
+        patch.object(github_live, "request", remote),
+        patch.object(github_live.time, "sleep"),
+    ):
+        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
+    assert not any(call.startswith("DELETE") for call in remote.calls)
+
+
+# SMOKE-5
+def test_close_refused_still_deletes_branch(remote: GitHub) -> None:
+    remote.deny = "PATCH /repos/tester/sample/pulls"
+    with pytest.raises(SystemExit, match="Delete branch outpost/.*yourself"):
+        run_github(remote)
+    assert set(remote.refs) == {"main"}
+    assert any(
+        call.startswith("DELETE /repos/tester/sample/git/refs/heads/outpost/")
+        for call in remote.calls
+    )
 
 
 # SMOKE-5

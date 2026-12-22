@@ -155,7 +155,13 @@ def installation_token(
     """Mint one token for an exactly scoped installation. Revoke it on exit."""
     installed_scope(installation_id, app_id, key, repository)
     path = f"/app/installations/{installation_id}/access_tokens"
-    issued = request(_jwt(app_id, key), path, "POST")
+    try:
+        issued = request(_jwt(app_id, key), path, "POST")
+    except OSError:
+        logging.getLogger(__name__).error(
+            "GitHub token reply was lost. Uninstall the App or wait one hour"
+        )
+        raise
     token = SecretStr(issued["token"])
     try:
         if issued["permissions"] != GRANTS:
@@ -188,7 +194,7 @@ def retire(
     deleted = False
     if tip is None:
         # A listing can lag behind the write, so act on the names first.
-        with suppress(OSError):
+        with suppress(OSError, InstallationStop):
             if number is not None:
                 _close(token, root, number)
         deleted = _drop_ref(token, path)
@@ -217,19 +223,34 @@ def _confirm_cleanup(
             if tip is not None and not seen <= {tip}:
                 raise InstallationStop("Another change is on Outpost's branch")
             if not opened and not refs:
-                empty = empty + 1 if deleted else 0
-                if deleted and empty == _EMPTY_LISTINGS:
+                confirmed = deleted or not verified
+                empty = empty + 1 if confirmed else 0
+                if confirmed and empty == _EMPTY_LISTINGS:
                     return
                 continue
             empty = 0
             verified = True
-            for pull in opened:
-                _close(token, root, pull["number"])
+            close_error = _close_pulls(token, root, opened)
             if refs or not deleted:
                 deleted = _drop_ref(token, path)
+            if close_error is not None:
+                raise close_error
         except OSError:
             empty = 0
     raise OSError("GitHub did not confirm the cleanup")
+
+
+def _close_pulls(
+    token: SecretStr, root: str, opened: list[dict[str, Any]]
+) -> Exception | None:
+    close_error: Exception | None = None
+    for pull in opened:
+        try:
+            _close(token, root, pull["number"])
+        except (OSError, InstallationStop) as error:
+            if close_error is None:
+                close_error = error
+    return close_error
 
 
 def _cleanup_state(
