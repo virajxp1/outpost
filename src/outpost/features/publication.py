@@ -11,19 +11,26 @@ from outpost.adapters.github import (
     Pull,
     RepositoryDenied,
     Target,
+    TransportFault,
 )
 from outpost.features.ancestry import verify
 from outpost.features.handoff import Work
+from outpost.features.installation import Installation, InstallationHalted
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import State
+
+# With the retry schedule this spans about 8.5 minutes, so a short outage that
+# surfaces as an unexpected type does not fail accepted work.
+_MAX_FAULTS = 10
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class Publisher:
     engine: TaskEngine
     policy: RepositoryPolicy
-    app: GitHubApp
+    installation: Installation
 
     def publish(self, work: Work) -> str | None:
         """Runner commits the outcome through finish_publication."""
@@ -36,11 +43,10 @@ class Publisher:
         ):
             raise OSError("No matching accepted result")
         try:
-            return self._deliver(work, final=True)
-        except (InspectionUnavailable, GitUnavailable):
-            raise OSError("Inspection unavailable") from None
+            return self._attempt(work, final=True)
         except (RepositoryDenied, BundleError) as error:
             _report(number, error)
+            self.engine.retries.clear(number)
             return None
 
     def recover(self, work: Work) -> None:
@@ -56,46 +62,81 @@ class Publisher:
         ):
             raise OSError("No matching selected checkpoint")
         try:
-            self._deliver(work, final=False)
-        except (InspectionUnavailable, GitUnavailable):
-            raise OSError("Inspection unavailable") from None
+            self._attempt(work, final=False)
         except (RepositoryDenied, BundleError) as error:
             _report(number, error)
             raise OSError("Checkpoint delivery blocked") from None
 
-    def _observe(self, work: Work, final: bool) -> tuple[Target, tuple[Pull, ...]]:
+    def _attempt(self, work: Work, *, final: bool) -> str | None:
+        """Raise OSError to retry later. Every failure backs off."""
+        number = work.assignment.number
+        retries = self.engine.retries
+        if not retries.due(number):
+            raise OSError("Retry not due")
+        try:
+            with self.installation.access() as app:
+                url = self._deliver(app, work, final=final)
+        except TransportFault as error:
+            faults = retries.failed(number, fault=True)
+            _log.error(
+                "Unexpected %s from the transport for task %d (%d so far)",
+                error,
+                number,
+                faults,
+            )
+            if final and faults >= _MAX_FAULTS:
+                raise RepositoryDenied("Repeated transport faults") from None
+            raise OSError("Transport fault") from None
+        except (InspectionUnavailable, InstallationHalted, GitUnavailable) as error:
+            retries.failed(number)
+            cause = type(error).__name__
+            _log.warning("Delivery waiting for task %d: %s", number, cause)
+            raise OSError("Installation or inspection unavailable") from None
+        except (OSError, RepositoryDenied, BundleError):
+            retries.failed(number)
+            raise
+        retries.clear(number)
+        return url
+
+    def _observe(
+        self, app: GitHubApp, work: Work, final: bool
+    ) -> tuple[Target, tuple[Pull, ...]]:
         job = work.assignment
         base, head, pulls = self.policy.publication_head(
-            self.app, job.repository, job.ref, final=final
+            app,
+            job.repository,
+            job.ref,
+            final=final,
+            published=self.engine.published(job.repository),
         )
         if base.sha != job.base:
             raise RepositoryDenied("Default branch conflict")
         target = Target(job.repository, base.branch, base.sha, job.ref, head, work.tip)
         return target, pulls
 
-    def _deliver(self, work: Work, *, final: bool) -> str | None:
-        target, pulls = self._observe(work, final)
+    def _deliver(self, app: GitHubApp, work: Work, *, final: bool) -> str | None:
+        target, pulls = self._observe(app, work, final)
         verify(work, target.head)
         if target.head != work.tip:
             if pulls:
                 raise RepositoryDenied("Conflicting pull")
-            self.app.apply(target, work.data)
-            target, pulls = self._confirm(target, work, final)
+            app.apply(target, work.data)
+            target, pulls = self._confirm(app, target, work, final)
         if not final:
             if pulls:
                 raise RepositoryDenied("Unexpected pull for checkpoint")
             return None
         if not pulls:
-            self.app.apply(target, None)
-            target, pulls = self._confirm(target, work, final)
+            app.apply(target, None)
+            target, pulls = self._confirm(app, target, work, final)
             if not pulls:
                 raise OSError("Draft not yet visible")
         return _url(target, pulls)
 
     def _confirm(
-        self, previous: Target, work: Work, final: bool
+        self, app: GitHubApp, previous: Target, work: Work, final: bool
     ) -> tuple[Target, tuple[Pull, ...]]:
-        current, pulls = self._observe(work, final)
+        current, pulls = self._observe(app, work, final)
         if current.default != previous.default:
             raise RepositoryDenied("Default branch changed")
         if current.head != work.tip:
@@ -106,9 +147,7 @@ class Publisher:
 def _report(number: int, error: RepositoryDenied | BundleError) -> None:
     """Refusal reasons are fixed core text, never transport or worker output."""
     level = logging.CRITICAL if isinstance(error, InstallationStop) else logging.ERROR
-    logging.getLogger(__name__).log(
-        level, "Publication refused for task %d: %s", number, error
-    )
+    _log.log(level, "Publication refused for task %d: %s", number, error)
 
 
 def _url(target: Target, pulls: tuple[Pull, ...]) -> str:

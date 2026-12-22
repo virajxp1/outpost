@@ -1,15 +1,19 @@
+from functools import partial
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from support import proposal
+from support import Clock, accept, example_bundle, proposal
+from test_publication import Remote
 from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake
 
 from outpost.adapters.git import git
 from outpost.app import Core
 from outpost.features.gateway import Route
+from outpost.features.handoff import Work
+from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import State
 
 
@@ -280,3 +284,180 @@ def test_interrupted_upload(
     asyncio.run(core.worker(scope, receive, send))
     assert sent[0]["status"] == (400 if disconnect else 408)
     assert engine.get(1).state == State.RUNNING and engine.checkpoint(1) is None
+
+
+class Wired(Fake):
+    """Delegate delivery to the core's publisher, as a live backend must."""
+
+    core: Core
+
+    def publish(self, work: Work) -> str | None:
+        return self.core.publisher.publish(work)
+
+    def recover(self, work: Work) -> None:
+        self.core.publisher.recover(work)
+
+
+def wired(path: Path, remote: Remote) -> tuple[Core, Wired, TestClient]:
+    backend = Wired()
+    core = Core(path, SecretStr("a" * 32), POLICY, remote.app(), backend, {})
+    backend.core = core
+    core.runner.engine.set_daily_budget(100)
+    owner = TestClient(core.owner)
+    owner.headers["Authorization"] = "Bearer " + "a" * 32
+    return core, backend, owner
+
+
+TASK = dict(repository=REPO, prompt="test", budget_cents=10, time_limit_seconds=120)
+
+
+def shipping(path: Path, remote: Remote) -> tuple[Core, TestClient]:
+    core, backend, owner = wired(path, remote)
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    core.runner.tick()
+    accept(core.runner.engine, 1, *backend.ready(core.runner.engine))
+    return core, owner
+
+
+# API-4 PUB-4
+@pytest.mark.usefixtures("validation_cli")
+def test_admit_after_publication(tmp_path: Path) -> None:
+    remote = Remote()
+    core, owner = shipping(tmp_path / "db", remote)
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    core.runner.tick()
+    engine = core.runner.engine
+    assert engine.get(1).state == State.SUCCEEDED
+    assert engine.get(2).state == State.STARTING
+    assert owner.post("/tasks", json=TASK).status_code == 201
+
+
+# API-4
+@pytest.mark.usefixtures("validation_cli")
+def test_publisher_stop_blocks_core(tmp_path: Path) -> None:
+    remote = Remote()
+    core, owner = shipping(tmp_path / "db", remote)
+    remote.move("e" * 40, "refs/heads/new")
+    core.runner.tick()
+    assert core.runner.engine.get(1).state == State.FAILED
+    del remote.refs()["refs/heads/new"]
+    calls = remote.calls.copy()
+    assert owner.post("/tasks", json=TASK).status_code == 403
+    _, _, owner = wired(tmp_path / "db", remote)
+    assert owner.post("/tasks", json=TASK).status_code == 403
+    assert remote.calls == calls
+
+
+# API-4
+@pytest.mark.usefixtures("validation_cli")
+def test_core_stop_blocks_publisher(tmp_path: Path) -> None:
+    remote = Remote()
+    core, owner = shipping(tmp_path / "db", remote)
+    remote.move("e" * 40, "refs/heads/new")
+    assert owner.post("/tasks", json=TASK).status_code == 403
+    del remote.refs()["refs/heads/new"]
+    calls = remote.calls.copy()
+    core.runner.tick()
+    reopened, _, _ = wired(tmp_path / "db", remote)
+    reopened.runner.tick()
+    # Accepted work waits for the operator instead of failing.
+    assert reopened.runner.engine.get(1).state == State.SHIPPING
+    assert remote.calls == calls and not remote.writes
+    (tmp_path / "db.installation-stop").unlink()
+    restarted, _, _ = wired(tmp_path / "db", remote)
+    restarted.runner.tick()
+    assert restarted.runner.engine.get(1).state == State.SUCCEEDED
+
+
+# API-4
+def test_outage_is_not_a_stop(tmp_path: Path) -> None:
+    remote = Remote()
+    _, _, owner = wired(tmp_path / "db", remote)
+    remote.fail_at = "inspect"
+    assert owner.post("/tasks", json=TASK).status_code == 403
+    assert not (tmp_path / "db.installation-stop").exists()
+    remote.fail_at = ""
+    assert owner.post("/tasks", json=TASK).status_code == 201
+
+
+# API-4 TASK-15
+def test_admission_outage_backs_off(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("outpost.app.TaskEngine", partial(TaskEngine, clock=clock))
+    remote = Remote()
+    core, backend, owner = wired(tmp_path / "db", remote)
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    remote.fail_at = "inspect"
+    times: list[float] = []
+    for _ in range(60):
+        before = len(remote.calls)
+        core.runner.tick()
+        if len(remote.calls) > before:
+            times.append(clock.now)
+        clock.now += 1
+    assert times == [0, 1, 3, 7, 15, 31]
+    assert core.runner.engine.get(1).state == State.QUEUED
+    remote.fail_at = ""
+    clock.now += 300
+    core.runner.tick()
+    assert len(backend.launches) == 1
+
+
+# API-4 REPO-5
+@pytest.mark.usefixtures("validation_cli")
+@pytest.mark.parametrize("temporary", [True, False])
+def test_base_transfer_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, temporary: bool
+) -> None:
+    remote = Remote()
+    core, _ = shipping(tmp_path / "db", remote)
+    engine = core.runner.engine
+    engine.submit(engine.get(1).request)
+    engine.mark_cleaned(1)
+    task = engine.claim(managed=True)
+    assert task is not None and task.session_id is not None
+    token = engine.issue_token(2, task.session_id).get_secret_value()
+    worker = TestClient(core.worker)
+    worker.headers["Authorization"] = "Bearer " + token
+    path = f"/tasks/2/{task.session_id}/base"
+
+    def fail(token: SecretStr, repository: str, branch: str) -> bytes:
+        raise ConnectionResetError if temporary else ValueError
+
+    monkeypatch.setattr(remote, "fetch", fail)
+    assert worker.get(path).status_code == 403
+    assert (tmp_path / "db.installation-stop").exists() is not temporary
+    core.runner.tick()
+    # Only a real stop may hold back the other task's accepted work.
+    expected = State.SUCCEEDED if temporary else State.SHIPPING
+    assert engine.get(1).state == expected
+
+
+# PUB-4
+@pytest.mark.usefixtures("validation_cli")
+def test_base_after_publication(tmp_path: Path) -> None:
+    remote = Remote()
+    base, _, data = example_bundle()
+    packed = tmp_path / "source.bundle"
+    packed.write_bytes(data)
+    git(tmp_path, "clone", "--template=", "-b", "result", str(packed), "source")
+    source = tmp_path / "source"
+    git(source, "branch", BRANCH, base)
+    remote.bundle = git(
+        source, "bundle", "create", "--version=2", "-", f"refs/heads/{BRANCH}"
+    )
+    core, backend, owner = wired(tmp_path / "db", remote)
+    for _ in range(2):
+        assert owner.post("/tasks", json=TASK).status_code == 201
+    engine = core.runner.engine
+    core.runner.tick()
+    accept(engine, 1, *backend.ready(engine))
+    core.runner.tick()
+    assert engine.get(1).state == State.SUCCEEDED
+    job, secret = backend.launches[1]
+    worker = TestClient(core.worker)
+    worker.headers["Authorization"] = "Bearer " + secret.get_secret_value()
+    reply = worker.get(f"/tasks/{job.number}/{job.session_id}/base")
+    assert reply.status_code == 200 and base.encode() in reply.content
+    assert not (tmp_path / "db.installation-stop").exists()

@@ -22,7 +22,11 @@ class InstallationStop(RepositoryDenied):
 
 
 class InspectionUnavailable(InstallationStop):
-    """Transient inspection failure."""
+    """Transient inspection or transfer failure. Never a persistent stop."""
+
+
+class TransportFault(Exception):
+    """The transport broke its contract. Carries only the error's type name."""
 
 
 class InstallationTransport(Protocol):
@@ -33,7 +37,10 @@ class InstallationTransport(Protocol):
         ...
 
     def fetch(self, token: SecretStr, repository: str, branch: str) -> bytes:
-        """Return a self-contained v2 bundle of the named branch at its current tip."""
+        """Return a self-contained v2 bundle of the named branch at its current tip.
+
+        Raise OSError only for a temporary failure.
+        """
         ...
 
 
@@ -64,10 +71,12 @@ class GitHubApp:
     def fetch(self, repository: str, branch: str) -> bytes:
         try:
             return self._transport.fetch(self._token, repository, branch)
+        except OSError:
+            failure = InspectionUnavailable("Repository transfer unavailable")
         except Exception:
             # Leave the handler before raising to discard credential-bearing context.
-            pass
-        raise InstallationStop("GATE-3: repository transfer failed")
+            failure = InstallationStop("GATE-3: repository transfer failed")
+        raise failure
 
     def _writer(self) -> "PublicationTransport":
         if not isinstance(self._transport, PublicationTransport):
@@ -79,8 +88,10 @@ class GitHubApp:
             return operation(self._writer())
         except RepositoryDenied:
             failure: Exception = RepositoryDenied("Publication denied")
-        except Exception:
+        except OSError:
             failure = OSError("Publication unavailable")
+        except Exception as error:
+            failure = TransportFault(type(error).__name__)
         raise failure
 
     def snapshot(self, repository: str, ref: str) -> "Snapshot":

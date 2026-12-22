@@ -1,10 +1,12 @@
 """Check the disposable repository before task admission or base transfer."""
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import rmtree
 from tempfile import TemporaryDirectory, mkdtemp
+from types import MappingProxyType
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -27,6 +29,7 @@ from outpost.adapters.github import (
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
 
+_NONE: Mapping[str, str] = MappingProxyType({})
 _NAME = re.compile(r"[A-Za-z0-9_.-]+")
 
 
@@ -182,9 +185,23 @@ class _Review(_Preflight):
     installation_id: int
     credential_type: Literal["installation"]
 
-    def expected(self, ref: str | None, final: bool) -> tuple[_Snapshot, str | None]:
-        """Only the assigned branch may differ. Caller verifies its ancestry."""
-        expected = self.recorded
+    def expected(
+        self, ref: str | None, final: bool, published: Mapping[str, str]
+    ) -> tuple[_Snapshot, str | None]:
+        """Only the assigned branch and exact published tips may differ.
+
+        The caller verifies the assigned branch's ancestry.
+        """
+        current = self.handoff.refs
+        reviewed = self.recorded.refs
+        ours = {
+            name: current[name]
+            for name, tip in published.items()
+            if name in current
+            and current[name].sha == tip
+            and (name not in reviewed or reviewed[name].sha != tip)
+        }
+        expected = self.recorded.model_copy(update={"refs": {**reviewed, **ours}})
         head = None
         if ref is not None:
             grants = self.installed.permissions
@@ -194,12 +211,9 @@ class _Review(_Preflight):
                 raise RepositoryDenied("GATE-2: publication permission missing")
             if ref == f"refs/heads/{expected.default_branch}":
                 raise RepositoryDenied("Cannot publish to default")
-            current = self.handoff.refs.get(ref)
-            if current is not None:
-                head = current.sha
-                expected = expected.model_copy(
-                    update={"refs": {**expected.refs, ref: current}}
-                )
+            if ref in current:
+                head = current[ref].sha
+                expected.refs[ref] = current[ref]
         return expected, head
 
 
@@ -240,20 +254,41 @@ class RepositoryPolicy:
             reason = str(error)
         raise RepositoryDenied(f"{reason}. Leave the App uninstalled")
 
-    def check(self, app: GitHubApp, owner: str, repository: str) -> Base:
-        """Recheck all evidence without transferring history or admitting work."""
-        return self._review(app, owner, repository, None, False)[0]
+    def check(
+        self,
+        app: GitHubApp,
+        owner: str,
+        repository: str,
+        published: Mapping[str, str] = _NONE,
+    ) -> Base:
+        """Recheck all evidence without transferring history or admitting work.
+
+        `published` maps each ref the core may have pushed to its exact tip.
+        """
+        return self._review(app, owner, repository, None, False, published)[0]
 
     def publication_head(
-        self, app: GitHubApp, repository: str, ref: str, *, final: bool
+        self,
+        app: GitHubApp,
+        repository: str,
+        ref: str,
+        *,
+        final: bool,
+        published: Mapping[str, str],
     ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """The publisher must prove the returned task head against its bundle."""
         if not re.fullmatch(r"refs/heads/outpost/[1-9][0-9]*", ref):
             raise RepositoryDenied("Invalid publication ref")
-        return self._review(app, self.owner, repository, ref, final)
+        return self._review(app, self.owner, repository, ref, final, published)
 
     def _review(
-        self, app: GitHubApp, owner: str, repository: str, ref: str | None, final: bool
+        self,
+        app: GitHubApp,
+        owner: str,
+        repository: str,
+        ref: str | None,
+        final: bool,
+        published: Mapping[str, str],
     ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """Read the default and ref inventory from the same gated snapshot."""
         if owner != self.owner or repository != self.repository:
@@ -268,7 +303,7 @@ class RepositoryPolicy:
                 raise RepositoryDenied("Missing publication inventory")
             review = _Review.model_validate(snapshot.evidence)
             review.verify(owner, repository)
-            expected, head = review.expected(ref, final)
+            expected, head = review.expected(ref, final, published)
             if review.handoff != expected:
                 raise RepositoryDenied("GATE-1 through GATE-6: handoff drift")
             if (
@@ -290,10 +325,15 @@ class RepositoryPolicy:
         raise InstallationStop(reason)
 
     def prepare(
-        self, app: GitHubApp, owner: str, repository: str, root: Path
+        self,
+        app: GitHubApp,
+        owner: str,
+        repository: str,
+        root: Path,
+        published: Mapping[str, str] = _NONE,
     ) -> Mirror:
         """The caller owns the returned mirror under a trusted core directory."""
-        base = self.check(app, owner, repository)
+        base = self.check(app, owner, repository, published)
         data = app.fetch(base.repository, base.branch)
         ref = f"refs/heads/{base.branch}"
         header = f"# v2 git bundle\n{base.sha} {ref}\n\n".encode()

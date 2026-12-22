@@ -2,21 +2,22 @@
 
 import asyncio
 import json
-import logging
-from collections.abc import Awaitable, Callable, Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Mapping
 from io import BytesIO, FileIO
 from pathlib import Path
 from secrets import compare_digest
 from tempfile import TemporaryDirectory, TemporaryFile
-from threading import Lock
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import SecretStr, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from outpost.adapters.github import GitHubApp, InstallationStop, RepositoryDenied
+from outpost.adapters.github import (
+    GitHubApp,
+    InspectionUnavailable,
+    RepositoryDenied,
+)
 from outpost.adapters.openrouter import OpenRouter
 from outpost.features.bundles import (
     MAX_BASE_BYTES,
@@ -25,6 +26,8 @@ from outpost.features.bundles import (
     export_base,
 )
 from outpost.features.gateway import Gateway, ModelRefused, Route
+from outpost.features.installation import Installation
+from outpost.features.publication import Publisher
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Backend, Runner
 from outpost.features.tasks import SessionDenied, TaskEngine
@@ -102,28 +105,19 @@ def _surface() -> FastAPI:
     return app
 
 
-class _Installation:
-    """Serialize credential use and keep a policy stop across queue restarts."""
+def _admission(
+    approve: Callable[[TaskRequest], str],
+) -> Callable[[TaskRequest], str | None]:
+    def admit(task: TaskRequest) -> str | None:
+        try:
+            return approve(task)
+        except InspectionUnavailable:
+            # Let the engine pace the retry and the runner log it.
+            raise OSError("Inspection unavailable") from None
+        except RepositoryDenied:
+            return None
 
-    def __init__(self, path: Path) -> None:
-        self.marker = path.with_name(path.name + ".installation-stop")
-        self.lock = Lock()
-        self.stopped = False
-
-    @contextmanager
-    def access(self) -> Generator[None]:
-        with self.lock:
-            if self.stopped or self.marker.exists():
-                raise RepositoryDenied
-            try:
-                yield
-            except InstallationStop:
-                self.stopped = True
-                logging.getLogger(__name__).critical(
-                    "Access stopped. Immediately suspend or uninstall the App"
-                )
-                self.marker.touch(mode=0o600)
-                raise
+    return admit
 
 
 class Core:
@@ -143,20 +137,17 @@ class Core:
         self.owner = _surface()
         self.worker = _surface()
 
-        installation = _Installation(path)
+        installation = Installation(path, github)
 
         def approve(task: TaskRequest) -> str:
-            with installation.access():
-                return policy.check(github, policy.owner, task.repository).sha
+            with installation.access() as app:
+                published = engine.published(task.repository)
+                return policy.check(app, policy.owner, task.repository, published).sha
 
-        def admit(task: TaskRequest) -> str | None:
-            try:
-                return approve(task)
-            except RepositoryDenied:
-                return None
-
-        engine = TaskEngine(path, capacity=1, admit=admit)
+        engine = TaskEngine(path, capacity=1, admit=_admission(approve))
         self.runner = Runner(engine, backend)
+        # The backend must delegate delivery here. It shares the stop above.
+        self.publisher = Publisher(engine, policy, installation)
         gateway = Gateway(engine, routes, chat_routes=chat_routes)
 
         @self.owner.post("/tasks", status_code=201)
@@ -183,9 +174,13 @@ class Core:
             if assigned is None or assigned.repository != policy.repository:
                 raise SessionDenied
             with TemporaryDirectory(dir=path.parent) as root:
-                with installation.access():
+                with installation.access() as app:
                     mirror = policy.prepare(
-                        github, policy.owner, assigned.repository, Path(root)
+                        app,
+                        policy.owner,
+                        assigned.repository,
+                        Path(root),
+                        engine.published(assigned.repository),
                     )
                 if mirror.base.sha != assigned.base:
                     raise RepositoryDenied

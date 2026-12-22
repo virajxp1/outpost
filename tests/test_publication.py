@@ -17,10 +17,11 @@ from test_runner import Fake, save_checkpoint
 from outpost.adapters.git import BundleError
 from outpost.adapters.github import Pull, Snapshot, Target
 from outpost.features.handoff import Work
+from outpost.features.installation import Installation
 from outpost.features.publication import Publisher
 from outpost.features.runner import Runner
 from outpost.features.tasks import TaskEngine
-from outpost.kernel.tasks import State, TaskRequest
+from outpost.kernel.tasks import Signal, State, TaskRequest
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
 REF = "refs/heads/outpost/1"
@@ -34,19 +35,23 @@ class Remote(Fixture):
         self.crash = ""
         self.race = ""
         self.reviewed: object = None
+        self.fault: Exception | None = None
 
     def inspect(self, token: SecretStr, repository: str) -> object:
         evidence = super().inspect(token, repository)
         self.reviewed = deepcopy(evidence)
         return evidence
 
-    def move(self, sha: str) -> None:
-        refs = cast(dict[str, object], self.snapshots()[-1]["refs"])
-        refs[REF] = {"sha": sha, "workflows": []}
+    def refs(self) -> dict[str, dict[str, object]]:
+        return cast(dict[str, dict[str, object]], self.snapshots()[-1]["refs"])
+
+    def move(self, sha: str, ref: str = REF) -> None:
+        self.refs()[ref] = {"sha": sha, "workflows": []}
 
     def snapshot(self, token: SecretStr, repository: str, ref: str) -> Snapshot:
         self.authenticate(token, repository, "list")
-        assert ref == REF
+        if self.fault is not None:
+            raise self.fault
         if self.race == "read":
             cast(dict[str, object], self.snapshots()[-1]["protection"])["active"] = (
                 False
@@ -54,14 +59,14 @@ class Remote(Fixture):
             self.pulls.append(
                 Pull(REPO, REF, example_bundle()[1], BRANCH, 8, REPO, True, True)
             )
-        return Snapshot(deepcopy(self.inspect(token, repository)), tuple(self.pulls))
+        # Return a pull against any unrelated ref too, so the publisher must check.
+        pulls = tuple(p for p in self.pulls if p.ref == ref or "/outpost/" not in p.ref)
+        return Snapshot(deepcopy(self.inspect(token, repository)), pulls)
 
     def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
         self.authenticate(token, target.repository, "write")
-        base, tip, _ = example_bundle()
-        assert target.ref == REF and target.tip == tip
-        assert (target.default, target.base) == (BRANCH, base)
-        refs = cast(dict[str, dict[str, str]], self.snapshots()[-1]["refs"])
+        ref, tip = target.ref, target.tip
+        assert (target.default, target.base) == (BRANCH, example_bundle()[0])
         if self.race == "protection":
             cast(dict[str, object], self.snapshots()[-1]["protection"])["active"] = (
                 False
@@ -70,17 +75,18 @@ class Remote(Fixture):
             self.move("e" * 40)
         if (
             self.evidence != self.reviewed
-            or refs.get(REF, {}).get("sha") != target.head
-            or self.pulls
+            or self.refs().get(ref, {}).get("sha") != target.head
+            or any(p.ref == ref for p in self.pulls)
         ):
             raise OSError
         if bundle is not None:
-            assert bundle.startswith(f"# v2 git bundle\n{tip} {REF}\n".encode())
-            self.move(tip)
+            assert bundle.startswith(f"# v2 git bundle\n{tip} {ref}\n".encode())
+            self.move(tip, ref)
             effect = "push"
         else:
             assert target.head == tip
-            self.pulls.append(Pull(REPO, REF, tip, BRANCH, 8, REPO, True, True))
+            number = 8 + len(self.pulls)
+            self.pulls.append(Pull(REPO, ref, tip, BRANCH, number, REPO, True, True))
             effect = "draft"
         self.writes.append(effect)
         if self.crash == effect:
@@ -88,9 +94,10 @@ class Remote(Fixture):
 
 
 class Backend(Fake):
-    def __init__(self, engine: TaskEngine, remote: Remote) -> None:
+    def __init__(self, engine: TaskEngine, remote: Remote, path: Path) -> None:
         super().__init__()
-        self.publisher = Publisher(engine, POLICY, remote.app())
+        installation = Installation(path / "db", remote.app())
+        self.publisher = Publisher(engine, POLICY, installation)
 
     def publish(self, work: Work) -> str | None:
         return self.publisher.publish(work)
@@ -111,7 +118,7 @@ def job(tmp_path: Path, clock: Clock) -> tuple[Runner, Remote, str, str]:
         )
     )
     remote = Remote()
-    backend = Backend(engine, remote)
+    backend = Backend(engine, remote, tmp_path)
     runner = Runner(engine, backend)
     runner.tick()
     session, token = backend.ready(engine)
@@ -123,7 +130,7 @@ Job = tuple[Runner, Remote, str, str]
 
 def reopen(path: Path, clock: Clock, remote: Remote) -> TaskEngine:
     engine = core(path / "db", 1, clock=clock)
-    runner = Runner(engine, Backend(engine, remote))
+    runner = Runner(engine, Backend(engine, remote, path))
     runner.tick()
     runner.tick()
     return engine
@@ -355,3 +362,188 @@ def test_inconsistent_read(job: Job) -> None:
     remote.race = "read"
     runner.tick()
     assert runner.engine.get(1).state == State.FAILED and not remote.writes
+
+
+def second(job: Job, tmp_path: Path) -> str:
+    """Leave tasks 1 and 2 SHIPPING with different tips. Return the second tip."""
+    runner, _, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    runner.engine.submit(runner.engine.get(1).request)
+    # Launch 2 without letting the runner publish 1 first.
+    runner.engine.mark_cleaned(1)
+    task = runner.engine.claim(managed=True)
+    assert task is not None and task.session_id is not None
+    secret = runner.engine.issue_token(2, task.session_id).get_secret_value()
+    runner.engine.worker_contact(2, task.session_id, secret, Signal.READY)
+    base, _, data = example_bundle()
+    source = tmp_path / "source.bundle"
+    source.write_bytes(data)
+    git(tmp_path, "clone", "--template=", "-b", "result", str(source), "second")
+    repo = tmp_path / "second"
+    git(repo, "reset", "--hard", base)
+    commit(repo, "second")
+    runner.engine.accept_work(
+        2,
+        task.session_id,
+        secret,
+        BytesIO(bundle(repo)),
+        max_bytes=65536,
+        max_commits=1,
+    )
+    work = runner.engine.accepted_work(2)
+    assert work is not None and work.tip != example_bundle()[1]
+    return work.tip
+
+
+# PUB-4
+def test_two_pending(
+    job: Job, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner, remote, _, _ = job
+    tip = second(job, tmp_path)
+    runner.tick()
+    assert [runner.engine.get(n).state for n in (1, 2)] == [State.SUCCEEDED] * 2
+    assert remote.writes == ["push", "draft"] * 2
+    assert remote.refs()["refs/heads/outpost/2"]["sha"] == tip
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+# PUB-4
+@pytest.mark.parametrize(
+    ("ref", "sha"),
+    [
+        (REF, "e" * 40),
+        (REF, "other"),
+        (REF, "base"),
+        ("refs/heads/outpost/9", "tip"),
+        ("refs/heads/outpost/01", "tip"),
+        ("refs/tags/outpost/1", "tip"),
+        ("refs/heads/new", "tip"),
+    ],
+)
+def test_real_drift(
+    job: Job, tmp_path: Path, ref: str, sha: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner, remote, _, _ = job
+    base, tip, _ = example_bundle()
+    other = second(job, tmp_path)
+    runner.engine.finish_publication(1, f"https://github.com/{REPO}/pull/8")
+    remote.move(tip)
+    remote.move({"other": other, "base": base, "tip": tip}.get(sha, sha), ref)
+    runner.tick()
+    assert not remote.writes and runner.engine.get(2).state == State.FAILED
+    assert "handoff drift" in caplog.text
+
+
+# PUB-4
+def test_published_ledger(job: Job, clock: Clock) -> None:
+    runner, _, sid, token = job
+    engine = runner.engine
+    save_checkpoint(engine, 1, sid, token)
+    # A checkpoint is publishable only once recovery has pinned it.
+    assert engine.published(REPO) == {}
+    clock.now = 60
+    runner.tick()
+    assert engine.get(1).recovered
+    assert engine.published(REPO) == {REF: example_bundle()[1]}
+    assert engine.published("tester/other") == {}
+
+
+def attempts(remote: Remote) -> int:
+    return remote.calls.count("list")
+
+
+# PUB-5
+def test_blocked_checkpoint_backs_off(
+    job: Job, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner, remote, sid, token = job
+    save_checkpoint(runner.engine, 1, sid, token)
+    remote.move("f" * 40)
+    clock.now = 60
+    times: list[float] = []
+    for _ in range(300):
+        before = attempts(remote)
+        runner.tick()
+        if attempts(remote) > before:
+            times.append(clock.now - 60)
+        clock.now += 1
+    assert times == [0, 1, 3, 7, 15, 31, 63, 127, 255]
+    # Waiting is silent. Each attempt logs its refusal and the runner's notice.
+    pending = [r for r in caplog.records if "pending for task 1" in r.message]
+    assert len(pending) == len(times)
+    del remote.refs()[REF]
+    clock.now += 300
+    runner.tick()
+    assert runner.engine.get(1).recovered and remote.writes == ["push"]
+
+
+# PUB-5
+def test_backoff_survives_clock_rollback(job: Job, clock: Clock) -> None:
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    clock.now = 1000
+    remote.fail_at = "list"
+    runner.tick()
+    runner.tick()
+    remote.fail_at = ""
+    runner.tick()
+    assert runner.engine.get(1).state == State.SHIPPING
+    clock.now = 500
+    runner.tick()
+    assert runner.engine.get(1).state == State.SUCCEEDED
+
+
+# PUB-5
+def test_long_outage_stays_pending(job: Job, clock: Clock) -> None:
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    remote.fail_at = "list"
+    for _ in range(30):
+        runner.tick()
+        clock.now += 300
+    # A longer delay than the 300 second cap would skip some of these.
+    assert attempts(remote) == 30
+    assert runner.engine.get(1).state == State.SHIPPING
+    remote.fail_at = ""
+    runner.tick()
+    assert runner.engine.get(1).state == State.SUCCEEDED
+
+
+# PUB-6
+def test_unexpected_transport_failure(
+    job: Job, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    remote.fault = ValueError("synthetic-secret")
+    for _ in range(9):
+        runner.tick()
+        clock.now += 300
+    assert runner.engine.get(1).state == State.SHIPPING
+    assert "Unexpected ValueError from the transport for task 1" in caplog.text
+    for _ in range(3):
+        runner.tick()
+        clock.now += 300
+    assert runner.engine.get(1).state == State.FAILED and attempts(remote) == 10
+    assert "synthetic-secret" not in caplog.text
+    assert not any(r.exc_info for r in caplog.records)
+
+
+# PUB-6
+def test_unexpected_checkpoint_failure(
+    job: Job, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    runner, remote, sid, token = job
+    save_checkpoint(runner.engine, 1, sid, token)
+    clock.now = 60
+    remote.fault = ValueError()
+    for _ in range(12):
+        runner.tick()
+        clock.now += 300
+    task = runner.engine.get(1)
+    assert task.state == State.LOST and not task.recovered
+    assert caplog.text.count("Unexpected ValueError") == 12
+    remote.fault = None
+    runner.tick()
+    assert runner.engine.get(1).recovered
