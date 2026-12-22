@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import stat
 import subprocess
 import time
 from base64 import urlsafe_b64encode
@@ -10,7 +11,7 @@ from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlencode
 
 from pydantic import SecretStr
@@ -31,7 +32,15 @@ def _encode(value: bytes) -> bytes:
 
 def _jwt(app_id: int, key: Path) -> SecretStr:
     """Sign with OpenSSL, so the private key never enters this process."""
-    if key.stat().st_mode & 0o077:
+    try:
+        info = key.lstat()
+    except FileNotFoundError:
+        raise InstallationStop("Missing App private key") from None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
         raise InstallationStop("Only you may have access to the App's private key")
     now = int(time.time())
     claims = {"iss": str(app_id), "iat": now - 60, "exp": now + 480}
@@ -87,11 +96,26 @@ def request(
         data = response.read(_REPLY_BYTES + 1)
         if len(data) > _REPLY_BYTES:
             raise InstallationStop("Oversized GitHub reply")
-        return json.loads(data)
+        try:
+            return json.loads(data)
+        except ValueError:  # A dropped connection can shorten the body.
+            raise OSError("GitHub sent an incomplete reply") from None
     except HTTPException:
         raise OSError("GitHub connection failed") from None
     finally:
         connection.close()
+
+
+def _revoke(token: SecretStr) -> None:
+    try:
+        request(token, "/installation/token", "DELETE")
+    except (OSError, InstallationStop):
+        logging.getLogger(__name__).error(
+            "GitHub token not revoked. Uninstall the App or wait one hour"
+        )
+        raise OSError(
+            "GitHub token not revoked. Uninstall the App or wait one hour"
+        ) from None
 
 
 def installed_scope(
@@ -140,14 +164,11 @@ def installation_token(
         yield token
     except BaseException:
         try:
-            request(token, "/installation/token", "DELETE")
-        except (OSError, InstallationStop):
-            # Keep the first error, which can name a branch to delete.
-            logging.getLogger(__name__).error(
-                "GitHub token not revoked. Uninstall the App or wait one hour"
-            )
+            _revoke(token)
+        except OSError:
+            pass  # Keep the first error, which can name a branch to delete.
         raise
-    request(token, "/installation/token", "DELETE")
+    _revoke(token)
 
 
 def retire(
@@ -164,36 +185,80 @@ def retire(
     """
     root = f"/repos/{repository}"
     path = f"{root}/git/refs/heads/{quote(branch)}"
+    deleted = False
     if tip is None:
         # A listing can lag behind the write, so act on the names first.
         with suppress(OSError):
             if number is not None:
                 _close(token, root, number)
-        with suppress(OSError):
-            request(token, path, "DELETE")
+        deleted = _drop_ref(token, path)
     head = f"{repository.split('/')[0]}:{branch}"
     pulls = f"{root}/pulls?{urlencode({'state': 'open', 'head': head})}"
+    _confirm_cleanup(token, root, branch, pulls, path, tip, deleted)
+
+
+def _confirm_cleanup(
+    token: SecretStr,
+    root: str,
+    branch: str,
+    pulls: str,
+    path: str,
+    tip: str | None,
+    deleted: bool,
+) -> None:
+    verified = tip is None
     empty = 0
     for delay in _DELAYS:
         time.sleep(delay)
         try:
-            opened = request(token, pulls)
-            found = request(token, f"{root}/git/matching-refs/heads/{quote(branch)}")
-            refs = [item for item in found if item["ref"] == f"refs/heads/{branch}"]
-            empty = 0 if opened or refs else empty + 1
-            if empty == _EMPTY_LISTINGS:
-                return
-            seen = {item["head"]["sha"] for item in opened}
-            seen |= {item["object"]["sha"] for item in refs}
+            if verified and not deleted:
+                deleted = _drop_ref(token, path)
+            opened, refs, seen = _cleanup_state(token, root, branch, pulls)
             if tip is not None and not seen <= {tip}:
                 raise InstallationStop("Another change is on Outpost's branch")
+            if not opened and not refs:
+                empty = empty + 1 if deleted else 0
+                if deleted and empty == _EMPTY_LISTINGS:
+                    return
+                continue
+            empty = 0
+            verified = True
             for pull in opened:
                 _close(token, root, pull["number"])
-            if refs:
-                request(token, path, "DELETE")
+            if refs or not deleted:
+                deleted = _drop_ref(token, path)
         except OSError:
             empty = 0
     raise OSError("GitHub did not confirm the cleanup")
+
+
+def _cleanup_state(
+    token: SecretStr, root: str, branch: str, pulls: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+    opened = request(token, pulls)
+    found = request(token, f"{root}/git/matching-refs/heads/{quote(branch)}")
+    if type(opened) is not list or type(found) is not list:
+        raise OSError("Unexpected cleanup reply")
+    rows = cast(list[dict[str, Any]], opened)
+    refs = cast(list[dict[str, Any]], found)
+    try:
+        matching = [item for item in refs if item["ref"] == f"refs/heads/{branch}"]
+        seen = {str(pull["head"]["sha"]) for pull in rows}
+        seen |= {str(item["object"]["sha"]) for item in matching}
+    except (KeyError, TypeError):
+        raise OSError("Unexpected cleanup reply") from None
+    return rows, matching, seen
+
+
+def _drop_ref(token: SecretStr, path: str) -> bool:
+    """Delete one ref. A 422 means it is already gone after a lost reply."""
+    try:
+        request(token, path, "DELETE")
+        return True
+    except InstallationStop:
+        raise
+    except OSError as error:
+        return "HTTP 422" in str(error) or str(error).strip() == "422"
 
 
 def _close(token: SecretStr, root: str, number: int) -> None:

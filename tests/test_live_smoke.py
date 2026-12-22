@@ -21,11 +21,25 @@ from outpost.adapters.openrouter_live import LiveRouter
 
 SMOKE = script("live_smoke")
 KEY = "sk-or-v1-" + "0" * 40
-CALL = (
-    '"delta":{"role":"assistant","content":"hi","tool_calls":[{"index":0,'
-    '"id":"call-secret","type":"function","function":{"name":"edit",'
-    '"arguments":"{}"}}]},"finish_reason":"tool_calls"'
-)
+ARGS = '{"path":"answer.txt","oldString":"wrong","newString":"right"}'
+CALL = json.dumps(
+    {
+        "delta": {
+            "role": "assistant",
+            "content": "hi",
+            "tool_calls": [
+                {
+                    "index": 0,
+                    "id": "call-secret",
+                    "type": "function",
+                    "function": {"name": "edit", "arguments": ARGS},
+                }
+            ],
+        },
+        "finish_reason": "tool_calls",
+    },
+    separators=(",", ":"),
+)[1:-1]
 STREAM = (
     ": OPENROUTER PROCESSING\n\n"
     'data: {"id":"gen-secret","created":7,"model":"m","system_fingerprint":"fp-secret",'
@@ -121,10 +135,48 @@ def test_unusable_reply_fails(paid: list[str], old: str, new: str) -> None:
 
 
 # SMOKE-2
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        "{}",
+        '{"path":"answer.txt"}',
+        '{"path":"answer.txt","oldString":"wrong","newString":1}',
+        "not json",
+    ],
+)
+def test_edit_arguments_must_match_schema(paid: list[str], arguments: str) -> None:
+    changed = STREAM.replace(json.dumps(ARGS), json.dumps(arguments))
+    assert changed != STREAM
+    server = Socket([Reply(key_info()), Reply(routes()), Reply(changed.encode())])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match="FAIL"),
+    ):
+        SMOKE.main(paid)
+
+
+# SMOKE-2
+def test_malformed_choices_fail_cleanly(paid: list[str]) -> None:
+    changed = STREAM.replace('"choices":[', '"choices":["x"],"other":[')
+    server = Socket([Reply(key_info()), Reply(routes()), Reply(changed.encode())])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match="FAIL") as failed,
+    ):
+        SMOKE.main(paid)
+    assert "AttributeError" not in str(failed.value)
+
+
+# SMOKE-2
 def test_unknown_lines_are_redacted() -> None:
-    events = ["event: user_123\ndata: {'broken\n\n", 'data: {"user":"u_1"}\n\n']
+    events = [
+        "event: user_123\ndata: {'broken\n\n",
+        'data: {"user":"u_1"}\n\n',
+        '{"content":"secret@example.com"}\n\n',
+    ]
     saved = "".join(SMOKE.sanitize(events))
     assert "user_123" not in saved and "broken" not in saved and "u_1" not in saved
+    assert "secret" not in saved
 
 
 # SMOKE-3
@@ -334,6 +386,71 @@ def test_failed_revocation_keeps_the_branch_name(remote: GitHub) -> None:
     remote.deny = "DELETE "
     with pytest.raises(SystemExit, match="Delete branch outpost/.*yourself"):
         run_github(remote)
+
+
+# SMOKE-5
+def test_failed_delete_with_stale_listing(remote: GitHub) -> None:
+    remote.stale = 6
+    original = remote.answer
+
+    def answer(method: str, path: str, body: Any) -> Any:
+        if method == "DELETE" and "/git/refs/heads/outpost/" in path:
+            raise OSError("GitHub answered HTTP 502 to DELETE")
+        return original(method, path, body)
+
+    with (
+        patch.object(remote, "answer", answer),
+        pytest.raises(SystemExit, match="Delete branch outpost/.*yourself") as failed,
+    ):
+        run_github(remote)
+    branch = next(name for name in remote.refs if name != "main")
+    assert branch in str(failed.value) and remote.refs[branch] == "b" * 40
+
+
+# SMOKE-5
+def test_normal_revocation_failure_warns(remote: GitHub) -> None:
+    remote.deny = "DELETE /installation/token"
+    with pytest.raises(SystemExit, match="not revoked"):
+        run_github(remote)
+    assert set(remote.refs) == {"main"}
+
+
+# SMOKE-5
+def test_truncated_listing_names_branch(remote: GitHub) -> None:
+    original = remote.answer
+
+    def answer(method: str, path: str, body: Any) -> Any:
+        if method == "GET" and "/git/matching-refs/" in path:
+            raise OSError("GitHub sent an incomplete reply")
+        return original(method, path, body)
+
+    with (
+        patch.object(remote, "answer", answer),
+        pytest.raises(SystemExit, match="Delete branch outpost/.*yourself"),
+    ):
+        run_github(remote)
+
+
+# SMOKE-5
+def test_base_quotes_branch(remote: GitHub) -> None:
+    remote.default = "stable/v1"
+    remote.refs = {"stable/v1": "a" * 40}
+    with patch.object(SMOKE, "request", remote):
+        base = SMOKE._base(SecretStr("issued"), REPO)
+
+    assert base == ("stable/v1", "a" * 40)
+    assert f"GET /repos/{REPO}/branches/stable%2Fv1" in remote.calls
+
+
+# SMOKE-7
+def test_truncated_github_reply() -> None:
+    server = Socket([Reply(b'{"a": ')])
+    with (
+        patch.object(github_live, "HTTPSConnection", server),
+        pytest.raises(OSError, match="incomplete"),
+    ):
+        github_live.request(SecretStr("t"), "/x")
+    assert server.closed == 1
 
 
 # SMOKE-6

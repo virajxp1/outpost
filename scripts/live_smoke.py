@@ -13,10 +13,10 @@ from pathlib import Path
 from threading import Event
 from urllib.parse import quote
 
-from outpost.adapters.github import RepositoryDenied
 from outpost.adapters.github_live import installation_token, request, retire
 from outpost.adapters.openrouter import pinned
 from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
+from outpost.kernel.chat import check_delta
 from outpost.surfaces.cli.client import read_token
 
 MODEL = "anthropic/claude-haiku-5.5"
@@ -72,13 +72,19 @@ def sanitize(events):
     ids = {}
     for event in events:
         for line in event.splitlines():
+            if not line.startswith("data: "):
+                if line in ("", ": OPENROUTER PROCESSING"):
+                    yield line + "\n"
+                else:
+                    yield ": redacted line\n"
+                continue
             try:
-                data = json.loads(line.removeprefix("data: "))
+                data = json.loads(line[6:])
             except ValueError:
                 data = None
             if isinstance(data, dict):
                 yield "data: " + json.dumps(_clean(data, ids)) + "\n"
-            elif line in ("", "data: [DONE]", ": OPENROUTER PROCESSING"):
+            elif line == "data: [DONE]":
                 yield line + "\n"
             else:
                 yield ": redacted line\n"
@@ -86,16 +92,64 @@ def sanitize(events):
 
 def _called_edit(chunks):
     """A failed or cut-off reply also reports a cost and ends normally."""
-    choices = [choice for chunk in chunks for choice in chunk.get("choices", [])]
-    calls = [
-        call
-        for choice in choices
-        for call in choice.get("delta", {}).get("tool_calls") or []
-    ]
-    names = {name for call in calls if (name := call["function"].get("name"))}
-    ends = {end for choice in choices if (end := choice.get("finish_reason"))}
-    failed = any("error" in item for item in chunks + choices)
-    return not failed and names == {"edit"} and ends == {"tool_calls"}
+    name = call_id = arguments = ""
+    finish = None
+    for chunk in chunks:
+        if not isinstance(chunk, dict) or "error" in chunk:
+            return False
+        choices = chunk.get("choices", [])
+        if type(choices) is not list:
+            return False
+        for choice in choices:
+            if not isinstance(choice, dict) or "error" in choice:
+                return False
+            delta = choice.get("delta")
+            if not isinstance(delta, dict):
+                return False
+            calls = delta.get("tool_calls") or []
+            if type(calls) is not list:
+                return False
+            for call in calls:
+                function = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(function, dict):
+                    return False
+                if function.get("name"):
+                    if name and function["name"] != name:
+                        return False
+                    name = function["name"]
+                if isinstance(call.get("id"), str) and call["id"]:
+                    call_id = call["id"]
+                part = function.get("arguments")
+                if part is not None:
+                    if not isinstance(part, str):
+                        return False
+                    arguments += part
+            reason = choice.get("finish_reason")
+            if reason is not None:
+                if not isinstance(reason, str) or (finish and reason != finish):
+                    return False
+                finish = reason
+    if name != "edit" or finish != "tool_calls" or not call_id:
+        return False
+    try:
+        check_delta(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": arguments},
+                    }
+                ],
+            },
+            finish,
+            {"edit"},
+        )
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 def model(args):
@@ -132,7 +186,7 @@ def model(args):
 def _base(token, repository):
     root = f"/repos/{repository}"
     default = request(token, root)["default_branch"]
-    base = request(token, f"{root}/branches/{quote(default)}")
+    base = request(token, f"{root}/branches/{quote(default, safe='')}")
     if base["protected"] is not True:
         raise ValueError("Protect the default branch first")
     return default, base["commit"]["sha"]
@@ -170,12 +224,12 @@ def github(args):
         number, failure = None, None
         try:
             number = _create(token, repository, branch, *base)
-        except (OSError, ValueError, KeyError, TypeError, RepositoryDenied) as error:
+        except Exception as error:
             failure = error
         finally:
             try:
                 retire(token, repository, branch, number=number)
-            except (OSError, KeyError, TypeError, RepositoryDenied) as error:
+            except Exception as error:
                 raise ValueError(
                     f"Delete branch {branch} on {repository} yourself. "
                     f"Cleanup failed: {error}. First error: {failure}"
@@ -206,7 +260,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         args.run(args)
-    except (OSError, ValueError, KeyError, TypeError, RepositoryDenied) as error:
+    except Exception as error:
         sys.exit(f"FAIL {type(error).__name__}: {error}")
 
 

@@ -391,6 +391,10 @@ class Running:
 
     def work(self, *actions: str) -> None:
         """Act as the worker over its own pinned listener."""
+        deadline = monotonic() + 15
+        while not self.compute.launches:  # STARTING is saved before the launch.
+            assert monotonic() < deadline
+            sleep(0.05)
         job, secret = self.compute.launches[-1]
         for action in actions:
             status, _ = pinned_request(

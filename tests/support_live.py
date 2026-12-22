@@ -5,7 +5,7 @@ from collections.abc import Callable
 from io import BytesIO
 from types import ModuleType
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import SecretStr
 from test_repositories import GRANTS, OWNER, REPO
@@ -29,9 +29,13 @@ def script(name: str) -> ModuleType:
 
 
 class Reply(BytesIO):
-    def __init__(self, data: bytes, status: int = 200) -> None:
+    def __init__(self, data: bytes, status: int = 200, **headers: str) -> None:
         super().__init__(data)
         self.status = status
+        self.headers = {k.replace("_", "-").lower(): v for k, v in headers.items()}
+
+    def getheader(self, name: str) -> str | None:
+        return self.headers.get(name.lower())
 
 
 class Socket:
@@ -135,7 +139,7 @@ class GitHub:
                     if ref.startswith(name)
                 ]
             case _ if route.startswith("/branches/"):
-                return self.branch(route.removeprefix("/branches/"))
+                return self.branch(unquote(route.removeprefix("/branches/")))
             case _:
                 raise InstallationStop(f"Unexpected GET {route}")
 
