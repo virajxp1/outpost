@@ -1,0 +1,124 @@
+"""HTTPS access to OpenRouter. Errors never quote a reply or the key."""
+
+import json
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from http.client import HTTPException, HTTPResponse, HTTPSConnection
+from socket import SHUT_RDWR
+from threading import Event, Thread
+from time import monotonic
+from typing import Any
+
+from pydantic import SecretStr
+
+_REPLY_BYTES = 1 << 20
+_REPLY_SECONDS = 300
+MAX_KEY_USD = 1
+# A one-day key plus an hour of slack for clock differences.
+_MAX_KEY_AGE = timedelta(hours=25)
+
+
+@contextmanager
+def _reply(
+    key: SecretStr, method: str, path: str, body: bytes | None, abort: Event
+) -> Generator[HTTPResponse]:
+    """Send once. Setting abort closes the socket, even during a blocked read."""
+    client = HTTPSConnection("openrouter.ai", timeout=60)
+    finished = Event()
+    try:
+        client.connect()
+        sock = client.sock
+        if sock is None or abort.is_set():
+            raise ConnectionError("OpenRouter request stopped")
+
+        def cancel() -> None:
+            while not finished.wait(0.05):
+                if abort.is_set():
+                    with suppress(OSError):
+                        sock.shutdown(SHUT_RDWR)
+                    return
+
+        watcher = Thread(target=cancel)
+        watcher.start()
+        try:
+            headers = {
+                "Authorization": "Bearer " + key.get_secret_value(),
+                "Content-Type": "application/json",
+            }
+            client.request(method, "/api/v1/" + path, body, headers)
+            reply = client.getresponse()
+            if reply.status != 200:
+                raise ConnectionError(f"OpenRouter answered HTTP {reply.status}")
+            yield reply
+        finally:
+            finished.set()
+            watcher.join()
+    except HTTPException:
+        raise ConnectionError("OpenRouter connection failed") from None
+    finally:
+        client.close()
+
+
+def check_key(key: SecretStr) -> None:
+    """Free check that the key itself caps any loss. Raise ValueError if not."""
+    with _reply(key, "GET", "key", None, Event()) as reply:
+        info: Any = json.loads(reply.read(_REPLY_BYTES))["data"]
+    limit, expires = info["limit"], info["expires_at"]
+    if type(limit) not in (int, float) or not 0 < limit <= MAX_KEY_USD:
+        raise ValueError("Set the key's credit limit to $1")
+    if info["limit_reset"] is not None:
+        raise ValueError("Set the key's credit limit to never reset")
+    if expires is None:
+        raise ValueError("Set the key to expire in one day")
+    if datetime.fromisoformat(expires) - datetime.now(UTC) > _MAX_KEY_AGE:
+        raise ValueError("Set the key to expire in one day")
+
+
+@dataclass(frozen=True)
+class LiveRouter:
+    """Send one streamed chat request and yield its server-sent events."""
+
+    api_key: SecretStr = field(repr=False)
+    input_cents_per_million: int
+    output_cents_per_million: int
+
+    def __call__(self, encoded: str, abort: Event) -> Iterator[str]:
+        body = json.loads(encoded)
+        # OpenRouter always streams usage. Its providers list max_tokens.
+        body.pop("stream_options")
+        body["max_tokens"] = body.pop("max_completion_tokens")
+        # Reasoning would spend the small output cap and has no replay support.
+        body["reasoning"] = {"effort": "none"}
+        body["provider"] |= {
+            "require_parameters": True,
+            "max_price": {
+                "prompt": self.input_cents_per_million / 100,
+                "completion": self.output_cents_per_million / 100,
+                "request": 0,
+            },
+        }
+        data = json.dumps(body).encode()
+        with _reply(self.api_key, "POST", "chat/completions", data, abort) as reply:
+            yield from _events(reply)
+
+
+def _events(reply: HTTPResponse) -> Iterator[str]:
+    """Split on blank lines. An event keeps its lines, each ending in LF."""
+    deadline = monotonic() + _REPLY_SECONDS
+    left, event = _REPLY_BYTES, ""
+    while line := reply.readline(left + 1):
+        left -= len(line)
+        if left < 0 or monotonic() > deadline:
+            raise ConnectionError("OpenRouter reply exceeded its limits")
+        try:
+            text = line.decode().removesuffix("\n").removesuffix("\r")
+        except UnicodeDecodeError:
+            raise ConnectionError("OpenRouter reply is not UTF-8") from None
+        event += text + "\n"
+        if not text:
+            yield event
+            event = ""
+    if event:
+        raise ConnectionError("OpenRouter reply ended early")

@@ -101,6 +101,16 @@ def _completion(
     raise ValueError("incomplete stream")
 
 
+def pinned(provider: str) -> dict[str, object]:
+    """Allow one provider that keeps nothing, and no fallback."""
+    return {
+        "only": [provider],
+        "allow_fallbacks": False,
+        "data_collection": "deny",
+        "zdr": True,
+    }
+
+
 @dataclass(frozen=True)
 class OpenRouter:
     provider: str
@@ -116,12 +126,7 @@ class OpenRouter:
         self, encoded: str, check: Callable[[], None]
     ) -> dict[str, object] | Withheld:
         body = json.loads(encoded)
-        body["provider"] = {
-            "only": [self.provider],
-            "allow_fallbacks": False,
-            "data_collection": "deny",
-            "zdr": True,
-        }
+        body["provider"] = pinned(self.provider)
         abort = Event()
         finished = Event()
 

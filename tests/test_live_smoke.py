@@ -1,0 +1,313 @@
+import json
+import subprocess
+from base64 import urlsafe_b64decode
+from datetime import UTC, datetime, timedelta
+from http.client import IncompleteRead
+from pathlib import Path
+from threading import Event
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from pydantic import SecretStr
+from support_chat import request as chat
+from support_live import GitHub, Reply, Socket, script
+from test_repositories import REPO
+
+from outpost.adapters import github_live, openrouter_live
+from outpost.adapters.github import InstallationStop
+from outpost.adapters.openrouter import pinned
+from outpost.adapters.openrouter_live import LiveRouter
+
+SMOKE = script("live_smoke")
+KEY = "sk-or-v1-" + "0" * 40
+STREAM = (
+    ": OPENROUTER PROCESSING\n\n"
+    'data: {"id":"gen-secret","created":7,"model":"m","system_fingerprint":"fp-secret",'
+    '"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}\r\n\r\n'
+    'data: {"id":"gen-secret","choices":[],"usage":{"cost":0.00002}}\n\n'
+    "data: [DONE]\n\n"
+)
+
+
+def key_info(**change: object) -> bytes:
+    tomorrow = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    info = {"limit": 1, "limit_reset": None, "expires_at": tomorrow}
+    return json.dumps({"data": info | change}).encode()
+
+
+@pytest.fixture
+def paid(tmp_path: Path) -> list[str]:
+    path = tmp_path / "key"
+    path.touch(mode=0o600)
+    path.write_text(KEY)
+    out = str(tmp_path / "reply.sse")
+    return ["model", "--live", "--key-file", str(path), "--out", out]
+
+
+# SMOKE-1
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["model", "--key-file", "k", "--out", "o"],
+        "github --repo a/b --app-id 1 --installation-id 1 --private-key-file k".split(),
+    ],
+)
+def test_needs_approval(args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", side_effect=AssertionError),
+        patch.object(github_live, "HTTPSConnection", side_effect=AssertionError),
+        pytest.raises(SystemExit) as stopped,
+    ):
+        SMOKE.main(args)
+    assert stopped.value.code == 2 and "--live" in capsys.readouterr().err
+
+
+# SMOKE-2
+def test_model_saves_sanitized_stream(
+    paid: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = Socket([Reply(key_info()), Reply(STREAM.encode())])
+    with patch.object(openrouter_live, "HTTPSConnection", server):
+        SMOKE.main(paid)
+        with pytest.raises(SystemExit):  # Never pay to overwrite a saved reply.
+            SMOKE.main(paid)
+    saved = Path(paid[-1]).read_text()
+    assert saved.startswith(": OPENROUTER PROCESSING\n\ndata: {")
+    assert saved.endswith("data: [DONE]\n\n") and saved.count("\n\n") == 4
+    assert "secret" not in saved and saved.count('"id-1"') == 2
+    assert '"content": "hi"' in saved and '"cost": 2e-05' in saved
+    assert "2e-05 USD" in capsys.readouterr().out
+    assert [row[:2] for row in server.requests][:2] == [
+        ("GET", "/api/v1/key"),
+        ("POST", "/api/v1/chat/completions"),
+    ]
+    assert [row[0] for row in server.requests].count("POST") == 1
+
+
+# SMOKE-2
+def test_unknown_lines_are_redacted() -> None:
+    events = ["event: user_123\ndata: {'broken\n\n", 'data: {"user":"u_1"}\n\n']
+    saved = "".join(SMOKE.sanitize(events))
+    assert "user_123" not in saved and "broken" not in saved and "u_1" not in saved
+
+
+# SMOKE-3
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"limit": None},
+        {"limit": 1.01},
+        {"limit": True},
+        {"limit_reset": "daily"},
+        {"expires_at": None},
+        {"expires_at": "2999-01-01T00:00:00Z"},
+    ],
+)
+def test_uncapped_key(paid: list[str], change: dict[str, object]) -> None:
+    server = Socket([Reply(key_info(**change))])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match="Set the key"),
+    ):
+        SMOKE.main(paid)
+    assert len(server.requests) == 1 and not Path(paid[-1]).exists()
+
+
+ROUTER = LiveRouter(SecretStr(KEY), 10, 50)
+BODY = json.dumps(chat(0) | {"provider": pinned("approved")})
+
+
+# SMOKE-4
+def test_request_policy() -> None:
+    server = Socket([Reply(STREAM.encode())])
+    with patch.object(openrouter_live, "HTTPSConnection", server):
+        assert "".join(ROUTER(BODY, Event())) == STREAM.replace("\r", "")
+    ((method, path, body, headers),) = server.requests
+    assert server.hosts == ["openrouter.ai"] and server.closed == 1
+    assert (method, path) == ("POST", "/api/v1/chat/completions")
+    assert headers["Authorization"] == f"Bearer {KEY}" and KEY not in repr(ROUTER)
+    expected: dict[str, Any] = chat(0)
+    del expected["stream_options"]
+    expected["max_tokens"] = expected.pop("max_completion_tokens")
+    assert body == expected | {
+        "reasoning": {"effort": "none"},
+        "provider": {
+            "only": ["approved"],
+            "allow_fallbacks": False,
+            "data_collection": "deny",
+            "zdr": True,
+            "require_parameters": True,
+            "max_price": {"prompt": 0.1, "completion": 0.5, "request": 0},
+        },
+    }
+
+
+# SMOKE-4
+@pytest.mark.parametrize(
+    "reply",
+    [
+        Reply(b"", 307),
+        Reply(b"secret", 402),
+        Reply(b"data: {}"),
+        Reply(b"\xff\n\n"),
+        Reply(b"x" * (openrouter_live._REPLY_BYTES + 1)),  # pyright: ignore[reportPrivateUsage]
+    ],
+)
+def test_bad_reply(reply: Reply) -> None:
+    server = Socket([reply])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(ConnectionError) as error,
+    ):
+        list(ROUTER(BODY, Event()))
+    assert "secret" not in str(error.value)
+    assert len(server.requests) == server.closed == 1
+
+
+# SMOKE-4
+def test_cancel_unblocks_read() -> None:
+    abort, shut = Event(), Event()
+
+    class Blocked(Reply):
+        def readline(self, size: int | None = -1, /) -> bytes:
+            abort.set()
+            assert shut.wait(5)
+            raise IncompleteRead(b"")
+
+    server = Socket([Blocked(b"")])
+    server.on_shutdown = shut.set
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(ConnectionError),
+    ):
+        list(ROUTER(BODY, abort))
+    assert server.closed == 1
+
+
+@pytest.fixture
+def remote() -> GitHub:
+    return GitHub()
+
+
+def run_github(remote: GitHub) -> None:
+    names = {"--app-id": "3", "--installation-id": "17", "--private-key-file": "k"}
+    args = [part for pair in names.items() for part in pair]
+    with (
+        patch.object(github_live, "request", remote),
+        patch.object(SMOKE, "request", remote),
+        patch.object(github_live, "_jwt"),
+        patch.object(github_live.time, "sleep"),
+    ):
+        SMOKE.main(["github", "--live", "--repo", REPO, *args])
+
+
+# SMOKE-5
+def test_github_draft(remote: GitHub, capsys: pytest.CaptureFixture[str]) -> None:
+    run_github(remote)
+    assert f"https://github.com/{REPO}/pull/1 " in capsys.readouterr().out
+    assert remote.pulls[0]["state"] == "closed" and set(remote.refs) == {"main"}
+    assert remote.pulls[0]["head"]["ref"].startswith("outpost/")
+    assert remote.calls[-1] == "DELETE /installation/token"
+
+
+# SMOKE-5
+@pytest.mark.parametrize(
+    "write",
+    ["POST /repos", "PUT /repos", f"POST /repos/{REPO}/pulls", "PATCH", "DELETE /repo"],
+)
+def test_lost_write_is_cleaned_up(remote: GitHub, write: str) -> None:
+    remote.fail = write
+    if write.startswith("P") and write != "PATCH":
+        with pytest.raises(SystemExit, match="lost"):
+            run_github(remote)
+    else:
+        run_github(remote)
+    assert not remote.fail and set(remote.refs) == {"main"}
+    assert all(pull["state"] == "closed" for pull in remote.pulls)
+    assert remote.calls[-1] == "DELETE /installation/token"
+
+
+# SMOKE-6
+@pytest.mark.parametrize("change", ["grant", "repository", "unprotected"])
+def test_unsafe_installation(remote: GitHub, change: str) -> None:
+    if change == "grant":
+        remote.permissions["workflows"] = "write"
+    elif change == "repository":
+        remote.repositories.append("tester/other")
+    else:
+        remote.protected = False
+    with pytest.raises(SystemExit, match="GATE-2|Protect"):
+        run_github(remote)
+    writes = [call for call in remote.calls if not call.startswith("GET")]
+    token = ["POST /app/installations/17/access_tokens", "DELETE /installation/token"]
+    assert writes == ([] if change == "grant" else token)
+
+
+# SMOKE-6
+def test_never_targets_outpost() -> None:
+    args = "--app-id 3 --installation-id 17 --private-key-file k".split()
+    with pytest.raises(SystemExit, match="never a target"):
+        SMOKE.main(["github", "--live", "--repo", "VirajXP1/outpost", *args])
+
+
+# SMOKE-6
+def test_retire_spares_other_commits(remote: GitHub) -> None:
+    remote.refs["outpost/1"] = "c" * 40
+    with (
+        patch.object(github_live, "request", remote),
+        pytest.raises(InstallationStop),
+    ):
+        github_live.retire(SecretStr("issued"), REPO, "outpost/1", "b" * 40)
+    assert "outpost/1" in remote.refs
+
+
+# SMOKE-7
+def test_app_jwt(tmp_path: Path) -> None:
+    key = tmp_path / "app.pem"
+    generate = ["openssl", "genrsa", "-out", str(key), "2048"]
+    subprocess.run(generate, check=True, capture_output=True)
+    key.chmod(0o600)
+    with patch.object(github_live.time, "time", return_value=1000):
+        token = github_live._jwt(3, key).get_secret_value()  # pyright: ignore[reportPrivateUsage]
+    head, claims, signature = token.split(".")
+    assert json.loads(urlsafe_b64decode(claims + "==")) == {
+        "iss": "3",
+        "iat": 940,
+        "exp": 1480,
+    }
+    public, signed = tmp_path / "public", tmp_path / "signature"
+    export = ["openssl", "rsa", "-in", str(key), "-pubout", "-out", str(public)]
+    subprocess.run(export, check=True, capture_output=True)
+    signed.write_bytes(urlsafe_b64decode(signature + "=="))
+    verify = ["openssl", "dgst", "-sha256", "-verify", str(public)]
+    subprocess.run(
+        [*verify, "-signature", str(signed)],
+        input=f"{head}.{claims}".encode(),
+        check=True,
+        capture_output=True,
+    )
+    key.chmod(0o644)
+    with pytest.raises(InstallationStop, match="Only you"):
+        github_live._jwt(3, key)  # pyright: ignore[reportPrivateUsage]
+
+
+# SMOKE-7
+@pytest.mark.parametrize(
+    ("status", "method", "error"),
+    [
+        (500, "GET", OSError),
+        (422, "POST", OSError),
+        (422, "DELETE", OSError),
+        (404, "GET", InstallationStop),
+        (302, "GET", InstallationStop),
+    ],
+)
+def test_github_status(status: int, method: str, error: type[Exception]) -> None:
+    server = Socket([Reply(b"secret", status)])
+    with (
+        patch.object(github_live, "HTTPSConnection", server),
+        pytest.raises(error) as caught,
+    ):
+        github_live.request(SecretStr("t"), "/x", method)
+    assert "secret" not in str(caught.value) and str(status) in str(caught.value)
