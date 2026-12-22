@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from support import Clock, accept, proposal
+from support import Clock, accept, example_bundle, proposal
 from test_publication import Remote
 from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake
@@ -432,3 +432,32 @@ def test_base_transfer_failure(
     # Only a real stop may hold back the other task's accepted work.
     expected = State.SUCCEEDED if temporary else State.SHIPPING
     assert engine.get(1).state == expected
+
+
+# PUB-4
+@pytest.mark.usefixtures("validation_cli")
+def test_base_after_publication(tmp_path: Path) -> None:
+    remote = Remote()
+    base, _, data = example_bundle()
+    packed = tmp_path / "source.bundle"
+    packed.write_bytes(data)
+    git(tmp_path, "clone", "--template=", "-b", "result", str(packed), "source")
+    source = tmp_path / "source"
+    git(source, "branch", BRANCH, base)
+    remote.bundle = git(
+        source, "bundle", "create", "--version=2", "-", f"refs/heads/{BRANCH}"
+    )
+    core, backend, owner = wired(tmp_path / "db", remote)
+    for _ in range(2):
+        assert owner.post("/tasks", json=TASK).status_code == 201
+    engine = core.runner.engine
+    core.runner.tick()
+    accept(engine, 1, *backend.ready(engine))
+    core.runner.tick()
+    assert engine.get(1).state == State.SUCCEEDED
+    job, secret = backend.launches[1]
+    worker = TestClient(core.worker)
+    worker.headers["Authorization"] = "Bearer " + secret.get_secret_value()
+    reply = worker.get(f"/tasks/{job.number}/{job.session_id}/base")
+    assert reply.status_code == 200 and base.encode() in reply.content
+    assert not (tmp_path / "db.installation-stop").exists()
