@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 from pydantic import SecretStr
 from support import proposal
-from support_live import GitHub, evidence, offline
+from support_live import GitHub, Reply, Socket, evidence, offline
 from test_repositories import OWNER, POLICY, REPO
 
 from outpost.adapters import github_live
@@ -112,7 +112,17 @@ def test_refuse_unrelated_history(
 
 
 # REPO-7
-@pytest.mark.parametrize("change", ["grant", "repository", "default", "protection"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "grant",
+        "repository",
+        "default",
+        "protection",
+        "tag",
+        "suspended",
+    ],
+)
 def test_drift(
     remote: tuple[GitHub, str, bytes], app: GitHubApp, change: str, tmp_path: Path
 ) -> None:
@@ -123,6 +133,10 @@ def test_drift(
         github.repositories.append("tester/other")
     elif change == "default":
         github.default = "other"
+    elif change == "tag":
+        github.tags.append("v1")
+    elif change == "suspended":
+        github.suspended = "2026-01-01T00:00:00Z"
     else:
         github.protected = False
     with pytest.raises(InstallationStop):
@@ -135,8 +149,118 @@ def test_stop_survives_publication(
 ) -> None:
     """A failed safeguard must stop the installation, not just this task."""
     remote[0].protected = False
-    with pytest.raises(InstallationStop):
+    with pytest.raises(InstallationStop, match="GATE-3: missing protection"):
         app.snapshot(REPO, REF)
+    with pytest.raises(RepositoryDenied, match="GATE-3: missing protection"):
+        app.inspect(REPO)
+
+
+def connect(reply: Reply) -> Socket:
+    server = Socket([reply])
+    with patch.object(github_live, "HTTPSConnection", server):
+        assert github_live.request(SecretStr("private"), "/x") == {"a": 1}
+    return server
+
+
+# REPO-7
+def test_request() -> None:
+    server = connect(Reply(b'{"a": 1}'))
+    ((method, path, body, headers),) = server.requests
+    assert (method, path, body) == ("GET", "/x", None)
+    assert headers["Authorization"] == "Bearer private"
+    assert server.hosts == ["api.github.com"] and server.closed == 1
+
+
+# REPO-7
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        (Reply(b"", 502), OSError),
+        (Reply(b"", 429), OSError),
+        (Reply(b"", 403, Retry_After="60"), OSError),
+        (Reply(b"", 403, X_RateLimit_Remaining="0"), OSError),
+        (Reply(b'{"a": '), OSError),
+        (Reply(b"", 403, X_RateLimit_Remaining="9"), InstallationStop),
+        (Reply(b"", 401), InstallationStop),
+        (Reply(b"", 302), InstallationStop),
+        (Reply(b"[]", Link='<x>; rel="next"'), InstallationStop),
+        (Reply(b" " * (2 << 20) + b"{}"), InstallationStop),
+    ],
+)
+def test_bad_reply(reply: Reply, error: type[Exception]) -> None:
+    """Only a temporary fault may be retried. Anything else stops the App."""
+    with pytest.raises(error) as caught:
+        connect(reply)
+    assert "private" not in str(caught.value)
+
+
+# PUB-7
+@pytest.mark.parametrize("head", [False, True])
+def test_push_keeps_other_commits(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp, head: bool
+) -> None:
+    """Someone moves the branch after the last check and before the push."""
+    github, tip, bundle = remote
+    base = github.refs[github.default]
+    if head:
+        git(github.source, "branch", "outpost/1", base)
+        github.refs["outpost/1"] = base
+    author = ("-c", "user.name=x", "-c", "user.email=x@example.org")
+    tree = f"{base}^{{tree}}"
+    other = git(github.source, *author, "commit-tree", tree, "-p", base, "-m", "x")
+    moved = other.decode().strip()
+    github.on_push = lambda: void(git(github.source, "update-ref", REF, moved))
+    app.snapshot(REPO, REF)
+    with pytest.raises((OSError, TransportFault)):
+        app.apply(target(github, tip, base if head else None), bundle)
+    assert git(github.source, "rev-parse", REF).decode().strip() == moved
+
+
+def void(_: bytes) -> None: ...
+
+
+# PUB-7
+def test_inconsistent_reads(remote: tuple[GitHub, str, bytes], app: GitHubApp) -> None:
+    """The branches change while the pulls are read."""
+    github = remote[0]
+    read = github.read
+
+    def racing(route: str, query: dict[str, list[str]]) -> Any:
+        if route == "/pulls":
+            github.refs["late"] = "c" * 40
+        return read(route, query)
+
+    with patch.object(github, "read", racing), pytest.raises(OSError):
+        app.snapshot(REPO, REF)
+
+
+# PUB-7
+def test_closed_pull_is_seen(remote: tuple[GitHub, str, bytes], app: GitHubApp) -> None:
+    github, tip, _ = remote
+    github.refs["outpost/1"] = tip
+    app.snapshot(REPO, REF)
+    app.apply(target(github, tip, tip), None)
+    github.pulls[0]["state"] = "closed"
+    (pull,) = app.snapshot(REPO, REF).pulls
+    assert not pull.open
+
+
+# PUB-7
+@pytest.mark.parametrize("change", ["draft", "bundle"])
+def test_only_the_confirmed_tip(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp, change: str
+) -> None:
+    github, tip, bundle = remote
+    base = github.refs[github.default]
+    if change == "draft":  # The branch still holds an older commit.
+        github.refs["outpost/1"] = base
+        goal, data = target(github, tip, base), None
+    else:
+        goal, data = target(github, tip, None), bundle.replace(b"outpost/1", b"other/1")
+    app.snapshot(REPO, REF)
+    with pytest.raises(InstallationStop):
+        app.apply(goal, data)
+    assert not github.pulls and not git(github.source, "for-each-ref", REF)
 
 
 # REPO-7

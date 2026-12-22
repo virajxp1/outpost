@@ -89,7 +89,12 @@ def request(
         status = response.status
         # A repeated create or delete answers 422 when the first one worked.
         repeated = status == 422 and method in ("POST", "DELETE")
-        if status >= 500 or status == 429 or repeated:
+        # A rate limit can also answer 403. It says nothing about the safeguards.
+        limited = status == 403 and (
+            response.getheader("Retry-After") is not None
+            or response.getheader("X-RateLimit-Remaining") == "0"
+        )
+        if status >= 500 or status == 429 or repeated or limited:
             raise OSError(f"GitHub answered HTTP {status} to {method}")
         if status != _SUCCESS[method]:
             raise InstallationStop(f"GitHub answered HTTP {status} to {method}")

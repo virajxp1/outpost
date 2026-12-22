@@ -15,6 +15,8 @@ class InstallationStop(RepositoryDenied):
     """Operator action required. The fixture adapter never changes an installation."""
 
     def __init__(self, reason: str) -> None:
+        # Fixed core text, which may cross the adapter boundary.
+        self.reason = reason
         super().__init__(
             f"{reason}. "
             "Immediately withhold credentials and suspend or uninstall the App"
@@ -63,6 +65,8 @@ class GitHubApp:
             return self._transport.inspect(self._token, repository)
         except OSError:
             failure = InspectionUnavailable("Repository unavailable")
+        except InstallationStop as error:
+            failure = RepositoryDenied(error.reason)
         except Exception:
             # Leave the handler before raising to discard credential-bearing context.
             failure = RepositoryDenied("Repository inspection failed")
@@ -86,8 +90,8 @@ class GitHubApp:
     def _call[T](self, operation: Callable[["PublicationTransport"], T]) -> T:
         try:
             return operation(self._writer())
-        except InstallationStop:
-            failure: Exception = InstallationStop("Publication safeguards failed")
+        except InstallationStop as error:
+            failure: Exception = InstallationStop(error.reason)
         except RepositoryDenied:
             failure = RepositoryDenied("Publication denied")
         except OSError:

@@ -88,6 +88,9 @@ class GitHub:
         self.stale = 0  # Listings that still miss recent changes.
         self.deny = ""
         self.source = Path()
+        self.tags: list[str] = []
+        self.suspended: str | None = None
+        self.on_push: Callable[[], None] = lambda: None
 
     def __call__(
         self, auth: SecretStr, path: str, method: str = "GET", body: Any = None
@@ -121,7 +124,7 @@ class GitHub:
                     "account": {"login": OWNER},
                     "repository_selection": "selected",
                     "permissions": self.permissions,
-                    "suspended_at": None,
+                    "suspended_at": self.suspended,
                 }
             case "/installation/repositories":
                 rows = [{"full_name": name} for name in self.repositories]
@@ -129,7 +132,7 @@ class GitHub:
             case "":
                 return {"full_name": REPO, "default_branch": self.default}
             case "/tags":
-                return []
+                return self.tags
             case "/branches":
                 return [self.branch(name) for name in self.refs]
             case "/pulls":
@@ -193,6 +196,8 @@ class GitHub:
         """Replaces the adapter's Git transfer. Use the local source repository."""
         assert token.get_secret_value() == "issued"
         assert args[-2] == f"https://github.com/{REPO}.git"
+        if args[0] == "push":
+            self.on_push()
         git(folder, *args[:-2], str(self.source), args[-1])
         if args[0] == "push":
             tip, ref = args[-1].split(":")
