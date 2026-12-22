@@ -7,10 +7,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from support_chat import request
-from support_live import script
-from test_openrouter import events
+from support_live import repository_turn
+from support_worker import FILES, FIXED, commit, replies
 
-from outpost.adapters.compute.docker import ALPINE
 from outpost.adapters.git import BundleError, git
 from outpost.kernel.chat import parse_chat
 from outpost.worker import main, opencode
@@ -22,51 +21,6 @@ from outpost.worker.repository import (
     editable,
 )
 from outpost.worker.tools import TOOLS, instructions, live_chat
-
-FILES = {
-    ".devcontainer.json": json.dumps({"image": ALPINE}),
-    "README.md": "Adds two numbers.\n",
-    "lib/add.sh": "echo $(($1 - $2))\n",
-    "test.sh": '[ "$(sh lib/add.sh 3 1)" = 4 ] && printf PASS\n',
-}
-FIXED = b"echo $(($1 + $2))\n"
-AUTHOR = ("-c", "user.name=x", "-c", "user.email=x@example.org")
-
-
-def commit(root: Path, files: dict[str, str | bytes]) -> tuple[str, bytes]:
-    root.mkdir()
-    git(root, "init", "--template=", "--object-format=sha1", "-b", "base")
-    for name, text in files.items():
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text if isinstance(text, bytes) else text.encode())
-        if name.startswith("lib/"):
-            path.chmod(0o755)
-    git(root, "add", "-A")
-    git(root, *AUTHOR, "commit", "-m", "base")
-    base = git(root, "rev-parse", "HEAD").decode().strip()
-    return base, git(root, "bundle", "create", "--version=2", "-", "refs/heads/base")
-
-
-def replies(path: str) -> dict[str, Any]:
-    """The agent's own record of one edit and one passing test, newest first."""
-    shell = {
-        "status": "completed",
-        "input": {"command": TEST_COMMAND},
-        "metadata": {"exit": 0, "truncated": False},
-        "content": [{"type": "text", "text": "PASS"}],
-    }
-    edit = {"status": "completed", "input": {"path": path}}
-    calls = [{"name": "shell", "state": shell}], [{"name": "edit", "state": edit}]
-    return {
-        "data": [
-            {"type": "idle", "outcome": "succeeded"},
-            {"type": "assistant", "finish": "stop"},
-            *({"type": "assistant", "content": call} for call in calls),
-            {"type": "user"},
-        ]
-    }
-
 
 type Send = Callable[[str, bytes], bytes]
 
@@ -95,7 +49,7 @@ def execute(send: Send, base: str, edited: str, answer: bytes) -> tuple[Any, Any
 @pytest.mark.parametrize("root", ["", "./", "/workspace/"])
 def test_repository_task(tmp_path: Path, root: str) -> None:
     source = tmp_path / "source"
-    base, bundle = commit(source, dict(FILES))
+    base, bundle = commit(source, FILES)
     uploads: dict[str, bytes] = {}
     chats: list[Any] = []
 
@@ -140,7 +94,7 @@ def test_repository_task(tmp_path: Path, root: str) -> None:
     ],
 )
 def test_refuse_edit(tmp_path: Path, edited: str, answer: bytes) -> None:
-    base, bundle = commit(tmp_path / "source", dict(FILES))
+    base, bundle = commit(tmp_path / "source", FILES)
 
     def send(action: str, body: bytes) -> bytes:
         assert action not in {"checkpoint", "result"}
@@ -198,7 +152,7 @@ def test_long_names_count_toward_limit(tmp_path: Path) -> None:
 # WORKER-8
 def test_symlink(tmp_path: Path) -> None:
     source = tmp_path / "source"
-    commit(source, dict(FILES))
+    commit(source, FILES)
     (source / "link").symlink_to("test.sh")
     git(source, "add", "link")
     git(source, *AUTHOR, "commit", "-m", "link")
@@ -210,7 +164,7 @@ def test_symlink(tmp_path: Path) -> None:
 
 # WORKER-8
 def test_agent_may_edit_only_listed_files(tmp_path: Path) -> None:
-    base, bundle = commit(tmp_path / "source", dict(FILES))
+    base, bundle = commit(tmp_path / "source", FILES)
     snapshot = checkout(tmp_path / "objects.git", bundle, base, live=True)
     rules: Any = opencode.config(editable(snapshot))["permissions"]
     allowed = [rule["resource"] for rule in rules if rule["effect"] == "allow"]
@@ -269,11 +223,10 @@ def test_instructions_and_request_are_bounded() -> None:
 
 # WORKER-8
 def test_live_event_maps_the_recorded_edit() -> None:
-    check = script("check_worker")
-    text = "".join(check.live_event(event) for event in events(0))
+    text = "".join(repository_turn(0, "vendor/live-model"))
     assert "$1 - $2" in text and "$1 + $2" in text
     assert "wrong" not in text and "right" not in text
-    assert "/workspace/lib/add.sh" in text and check.LIVE_MODEL in text
+    assert "/workspace/lib/add.sh" in text and "vendor/live-model" in text
 
 
 # WORKER-8

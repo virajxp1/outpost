@@ -1,11 +1,14 @@
 """Owner commands. Load the optional core only for a local database."""
 
+import logging
+import signal
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from typing import TYPE_CHECKING, Annotated
 
 import typer
@@ -268,6 +271,41 @@ def docker_check(
         "Docker check passed. Worker ready, task cancelled, "
         "access denied and container removed."
     )
+
+
+@app.command()
+def serve(
+    directory: Annotated[Path, typer.Argument(help="Private folder with live.json.")],
+    live: Annotated[
+        bool, typer.Option("--live", help="Approve paid calls and real drafts.")
+    ] = False,
+) -> None:
+    """Run a core for the disposable test repository until Ctrl-C."""
+    if not live:
+        raise typer.BadParameter("Real calls need --live")
+    try:
+        from outpost import live as core
+    except ModuleNotFoundError as error:
+        typer.echo("serve requires outpost[core]. Use uv run --extra core.", err=True)
+        raise typer.Exit(1) from error
+    stop = Event()
+
+    def halt(number: int, frame: object) -> None:
+        stop.set()
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, halt)
+    logging.basicConfig()
+    root = directory.resolve()
+
+    def ready(url: str) -> None:
+        typer.echo(f"--core {url} --token-file {root / core.OWNER_TOKEN}")
+
+    try:
+        core.run(root, stop, ready)
+    except Exception as error:
+        typer.echo(f"Core stopped. {core.explain(error)}", err=True)
+        raise typer.Exit(1) from None
 
 
 def main() -> None:

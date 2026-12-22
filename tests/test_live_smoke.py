@@ -2,7 +2,6 @@ import json
 import signal
 import subprocess
 from base64 import urlsafe_b64decode
-from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
 from pathlib import Path
 from threading import Event
@@ -12,7 +11,16 @@ from unittest.mock import patch
 import pytest
 from pydantic import SecretStr
 from support_chat import request as chat
-from support_live import GitHub, Reply, Socket, offline, script
+from support_live import (
+    KEY,
+    GitHub,
+    Reply,
+    Socket,
+    key_info,
+    offline,
+    script,
+    zero_retention,
+)
 from test_repositories import REPO
 
 from outpost.adapters import github_live, openrouter_live
@@ -55,16 +63,8 @@ STREAM = (
 )
 
 
-def key_info(**change: object) -> bytes:
-    tomorrow = (datetime.now(UTC) + timedelta(days=1)).isoformat()
-    info = {"limit": 1, "limit_reset": None, "expires_at": tomorrow}
-    return json.dumps({"data": info | change}).encode()
-
-
 def routes(**change: object) -> bytes:
-    route = {"model_id": SMOKE.MODEL, "tag": SMOKE.PROVIDER, "safety_retention": False}
-    other = {"model_id": "x/y", "tag": "openai", "safety_retention": True}
-    return json.dumps({"data": [other, route | change]}).encode()
+    return zero_retention(SMOKE.MODEL, SMOKE.PROVIDER, **change)
 
 
 @pytest.fixture

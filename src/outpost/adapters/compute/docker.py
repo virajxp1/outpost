@@ -106,6 +106,16 @@ def _session_label(session_id: str) -> str:
     return f"outpost.session={session_id}"
 
 
+def require_images() -> None:
+    """Fail before a task starts, since nothing here pulls an image."""
+    host = local_host()
+    for image in (ALPINE, CODE_IMAGE, OPENCODE_IMAGE):
+        try:
+            _call("--host", host, "image", "inspect", image)
+        except DockerError:
+            raise DockerError(f"Start Docker and pull {image}") from None
+
+
 class Docker:
     def __init__(self) -> None:
         self._host = local_host()

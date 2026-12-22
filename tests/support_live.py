@@ -1,8 +1,10 @@
 """In-memory stand-ins for the two live services. No sockets."""
 
 import json
+import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO
 from pathlib import Path
@@ -12,10 +14,13 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import SecretStr
+from support_worker import FILES, FIXED, LIVE_FILE, commit
+from test_openrouter import events
 from test_repositories import GRANTS, OWNER, REPO, Fixture
 
-from outpost.adapters import github_live
+from outpost.adapters import github_live, openrouter_live
 from outpost.adapters.git import git
+from outpost.worker.repository import ANSWER, MODEL as SYNTHETIC_MODEL
 from outpost.adapters.github import InstallationStop
 
 BASE = "a" * 40
@@ -141,6 +146,8 @@ class GitHub:
                 return self.ref(route.removeprefix("/git/ref/heads/"))
             case _ if route.startswith("/git/matching-refs/heads/"):
                 return self.matching(route.removeprefix("/git/matching-refs/heads/"))
+            case _ if re.fullmatch("/pulls/[0-9]+", route):
+                return self.pulls[int(route[7:]) - 1]
             case _ if route.startswith("/branches/"):
                 return self.branch(unquote(route.removeprefix("/branches/")))
             case _:
@@ -230,6 +237,8 @@ class GitHub:
 def offline(remote: GitHub) -> Generator[None]:
     """Give the adapter this remote in place of its key, HTTPS and Git."""
     with (
+        # A caller that bypasses the stand-in must fail, never reach GitHub.
+        patch.object(github_live, "HTTPSConnection", side_effect=AssertionError),
         patch.object(github_live, "request", remote),
         patch.object(github_live, "_network", remote.network),
         patch.object(github_live, "_jwt"),
@@ -247,3 +256,74 @@ def evidence(remote: GitHub) -> dict[str, Any]:
     review["refs"] = {ref: {"sha": remote.refs[remote.default], "workflows": []}}
     review["environments"] = []
     return {name: review for name in ("recorded", "before_install", "handoff")}
+
+
+MODEL = "vendor/live-model"
+KEY = "sk-or-v1-" + "0" * 40
+
+
+def key_info(**change: object) -> bytes:
+    tomorrow = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    info = {"limit": 1, "limit_reset": None, "expires_at": tomorrow}
+    return json.dumps({"data": info | change}).encode()
+
+
+def zero_retention(model: str, provider: str, **change: object) -> bytes:
+    route = {"model_id": model, "tag": provider, "safety_retention": False}
+    other = {"model_id": "x/y", "tag": "openai", "safety_retention": True}
+    return json.dumps({"data": [other, route | change]}).encode()
+
+
+def repository_turn(index: int, model: str) -> list[str]:
+    """The recorded turn, with its edit aimed at the live repository file."""
+    old = FILES[LIVE_FILE].split("$((", 1)[1].rsplit("))", 1)[0]
+    new = FIXED.decode().split("$((", 1)[1].rsplit("))", 1)[0]
+    changes = {
+        f'"model":"{SYNTHETIC_MODEL}"': f'"model":"{model}"',
+        ANSWER: f"/workspace/{LIVE_FILE}",
+        "wrong": old,
+        "right": new,
+    }
+    turn: list[str] = []
+    for event in events(index):
+        for old, new in changes.items():
+            event = event.replace(old, new)
+        turn.append(event)
+    return turn
+
+
+def live_folder(root: Path, remote: GitHub) -> Path:
+    """Everything the owner prepares, for a remote with one small repository."""
+    remote.source = root / "source"
+    base, _ = commit(remote.source, FILES)
+    git(remote.source, "branch", remote.default, base)
+    remote.refs = {remote.default: base}
+    folder = root / "live"
+    folder.mkdir(mode=0o700)
+    settings = {
+        "repository": REPO,
+        "app_id": 3,
+        "installation_id": 17,
+        "model": MODEL,
+        "provider": "vendor",
+        "input_price": 10,
+        "output_price": 50,
+        "daily_cents": 20,
+    }
+    files = {"live": settings, **evidence(remote)}
+    for name, data in files.items():
+        (folder / f"{name}.json").write_text(json.dumps(data))
+    for name in ("router-key", "app.pem"):
+        (folder / name).touch(mode=0o600)
+        (folder / name).write_text(KEY)
+    return folder
+
+
+@contextmanager
+def rehearsal(remote: GitHub) -> Generator[Socket]:
+    """Both services in memory. The model replays one correct repair."""
+    turns = [Reply("".join(repository_turn(i, MODEL)).encode()) for i in range(3)]
+    checks = [Reply(key_info()), Reply(zero_retention(MODEL, "vendor"))]
+    server = Socket(checks + turns)
+    with offline(remote), patch.object(openrouter_live, "HTTPSConnection", server):
+        yield server
