@@ -1,0 +1,202 @@
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+from support_chat import request
+
+from outpost.adapters.compute.docker import ALPINE
+from outpost.adapters.git import BundleError, git
+from outpost.kernel.chat import parse_chat
+from outpost.worker import main, opencode
+from outpost.worker.repository import checkout, editable
+from outpost.worker.tools import TOOLS, live_chat
+
+FILES = {
+    ".devcontainer.json": json.dumps({"image": ALPINE}),
+    "README.md": "Adds two numbers.\n",
+    "lib/add.sh": "echo $(($1 - $2))\n",
+    "test.sh": '[ "$(sh lib/add.sh 3 1)" = 4 ] && printf PASS\n',
+}
+FIXED = b"echo $(($1 + $2))\n"
+AUTHOR = ("-c", "user.name=x", "-c", "user.email=x@example.org")
+
+
+def commit(root: Path, files: dict[str, str | bytes]) -> tuple[str, bytes]:
+    root.mkdir()
+    git(root, "init", "--template=", "--object-format=sha1", "-b", "base")
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode())
+        if name.startswith("lib/"):
+            path.chmod(0o755)
+    git(root, "add", "-A")
+    git(root, *AUTHOR, "commit", "-m", "base")
+    base = git(root, "rev-parse", "HEAD").decode().strip()
+    return base, git(root, "bundle", "create", "--version=2", "-", "refs/heads/base")
+
+
+def replies(path: str) -> dict[str, Any]:
+    """The agent's own record of one edit and one passing test, newest first."""
+    shell = {
+        "status": "completed",
+        "input": {"command": "sh test.sh"},
+        "metadata": {"exit": 0, "truncated": False},
+        "content": [{"type": "text", "text": "PASS"}],
+    }
+    edit = {"status": "completed", "input": {"path": path}}
+    calls = [{"name": "shell", "state": shell}], [{"name": "edit", "state": edit}]
+    return {
+        "data": [
+            {"type": "idle", "outcome": "succeeded"},
+            {"type": "assistant", "finish": "stop"},
+            *({"type": "assistant", "content": call} for call in calls),
+            {"type": "user"},
+        ]
+    }
+
+
+type Send = Callable[[str, bytes], bytes]
+
+
+def execute(send: Send, base: str, edited: str, answer: bytes) -> tuple[Any, Any]:
+    launch = MagicMock()
+    worker = launch.return_value.__enter__.return_value
+    worker.run.side_effect = [b"RED", answer, b"PASS"]
+    with patch.object(main, "server") as server:
+        agent = server.return_value.__enter__.return_value
+        agent.exited.return_value = False
+        agent.api.return_value = replies(edited)
+        main.run(
+            send,
+            base,
+            "Fix the sum.",
+            launch=launch,
+            activity=lambda: None,
+            live_model="vendor/model",
+        )
+    server.assert_called_once_with(worker, ("README.md", "lib/add.sh"))
+    return agent, worker
+
+
+# WORKER-8
+@pytest.mark.parametrize("root", ["", "./", "/workspace/"])
+def test_repository_task(tmp_path: Path, root: str) -> None:
+    source = tmp_path / "source"
+    base, bundle = commit(source, dict(FILES))
+    uploads: dict[str, bytes] = {}
+    chats: list[Any] = []
+
+    def send(action: str, body: bytes) -> bytes:
+        if action == "model":
+            chats.append(json.loads(body))
+            return b'{"text":"reply"}'
+        if action in {"checkpoint", "result"}:
+            uploads[action] = body
+        return bundle
+
+    agent, worker = execute(send, base, root + "lib/add.sh", FIXED)
+    text, turns, model = agent.exchange.call_args.args
+    assert turns == 3 and text.startswith("Fix the sum.\n")
+    assert all(f"--- {name}\n{body}" in text for name, body in FILES.items())
+    assert model(json.dumps(request(0)).encode()) == b"reply"
+    # The core's gateway accepts exactly this request.
+    assert parse_chat(chats[0], TOOLS)[0] == "vendor/model"
+    assert uploads["checkpoint"] == uploads["result"]
+    git(source, "bundle", "unbundle", "-", data=uploads["result"])
+    tip = uploads["result"].splitlines()[1].split()[0].decode()
+    changed = git(source, "diff", "--raw", "--no-abbrev", base, tip).decode()
+    assert changed.startswith(":100755 100755") and changed.endswith("lib/add.sh\n")
+    assert changed.count("\n") == 1
+    assert git(source, "show", f"{tip}:lib/add.sh") == FIXED
+    assert FIXED in worker.run.call_args.kwargs["data"]
+
+
+# WORKER-8
+@pytest.mark.parametrize(
+    ("edited", "answer"),
+    [
+        ("lib/add.sh", FILES["lib/add.sh"].encode()),
+        ("lib/add.sh", b"x" * 4097),
+        ("lib/add.sh", b"\0"),
+        ("lib/add.sh", b"\xff"),
+        ("test.sh", FIXED),
+        ("new.sh", FIXED),
+        ("/etc/passwd", FIXED),
+        ("/workspace/test.sh", FIXED),
+        ("../lib/add.sh", FIXED),
+    ],
+)
+def test_refuse_edit(tmp_path: Path, edited: str, answer: bytes) -> None:
+    base, bundle = commit(tmp_path / "source", dict(FILES))
+
+    def send(action: str, body: bytes) -> bytes:
+        assert action not in {"checkpoint", "result"}
+        return bundle
+
+    with pytest.raises((BundleError, OSError)):
+        execute(send, base, edited, answer)
+
+
+# WORKER-8
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"test.sh": None},
+        {".devcontainer.json": None},
+        {"README.md": None, "lib/add.sh": None},
+        {"AGENTS.md": "x"},
+        {"lib/opencode.json": "{}"},
+        {".opencode/plugin.js": "x"},
+        {".env": "x"},
+        {"a b.sh": "x"},
+        {"*.sh": "x"},
+        {"-f": "x"},
+        {"image.bin": b"\0"},
+        {"latin.txt": b"\xff"},
+        {"large.txt": "x" * 4097},
+        {f"{n}.txt": "x" * 4096 for n in range(6)},
+        {f"{n}.txt": "x" for n in range(37)},
+    ],
+    ids=str,
+)
+def test_unsupported_repository(
+    tmp_path: Path, change: dict[str, str | bytes | None]
+) -> None:
+    files = {k: v for k, v in (FILES | change).items() if v is not None}
+    base, bundle = commit(tmp_path / "source", files)
+    with pytest.raises(BundleError):
+        checkout(tmp_path / "objects.git", bundle, base, live=True)
+
+
+# WORKER-8
+def test_symlink(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    commit(source, dict(FILES))
+    (source / "link").symlink_to("test.sh")
+    git(source, "add", "link")
+    git(source, *AUTHOR, "commit", "-m", "link")
+    base = git(source, "rev-parse", "HEAD").decode().strip()
+    bundle = git(source, "bundle", "create", "--version=2", "-", "refs/heads/base")
+    with pytest.raises(BundleError):
+        checkout(tmp_path / "objects.git", bundle, base, live=True)
+
+
+# WORKER-8
+def test_agent_may_edit_only_listed_files(tmp_path: Path) -> None:
+    base, bundle = commit(tmp_path / "source", dict(FILES))
+    snapshot = checkout(tmp_path / "objects.git", bundle, base, live=True)
+    rules: Any = opencode.config(editable(snapshot))["permissions"]
+    allowed = [rule["resource"] for rule in rules if rule["effect"] == "allow"]
+    assert rules[0] == {"action": "*", "resource": "*", "effect": "deny"}
+    assert allowed == ["README.md", "lib/add.sh", "sh test.sh"]
+
+
+# WORKER-8
+@pytest.mark.parametrize("change", [{"tools": []}, {"model": "other"}])
+def test_unexpected_agent_request(change: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        live_chat(json.dumps(request(0) | change).encode(), "vendor/model")

@@ -1,0 +1,64 @@
+"""Narrow the pinned OpenCode tools to one edit and one foreground test."""
+
+import hashlib
+import json
+
+from outpost.kernel.chat import unique_fields
+
+# SHA-256 of the tool definitions that the pinned OpenCode sends.
+_RECORDED = "dda1157303961168fcf0b86e2a55c3a5997d2c5bbeb8f5b6880e6e5b22ed8048"
+
+
+def _tool(name: str, about: str, **fields: dict[str, object]) -> dict[str, object]:
+    properties = {key: {"type": "string"} | more for key, more in fields.items()}
+    parameters = {
+        "type": "object",
+        "properties": properties,
+        "required": list(fields),
+        "additionalProperties": False,
+    }
+    return {
+        "type": "function",
+        "function": {"name": name, "description": about, "parameters": parameters},
+    }
+
+
+TOOLS = json.dumps(
+    [
+        _tool(
+            "edit",
+            "Replace one exact passage in one existing file.",
+            path={"description": "File path as listed, relative to the repository"},
+            oldString={"description": "Exact current text, found once in the file"},
+            newString={"description": "Replacement text"},
+        ),
+        _tool("shell", "Run the test.", command={"enum": ["sh test.sh"]}),
+    ],
+    sort_keys=True,
+)
+
+
+def live_chat(body: bytes, model: str) -> bytes:
+    """Address the approved model and offer it only the narrowed tools."""
+    chat = json.loads(body, object_pairs_hook=unique_fields)
+    recorded = json.dumps(chat["tools"], sort_keys=True).encode()
+    if (
+        chat["model"] != "synthetic"
+        or hashlib.sha256(recorded).hexdigest() != _RECORDED
+    ):
+        raise ValueError("Unexpected OpenCode request")
+    chat.update(model=model, tools=json.loads(TOOLS))
+    return json.dumps(chat, allow_nan=False).encode()
+
+
+def instructions(prompt: str, files: dict[str, bytes]) -> str:
+    """Show every file, since the model has no tool to read one."""
+    listing = "\n".join(
+        f"--- {name}\n{data.decode()}" for name, data in sorted(files.items())
+    )
+    return (
+        f"{prompt}\n\nMake one edit call that completes the task in one existing "
+        "file. Then make one shell call with sh test.sh. Send one tool call per "
+        "turn. Then finish with a one-line summary. Do not change test.sh.\n\n"
+        f"The repository contains only these files:\n{listing}"
+    )

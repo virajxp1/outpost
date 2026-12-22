@@ -1,4 +1,4 @@
-"""One fixture assignment. The launcher supplies the job and owns cleanup.
+"""One local assignment. The launcher supplies the job and owns cleanup.
 
 This process holds the session token. The agent and all repository code run
 inside the devcontainer and reach it only through exec streams.
@@ -20,18 +20,21 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
 from outpost.listeners import pinned_request
 from outpost.worker.opencode import Agent, repair, server
-from outpost.worker.repository import MAX_ANSWER, checkout, proposal
+from outpost.worker.repository import MAX_ANSWER, checkout, editable, proposal
+from outpost.worker.tools import instructions, live_chat
 
 INTERVAL = 5.0
 type Request = Callable[[str, bytes], bytes]
-READ_ANSWER = (
-    f"[ -f answer.txt ] && [ ! -L answer.txt ] && head -c {MAX_ANSWER + 1} answer.txt"
-)
 # Test the committed files in a fresh directory, not the agent's working copy.
 _TEST = 'cd "$(mktemp -d -p "$PWD")" && tar -xf - && sh test.sh'
 # The core validates uploads in a container and waits for the model provider.
 _SECONDS = {"base": 120, "model": 600, "checkpoint": 120, "result": 120}
 type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
+
+
+def read_file(name: str) -> str:
+    """Read one file past the size limit by one byte. Refuse a symbolic link."""
+    return f"[ -f {name} ] && [ ! -L {name} ] && head -c {MAX_ANSWER + 1} {name}"
 
 
 class Job(BaseModel):
@@ -47,11 +50,12 @@ class Job(BaseModel):
     token: SecretStr
     base: str
     prompt: str = Field(repr=False)
+    live_model: str | None = Field(default=None, min_length=1)
 
     def encode(self) -> bytes:
         """Reveal the token for the launcher's private pipe only."""
         secret = {"token": self.token.get_secret_value()}
-        return json.dumps(self.model_dump() | secret).encode()
+        return json.dumps(self.model_dump(exclude_none=True) | secret).encode()
 
     def request(self, action: str, body: bytes) -> bytes:
         try:
@@ -114,6 +118,7 @@ def run(
     prompt: str,
     *,
     launch: Launch,
+    live_model: str | None = None,
     started: Callable[[Agent], None] = lambda _: None,
     activity: Callable[[], None],
 ) -> None:
@@ -123,6 +128,8 @@ def run(
     """
 
     def model(body: bytes) -> bytes:
+        if live_model is not None:
+            body = live_chat(body, live_model)
         activity()
         stream: object = json.loads(request("model", body))["text"]
         if not isinstance(stream, str):
@@ -131,23 +138,32 @@ def run(
 
     with TemporaryDirectory() as directory:
         repo = Path(directory) / "objects.git"
-        snapshot = checkout(repo, request("base", b""), base)
+        live = live_model is not None
+        snapshot = checkout(repo, request("base", b""), base, live=live)
+        sources = editable(snapshot)
+        if live:
+            files = {path: data for path, data, _ in snapshot.files}
+            prompt = instructions(prompt, files)
         with launch(snapshot) as worker:
             red = ("sh", "-c", 'sh test.sh; [ "$?" = 1 ] && printf RED')
             if worker.run(red) != b"RED":
-                raise OSError("expected failing fixture")
-            with server(worker) as agent:
+                raise OSError("expected failing test")
+            with server(worker, sources) as agent:
                 request("ready", b"")
                 with contact(request, agent) as check:
                     started(agent)
-                    repair(agent, prompt, model)
+                    name = repair(agent, prompt, model, sources)
                     check()
-                    answer = worker.run(("sh", "-c", READ_ANSWER))
-                    bundle = proposal(repo, base, answer)
-                    files = {name: data for name, data, _ in snapshot.files}
-                    tested = Snapshot.of(files | {"answer.txt": answer})
+                    answer = worker.run(("sh", "-c", read_file(name)))
+                    bundle = proposal(repo, base, answer, name)
+                    tested = Snapshot(
+                        tuple(
+                            (path, answer if path == name else data, executable)
+                            for path, data, executable in snapshot.files
+                        )
+                    )
                     if worker.run(("sh", "-c", _TEST), data=tested.tar()) != b"PASS":
-                        raise OSError("fixture test failed")
+                        raise OSError("test failed")
                     check()
                     request("checkpoint", bundle)
                     check()
@@ -161,6 +177,7 @@ def main() -> None:
             job.request,
             job.base,
             job.prompt,
+            live_model=job.live_model,
             launch=partial(launch, opencode=True, session_id=job.session_id),
             activity=lambda: None,
         )

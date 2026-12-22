@@ -22,9 +22,11 @@ from outpost.app import Core
 from outpost.kernel.tasks import State, TaskRequest
 from outpost.worker.main import run
 from outpost.worker.opencode import EXECUTABLE
+from outpost.worker.tools import TOOLS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from support_chat import TRACE  # noqa: E402
+from test_live_worker import FILES, FIXED, commit  # noqa: E402
 from test_openrouter import events  # noqa: E402
 from test_repositories import BRANCH, POLICY, REPO, Fixture  # noqa: E402
 from test_runner import Fake  # noqa: E402
@@ -40,8 +42,8 @@ class Unpublished(Fixture):
     apply = snapshot
 
 
-def repository(root, remote=Unpublished):
-    base, _ = fixture(root)
+def repository(root, remote=Unpublished, *, live=False):
+    base, _ = commit(root, FILES) if live else fixture(root)
     git(root, "branch", BRANCH, base)
     remote = remote(base)
     remote.bundle = git(
@@ -128,6 +130,9 @@ async def cancel_transfer(core, path, auth, data):
     raise PermissionError("cancelled")
 
 
+LIVE_MODEL = "synthetic/live"
+
+
 def expected(scenario, record, error):
     denied = isinstance(error, PermissionError)
     if scenario == "kill":
@@ -170,12 +175,13 @@ def drive(core, backend, prompt, scenario, record):
             started=started,
             launch=backend.boot,
             activity=lambda: record.activity.append(monotonic()),
+            live_model=LIVE_MODEL if scenario == "live" else None,
         )
     except OSError as error:
         if not expected(scenario, record, error):
             raise
     else:
-        assert scenario == "success"
+        assert scenario in ("success", "live")
     finally:
         # The core hides provider failures from the worker. Surface them here.
         if record.failure:
@@ -201,10 +207,14 @@ def check(root, backend, scenario):
         root / "queue",
         SecretStr("a" * 32),
         POLICY,
-        repository(source).app(),
+        repository(source, live=scenario == "live").app(),
         backend,
         {},
-        chat_routes={"synthetic": provider(scenario, record)},
+        chat_routes={
+            LIVE_MODEL if scenario == "live" else "synthetic": provider(
+                scenario, record
+            )
+        },
     )
     engine = core.runner.engine
     engine.set_daily_budget(500)
@@ -228,6 +238,7 @@ def check(root, backend, scenario):
         assert not record.calls and record.refused == [("model", 403)]
     expected = {
         "success": State.SHIPPING,
+        "live": State.SHIPPING,
         "kill": State.LOST,
         "refuse": State.EXPIRED,
         "cancel": State.CANCELLED,
@@ -244,6 +255,13 @@ def check(root, backend, scenario):
 
 def verify_result(scenario, engine, root, job, record, backend):
     work = engine.accepted_work(1)
+    if scenario == "live":
+        assert work
+        git(root, "bundle", "unbundle", "-", data=work.data)
+        assert git(root, "show", work.tip + ":lib/add.sh") == FIXED
+        assert backend.worker.run(("sh", "test.sh")) == b"PASS"
+        print("repository task: one edit through the narrowed tools")
+        return
     if scenario != "success":
         assert work is None
         return
@@ -258,6 +276,18 @@ def verify_result(scenario, engine, root, job, record, backend):
     assert git(root, "rev-parse", work.tip + "^").decode().strip() == job.base
     assert git(root, "show", work.tip + ":answer.txt") == b"right\n"
     print(f"validated {job.base} -> {work.tip}")
+
+
+def live_event(event):
+    """Point the recorded edit at the ordinary repository."""
+    for old, new in (
+        ('"model":"synthetic"', f'"model":"{LIVE_MODEL}"'),
+        ("answer.txt", "/workspace/lib/add.sh"),
+        ("wrong", "$1 - $2"),
+        ("right", "$1 + $2"),
+    ):
+        event = event.replace(old, new)
+    return event
 
 
 def provider(scenario, record):
@@ -287,12 +317,14 @@ def provider(scenario, record):
             assert len(during) >= 2
             assert all(4.5 <= b - a <= 5.5 for a, b in pairwise(during))
             print(f"slow model: {during[1] - during[0]:.2f}s heartbeat, no activity")
+        if scenario == "live":
+            return [live_event(event) for event in events(index)]
         return events(index)
 
     return OpenRouter(
         "fixture",
         True,
-        json.dumps(TRACE["tools"], sort_keys=True),
+        TOOLS if scenario == "live" else json.dumps(TRACE["tools"], sort_keys=True),
         1024,
         1000,
         1000,
@@ -302,6 +334,6 @@ def provider(scenario, record):
 
 
 if __name__ == "__main__":
-    for scenario in ("success", "kill", "refuse", "cancel"):
+    for scenario in ("success", "live", "kill", "refuse", "cancel"):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             check(Path(directory), Local(stack), scenario)
