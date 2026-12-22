@@ -2,14 +2,16 @@
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
+from ssl import PEM_cert_to_DER_cert
 from threading import Event
 from time import monotonic, sleep
 
 from check_worker import POLICY, REPO, Record, provider, repository
-from pydantic import SecretStr
-from test_cli_flow import SECRET, URL, outpost
-from test_listeners import LOCAL, identity
+from local_core import prepare
+from test_cli_flow import URL, outpost
+from test_listeners import LOCAL
 from test_publication import REF, Remote
 
 from outpost.adapters.compute.docker import Docker
@@ -19,6 +21,7 @@ from outpost.db.lock import core_lock
 from outpost.features.local import LocalCompute, _scratch
 from outpost.kernel.tasks import State
 from outpost.listeners import pinned_request, serve
+from outpost.surfaces.cli.client import read_token
 
 
 class Manual:
@@ -30,21 +33,22 @@ class Manual:
 
 @contextmanager
 def harness(root, compute, routes, daily, *, chat_routes=None, close=True, remote=None):
-    root.mkdir(exist_ok=True)
-    path = root / "queue"
-    cert, key, pin = identity(root)
-    token = root / "token"
-    token.write_text(SECRET)
-    token.chmod(0o600)
+    path = root / "tasks.db"
+    if remote is None:
+        owner, token, cert, key = prepare(root)
+        remote = repository(root / "source", Remote)
+    else:
+        token = root / "owner-token"
+        owner = read_token(token)
+        cert, key = root / "cert", root / "key"
+    pin = sha256(PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
     started = Future()
     stop = Event()
-    if remote is None:
-        remote = repository(root / "source", Remote)
     backend = compute(lambda: (LOCAL, started.result()[1]), pin)
     with core_lock(path), ThreadPoolExecutor() as pool:
         core = Core(
             path,
-            SecretStr(SECRET),
+            owner,
             POLICY,
             remote.app(),
             backend,
