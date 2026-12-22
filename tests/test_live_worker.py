@@ -1,4 +1,5 @@
 import json
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ from outpost.adapters.compute.docker import ALPINE
 from outpost.adapters.git import BundleError, git
 from outpost.kernel.chat import parse_chat
 from outpost.worker import main, opencode
-from outpost.worker.repository import checkout, editable
+from outpost.worker.repository import MAX_TEXT, checkout, editable
 from outpost.worker.tools import TOOLS, live_chat
 
 FILES = {
@@ -200,3 +201,20 @@ def test_agent_may_edit_only_listed_files(tmp_path: Path) -> None:
 def test_unexpected_agent_request(change: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         live_chat(json.dumps(request(0) | change).encode(), "vendor/model")
+
+
+# WORKER-4
+@pytest.mark.parametrize(("code", "red"), [(1, b"RED"), (0, b""), (2, b"")])
+def test_failing_test_may_print(tmp_path: Path, code: int, red: bytes) -> None:
+    (tmp_path / "test.sh").write_text(f"echo expected 4, got 2\nexit {code}\n")
+    result = subprocess.run(
+        ["sh", "-c", main.FAILS], cwd=tmp_path, capture_output=True, check=False
+    )
+    assert result.stdout == red
+
+
+# WORKER-8
+def test_admitted_text_fits_one_request() -> None:
+    body = request(0)
+    body["messages"][-1]["content"] = "ж" * (MAX_TEXT // 2)
+    assert len(live_chat(json.dumps(body).encode(), "vendor/model")) < 1 << 16

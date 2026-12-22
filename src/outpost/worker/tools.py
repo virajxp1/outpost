@@ -48,7 +48,8 @@ def live_chat(body: bytes, model: str) -> bytes:
     ):
         raise ValueError("Unexpected OpenCode request")
     chat.update(model=model, tools=json.loads(TOOLS))
-    return json.dumps(chat, allow_nan=False).encode()
+    # Escaping could triple the size of text that the checkout admitted.
+    return json.dumps(chat, allow_nan=False, ensure_ascii=False).encode()
 
 
 def instructions(prompt: str, files: dict[str, bytes]) -> str:

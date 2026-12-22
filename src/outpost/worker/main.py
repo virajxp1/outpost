@@ -25,6 +25,7 @@ from outpost.worker.tools import instructions, live_chat
 
 INTERVAL = 5.0
 type Request = Callable[[str, bytes], bytes]
+FAILS = 'sh test.sh >/dev/null; [ "$?" = 1 ] && printf RED'
 # Test the committed files in a fresh directory, not the agent's working copy.
 _TEST = 'cd "$(mktemp -d -p "$PWD")" && tar -xf - && sh test.sh'
 # The core validates uploads in a container and waits for the model provider.
@@ -145,8 +146,7 @@ def run(
             files = {path: data for path, data, _ in snapshot.files}
             prompt = instructions(prompt, files)
         with launch(snapshot) as worker:
-            red = ("sh", "-c", 'sh test.sh; [ "$?" = 1 ] && printf RED')
-            if worker.run(red) != b"RED":
+            if worker.run(("sh", "-c", FAILS)) != b"RED":
                 raise OSError("expected failing test")
             with server(worker, sources) as agent:
                 request("ready", b"")
