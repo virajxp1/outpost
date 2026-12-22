@@ -66,10 +66,16 @@ def launch(root, core, cli, limit):
 def budget(root, limit, daily, calls):
     print(f"Budget task={limit} daily={daily}")
     provider = Provider()
-    with harness(root, scripted(root, "budget"), provider.routes(), daily) as (
-        core,
-        remote,
-        cli,
+    # Keep reservation and admission on one UTC day even across midnight.
+    with (
+        harness(root, scripted(root, "budget"), provider.routes(), daily) as (
+            core,
+            remote,
+            cli,
+        ),
+        patch.object(
+            core.runner.engine, "_clock", return_value=core.runner.engine._clock()
+        ),
     ):
         backend, report = launch(root, core, cli, limit)
         engine = core.runner.engine
