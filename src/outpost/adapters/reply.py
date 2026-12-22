@@ -1,0 +1,229 @@
+"""Reduce one streamed OpenRouter reply to the three events the agent replays."""
+
+import json
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from decimal import ROUND_CEILING, Decimal
+from typing import cast
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from outpost.kernel.chat import check_delta, unique_fields
+
+_DATE = r"-(\d{8}|\d{4}-\d{2}-\d{2})"
+_OBJECT = "chat.completion.chunk"
+
+
+class _Wire(BaseModel):
+    """Ignore new fields around the reply. Check the ones that affect it."""
+
+    model_config = ConfigDict(strict=True, hide_input_in_errors=True)
+
+
+class _Function(_Wire):
+    name: str | None = None
+    arguments: str = ""
+
+
+class _Call(_Wire):
+    index: int = Field(ge=0, le=0)
+    id: str | None = None
+    function: _Function
+
+
+class _Delta(BaseModel):
+    model_config = ConfigDict(strict=True, extra="allow", hide_input_in_errors=True)
+    role: str | None = None
+    content: str | None = None
+    tool_calls: list[_Call] | None = Field(default=None, max_length=1)
+
+
+class _Choice(_Wire):
+    index: int = Field(ge=0, le=0)
+    delta: _Delta
+    finish_reason: str | None = None
+
+
+class _Usage(_Wire):
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
+class _Cost(_Wire):
+    cost: object = None
+
+
+class _Chunk(_Wire):
+    id: str
+    object: str
+    created: int
+    model: str
+    choices: list[_Choice] = Field(max_length=1)
+    usage: _Usage | None = None
+    error: None = None
+
+
+def reported_cents(usd: object) -> int:
+    if type(usd) is not int and not isinstance(usd, Decimal):
+        raise ValueError("missing or invalid cost")
+    amount = Decimal(usd)
+    if not amount.is_finite() or not 0 <= amount <= Decimal("21474836.47"):
+        raise ValueError("invalid cost")
+    # Quantize directly so intermediate arithmetic cannot lose a fractional cent.
+    return int(amount.quantize(Decimal(".01"), rounding=ROUND_CEILING) * 100)
+
+
+def _data(event: str) -> str | None:
+    """Apply the SSE line rules. Return None for a comment."""
+    # str.splitlines would also split on characters that JSON allows in text.
+    lines = [line for line in re.split(r"\r\n|\r|\n", event) if line]
+    lines = [line for line in lines if not line.startswith(":")]
+    if not all(line.startswith("data:") for line in lines):
+        raise ValueError("unexpected event field")
+    parts = [line.removeprefix("data:").removeprefix(" ") for line in lines]
+    return "\n".join(parts) if parts else None
+
+
+def _keep_invalid(name: str) -> object:
+    """Fail the field that holds NaN or Infinity, but still read the cost."""
+    return name
+
+
+@dataclass
+class _Reply:
+    """Join the parts of one text reply or one tool call."""
+
+    model: str
+    first: _Chunk | None = None
+    content: str = ""
+    call_id: str = ""
+    name: str = ""
+    arguments: str = ""
+    finish: str | None = None
+    usage: _Usage = field(default_factory=_Usage)
+
+    def add(self, data: object) -> None:
+        chunk = _Chunk.model_validate(data)
+        self.first = self.first or chunk
+        if (
+            chunk.id != self.first.id
+            or chunk.model != self.first.model
+            or chunk.object != _OBJECT
+            or not re.fullmatch(re.escape(self.model) + f"({_DATE})?", chunk.model)
+        ):
+            raise ValueError("unexpected reply identity")
+        if chunk.usage is not None:
+            self.usage = chunk.usage
+        elif not chunk.choices:
+            raise ValueError("missing choice")
+        for choice in chunk.choices:
+            self._extend(choice)
+
+    def _extend(self, choice: _Choice) -> None:
+        delta = choice.delta
+        calls = delta.tool_calls or []
+        if delta.role not in (None, "assistant") or any(
+            (delta.model_extra or {}).values()
+        ):
+            raise ValueError("unsupported delta")
+        if self.finish is not None and (
+            delta.content or calls or choice.finish_reason not in (None, self.finish)
+        ):
+            raise ValueError("reply continues after its end")
+        self.content += delta.content or ""
+        for call in calls:
+            # Some providers repeat the ID on every part.
+            if call.function.name or call.id not in (None, self.call_id):
+                if self.name:
+                    raise ValueError("second tool call")
+                self.call_id, self.name = call.id or "", call.function.name or ""
+            self.arguments += call.function.arguments
+        self.finish = choice.finish_reason or self.finish
+
+    def render(self, cost: object, allowed: set[str]) -> str:
+        """Check the joined reply, then write it in the recorded format."""
+        if self.first is None:
+            raise ValueError("empty reply")
+        delta: dict[str, object] = {"role": "assistant"}
+        if self.name or self.arguments:
+            # The replayed history has no place for text beside a tool call.
+            function = {"name": self.name, "arguments": self.arguments}
+            call = {"index": 0, "id": self.call_id, "type": "function"}
+            delta["tool_calls"] = [call | {"function": function}]
+        else:
+            delta["content"] = self.content
+        check_delta(delta, self.finish, allowed)
+        head = {
+            "id": self.first.id,
+            "object": _OBJECT,
+            "created": self.first.created,
+            "model": self.model,
+        }
+        start = {"index": 0, "delta": delta, "finish_reason": None}
+        nothing: dict[str, object] = {}
+        final = {"index": 0, "delta": nothing, "finish_reason": self.finish}
+        usage = {"cost": cost} | self.usage.model_dump()
+        return (
+            _event(head | {"choices": [start]})
+            + _event(head | {"choices": [final], "usage": usage})
+            + "data: [DONE]\n\n"
+        )
+
+
+def _event(value: object) -> str:
+    text = json.dumps(value, separators=(",", ":"), default=float)
+    return f"data: {text}\n\n"
+
+
+def _parse(data: str) -> dict[str, object]:
+    value: object = json.loads(
+        data,
+        parse_float=Decimal,
+        parse_constant=_keep_invalid,
+        object_pairs_hook=unique_fields,
+    )
+    if not isinstance(value, dict):
+        raise ValueError("expected an object")
+    return cast(dict[str, object], value)
+
+
+def read_reply(
+    events: Iterable[str], model: str, allowed: set[str]
+) -> tuple[str | None, int]:
+    """Return the reply, or None if it is unsafe, and its cost in cents.
+
+    Raise ValueError when the cost is unknown or the stream is incomplete.
+    """
+    reply, safe = _Reply(model), True
+    cost: object = None
+    cents: int | None = None
+    for event in events:
+        try:
+            data = _data(event)
+            if data == "[DONE]":
+                break
+            if data is None:
+                continue
+            chunk = _parse(data)
+        except (ValueError, RecursionError):
+            safe = False  # Keep reading, since the cost comes last.
+            continue
+        if cents is not None:
+            raise ValueError("stream continues after its usage")
+        if chunk.get("usage") is not None:
+            cost = _Cost.model_validate(chunk["usage"]).cost
+            cents = reported_cents(cost)
+        try:
+            reply.add(chunk)
+        except ValueError:
+            safe = False
+    else:
+        raise ValueError("incomplete stream")
+    if cents is None:
+        raise ValueError("missing cost")
+    try:
+        return (reply.render(cost, allowed) if safe else None), cents
+    except (ValueError, RecursionError):
+        return None, cents

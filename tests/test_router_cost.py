@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from outpost.adapters.openrouter import reported_cents
+from outpost.adapters.reply import reported_cents
 
 
 # GATE-6

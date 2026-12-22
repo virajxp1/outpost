@@ -78,8 +78,8 @@ selected observations from the server, filesystem and provider socket.
 | `max_completion_tokens` | Reserve for up to 1,024 output tokens per request, including generated tool calls. A tool round trip starts a new estimate with the expanded input. |
 | `stream`, `stream_options.include_usage` | Both true. These control delivery and reporting. Each complete stream has a single choice at index zero, one assistant delta, an empty delta with `tool_calls` or `stop` and usage, then `data: [DONE]` with a blank line. |
 
-The SSE parser covers only these single-line `data: ` events with LF
-delimiters. Unknown fields, other tool arguments, malformed events and
+Replay covers only these single-line `data: ` events with LF delimiters.
+The gateway [joins other stream shapes](../spec/gateway.md) into this format. Unknown fields, other tool arguments, malformed events and
 truncated completions fail replay. The deliberate interrupt is checked
 separately. No images, parallel calls, split arguments or reasoning fields
 are covered. The fake supplies illustrative prompt, completion and total
