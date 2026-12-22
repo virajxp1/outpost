@@ -11,16 +11,19 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
+from outpost.adapters.github_live import GRANTS
 from outpost.features.repositories import RepositoryDenied, RepositoryPolicy
 
-GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
 _PAGE = 100
 
 
 def read(path):
     """GET only. Report the path and HTTP status, never the reply."""
     command = ["gh", "api", "--method", "GET", "--hostname", "github.com", path]
-    done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    try:
+        done = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise RepositoryDenied(f"Cannot read {path} (no answer)") from None
     if done.returncode:
         status = done.stderr.strip().rpartition("(")[2].rstrip(")")
         raise RepositoryDenied(f"Cannot read {path} ({status})")
@@ -82,14 +85,25 @@ def protection(root, branch):
     ]
     if not rule["enforce_admins"]["enabled"]:
         bypass.append("administrators")
+    approvals = review.get("required_approving_review_count", 0)
+    for wrong, fix in (
+        (not review, "require a pull request"),
+        (approvals < 1, "require 1 approval"),
+        (not review.get("dismiss_stale_reviews"), "dismiss stale approvals"),
+        (bypass, "do not allow bypassing"),
+        (rule["allow_force_pushes"]["enabled"], "turn off force pushes"),
+        (rule["allow_deletions"]["enabled"], "turn off deletions"),
+    ):
+        stop_if(wrong, f"GATE-3: in the branch protection rule, {fix}")
     return {
         "branch": branch,
         "active": True,
-        "require_pull_request": bool(review),
-        "required_approvals": review.get("required_approving_review_count", 0),
-        "force_pushes": rule["allow_force_pushes"]["enabled"],
-        "deletions": rule["allow_deletions"]["enabled"],
-        "bypass_actors": bypass,
+        "require_pull_request": True,
+        "required_approvals": approvals,
+        "dismiss_stale_approvals": True,
+        "force_pushes": False,
+        "deletions": False,
+        "bypass_actors": [],
     }
 
 

@@ -32,7 +32,10 @@ def settings() -> dict[str, Any]:
         f"{ROOT}/keys": [],
         f"{ROOT}/branches/main/protection": {
             "enforce_admins": {"enabled": True},
-            "required_pull_request_reviews": {"required_approving_review_count": 1},
+            "required_pull_request_reviews": {
+                "required_approving_review_count": 1,
+                "dismiss_stale_reviews": True,
+            },
             "allow_force_pushes": {"enabled": False},
             "allow_deletions": {"enabled": False},
         },
@@ -92,9 +95,14 @@ CASES: list[tuple[str, Any, str]] = [
     (f"{ROOT}/invitations", [{}], "GATE-1"),
     (f"{ROOT}/keys", [{}], "GATE-1"),
     (PROTECTION, None, "HTTP 404"),
-    (PROTECTION, {REVIEWS: None}, "GATE-3"),
-    (PROTECTION, {REVIEWS: {"required_approving_review_count": 0}}, "GATE-3"),
-    (PROTECTION, {"enforce_admins": {"enabled": False}}, "GATE-3"),
+    (
+        PROTECTION,
+        {REVIEWS: None},
+        "GATE-3: in the branch protection rule, require a pull",
+    ),
+    (PROTECTION, {REVIEWS: {"required_approving_review_count": 0}}, "1 approval"),
+    (PROTECTION, {REVIEWS: {"required_approving_review_count": 1}}, "stale"),
+    (PROTECTION, {"enforce_admins": {"enabled": False}}, "bypassing"),
     (PROTECTION, {"allow_force_pushes": {"enabled": True}}, "GATE-3"),
     (PROTECTION, {"allow_deletions": {"enabled": True}}, "GATE-3"),
     (
@@ -102,6 +110,7 @@ CASES: list[tuple[str, Any, str]] = [
         {
             REVIEWS: {
                 "required_approving_review_count": 1,
+                "dismiss_stale_reviews": True,
                 "bypass_pull_request_allowances": {"apps": [{"slug": "outpost"}]},
             }
         },
@@ -154,3 +163,13 @@ def test_needs_confirmation(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as stopped:
         GATES.main([REPO, "--out", "x"])
     assert stopped.value.code == 2 and "--disposable" in capsys.readouterr().err
+
+
+# REPO-6
+def test_slow_answer(tmp_path: Path) -> None:
+    slow = subprocess.TimeoutExpired("gh", 30)
+    with (
+        patch.object(GATES.subprocess, "run", side_effect=slow),
+        pytest.raises(SystemExit, match="STOP.*no answer"),
+    ):
+        GATES.main([REPO, "--disposable", "--out", str(tmp_path / "x")])

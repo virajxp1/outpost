@@ -65,6 +65,8 @@ class _Protection(_Evidence):
     require_pull_request: bool
     # Contents write can merge a pull request that needs no approval.
     required_approvals: int
+    # Otherwise it could add a commit after the owner's approval, then merge.
+    dismiss_stale_approvals: bool
     force_pushes: bool
     deletions: bool
     bypass_actors: list[str]
@@ -129,6 +131,7 @@ class _Snapshot(_Evidence):
             or not rule.active
             or not rule.require_pull_request
             or rule.required_approvals < 1
+            or not rule.dismiss_stale_approvals
             or rule.force_pushes
             or rule.deletions
             or rule.bypass_actors
