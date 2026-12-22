@@ -1,6 +1,7 @@
 """Admit the recorded fixture or a small repository. Commit one edited file."""
 
 import re
+import unicodedata
 from pathlib import Path
 
 from outpost.adapters.compute.devcontainer import DevcontainerError, Snapshot, parse
@@ -85,7 +86,7 @@ def _require_text(data: bytes) -> None:
     except UnicodeDecodeError:
         raise BundleError("Expected UTF-8 files") from None
     if "\0" in text or any(
-        (ord(char) < 32 and char not in "\t\n") or ord(char) == 127 for char in text
+        unicodedata.category(char) == "Cc" and char not in "\t\n\r" for char in text
     ):
         raise BundleError("Expected text files")
 

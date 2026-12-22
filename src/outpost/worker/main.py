@@ -32,7 +32,7 @@ from outpost.worker.tools import instructions, live_chat
 
 INTERVAL = 5.0
 type Request = Callable[[str, bytes], bytes]
-FAILS = f'{TEST_COMMAND} >/dev/null; [ "$?" = 1 ] && printf RED'
+FAILS = f'{TEST_COMMAND} >/dev/null; if [ "$?" = 1 ]; then printf RED; fi'
 # Test the committed files in a fresh directory, not the agent's working copy.
 _TEST = f'cd "$(mktemp -d -p "$PWD")" && tar -xf - && {TEST_COMMAND}'
 # The core validates uploads in a container and waits for the model provider.

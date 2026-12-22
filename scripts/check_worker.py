@@ -22,6 +22,7 @@ from outpost.app import Core
 from outpost.kernel.tasks import State, TaskRequest
 from outpost.worker.main import run
 from outpost.worker.opencode import EXECUTABLE
+from outpost.worker.repository import ANSWER, MODEL, TEST_COMMAND
 from outpost.worker.tools import TOOLS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
@@ -218,9 +219,15 @@ def check(root, backend, scenario):
     )
     engine = core.runner.engine
     engine.set_daily_budget(500)
+    live_file = "lib/add.sh"
+    prompt = (
+        f"Fix {live_file} and run {TEST_COMMAND}."
+        if scenario == "live"
+        else f"Fix {ANSWER} and run {TEST_COMMAND}."
+    )
     task = TaskRequest(
         repository=REPO,
-        prompt="Fix answer.txt and run sh test.sh.",
+        prompt=prompt,
         budget_cents=1 if scenario == "refuse" else 500,
         time_limit_seconds=300,
     )
@@ -280,13 +287,14 @@ def verify_result(scenario, engine, root, job, record, backend):
 
 def live_event(event):
     """Point the recorded edit at the ordinary repository."""
-    for old, new in (
-        ('"model":"synthetic"', f'"model":"{LIVE_MODEL}"'),
-        ("answer.txt", "/workspace/lib/add.sh"),
-        ("wrong", "$1 - $2"),
-        ("right", "$1 + $2"),
+    old = FILES["lib/add.sh"].split("$((", 1)[1].rsplit("))", 1)[0]
+    new = FIXED.decode().split("$((", 1)[1].rsplit("))", 1)[0]
+    for old_text, new_text in (
+        (f'"model":"{MODEL}"', f'"model":"{LIVE_MODEL}"'),
+        (ANSWER, "/workspace/lib/add.sh"),
+        (old, new),
     ):
-        event = event.replace(old, new)
+        event = event.replace(old_text, new_text)
     return event
 
 

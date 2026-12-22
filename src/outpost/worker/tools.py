@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from typing import Any, cast
 
 from outpost.kernel.chat import unique_fields
 from outpost.worker.repository import MAX_REQUEST, MODEL, TEST, TEST_COMMAND
@@ -41,9 +42,15 @@ TOOLS = json.dumps(
 
 def live_chat(body: bytes, model: str) -> bytes:
     """Address the approved model and offer it only the narrowed tools."""
-    chat = json.loads(body, object_pairs_hook=unique_fields)
-    recorded = json.dumps(chat["tools"], sort_keys=True).encode()
-    if chat["model"] != MODEL or hashlib.sha256(recorded).hexdigest() != _RECORDED:
+    try:
+        parsed = json.loads(body, object_pairs_hook=unique_fields)
+    except (ValueError, TypeError):
+        raise ValueError("Unexpected OpenCode request") from None
+    if not isinstance(parsed, dict):
+        raise ValueError("Unexpected OpenCode request")
+    chat = cast(dict[str, Any], parsed)
+    recorded = json.dumps(chat.get("tools"), sort_keys=True).encode()
+    if chat.get("model") != MODEL or hashlib.sha256(recorded).hexdigest() != _RECORDED:
         raise ValueError("Unexpected OpenCode request")
     chat.update(model=model, tools=json.loads(TOOLS))
     data = json.dumps(chat, allow_nan=False, ensure_ascii=False).encode()
@@ -54,8 +61,11 @@ def live_chat(body: bytes, model: str) -> bytes:
 
 def instructions(prompt: str, files: dict[str, bytes]) -> str:
     """Show every file, since the model has no tool to read one."""
-    listing = "\n".join(
-        f"--- {name}\n{data.decode()}" for name, data in sorted(files.items())
+    listing = "".join(
+        f"--- {name}\n{text}" + ("" if text.endswith("\n") else "\n")
+        for name, text in (
+            (name, data.decode()) for name, data in sorted(files.items())
+        )
     )
     text = (
         f"{prompt}\n\nMake one edit call that completes the task in one existing "

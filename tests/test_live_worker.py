@@ -12,7 +12,13 @@ from outpost.adapters.compute.docker import ALPINE
 from outpost.adapters.git import BundleError, git
 from outpost.kernel.chat import parse_chat
 from outpost.worker import main, opencode
-from outpost.worker.repository import MAX_REQUEST, MAX_TEXT, checkout, editable
+from outpost.worker.repository import (
+    MAX_REQUEST,
+    MAX_TEXT,
+    TEST_COMMAND,
+    checkout,
+    editable,
+)
 from outpost.worker.tools import TOOLS, instructions, live_chat
 
 FILES = {
@@ -44,7 +50,7 @@ def replies(path: str) -> dict[str, Any]:
     """The agent's own record of one edit and one passing test, newest first."""
     shell = {
         "status": "completed",
-        "input": {"command": "sh test.sh"},
+        "input": {"command": TEST_COMMAND},
         "metadata": {"exit": 0, "truncated": False},
         "content": [{"type": "text", "text": "PASS"}],
     }
@@ -160,6 +166,8 @@ def test_refuse_edit(tmp_path: Path, edited: str, answer: bytes) -> None:
         {"latin.txt": b"\xff"},
         {"ctrl.txt": "x\x01y"},
         {"del.txt": "x\x7fy"},
+        {"nel.txt": "x\u0085y"},
+        {"csi.txt": "x\u009by"},
         {"large.txt": "x" * 4097},
         {".devcontainer.json": "not json"},
         {f"{n}.txt": "x" * 4096 for n in range(6)},
@@ -215,6 +223,15 @@ def test_unexpected_agent_request(change: dict[str, object]) -> None:
         live_chat(json.dumps(request(0) | change).encode(), "vendor/model")
 
 
+# WORKER-8
+@pytest.mark.parametrize(
+    "body", ['{"tools": []}', '{"model": "synthetic"}', "[]", '{"model": 1}']
+)
+def test_malformed_agent_request(body: str) -> None:
+    with pytest.raises(ValueError):
+        live_chat(body.encode(), "vendor/model")
+
+
 # WORKER-4
 @pytest.mark.parametrize(("code", "red"), [(1, b"RED"), (0, b""), (2, b"")])
 def test_failing_test_may_print(tmp_path: Path, code: int, red: bytes) -> None:
@@ -222,7 +239,13 @@ def test_failing_test_may_print(tmp_path: Path, code: int, red: bytes) -> None:
     result = subprocess.run(
         ["sh", "-c", main.FAILS], cwd=tmp_path, capture_output=True, check=False
     )
-    assert result.stdout == red
+    assert result.returncode == 0 and result.stdout == red
+
+
+# WORKER-8
+def test_instructions_separate_files() -> None:
+    text = instructions("Fix it.", {"a.sh": b"first", "b.sh": b"second"})
+    assert "--- a.sh\nfirst\n--- b.sh\nsecond\n" in text
 
 
 # WORKER-8
