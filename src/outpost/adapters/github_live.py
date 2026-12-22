@@ -3,20 +3,24 @@
 import json
 import logging
 import os
+import re
 import stat
 import subprocess
 import time
-from base64 import urlsafe_b64encode
+from base64 import b64encode, urlsafe_b64encode
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 from urllib.parse import quote, urlencode
 
 from pydantic import SecretStr
 
-from outpost.adapters.github import InstallationStop
+from outpost.adapters.git import git, index_pack
+from outpost.adapters.github import GitHubApp, InstallationStop, Pull, Snapshot, Target
 
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
 _SUCCESS = {"GET": 200, "POST": 201, "PUT": 201, "PATCH": 200, "DELETE": 204}
@@ -321,3 +325,204 @@ def _drop_ref(token: SecretStr, path: str) -> bool:
 
 def _close(token: SecretStr, root: str, number: int) -> None:
     request(token, f"{root}/pulls/{number}", "PATCH", {"state": "closed"})
+
+
+@dataclass
+class _Transport:
+    number: int
+    app_id: int
+    key: Path = field(repr=False)
+    evidence: dict[str, Any] = field(repr=False)
+    previous: Snapshot | None = None
+
+    def inspect(self, token: SecretStr, repository: str) -> dict[str, Any]:
+        installed = installed_scope(self.number, self.app_id, self.key, repository)
+        check_repositories(token, repository)
+        root = f"/repos/{repository}"
+        repo = request(token, root)
+        reviewed = self.evidence["handoff"]
+        branch = reviewed["default_branch"]
+        if (
+            repo["full_name"] != repository
+            or repo["default_branch"] != branch
+            or request(token, root + "/tags?per_page=100") != []
+        ):
+            raise InstallationStop("GATE-3: repository drift")
+        branches = request(token, root + "/branches?per_page=100")
+        refs = {
+            "refs/heads/" + item["name"]: dict(sha=item["commit"]["sha"], workflows=[])
+            for item in branches
+        }
+        if len(refs) != len(branches) or not any(
+            b["name"] == branch and b["protected"] is True for b in branches
+        ):
+            raise InstallationStop("GATE-3: missing protection")
+        return dict(
+            self.evidence,
+            handoff=dict(reviewed, refs=refs),
+            installed=installed,
+            installation_id=self.number,
+            credential_type="installation",
+        )
+
+    def fetch(self, token: SecretStr, repository: str, branch: str) -> bytes:
+        ref = f"refs/heads/{branch}"
+        with _workspace() as path:
+            _network(
+                path,
+                token,
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                f"https://github.com/{repository}.git",
+                f"{ref}:{ref}",
+            )
+            return git(path, "bundle", "create", "--version=2", "-", ref)
+
+    def snapshot(self, token: SecretStr, repository: str, ref: str) -> Snapshot:
+        evidence = self.inspect(token, repository)
+        params = urlencode(
+            dict(
+                state="all",
+                head=repository.split("/")[0] + ":" + ref.removeprefix("refs/heads/"),
+                per_page=100,
+            )
+        )
+        pulls = request(token, f"/repos/{repository}/pulls?{params}")
+        if type(pulls) is not list:
+            raise InstallationStop("Missing pulls")
+        result = tuple(
+            Pull(
+                p["head"]["repo"]["full_name"],
+                "refs/heads/" + p["head"]["ref"],
+                p["head"]["sha"],
+                p["base"]["ref"],
+                p["number"],
+                p["base"]["repo"]["full_name"],
+                p["draft"],
+                p["state"] == "open",
+            )
+            for p in cast(list[dict[str, Any]], pulls)
+        )
+        if evidence != self.inspect(token, repository):
+            raise OSError("Inconsistent inventory")
+        self.previous = Snapshot(evidence, result)
+        return self.previous
+
+    def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
+        previous = self.previous
+        if (
+            not re.fullmatch(r"refs/heads/outpost/[1-9][0-9]*", target.ref)
+            or target.ref == "refs/heads/" + target.default
+            or not previous
+            or previous.pulls
+            or previous != self.snapshot(token, target.repository, target.ref)
+        ):
+            raise OSError("Publication changed")
+        current = cast(dict[str, Any], previous.evidence)["handoff"]
+        if current["refs"].get(target.ref, {}).get("sha") != target.head:
+            raise OSError("Head changed")
+        reviewed = self.evidence["handoff"]
+        if (
+            target.base != reviewed["tip"]
+            or target.default != reviewed["default_branch"]
+        ):
+            raise InstallationStop("GATE-3: conflicting target")
+        if bundle is None:
+            if target.head != target.tip:
+                raise InstallationStop("Unverified draft head")
+            request(
+                token,
+                f"/repos/{target.repository}/pulls",
+                "POST",
+                dict(
+                    draft=True,
+                    title="Outpost task",
+                    head=target.ref.removeprefix("refs/heads/"),
+                    base=target.default,
+                ),
+            )
+            return
+        with _workspace() as path:
+            header = f"# v2 git bundle\n{target.tip} {target.ref}\n\n".encode()
+            if not bundle.startswith(header + b"PACK"):
+                raise InstallationStop("Unexpected publication artifact")
+            index_pack(path, bundle, len(header))
+            git(
+                path,
+                "merge-base",
+                "--is-ancestor",
+                target.head or target.base,
+                target.tip,
+            )
+            _network(
+                path,
+                token,
+                "push",
+                f"--force-with-lease={target.ref}:{target.head or ''}",
+                f"https://github.com/{target.repository}.git",
+                f"{target.tip}:{target.ref}",
+            )
+
+
+@contextmanager
+def _workspace() -> Generator[Path]:
+    with TemporaryDirectory() as folder:
+        path = Path(folder)
+        git(path, "init", "--bare", "--template=", "--object-format=sha1")
+        yield path
+
+
+def _network(path: Path, token: SecretStr, *args: str) -> None:
+    """Pass the token in the environment, which other users cannot read."""
+    basic = b64encode(("x-access-token:" + token.get_secret_value()).encode()).decode()
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(path),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ALLOW_PROTOCOL": "https",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "http.extraHeader",
+        "GIT_CONFIG_VALUE_0": "Authorization: Basic " + basic,
+    }
+    try:
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "http.followRedirects=false",
+                *args,
+            ],
+            cwd=path,
+            env=env,
+            input=b"",
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=30,
+        )
+    except subprocess.SubprocessError:
+        raise OSError("Git transfer unavailable") from None
+
+
+@contextmanager
+def installation(
+    installation_id: int, app_id: int, key: Path, evidence: dict[str, Any]
+) -> Generator[GitHubApp]:
+    """The caller verifies the owner's evidence first. This adds the live limits."""
+    review = evidence["handoff"]
+    ref = f"refs/heads/{review['default_branch']}"
+    if (
+        review != evidence["recorded"]
+        or review["refs"] != {ref: {"sha": review["tip"], "workflows": []}}
+        or review["requested"]["permissions"] != GRANTS
+    ):
+        raise InstallationStop("Expected one reviewed branch and exact write grants")
+    repository = review["repository"]
+    with installation_token(installation_id, app_id, key, repository) as token:
+        transport = _Transport(installation_id, app_id, key, evidence)
+        yield GitHubApp(installation_id, token, transport)

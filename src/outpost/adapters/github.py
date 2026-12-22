@@ -1,4 +1,4 @@
-"""Core-only GitHub App boundary. No network transport is installed."""
+"""Core-only GitHub App boundary. The network transport is in github_live."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -86,8 +86,10 @@ class GitHubApp:
     def _call[T](self, operation: Callable[["PublicationTransport"], T]) -> T:
         try:
             return operation(self._writer())
+        except InstallationStop:
+            failure: Exception = InstallationStop("Publication safeguards failed")
         except RepositoryDenied:
-            failure: Exception = RepositoryDenied("Publication denied")
+            failure = RepositoryDenied("Publication denied")
         except OSError:
             failure = OSError("Publication unavailable")
         except Exception as error:
