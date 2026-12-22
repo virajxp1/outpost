@@ -6,9 +6,12 @@ read most of them, and must not get the permission to.
 
 import argparse
 import json
+import os
 import re
+import secrets
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 from urllib.parse import quote
 
@@ -18,6 +21,7 @@ from outpost.features.repositories import RepositoryDenied, RepositoryPolicy
 
 _PAGE = 100
 _STATUS = re.compile(r"\(HTTP (\d+)\)\s*$")
+_BYPASS_ERROR = "GATE-3: in the branch protection rule, cannot read bypass allowances"
 
 
 def read(path):
@@ -36,8 +40,12 @@ def read(path):
 
 def rows(path):
     found = read(f"{path}?per_page={_PAGE}")
-    if len(found) >= _PAGE:
-        raise RepositoryDenied(f"Too many entries in {path}")
+    if not isinstance(found, list):
+        raise RepositoryDenied(f"Cannot read {path} (expected a list)")
+    if len(found) == _PAGE:
+        more = read(f"{path}?per_page={_PAGE}&page=2")
+        if not isinstance(more, list) or more:
+            raise RepositoryDenied(f"Too many entries in {path}")
     return found
 
 
@@ -56,14 +64,29 @@ def check_contents(root, repo):
     stop_if(rows(f"{root}/tags"), "GATE-4/6: expected no tags")
     tip = branches[0]["commit"]["sha"]
     tree = read(f"{root}/git/trees/{tip}?recursive=1")
-    unsafe = [item["path"] for item in tree["tree"] if protected_path(item["path"])]
+    if not isinstance(tree, dict) or not isinstance(tree.get("tree"), list):
+        raise RepositoryDenied("GATE-4/6: malformed tree reply")
+    entries = [item for item in tree["tree"] if isinstance(item, dict)]
+    if len(entries) != len(tree["tree"]):
+        raise RepositoryDenied("GATE-4/6: malformed tree reply")
+    unsafe = [
+        item["path"]
+        for item in entries
+        if isinstance(item.get("path"), str) and protected_path(item["path"])
+    ]
     stop_if(tree["truncated"] or unsafe, "GATE-4/6: remove .github and .gitmodules")
     commits = rows(f"{root}/commits")
     stop_if(not commits, "GATE-1: expected at least one commit")
     print("Every commit must be synthetic:")
     for item in commits:
-        title = item["commit"]["message"].splitlines()[:1]
-        print(f"  {item['sha'][:12]} {ascii(''.join(title))}")
+        try:
+            sha, message = item["sha"], item["commit"]["message"]
+        except (KeyError, TypeError):
+            raise RepositoryDenied("GATE-1: malformed commit list") from None
+        if not isinstance(sha, str) or not isinstance(message, str):
+            raise RepositoryDenied("GATE-1: malformed commit list")
+        title = message.splitlines()[:1]
+        print(f"  {sha[:12]} {ascii(''.join(title))}")
     return tip
 
 
@@ -78,25 +101,21 @@ def check_access(root, owner):
     return people
 
 
-def _admin_bypass(rule):
-    admin = rule.get("enforce_admins")
-    enabled = admin.get("enabled") if isinstance(admin, dict) else None
-    if type(enabled) is not bool:
-        raise RepositoryDenied("GATE-3: in the branch protection rule, cannot read enforce_admins")
-    return [] if enabled else ["administrators"]
-
-
 def _enabled(rule, key):
     setting = rule.get(key)
     enabled = setting.get("enabled") if isinstance(setting, dict) else None
     if type(enabled) is not bool:
-        raise RepositoryDenied(f"GATE-3: in the branch protection rule, cannot read {key}")
+        raise RepositoryDenied(
+            f"GATE-3: in the branch protection rule, cannot read {key}"
+        )
     return enabled
 
 
 def protection(root, branch):
     """Read the classic rule. A missing rule stops with HTTP 404."""
     rule = read(f"{root}/branches/{quote(branch, safe='')}/protection")
+    if not isinstance(rule, dict):
+        raise RepositoryDenied("GATE-3: malformed branch protection reply")
     found = rule.get("required_pull_request_reviews")
     if found is not None and not isinstance(found, dict):
         raise RepositoryDenied(
@@ -110,25 +129,17 @@ def protection(root, branch):
         )
     allowances = review.get("bypass_pull_request_allowances") or {}
     if not isinstance(allowances, dict):
-        raise RepositoryDenied(
-            "GATE-3: in the branch protection rule, cannot read bypass allowances"
-        )
-    bypass = _admin_bypass(rule)
+        raise RepositoryDenied(_BYPASS_ERROR)
+    bypass = [] if _enabled(rule, "enforce_admins") else ["administrators"]
     for group in allowances.values():
         if not isinstance(group, list):
-            raise RepositoryDenied(
-                "GATE-3: in the branch protection rule, cannot read bypass allowances"
-            )
+            raise RepositoryDenied(_BYPASS_ERROR)
         for item in group:
             if not isinstance(item, dict):
-                raise RepositoryDenied(
-                    "GATE-3: in the branch protection rule, cannot read bypass allowances"
-                )
+                raise RepositoryDenied(_BYPASS_ERROR)
             name = item.get("login") or item.get("slug")
             if not isinstance(name, str) or not name:
-                raise RepositoryDenied(
-                    "GATE-3: in the branch protection rule, cannot read bypass allowances"
-                )
+                raise RepositoryDenied(_BYPASS_ERROR)
             bypass.append(name)
     force = _enabled(rule, "allow_force_pushes")
     deletions = _enabled(rule, "allow_deletions")
@@ -158,13 +169,14 @@ def secret_count(root):
     return sum(read(f"{root}/{kind}/secrets")["total_count"] for kind in kinds)
 
 
-def collect(repository):
+def collect(repository, owner):
     root = f"repos/{repository}"
-    owner = repository.split("/")[0]
     repo = read(root)
-    stop_if(repo["full_name"] != repository, "GATE-1: use the exact OWNER/REPO")
+    if not isinstance(repo, dict):
+        raise RepositoryDenied("GATE-1: malformed repository reply")
+    stop_if(repo.get("full_name") != repository, "GATE-1: use the exact OWNER/REPO")
     stop_if(
-        repo["private"] or repo["fork"] or repo["owner"]["type"] != "User",
+        repo.get("private") or repo.get("fork") or repo["owner"]["type"] != "User",
         "GATE-1: use a public repository of a personal account that is not a fork",
     )
     branch = repo["default_branch"]
@@ -215,16 +227,45 @@ def main(argv=None):
         required=True,
         help="confirm this repository exists only for this test",
     )
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        required=True,
+        help="confirm every listed commit is synthetic",
+    )
     args = parser.parse_args(argv)
     try:
         policy = RepositoryPolicy(args.repository.split("/")[0], args.repository)
-        evidence = collect(args.repository)
+        evidence = collect(args.repository, policy.owner)
         policy.preflight(evidence, evidence)
         if args.same_as and json.loads(args.same_as.read_text()) != evidence:
             raise RepositoryDenied(f"Settings or refs differ from {args.same_as}")
-        with args.out.open("x") as out:
-            out.write(json.dumps(evidence, indent=2) + "\n")
-    except (OSError, ValueError, KeyError, TypeError, RepositoryDenied) as error:
+        text = json.dumps(evidence, indent=2) + "\n"
+        temporary = args.out.with_name(
+            f".{args.out.name}.{secrets.token_hex(8)}"
+        )
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w") as file:
+                file.write(text)
+                file.flush()
+                os.fsync(file.fileno())
+            try:
+                os.link(temporary, args.out)
+            finally:
+                temporary.unlink()
+        except BaseException:
+            with suppress(OSError):
+                temporary.unlink()
+            raise
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        RepositoryDenied,
+    ) as error:
         sys.exit(f"STOP {type(error).__name__}: {error}")
     print(f"PASS GATE-1 and GATE-3 to GATE-6 at {evidence['tip']}, saved {args.out}")
     print("Check GATE-2 on the App's install page yourself.")

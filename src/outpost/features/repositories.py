@@ -258,7 +258,10 @@ class RepositoryPolicy:
             reason = "GATE-1 through GATE-6: incomplete or unsafe evidence"
         except RepositoryDenied as error:
             reason = str(error)
-        raise RepositoryDenied(f"{reason}. Leave the App uninstalled")
+        raise RepositoryDenied(
+            f"{reason}. Leave the App uninstalled; if it is already installed, "
+            "withhold credentials and suspend or uninstall it"
+        )
 
     def check(
         self,

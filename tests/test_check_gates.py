@@ -57,6 +57,7 @@ def run(remote: dict[str, Any], out: Path, *extra: str) -> None:
         if command[0] == "git":  # The policy checks ref names with Git.
             return real(command, **options)
         assert command[:4] == ["gh", "api", "--method", "GET"]
+        assert command[4:6] == ["--hostname", "github.com"]
         path = command[-1].split("?")[0]
         if path not in remote:
             error = "gh: secret detail (HTTP 404)\n"
@@ -64,7 +65,7 @@ def run(remote: dict[str, Any], out: Path, *extra: str) -> None:
         return CompletedProcess(command, 0, json.dumps(remote[path]), "")
 
     with patch.object(GATES.subprocess, "run", gh):
-        GATES.main([REPO, "--disposable", "--out", str(out), *extra])
+        GATES.main([REPO, "--disposable", "--synthetic", "--out", str(out), *extra])
 
 
 # REPO-6
@@ -127,7 +128,9 @@ CASES: list[tuple[str, Any, str]] = [
         "GATE-4",
     ),
     (f"{ROOT}/git/trees/{BASE}", {"truncated": True}, "GATE-4"),
+    (PROTECTION, [], "GATE-3"),
     (f"{ROOT}/commits", [], "GATE-1"),
+    (f"{ROOT}/commits", [{"sha": BASE, "commit": {"message": 5}}], "GATE-1"),
     (
         f"{ROOT}/actions/permissions/workflow",
         {"default_workflow_permissions": "write"},
@@ -173,15 +176,51 @@ def test_needs_confirmation(capsys: pytest.CaptureFixture[str]) -> None:
     assert stopped.value.code == 2 and "--disposable" in capsys.readouterr().err
 
 
-def test_stderr_without_status_is_not_quoted(tmp_path: Path) -> None:
+def test_needs_synthetic_confirmation(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        GATES.main([REPO, "--disposable", "--out", "x"])
+    assert stopped.value.code == 2 and "--synthetic" in capsys.readouterr().err
+
+
+def test_preflight_stop_advice() -> None:
+    policy = GATES.RepositoryPolicy("o", "o/r")
+    with pytest.raises(GATES.RepositoryDenied) as stopped:
+        policy.preflight({}, {})
+    assert "suspend or uninstall" in str(stopped.value)
+
+
+def test_malformed_stderr_is_not_quoted(tmp_path: Path) -> None:
     failed = CompletedProcess(["gh"], 1, "", "gh: token abc123 failed\n")
     with (
         patch.object(GATES.subprocess, "run", return_value=failed),
         pytest.raises(SystemExit) as stopped,
     ):
-        GATES.main([REPO, "--disposable", "--out", str(tmp_path / "x")])
+        GATES.main([REPO, "--disposable", "--synthetic", "--out", str(tmp_path / "x")])
     message = str(stopped.value)
     assert "no status" in message and "abc123" not in message
+
+
+@pytest.mark.parametrize(("page2", "error"), [([], None), ([{"x": 1}], "Too many")])
+def test_rows_paginates_exactly_full_page(
+    page2: list[dict[str, int]], error: str | None
+) -> None:
+    full = [{"x": index} for index in range(100)]
+    with patch.object(GATES, "read", side_effect=[full, page2]):
+        if error:
+            with pytest.raises(GATES.RepositoryDenied, match=error):
+                GATES.rows("repos/o/r/commits")
+        else:
+            assert GATES.rows("repos/o/r/commits") == full
+
+
+def test_failed_output_write_leaves_no_file(tmp_path: Path) -> None:
+    out = tmp_path / "evidence.json"
+    with (
+        patch.object(GATES.os, "fsync", side_effect=OSError("disk full")),
+        pytest.raises(SystemExit, match="disk full"),
+    ):
+        run(settings(), out)
+    assert not out.exists() and not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(
@@ -205,4 +244,4 @@ def test_slow_answer(tmp_path: Path) -> None:
         patch.object(GATES.subprocess, "run", side_effect=slow),
         pytest.raises(SystemExit, match="STOP.*no answer"),
     ):
-        GATES.main([REPO, "--disposable", "--out", str(tmp_path / "x")])
+        GATES.main([REPO, "--disposable", "--synthetic", "--out", str(tmp_path / "x")])

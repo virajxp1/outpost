@@ -44,7 +44,7 @@ nothing.
 
    ```sh
    uv run --locked python scripts/check_gates.py OWNER/REPO --disposable \
-     --out ~/outpost-live/recorded.json
+     --synthetic --out ~/outpost-live/recorded.json
    ```
 
 4. Repeat it right before you install the App, and again right before
@@ -52,9 +52,11 @@ nothing.
 
    ```sh
    uv run --locked python scripts/check_gates.py OWNER/REPO --disposable \
-     --out ~/outpost-live/before_install.json --same-as ~/outpost-live/recorded.json
+     --synthetic --out ~/outpost-live/before_install.json \
+     --same-as ~/outpost-live/recorded.json
    uv run --locked python scripts/check_gates.py OWNER/REPO --disposable \
-     --out ~/outpost-live/handoff.json --same-as ~/outpost-live/recorded.json
+     --synthetic --out ~/outpost-live/handoff.json \
+     --same-as ~/outpost-live/recorded.json
    ```
 
 The files are the evidence for every row except GATE-2, which you check on
