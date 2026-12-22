@@ -5,7 +5,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, Decimal
-from typing import cast
+from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -29,6 +29,7 @@ class _Function(_Wire):
 class _Call(_Wire):
     index: int = Field(ge=0, le=0)
     id: str | None = None
+    type: Literal["function"] | None = None
     function: _Function
 
 
@@ -43,6 +44,7 @@ class _Choice(_Wire):
     index: int = Field(ge=0, le=0)
     delta: _Delta
     finish_reason: str | None = None
+    error: None = None
 
 
 class _Usage(_Wire):

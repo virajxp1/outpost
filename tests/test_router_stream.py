@@ -149,6 +149,10 @@ def test_split_text() -> None:
         [chunk(EMPTY | {"reasoning": "hidden"}), *SPLIT, *end("tool_calls")],
         [chunk({"audio": {"data": "x"}}), *SPLIT, *end("tool_calls")],
         [chunk(EMPTY, error={"code": 502}), *SPLIT, *end("tool_calls")],
+        [SPLIT[0].replace('"logprobs"', '"error": {"code": 502}, "logprobs"')]
+        + [*SPLIT[1:], *end("tool_calls")],
+        [SPLIT[0].replace('"function", "f', '"custom", "f'), *SPLIT[1:]]
+        + end("tool_calls"),
         [*SPLIT, chunk(EMPTY, id="gen-2"), *end("tool_calls")],
         [part.replace(ID, ID + "-other") for part in [*SPLIT, *end("tool_calls")]],
         [chunk({}, choices=[]), *SPLIT, *end("tool_calls")],
