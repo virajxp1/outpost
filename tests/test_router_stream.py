@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Iterable
+from decimal import Decimal
 from threading import Event
 from typing import Any
 
@@ -145,10 +146,39 @@ SPLIT = [
             ),
             *end("tool_calls"),
         ],
+        [
+            chunk(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "type": "function",
+                            "function": {"name": "edit", "arguments": ""},
+                        }
+                    ],
+                }
+            ),
+            chunk(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "index": 0,
+                            "id": "toolu_1",
+                            "type": "function",
+                            "function": {"arguments": EDIT},
+                        }
+                    ],
+                }
+            ),
+            *end("tool_calls"),
+        ],
     ],
     ids=(
         "whole split comment text nulls dated dashed openai null-end repeated-id "
-        "crlf cr deferred-name"
+        "crlf cr deferred-name name-before-id"
     ).split(),
 )
 def test_tool_call_shapes(events: list[str]) -> None:
@@ -178,7 +208,21 @@ def test_split_text() -> None:
         [*SPLIT, *end("stop")],
         [*SPLIT, *end("length")],
         [chunk(EMPTY | {"reasoning": "hidden"}), *SPLIT, *end("tool_calls")],
+        [chunk(EMPTY | {"foo": False}), *SPLIT, *end("tool_calls")],
         [chunk({"audio": {"data": "x"}}), *SPLIT, *end("tool_calls")],
+        [
+            chunk(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"index": 0, "id": "call_a", "type": "function", "function": {}}
+                    ],
+                }
+            ),
+            chunk(tool(name="edit", arguments=EDIT)).replace("toolu_1", "call_b"),
+            *end("tool_calls"),
+        ],
         [chunk(EMPTY, error={"code": 502}), *SPLIT, *end("tool_calls")],
         [SPLIT[0].replace('"logprobs"', '"error": {"code": 502}, "logprobs"')]
         + [*SPLIT[1:], *end("tool_calls")],
@@ -212,6 +256,26 @@ def test_split_text() -> None:
 )
 def test_charged_but_withheld(events: list[str]) -> None:
     assert send(events) == Withheld(2)
+
+
+# GATE-7
+def test_decimal_cost_is_preserved() -> None:
+    raw = "0.010000000000000000000000000001"
+    events = [
+        event.replace("0.0123", raw)
+        for event in [
+            *SPLIT,
+            chunk(EMPTY, "tool_calls"),
+            chunk(EMPTY, "tool_calls", usage=USAGE),
+            DONE,
+        ]
+    ]
+    reply = send(events)
+    assert isinstance(reply, dict) and reply["cost_cents"] == 2
+    text = reply["text"]
+    assert isinstance(text, str)
+    last = json.loads(text.split("\n\n")[1][6:], parse_float=Decimal)
+    assert last["usage"]["cost"] == Decimal(raw)
 
 
 # GATE-7

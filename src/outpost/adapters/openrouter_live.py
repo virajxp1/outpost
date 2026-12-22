@@ -9,11 +9,9 @@ from http.client import HTTPException, HTTPResponse, HTTPSConnection
 from socket import SHUT_RDWR
 from threading import Event, Thread
 from time import monotonic
-from typing import Any, cast
+from typing import Any
 
 from pydantic import SecretStr
-
-from outpost.kernel.chat import check_delta
 
 _REPLY_BYTES = 1 << 20
 _LIST_BYTES = 16 << 20
@@ -155,103 +153,3 @@ def _events(reply: HTTPResponse, abort: Event) -> Iterator[str]:
         raise ConnectionError("OpenRouter request stopped")
     if not done:
         raise ConnectionError("OpenRouter reply ended early")
-
-
-@dataclass
-class _EditState:
-    name: str = ""
-    call_id: str = ""
-    arguments: str = ""
-    finish: str | None = None
-
-    def feed(self, chunk: object) -> bool:
-        if not isinstance(chunk, dict):
-            return False
-        data = cast(dict[str, Any], chunk)
-        if "error" in data:
-            return False
-        choices = data.get("choices", [])
-        if not isinstance(choices, list):
-            return False
-        return all(self._choice(raw) for raw in cast(list[Any], choices))
-
-    def _choice(self, raw: object) -> bool:
-        if not isinstance(raw, dict):
-            return False
-        choice = cast(dict[str, Any], raw)
-        if "error" in choice:
-            return False
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            return False
-        raw_calls = cast(dict[str, Any], delta).get("tool_calls")
-        if raw_calls is None:
-            raw_calls = []
-        if not isinstance(raw_calls, list):
-            return False
-        if not all(self._call(call) for call in cast(list[Any], raw_calls)):
-            return False
-        reason = choice.get("finish_reason")
-        if reason is None:
-            return True
-        if not isinstance(reason, str) or (self.finish and reason != self.finish):
-            return False
-        self.finish = reason
-        return True
-
-    def _call(self, call: object) -> bool:
-        if not isinstance(call, dict):
-            return False
-        entry = cast(dict[str, Any], call)
-        function = entry.get("function")
-        if not isinstance(function, dict):
-            return False
-        fields = cast(dict[str, Any], function)
-        name = fields.get("name")
-        if name:
-            if not isinstance(name, str) or (self.name and name != self.name):
-                return False
-            self.name = name
-        call_id = entry.get("id")
-        if call_id:
-            if not isinstance(call_id, str):
-                return False
-            if not self.call_id:
-                self.call_id = call_id
-        part = fields.get("arguments")
-        if part is not None:
-            if not isinstance(part, str):
-                return False
-            self.arguments += part
-        return True
-
-
-def completed_edit(chunks: list[object]) -> bool:
-    """Whether parsed chunks carry one complete, schema-valid edit call."""
-    state = _EditState()
-    if not all(state.feed(chunk) for chunk in chunks):
-        return False
-    if state.name != "edit" or state.finish != "tool_calls" or not state.call_id:
-        return False
-    try:
-        check_delta(
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "index": 0,
-                        "id": state.call_id,
-                        "type": "function",
-                        "function": {
-                            "name": state.name,
-                            "arguments": state.arguments,
-                        },
-                    }
-                ],
-            },
-            state.finish,
-            {"edit"},
-        )
-    except (ValueError, RecursionError):
-        return False
-    return True

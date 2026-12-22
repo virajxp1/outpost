@@ -43,9 +43,14 @@ CALL = json.dumps(
 )[1:-1]
 STREAM = (
     ": OPENROUTER PROCESSING\n\n"
-    'data: {"id":"gen-secret","created":7,"model":"m","system_fingerprint":"fp-secret",'
-    f'"choices":[{{"index":0,{CALL}}}]}}\r\n\r\n'
-    'data: {"id":"gen-secret","choices":[],"usage":{"cost":0.00002}}\n\n'
+    'data: {"id":"gen-secret","object":"chat.completion.chunk",'
+    '"created":7,"model":"'
+    + SMOKE.MODEL
+    + '","system_fingerprint":"fp-secret","choices":[{"index":0,'
+    + CALL
+    + "}]}\r\n\r\n"
+    'data: {"id":"gen-secret","object":"chat.completion.chunk","created":7,'
+    '"model":"' + SMOKE.MODEL + '","choices":[],"usage":{"cost":0.00002}}\n\n'
     "data: [DONE]\n\n"
 )
 

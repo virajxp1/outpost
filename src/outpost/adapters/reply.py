@@ -122,7 +122,7 @@ class _Reply:
         delta = choice.delta
         calls = delta.tool_calls or []
         if delta.role not in (None, "assistant") or any(
-            (delta.model_extra or {}).values()
+            value is not None for value in (delta.model_extra or {}).values()
         ):
             raise ValueError("unsupported delta")
         if self.finish is not None and (
@@ -133,15 +133,14 @@ class _Reply:
         for call in calls:
             if not (call.function.name or call.function.arguments or call.id):
                 raise ValueError("empty tool call")
-            # Some providers repeat the ID on every part.
-            if call.function.name or call.id not in (None, self.call_id):
-                if self.name and (
-                    call.function.name
-                    or (call.id is not None and call.id != self.call_id)
-                ):
+            if call.id:
+                if self.call_id and call.id != self.call_id:
                     raise ValueError("second tool call")
-                self.call_id = call.id or self.call_id
-                self.name = call.function.name or self.name
+                self.call_id = self.call_id or call.id
+            if call.function.name:
+                if self.name:
+                    raise ValueError("second tool call")
+                self.name = call.function.name
             self.arguments += call.function.arguments
         self.finish = choice.finish_reason or self.finish
 
@@ -175,9 +174,36 @@ class _Reply:
         )
 
 
+def _json_value(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("Non-finite number")
+        return format(value, "f")
+    if isinstance(value, float):
+        return json.dumps(value, allow_nan=False)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
+        items = cast(list[object], value)
+        return "[" + ",".join(_json_value(item) for item in items) + "]"
+    if isinstance(value, dict):
+        mapping = cast(dict[object, object], value)
+        fields = (
+            json.dumps(str(key)) + ":" + _json_value(item)
+            for key, item in mapping.items()
+        )
+        return "{" + ",".join(fields) + "}"
+    raise TypeError(f"Unsupported value {type(value).__name__}")
+
+
 def event(value: object) -> str:
-    text = json.dumps(value, separators=(",", ":"), default=float)
-    return f"data: {text}\n\n"
+    return f"data: {_json_value(value)}\n\n"
 
 
 def _parse(data: str, invalid: list[str]) -> dict[str, object]:

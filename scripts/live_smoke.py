@@ -18,12 +18,8 @@ from urllib.parse import quote
 
 from outpost.adapters.github_live import installation_token, request, retire
 from outpost.adapters.openrouter import pinned
-from outpost.adapters.openrouter_live import (
-    LiveRouter,
-    check_key,
-    check_route,
-    completed_edit,
-)
+from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
+from outpost.adapters.reply import read_reply
 from outpost.surfaces.cli.client import read_token
 
 MODEL = "anthropic/claude-haiku-5.5"
@@ -126,7 +122,11 @@ def model(args):
     costs = [c["usage"]["cost"] for c in chunks if c.get("usage")]
     if not costs or events[-1] != "data: [DONE]\n\n":
         raise ValueError("The stream has no reported cost or no end marker")
-    if not completed_edit(chunks):
+    try:
+        reply, _ = read_reply(events, MODEL, {"edit"})
+    except (ValueError, RecursionError):
+        reply = None
+    if reply is None:
         raise ValueError(f"The model did not complete an edit call. See {args.out}")
     print(f"PASS model: {len(chunks)} chunks, {costs[-1]} USD, saved {args.out}")
 
