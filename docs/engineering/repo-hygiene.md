@@ -18,6 +18,14 @@ covers the following cases.
   headings and evidence table. Fill in What, Why and Out of scope. Give every
   criterion a result in the second column. Escape literal table pipes with
   a backslash. To check a draft locally, run `PR_BODY_FILE=path/to/draft.md make check`.
+  The same script checks that every requirement links a test file that mentions
+  its ID, and that each test named in a `docs/spec/` verification link exists
+  in the linked test file. [Tests](../../scripts/test_check_spec.rb) cover valid
+  and drifted spec links.
+- In CI, `pytest` fails when any test is skipped, unless its pytest node id is
+  listed with a one-line reason in [`tests/conftest.py`](../../tests/conftest.py).
+  Local runs keep pytest's normal skip behavior. [Tests](../../tests/test_ci_skip_policy.py)
+  cover the skip policy.
 - Workflow files must pass [actionlint](https://github.com/rhysd/actionlint)
   (expressions, contexts and job syntax). `make check` skips this step locally
   when actionlint isn't installed, and CI requires the checksum-verified binary.

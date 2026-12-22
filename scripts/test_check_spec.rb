@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require "fileutils"
+require "tmpdir"
+
 require_relative "check_spec"
 
 template = File.read(".github/pull_request_template.md")
@@ -33,3 +36,87 @@ end
 }.each do |name, body|
   abort "Accepted #{name}" if ChangeSpec.validate(body).empty?
 end
+
+current_link_errors = SpecLinks.validate(".")
+abort "Rejected docs/spec links: #{current_link_errors.join("; ")}" unless current_link_errors.empty?
+
+def write_spec_tree(root, spec, tests)
+  doc = File.join(root, "docs/spec/example.md")
+  FileUtils.mkdir_p(File.dirname(doc))
+  File.write(doc, spec)
+  return unless tests
+
+  test_file = File.join(root, "tests/test_example.py")
+  FileUtils.mkdir_p(File.dirname(test_file))
+  File.write(test_file, tests)
+end
+
+def check_spec_links(label, spec, tests, expected = nil)
+  Dir.mktmpdir do |root|
+    write_spec_tree(root, spec, tests)
+    errors = SpecLinks.validate(root)
+    if expected.nil?
+      abort "Rejected #{label}: #{errors.join("; ")}" unless errors.empty?
+    else
+      abort "Accepted #{label}" if errors.empty?
+      abort "Wrong error for #{label}: #{errors.join("; ")}" unless errors.any? { |error| error.include?(expected) }
+    end
+  end
+end
+
+spec = <<~MD
+  | ID | Behavior | Verification |
+  | --- | --- | --- |
+  | EX-1 | Works. | [test_one, test_two and test_three](../../tests/test_example.py#checks) |
+  | EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |
+MD
+tests = <<~PY
+  # EX-1
+  def test_one():
+      pass
+
+  def test_two():
+      pass
+
+  def test_three():
+      pass
+
+  # EX-2
+  def test_four():
+      pass
+PY
+
+check_spec_links("valid spec links", spec, tests)
+check_spec_links(
+  "renamed test",
+  spec,
+  tests.sub("def test_two", "def test_renamed"),
+  "tests/test_example.py has no test test_two"
+)
+check_spec_links(
+  "missing test file",
+  spec.sub("../../tests/test_example.py#checks", "../../tests/test_missing.py"),
+  tests,
+  "missing test file tests/test_missing.py"
+)
+check_spec_links(
+  "missing test name",
+  spec,
+  tests.sub("def test_three", "def test_other"),
+  "tests/test_example.py has no test test_three"
+)
+check_spec_links(
+  "requirement without a test link",
+  spec.sub(
+    "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |",
+    "| EX-2 | Links a fixture. | None |"
+  ),
+  tests,
+  "requirement EX-2 has no test link"
+)
+check_spec_links(
+  "requirement missing from linked test",
+  spec,
+  tests.sub("# EX-2\n", ""),
+  "requirement EX-2 is not mentioned in any linked test file"
+)
