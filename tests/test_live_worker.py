@@ -12,8 +12,8 @@ from outpost.adapters.compute.docker import ALPINE
 from outpost.adapters.git import BundleError, git
 from outpost.kernel.chat import parse_chat
 from outpost.worker import main, opencode
-from outpost.worker.repository import MAX_TEXT, checkout, editable
-from outpost.worker.tools import TOOLS, live_chat
+from outpost.worker.repository import MAX_REQUEST, MAX_TEXT, checkout, editable
+from outpost.worker.tools import TOOLS, instructions, live_chat
 
 FILES = {
     ".devcontainer.json": json.dumps({"image": ALPINE}),
@@ -158,7 +158,10 @@ def test_refuse_edit(tmp_path: Path, edited: str, answer: bytes) -> None:
         {"-f": "x"},
         {"image.bin": b"\0"},
         {"latin.txt": b"\xff"},
+        {"ctrl.txt": "x\x01y"},
+        {"del.txt": "x\x7fy"},
         {"large.txt": "x" * 4097},
+        {".devcontainer.json": "not json"},
         {f"{n}.txt": "x" * 4096 for n in range(6)},
         {f"{n}.txt": "x" for n in range(37)},
     ],
@@ -170,6 +173,15 @@ def test_unsupported_repository(
     files = {k: v for k, v in (FILES | change).items() if v is not None}
     base, bundle = commit(tmp_path / "source", files)
     with pytest.raises(BundleError):
+        checkout(tmp_path / "objects.git", bundle, base, live=True)
+
+
+# WORKER-8
+def test_long_names_count_toward_limit(tmp_path: Path) -> None:
+    long = "/".join(["a" * 240] * 3) + "/f.txt"
+    extra: dict[str, str | bytes] = {f"{n}/{long}": "x" for n in range(35)}
+    base, bundle = commit(tmp_path / "source", FILES | extra)
+    with pytest.raises(BundleError, match="too large"):
         checkout(tmp_path / "objects.git", bundle, base, live=True)
 
 
@@ -217,4 +229,19 @@ def test_failing_test_may_print(tmp_path: Path, code: int, red: bytes) -> None:
 def test_admitted_text_fits_one_request() -> None:
     body = request(0)
     body["messages"][-1]["content"] = "ж" * (MAX_TEXT // 2)
-    assert len(live_chat(json.dumps(body).encode(), "vendor/model")) < 1 << 16
+    assert len(live_chat(json.dumps(body).encode(), "vendor/model")) < MAX_REQUEST
+
+
+# WORKER-8
+def test_instructions_and_request_are_bounded() -> None:
+    with pytest.raises(ValueError, match="too large"):
+        instructions("x" * MAX_REQUEST, {})
+    body = request(0)
+    body["messages"][-1]["content"] = "x" * MAX_REQUEST
+    with pytest.raises(ValueError, match="too large"):
+        live_chat(json.dumps(body).encode(), "vendor/model")
+
+
+# WORKER-8
+def test_read_file_quotes_name() -> None:
+    assert "'a b.txt'" in main.read_file("a b.txt")

@@ -4,6 +4,7 @@ import hashlib
 import json
 
 from outpost.kernel.chat import unique_fields
+from outpost.worker.repository import MAX_REQUEST, MODEL, TEST, TEST_COMMAND
 
 # SHA-256 of the tool definitions that the pinned OpenCode sends.
 _RECORDED = "dda1157303961168fcf0b86e2a55c3a5997d2c5bbeb8f5b6880e6e5b22ed8048"
@@ -32,7 +33,7 @@ TOOLS = json.dumps(
             oldString={"description": "Exact current text, found once in the file"},
             newString={"description": "Replacement text"},
         ),
-        _tool("shell", "Run the test.", command={"enum": ["sh test.sh"]}),
+        _tool("shell", "Run the test.", command={"enum": [TEST_COMMAND]}),
     ],
     sort_keys=True,
 )
@@ -42,14 +43,13 @@ def live_chat(body: bytes, model: str) -> bytes:
     """Address the approved model and offer it only the narrowed tools."""
     chat = json.loads(body, object_pairs_hook=unique_fields)
     recorded = json.dumps(chat["tools"], sort_keys=True).encode()
-    if (
-        chat["model"] != "synthetic"
-        or hashlib.sha256(recorded).hexdigest() != _RECORDED
-    ):
+    if chat["model"] != MODEL or hashlib.sha256(recorded).hexdigest() != _RECORDED:
         raise ValueError("Unexpected OpenCode request")
     chat.update(model=model, tools=json.loads(TOOLS))
-    # Escaping could triple the size of text that the checkout admitted.
-    return json.dumps(chat, allow_nan=False, ensure_ascii=False).encode()
+    data = json.dumps(chat, allow_nan=False, ensure_ascii=False).encode()
+    if len(data) > MAX_REQUEST:
+        raise ValueError("Model request too large")
+    return data
 
 
 def instructions(prompt: str, files: dict[str, bytes]) -> str:
@@ -57,9 +57,12 @@ def instructions(prompt: str, files: dict[str, bytes]) -> str:
     listing = "\n".join(
         f"--- {name}\n{data.decode()}" for name, data in sorted(files.items())
     )
-    return (
+    text = (
         f"{prompt}\n\nMake one edit call that completes the task in one existing "
-        "file. Then make one shell call with sh test.sh. Send one tool call per "
-        "turn. Then finish with a one-line summary. Do not change test.sh.\n\n"
+        f"file. Then make one shell call with {TEST_COMMAND}. Send one tool call per "
+        f"turn. Then finish with a one-line summary. Do not change {TEST}.\n\n"
         f"The repository contains only these files:\n{listing}"
     )
+    if len(json.dumps(text, ensure_ascii=False).encode()) > MAX_REQUEST - (8 << 10):
+        raise ValueError("Task prompt and repository are too large")
+    return text

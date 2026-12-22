@@ -5,6 +5,7 @@ inside the devcontainer and reach it only through exec streams.
 """
 
 import json
+import shlex
 import sys
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
@@ -20,14 +21,20 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
 from outpost.listeners import pinned_request
 from outpost.worker.opencode import Agent, repair, server
-from outpost.worker.repository import MAX_ANSWER, checkout, editable, proposal
+from outpost.worker.repository import (
+    MAX_ANSWER,
+    TEST_COMMAND,
+    checkout,
+    editable,
+    proposal,
+)
 from outpost.worker.tools import instructions, live_chat
 
 INTERVAL = 5.0
 type Request = Callable[[str, bytes], bytes]
-FAILS = 'sh test.sh >/dev/null; [ "$?" = 1 ] && printf RED'
+FAILS = f'{TEST_COMMAND} >/dev/null; [ "$?" = 1 ] && printf RED'
 # Test the committed files in a fresh directory, not the agent's working copy.
-_TEST = 'cd "$(mktemp -d -p "$PWD")" && tar -xf - && sh test.sh'
+_TEST = f'cd "$(mktemp -d -p "$PWD")" && tar -xf - && {TEST_COMMAND}'
 # The core validates uploads in a container and waits for the model provider.
 _SECONDS = {"base": 120, "model": 600, "checkpoint": 120, "result": 120}
 type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
@@ -35,7 +42,8 @@ type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
 
 def read_file(name: str) -> str:
     """Read one file past the size limit by one byte. Refuse a symbolic link."""
-    return f"[ -f {name} ] && [ ! -L {name} ] && head -c {MAX_ANSWER + 1} {name}"
+    quoted = shlex.quote(name)
+    return f"[ -f {quoted} ] && [ ! -L {quoted} ] && head -c {MAX_ANSWER + 1} {quoted}"
 
 
 class Job(BaseModel):

@@ -3,20 +3,25 @@
 import re
 from pathlib import Path
 
-from outpost.adapters.compute.devcontainer import Snapshot, parse
+from outpost.adapters.compute.devcontainer import DevcontainerError, Snapshot, parse
 from outpost.adapters.git import BundleError, git, index_pack, require_commit
 from outpost.features.bundles import MAX_BASE_BYTES
 
+ANSWER = "answer.txt"
+FIXTURE_SOURCE = ANSWER
+TEST = "test.sh"
+TEST_COMMAND = "sh test.sh"
+MODEL = "synthetic"
 FIXTURE = {
-    "answer.txt": b"wrong\n",
-    "test.sh": b"grep -qx right answer.txt && printf PASS\n",
+    ANSWER: b"wrong\n",
+    TEST: f"grep -qx right {ANSWER} && printf PASS\n".encode(),
 }
 MAX_ANSWER = 4096
 CONFIG = ".devcontainer.json"
-TEST = "test.sh"
 MAX_FILES = 40
 # The model sees every file on every turn, within the core's 64 KiB request.
 MAX_TEXT = 24 << 10
+MAX_REQUEST = 64 << 10
 # Plain names only: no hidden files, options or permission wildcards.
 _PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _MODES = ("100644", "100755")
@@ -37,8 +42,12 @@ def checkout(repo: Path, data: bytes, base: str, *, live: bool = False) -> Snaps
     git(repo, "init", "--bare", "--template=", "--object-format=sha1")
     index_pack(repo, data, len(header))
     require_commit(repo, base)
-    snapshot = _small(repo, base) if live else _fixture(repo, base)
-    if parse(snapshot).commands:
+    try:
+        snapshot = _small(repo, base) if live else _fixture(repo, base)
+        commands = parse(snapshot).commands
+    except DevcontainerError as error:
+        raise BundleError(str(error)) from None
+    if commands:
         raise BundleError("Setup must not modify the test")
     return snapshot
 
@@ -46,11 +55,14 @@ def checkout(repo: Path, data: bytes, base: str, *, live: bool = False) -> Snaps
 def _small(repo: Path, base: str) -> Snapshot:
     """Accept a few plain text files that fit in one model request."""
     form = "--format=%(objectmode) %(objectsize) %(path)"
-    entries = git(repo, "ls-tree", "-r", "-z", form, base).decode().split("\0")[:-1]
-    rows = [entry.split(" ", 2) for entry in entries]
+    try:
+        entries = git(repo, "ls-tree", "-r", "-z", form, base).decode().split("\0")
+    except UnicodeDecodeError:
+        raise BundleError("Expected UTF-8 paths") from None
+    rows = [entry.split(" ", 2) for entry in entries[:-1]]
     if len(rows) > MAX_FILES or any(row[0] not in _MODES for row in rows):
         raise BundleError("Expected a few regular files")
-    if sum(int(size) for _, size, _ in rows) > MAX_TEXT:
+    if sum(int(size) + len(path.encode()) for _, size, path in rows) > MAX_TEXT:
         raise BundleError("Repository too large for one model request")
     files: list[tuple[str, bytes, bool]] = []
     for mode, _, path in rows:
@@ -69,10 +81,13 @@ def _small(repo: Path, base: str) -> Snapshot:
 
 def _require_text(data: bytes) -> None:
     try:
-        if "\0" in data.decode():
-            raise BundleError("Expected text files")
+        text = data.decode()
     except UnicodeDecodeError:
         raise BundleError("Expected UTF-8 files") from None
+    if "\0" in text or any(
+        (ord(char) < 32 and char not in "\t\n") or ord(char) == 127 for char in text
+    ):
+        raise BundleError("Expected text files")
 
 
 def editable(snapshot: Snapshot) -> tuple[str, ...]:
@@ -90,7 +105,7 @@ def _fixture(repo: Path, base: str) -> Snapshot:
     return Snapshot.of(files)
 
 
-def proposal(repo: Path, base: str, answer: bytes, name: str = "answer.txt") -> bytes:
+def proposal(repo: Path, base: str, answer: bytes, name: str = ANSWER) -> bytes:
     """Commit only the agent's edit, preserving the rest of the base tree."""
     _require_text(answer)
     if len(answer) > MAX_ANSWER or answer == git(

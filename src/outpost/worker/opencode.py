@@ -23,6 +23,7 @@ from typing import Any, cast
 from outpost.adapters.compute.devcontainer import Worker
 from outpost.adapters.compute.docker import OPENCODE_ROOT, DockerError
 from outpost.kernel.chat import unique_fields
+from outpost.worker import repository
 
 VERSION = "2.4.6"
 # The arm64 executable, identical in the image and the GitHub release archive.
@@ -33,7 +34,6 @@ HOST = "127.0.0.1"
 API_PORT = 4096
 MODEL_PORT = 4097
 TIMEOUT = 15
-MAX_REQUEST = 65536
 MAX_REPLY = 1 << 20
 LISTEN = "0A"
 ESTABLISHED = "01"
@@ -50,7 +50,7 @@ exec {EXECUTABLE} serve --hostname {HOST} --port {API_PORT} </dev/null
 """
 
 
-def config(sources: Sequence[str] = ("answer.txt",)) -> dict[str, object]:
+def config(sources: Sequence[str] = (repository.FIXTURE_SOURCE,)) -> dict[str, object]:
     return {
         "update": "disable",
         "snapshots": False,
@@ -63,14 +63,14 @@ def config(sources: Sequence[str] = ("answer.txt",)) -> dict[str, object]:
                 {"action": "edit", "resource": source, "effect": "allow"}
                 for source in sources
             ),
-            {"action": "shell", "resource": "sh test.sh", "effect": "allow"},
+            {"action": "shell", "resource": repository.TEST_COMMAND, "effect": "allow"},
         ],
         "providers": {
             "fixture": {
                 "package": "@opencode/ai/providers/openai-compatible",
                 "settings": {"baseURL": f"http://{HOST}:{MODEL_PORT}/v1"},
                 "models": {
-                    "synthetic": {
+                    repository.MODEL: {
                         "capabilities": {"tools": True},
                         "limit": {"context": 65536, "output": 1024},
                     }
@@ -86,7 +86,10 @@ type API = Callable[..., dict[str, Any]]
 def prompt(api: API, text: str) -> str:
     session = api(
         "session",
-        {"title": "Example", "model": {"id": "synthetic", "providerID": "fixture"}},
+        {
+            "title": "Example",
+            "model": {"id": repository.MODEL, "providerID": "fixture"},
+        },
     )["data"]
     path = "session/" + session["id"]
     api(path + "/prompt", {"text": text})
@@ -117,7 +120,7 @@ def _relative(path: object) -> str:
 
 
 def require_success(
-    rows: list[dict[str, Any]], sources: Sequence[str] = ("answer.txt",)
+    rows: list[dict[str, Any]], sources: Sequence[str] = (repository.FIXTURE_SOURCE,)
 ) -> str:
     """Return the one edited file."""
     match rows:
@@ -131,7 +134,7 @@ def require_success(
                         "name": "shell",
                         "state": {
                             "status": "completed",
-                            "input": {"command": "sh test.sh"},
+                            "input": {"command": repository.TEST_COMMAND},
                             "metadata": {"exit": code, "truncated": False},
                             "content": [{"type": "text", "text": "PASS"}],
                         },
@@ -264,7 +267,7 @@ class Agent:
 
     def _receive(self, connection: subprocess.Popen[bytes]) -> bytes:
         pipe = BufferedReader(Pipe(connection, self.process))
-        line = pipe.readline(MAX_REQUEST)
+        line = pipe.readline(repository.MAX_REQUEST)
         try:
             headers = parse_headers(pipe)
             length = int(headers["Content-Length"] or 0)
@@ -273,7 +276,7 @@ class Agent:
         if (
             line != b"POST /v1/chat/completions HTTP/1.1\r\n"
             or "Authorization" in headers
-            or not 0 < length <= MAX_REQUEST
+            or not 0 < length <= repository.MAX_REQUEST
         ):
             raise OSError("Unexpected model request")
         body = pipe.read(length)
@@ -314,7 +317,7 @@ class Agent:
 
 @contextmanager
 def server(
-    worker: Worker, sources: Sequence[str] = ("answer.txt",)
+    worker: Worker, sources: Sequence[str] = (repository.FIXTURE_SOURCE,)
 ) -> Generator[Agent]:
     """Start the pinned executable. The launch must have mounted its image."""
     digest = worker.run(("sha256sum", EXECUTABLE)).decode()
@@ -344,7 +347,7 @@ def repair(
     agent: Agent,
     text: str,
     model: Callable[[bytes], bytes],
-    sources: Sequence[str] = ("answer.txt",),
+    sources: Sequence[str] = (repository.FIXTURE_SOURCE,),
 ) -> str:
     """Require the recorded edit and test. Only its three turns are supported."""
     path = agent.exchange(text, 3, model)
