@@ -1,0 +1,231 @@
+import subprocess
+import sys
+from collections.abc import Generator
+from contextlib import contextmanager
+from io import BufferedReader
+from typing import Any, cast
+
+import pytest
+
+from outpost.adapters.compute.devcontainer import Worker
+from outpost.worker import opencode
+from outpost.worker.opencode import Agent, require_success, server
+
+SERVE = "server listening on http://127.0.0.1:4096"
+DIGEST = "eba88cd0ad9a9ef3064538972f8fe581f3ddfb979233c37a698df57bd06a15c9"
+LISTENING = b"header\n 0: 0100007F:1001 00000000:0000 0A\n"
+
+
+def http(body: str, status: str = "200 OK") -> str:
+    return f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n\r\n{body}"
+
+
+def post(
+    headers: str = "", path: str = "/v1/chat/completions", body: str = "chat"
+) -> str:
+    head = f"POST {path} HTTP/1.1\r\nContent-Length: {len(body)}\r\n"
+    return f"{head}{headers}\r\n{body}"
+
+
+class Container:
+    """Replace each exec with a local process that emits a fixed output."""
+
+    def __init__(self, serve: str, api: str = "", model: str = "") -> None:
+        self.outputs = {"sh": serve, "nc": api, "nc -l": model}
+        self.digest = DIGEST
+        self.commands: list[tuple[str, ...]] = []
+
+    def run(self, command: tuple[str, ...]) -> bytes:
+        self.commands.append(command)
+        if command[0] == "sha256sum":
+            return f"{self.digest}  {command[1]}\n".encode()
+        return LISTENING
+
+    @contextmanager
+    def stream(self, command: tuple[str, ...]) -> Generator[subprocess.Popen[bytes]]:
+        self.commands.append(command)
+        key = "nc -l" if "-l" in command else command[0]
+        script = "import sys; print(end=sys.argv[1], flush=True); sys.stdin.read()"
+        with subprocess.Popen(
+            [sys.executable, "-c", script, self.outputs[key]],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+        ) as process:
+            try:
+                yield process
+            finally:
+                process.kill()
+
+    def worker(self) -> Worker:
+        return cast(Worker, cast(Any, self))
+
+
+# WORKER-1
+def test_server() -> None:
+    container = Container(f"42\n{SERVE}\n", http('{"version":"2.4.6"}'))
+    with server(container.worker()) as agent:
+        assert agent.pid == "42"
+        assert not any(
+            agent.password in arg for command in container.commands for arg in command
+        )
+    assert container.commands[-1] == ("kill", "-9", "42")
+    assert agent.process.poll() is not None
+
+
+# WORKER-1
+@pytest.mark.parametrize(
+    ("serve", "version", "error"),
+    [
+        ("\n", "2.4.6", "process ID"),
+        ("42\nserver listening on http://0.0.0.0:4096\n", "2.4.6", "loopback"),
+        (f"42\n{SERVE}\n", "2.4.7", "version"),
+    ],
+)
+def test_pin_required(serve: str, version: str, error: str) -> None:
+    container = Container(serve, http(f'{{"version":"{version}"}}'))
+    with pytest.raises(OSError, match=error), server(container.worker()):
+        pytest.fail("unapproved server accepted")
+
+
+# WORKER-1
+def test_checksum() -> None:
+    container = Container(f"42\n{SERVE}\n", http('{"version":"2.4.6"}'))
+    container.digest = "0" * 64
+    with pytest.raises(OSError, match="SHA-256"), server(container.worker()):
+        pytest.fail("unapproved executable accepted")
+    # Verify the file that would run, before starting it.
+    assert container.commands == [("sha256sum", "/opt/opencode/usr/local/bin/opencode")]
+
+
+@contextmanager
+def running(container: Container) -> Generator[Agent]:
+    with container.stream(("sh",)) as process:
+        yield Agent(container.worker(), "42", process, "secret")
+
+
+# WORKER-5
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ("junk\r\n\r\n", "Invalid"),
+        (http("{"), "Invalid"),
+        (http("{}", "500 Error"), "returned 500"),
+        (http("{}" + " " * 63), "Oversized"),
+    ],
+)
+def test_bad_reply(reply: str, error: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(opencode, "MAX_REPLY", 64)
+    with running(Container("", reply)) as agent, pytest.raises(OSError, match=error):
+        agent.api("info")
+
+
+# WORKER-5
+def test_model_request() -> None:
+    seen: list[bytes] = []
+
+    def reply(body: bytes) -> bytes:
+        seen.append(body)
+        return b"stream"
+
+    container = Container("", http('{"data":{"id":"ses_1"}}'), post())
+    with running(container) as agent:
+        assert agent.exchange("repair", 2, reply) == "session/ses_1"
+    assert seen == [b"chat", b"chat"]
+    # The first listener opens before the prompt, the second before the reply.
+    execs = [c for c in container.commands if c[0] == "nc"]
+    assert ["-l" in command for command in execs] == [True, False, False, True]
+
+
+# WORKER-5
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        post("Authorization: Bearer x\r\n"),
+        post(path="/v1/models"),
+        post(body="x" * 65537),
+        post(body=""),
+        post().replace("Content-Length: 4", "Content-Length: x"),
+        "junk",
+    ],
+)
+def test_bad_model_request(request_text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(opencode, "TIMEOUT", 1)
+    container = Container("", http('{"data":{"id":"ses_1"}}'), request_text)
+
+    def reply(body: bytes) -> bytes:
+        pytest.fail("invalid request forwarded")
+
+    with running(container) as agent, pytest.raises(OSError):
+        agent.exchange("repair", 1, reply)
+
+
+# WORKER-5
+def test_trickle(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(opencode, "TIMEOUT", 0.3)
+    script = "import time\nwhile True: print(end='x', flush=True); time.sleep(0.02)"
+    with (
+        subprocess.Popen(
+            [sys.executable, "-c", script], stdout=subprocess.PIPE, bufsize=0
+        ) as process,
+        BufferedReader(opencode.Pipe(process, process)) as pipe,
+    ):
+        try:
+            with pytest.raises(TimeoutError):
+                pipe.read(10_000)
+        finally:
+            process.kill()
+
+
+# WORKER-5
+def test_agent_death() -> None:
+    container = Container("", http('{"data":{"id":"ses_1"}}'))
+    with running(container) as agent:
+        agent.process.kill()
+        agent.process.wait()
+        assert agent.exited()
+        with pytest.raises(OSError, match="OpenCode stopped$"):
+            agent.exchange("repair", 1, lambda _: b"")
+
+
+# WORKER-1
+@pytest.mark.parametrize("exit_code", [0, 1, False])
+def test_requires_tool_success(exit_code: object) -> None:
+    rows: list[dict[str, object]] = [
+        {"type": "idle", "outcome": "succeeded"},
+        {"type": "assistant", "finish": "stop"},
+        {
+            "type": "assistant",
+            "content": [
+                {
+                    "name": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "sh test.sh"},
+                        "metadata": {"exit": exit_code, "truncated": False},
+                        "content": [{"type": "text", "text": "PASS"}],
+                    },
+                }
+            ],
+        },
+        {
+            "type": "assistant",
+            "content": [
+                {
+                    "name": "edit",
+                    "state": {
+                        "status": "completed",
+                        "input": {"path": "answer.txt"},
+                    },
+                }
+            ],
+        },
+        {"type": "user"},
+    ]
+    if type(exit_code) is not int or exit_code != 0:
+        with pytest.raises(OSError):
+            require_success(rows)
+    else:
+        require_success(rows)
+    with pytest.raises(OSError):
+        require_success([rows[0], rows[1], rows[-1]])

@@ -2,6 +2,10 @@
 
 ## Runnable surface
 
+The [local worker check](../spec/worker.md) runs the pinned agent inside
+the repository devcontainer, connects it to the core over exec streams and
+tests the proposed fixture answer there.
+
 The [CLI](../../src/outpost/surfaces/cli/__init__.py) reads its version from
 installed package metadata. [Contract tests](../../tests/test_cli.py) exercise
 the console script. The [offline task engine](../spec/tasks.md)
@@ -15,9 +19,9 @@ repository and mirrors its default branch privately. The
 privately and runs Git in a disposable, resource-limited container with no
 host mounts. Base export uses a separate container with read-only access
 to the trusted object directory. The optional scripted repair
-connects these checks. No autonomous agent, cloud deployment or model client
-runs yet. Installing and testing the command requires no GitHub App,
-cloud project or paid model access. The [roadmap](../product/roadmap.md)
+connects these checks. No cloud deployment or live model client runs yet.
+Installing and testing the command requires no GitHub App, cloud project
+or paid model access. The [roadmap](../product/roadmap.md)
 describes the path from local execution to phone controls.
 
 ## Design for the first task

@@ -1,0 +1,324 @@
+"""Drive the pinned server inside the session's devcontainer.
+
+The container has no network. Every HTTP exchange crosses a core-initiated
+exec stream: requests to the server through a client, and model requests
+from the agent through a listener on the container's loopback interface.
+"""
+
+import base64
+import json
+import os
+import re
+import secrets
+import select
+import subprocess
+import time
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
+from http.client import HTTPException, HTTPResponse, parse_headers
+from io import BufferedReader, RawIOBase
+from typing import Any, cast
+
+from outpost.adapters.compute.devcontainer import Worker
+from outpost.adapters.compute.docker import OPENCODE_ROOT, DockerError
+from outpost.kernel.chat import unique_fields
+
+VERSION = "2.4.6"
+# The arm64 executable, identical in the image and the GitHub release archive.
+EXECUTABLE = f"{OPENCODE_ROOT}/usr/local/bin/opencode"
+SHA256 = "eba88cd0ad9a9ef3064538972f8fe581f3ddfb979233c37a698df57bd06a15c9"
+HOST = "127.0.0.1"
+API_PORT = 4096
+MODEL_PORT = 4097
+TIMEOUT = 15
+MAX_REQUEST = 65536
+MAX_REPLY = 1 << 20
+LISTEN = "0A"
+ESTABLISHED = "01"
+
+_START = f"""
+IFS= read -r OPENCODE_SERVER_PASSWORD
+IFS= read -r OPENCODE_CONFIG_CONTENT
+export OPENCODE_SERVER_PASSWORD OPENCODE_CONFIG_CONTENT
+export TMPDIR="$PWD" SHELL=/bin/sh LD_LIBRARY_PATH={OPENCODE_ROOT}/usr/lib
+export OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1
+export OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_PROJECT_CONFIG=1
+echo $$
+exec {EXECUTABLE} serve --hostname {HOST} --port {API_PORT} </dev/null
+"""
+
+
+def config() -> dict[str, object]:
+    return {
+        "update": "disable",
+        "snapshots": False,
+        "formatter": False,
+        "lsp": False,
+        "agents": {"build": {"system": "Perform the requested edit and test."}},
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "edit", "resource": "answer.txt", "effect": "allow"},
+            {"action": "shell", "resource": "sh test.sh", "effect": "allow"},
+        ],
+        "providers": {
+            "fixture": {
+                "package": "@opencode/ai/providers/openai-compatible",
+                "settings": {"baseURL": f"http://{HOST}:{MODEL_PORT}/v1"},
+                "models": {
+                    "synthetic": {
+                        "capabilities": {"tools": True},
+                        "limit": {"context": 65536, "output": 1024},
+                    }
+                },
+            }
+        },
+    }
+
+
+type API = Callable[..., dict[str, Any]]
+
+
+def prompt(api: API, text: str) -> str:
+    session = api(
+        "session",
+        {"title": "Example", "model": {"id": "synthetic", "providerID": "fixture"}},
+    )["data"]
+    path = "session/" + session["id"]
+    api(path + "/prompt", {"text": text})
+    return path
+
+
+def messages(api: API, path: str, outcome: str) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        rows = api(path + "/message")["data"]
+        if rows and rows[0]["type"] == "idle":
+            if rows[0]["outcome"] != outcome:
+                raise OSError("Unexpected session outcome")
+            return rows
+        time.sleep(0.05)
+    raise TimeoutError("Session did not return to idle")
+
+
+def require_success(rows: list[dict[str, Any]]) -> None:
+    match rows:
+        case [
+            {"type": "idle", "outcome": "succeeded"},
+            {"type": "assistant", "finish": "stop"},
+            {
+                "type": "assistant",
+                "content": [
+                    {
+                        "name": "shell",
+                        "state": {
+                            "status": "completed",
+                            "input": {"command": "sh test.sh"},
+                            "metadata": {"exit": code, "truncated": False},
+                            "content": [{"type": "text", "text": "PASS"}],
+                        },
+                    }
+                ],
+            },
+            {
+                "type": "assistant",
+                "content": [
+                    {
+                        "name": "edit",
+                        "state": {
+                            "status": "completed",
+                            "input": {"path": "answer.txt"},
+                        },
+                    }
+                ],
+            },
+            {"type": "user"},
+        ] if type(code) is int and code == 0:
+            return
+        case _:
+            raise OSError("Expected a completed edit and successful test")
+
+
+class Pipe(RawIOBase):
+    """Bound reads from a stream and stop once the agent exits."""
+
+    def __init__(
+        self, process: subprocess.Popen[bytes], server: subprocess.Popen[bytes]
+    ) -> None:
+        assert process.stdout is not None
+        self._fd = process.stdout.fileno()
+        self._server = server
+        self._deadline = time.monotonic() + TIMEOUT
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any, /) -> int:
+        ready = False
+        while not ready:
+            # Check on every pass so a slow trickle cannot extend the deadline.
+            if time.monotonic() > self._deadline:
+                raise TimeoutError("OpenCode timed out")
+            ready = bool(select.select([self._fd], [], [], 0.05)[0])
+            if not ready and self._server.poll() is not None:
+                raise OSError("OpenCode stopped")
+        data = os.read(self._fd, len(buffer))
+        buffer[: len(data)] = data
+        return len(data)
+
+
+@dataclass
+class _Channel:
+    """The one socket method that HTTPResponse needs."""
+
+    pipe: Any
+
+    def makefile(self, mode: str) -> Any:
+        return self.pipe
+
+
+def _send(process: subprocess.Popen[bytes], data: bytes) -> None:
+    assert process.stdin is not None
+    process.stdin.write(data)
+
+
+@dataclass
+class Agent:
+    worker: Worker
+    pid: str
+    process: subprocess.Popen[bytes]
+    password: str
+
+    def exited(self) -> bool:
+        return self.process.poll() is not None
+
+    def kill(self) -> None:
+        self.process.kill()
+        # The process or the whole container may already be gone.
+        with suppress(DockerError):
+            self.worker.run(("kill", "-9", self.pid))
+
+    def api(self, path: str, data: object = None) -> dict[str, Any]:
+        body = b"" if data is None else json.dumps(data).encode()
+        auth = base64.b64encode(f"opencode:{self.password}".encode()).decode()
+        head = (
+            f"{'GET' if data is None else 'POST'} /api/{path} HTTP/1.1\r\n"
+            f"Host: {HOST}\r\nConnection: close\r\nAuthorization: Basic {auth}\r\n"
+            f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+        )
+        # Keep stdin open. The server drops a half-closed connection.
+        with self.worker.stream(("nc", HOST, str(API_PORT))) as client:
+            _send(client, head.encode() + body)
+            pipe = BufferedReader(Pipe(client, self.process))
+            response = HTTPResponse(cast(Any, _Channel(pipe)))
+            try:
+                response.begin()
+                reply = response.read(MAX_REPLY + 1)
+            except HTTPException:
+                raise OSError("Invalid OpenCode reply") from None
+        if response.status != 200:
+            raise OSError(f"{path} returned {response.status}")
+        if len(reply) > MAX_REPLY:
+            raise OSError("Oversized OpenCode reply")
+        try:
+            return json.loads(reply, object_pairs_hook=unique_fields)
+        except ValueError:
+            raise OSError("Invalid OpenCode reply") from None
+
+    def wait_model_socket(self, state: str, *, present: bool = True) -> None:
+        """Wait until the container's model port has, or has left, a TCP state."""
+        local = f"0100007F:{MODEL_PORT:04X}"
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            table = self.worker.run(("cat", "/proc/net/tcp")).decode()
+            rows = [line.split() for line in table.splitlines()[1:]]
+            if present == any(row[1] == local and row[3] == state for row in rows):
+                return
+            time.sleep(0.02)
+        raise TimeoutError("Model socket did not reach the expected state")
+
+    @contextmanager
+    def _listen(self) -> Generator[subprocess.Popen[bytes]]:
+        command = ("nc", "-l", "-s", HOST, "-p", str(MODEL_PORT))
+        with self.worker.stream(command) as listener:
+            self.wait_model_socket(LISTEN)
+            yield listener
+
+    def _receive(self, connection: subprocess.Popen[bytes]) -> bytes:
+        pipe = BufferedReader(Pipe(connection, self.process))
+        line = pipe.readline(MAX_REQUEST)
+        try:
+            headers = parse_headers(pipe)
+            length = int(headers["Content-Length"] or 0)
+        except (HTTPException, ValueError):
+            raise OSError("Invalid model request") from None
+        if (
+            line != b"POST /v1/chat/completions HTTP/1.1\r\n"
+            or "Authorization" in headers
+            or not 0 < length <= MAX_REQUEST
+        ):
+            raise OSError("Unexpected model request")
+        body = pipe.read(length)
+        if len(body) != length:
+            raise OSError("Interrupted model request")
+        return body
+
+    def exchange(
+        self,
+        text: str,
+        turns: int,
+        reply: Callable[[bytes], bytes],
+        *,
+        hold: Callable[[str], None] = lambda _: None,
+    ) -> str:
+        """Prompt a new session and answer exactly this many model requests.
+
+        Call hold with the session path before ending each reply.
+        """
+        with ExitStack() as stack:
+            waiting = [stack.enter_context(self._listen())]
+            path = prompt(self.api, text)
+            for turn in range(turns):
+                connection = waiting.pop()
+                body = self._receive(connection)
+                if turn + 1 < turns:
+                    # Listen again before the agent can send its next request.
+                    waiting.append(stack.enter_context(self._listen()))
+                head = b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+                _send(connection, head + reply(body))
+                hold(path)
+                assert connection.stdin is not None
+                connection.stdin.close()
+        return path
+
+
+@contextmanager
+def server(worker: Worker) -> Generator[Agent]:
+    """Start the pinned executable. The launch must have mounted its image."""
+    digest = worker.run(("sha256sum", EXECUTABLE)).decode()
+    if digest.split()[:1] != [SHA256]:
+        raise OSError(f"Expected the SHA-256 of OpenCode {VERSION} for Linux arm64")
+    password = secrets.token_urlsafe()
+    with worker.stream(("sh", "-c", _START)) as process:
+        # Pass both through stdin to keep them out of host process listings.
+        _send(process, f"{password}\n{json.dumps(config())}\n".encode())
+        pipe = BufferedReader(Pipe(process, process))
+        pid = pipe.readline(16).decode().strip()
+        if not re.fullmatch("[1-9][0-9]*", pid):
+            raise OSError("Expected the OpenCode process ID")
+        agent = Agent(worker, pid, process, password)
+        try:
+            line = pipe.readline(512).decode().strip()
+            if line != f"server listening on http://{HOST}:{API_PORT}":
+                raise OSError("OpenCode did not announce its loopback port")
+            if agent.api("info")["version"] != VERSION:
+                raise OSError("Unexpected server version")
+            yield agent
+        finally:
+            agent.kill()
+
+
+def repair(agent: Agent, text: str, model: Callable[[bytes], bytes]) -> None:
+    """Require the recorded edit and test. Only its three turns are supported."""
+    path = agent.exchange(text, 3, model)
+    require_success(messages(agent.api, path, "succeeded"))

@@ -3,16 +3,14 @@
 import hashlib
 import json
 import runpy
-import socket
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 TRACE = Path(__file__).parent / "fixtures/opencode/trace.json"
-SYSTEM_SHA256 = "4e85bcf169fd7af571eccf0ff2d5c3f63369d0dccb0ae264f61949c662bbbdc4"
-TOOLS_SHA256 = "4af446d64ea6a910a36e69ba901f30e7bdca161df458010de12becfd09e5fc0c"
+SYSTEM_SHA256 = "7e9538537ecf8afdf43c0f76067caefa0dbd2cd1b1b419d92c895f793d73e166"
+TOOLS_SHA256 = "dda1157303961168fcf0b86e2a55c3a5997d2c5bbeb8f5b6880e6e5b22ed8048"
 EDIT = {"path": "answer.txt", "oldString": "wrong", "newString": "right"}
 
 
@@ -230,22 +228,13 @@ def test_reject_changed_context(content: object) -> None:
         replay(trace)
 
 
-def test_capture_duplicate(tmp_path: Path) -> None:
+def test_capture_duplicate() -> None:
     script = TRACE.parents[3] / "scripts/record_opencode.py"
-    exchange = runpy.run_path(str(script))["exchange"]
+    capture = runpy.run_path(str(script))["capture"]
     trace = load_trace()
     request = trace["calls"][0]["request"] | {"tools": trace["tools"]}
     body = b'{"model":"unexpected",' + json.dumps(request).encode()[1:]
-    client, server = socket.socketpair()
-    with client, server:
-        client.settimeout(3)
-        client.sendall(
-            b"POST /v1/chat/completions HTTP/1.0\r\n"
-            + f"Content-Length: {len(body)}\r\n\r\n".encode()
-            + body
-        )
-        provider = SimpleNamespace(get_request=lambda: (server, ("localhost", 0)))
-        capture: dict[str, object] = {"calls": []}
-        with pytest.raises(ValueError, match="Duplicate JSON field"):
-            exchange(provider, capture, tmp_path)
-        assert capture == {"calls": []}
+    recording: dict[str, object] = {"calls": []}
+    with pytest.raises(ValueError, match="Duplicate JSON field"):
+        capture(recording, body)
+    assert recording == {"calls": []}

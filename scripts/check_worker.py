@@ -1,0 +1,301 @@
+"""Exercise the agent in its devcontainer with offline core routes."""
+
+import asyncio
+import json
+import sys
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass, field
+from itertools import pairwise
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+
+from outpost.adapters.compute import docker
+from outpost.adapters.compute.devcontainer import launch
+from outpost.adapters.git import git
+from outpost.adapters.openrouter import OpenRouter
+from outpost.app import Core
+from outpost.kernel.tasks import State, TaskRequest
+from outpost.worker.main import run
+from outpost.worker.opencode import EXECUTABLE
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from support_chat import TRACE  # noqa: E402
+from test_openrouter import events  # noqa: E402
+from test_repositories import BRANCH, POLICY, REPO, Fixture  # noqa: E402
+from test_runner import Fake  # noqa: E402
+from test_worker_repository import fixture  # noqa: E402
+
+
+def repository(root):
+    base, _ = fixture(root)
+    git(root, "branch", BRANCH, base)
+    remote = Fixture(base)
+    remote.bundle = git(
+        root, "bundle", "create", "--version=2", "-", f"refs/heads/{BRANCH}"
+    )
+    return remote.app()
+
+
+class Local(Fake):
+    """The core owns the Docker lifetime, even if the agent dies."""
+
+    def __init__(self, stack):
+        super().__init__()
+        self.stack = stack
+
+    def boot(self, snapshot):
+        self.worker = self.stack.enter_context(launch(snapshot, opencode=True))
+        return nullcontext(self.worker)
+
+    def delete(self, session_id):
+        self.stack.close()
+        super().delete(session_id)
+
+    def publish(self, work):
+        raise OSError("no publication in this check")
+
+    def present(self):
+        return (
+            docker._call(
+                "--host",
+                self.worker.host,
+                "ps",
+                "-aq",
+                "--no-trunc",
+                f"--filter=id={self.worker.container_id}",
+            )
+            == self.worker.container_id
+        )
+
+
+def inspect_agent(agent):
+    """The agent must be the pinned Linux build in a container without a network."""
+    worker = agent.worker
+    details = json.loads(
+        docker._call("--host", worker.host, "inspect", worker.container_id)
+    )[0]
+    assert details["HostConfig"]["NetworkMode"] == "none"
+    assert details["Config"]["Image"] == docker.ALPINE
+    (mount,) = [m for m in details["Mounts"] if m["Type"] != "tmpfs"]
+    assert mount["Type"] == "image" and not mount["RW"]
+    assert mount["Name"] == docker.OPENCODE_IMAGE
+    executable = worker.run(("readlink", f"/proc/{agent.pid}/exe")).decode().strip()
+    assert executable == EXECUTABLE
+    environment = worker.run(("cat", f"/proc/{agent.pid}/environ"))
+    assert b"OUTPOST" not in environment and b"TOKEN" not in environment
+    print(f"agent: PID {agent.pid} in container {worker.container_id[:12]}, no network")
+
+
+def kill_in_container(agent):
+    agent.worker.run(("kill", "-9", agent.pid))
+    agent.process.wait(timeout=10)
+
+
+async def cancel_transfer(core, path, auth, data):
+    """Cancel only once the API has consumed part of the actual final bundle."""
+    chunks = iter(((True, data[:64]), (False, data[64:])))
+    sent = []
+
+    async def receive():
+        first, chunk = next(chunks)
+        if not first:
+            core.runner.engine.cancel(1)
+        return dict(type="http.request", body=chunk, more_body=first)
+
+    async def send(message):
+        sent.append(message)
+
+    scope = dict(
+        type="http",
+        method="POST",
+        path=path,
+        query_string=b"",
+        headers=[(b"authorization", auth.encode())],
+    )
+    await core.worker(scope, receive, send)
+    assert sent[0]["status"] == 401
+    raise PermissionError("cancelled")
+
+
+def expected(scenario, record, error):
+    denied = isinstance(error, PermissionError)
+    if scenario == "kill":
+        return record.killed and not denied
+    return denied and str(error) == {"refuse": "model", "cancel": "cancelled"}.get(
+        scenario
+    )
+
+
+def drive(core, backend, prompt, scenario, record):
+    """Run the worker over the core's HTTP surface and return a closed session."""
+    job, token = backend.launches[0]
+    path = f"/tasks/1/{job.session_id}/"
+    auth = "Bearer " + token.get_secret_value()
+    client = TestClient(core.worker, headers={"Authorization": auth})
+
+    def request(action, data):
+        if action == "result" and scenario == "cancel":
+            asyncio.run(cancel_transfer(core, path + action, auth, data))
+        response = client.request(
+            "GET" if action == "base" else "POST", path + action, content=data
+        )
+        if response.status_code != 200:
+            record.refused.append((action, response.status_code))
+            denied = response.status_code < 500
+            raise (PermissionError if denied else OSError)(action)
+        if action == "heartbeat":
+            record.beats.append(monotonic())
+        return response.content
+
+    def started(agent):
+        inspect_agent(agent)
+        record.agents.append(agent)
+
+    try:
+        run(
+            request,
+            job.base,
+            prompt,
+            started=started,
+            launch=backend.boot,
+            activity=lambda: record.activity.append(monotonic()),
+        )
+    except OSError as error:
+        if not expected(scenario, record, error):
+            raise
+    else:
+        assert scenario == "success"
+    finally:
+        # The core hides provider failures from the worker. Surface them here.
+        if record.failure:
+            raise record.failure
+    return job, lambda: client.post(path + "heartbeat").status_code
+
+
+@dataclass
+class Record:
+    agents: list = field(default_factory=list)
+    activity: list = field(default_factory=list)
+    calls: list = field(default_factory=list)
+    beats: list = field(default_factory=list)
+    refused: list = field(default_factory=list)
+    killed: bool = False
+    failure: BaseException | None = None
+
+
+def check(root, backend, scenario):
+    record = Record()
+    source = root / "source"
+    core = Core(
+        root / "queue",
+        SecretStr("a" * 32),
+        POLICY,
+        repository(source),
+        backend,
+        {},
+        chat_routes={"synthetic": provider(scenario, record)},
+    )
+    engine = core.runner.engine
+    engine.set_daily_budget(500)
+    task = TaskRequest(
+        repository=REPO,
+        prompt="Fix answer.txt and run sh test.sh.",
+        budget_cents=1 if scenario == "refuse" else 500,
+        time_limit_seconds=300,
+    )
+    engine.submit(task)
+    core.runner.tick()
+    job, contact = drive(core, backend, task.prompt, scenario, record)
+    assert len(record.agents) == 1
+    if scenario == "kill":
+        assert len(record.calls) == 1 and engine.get(1).state == State.RUNNING
+        with patch.object(
+            engine, "_clock", return_value=engine.get(1).last_contact + 60
+        ):
+            core.runner.tick()
+    if scenario == "refuse":
+        assert not record.calls and record.refused == [("model", 403)]
+    expected = {
+        "success": State.SHIPPING,
+        "kill": State.LOST,
+        "refuse": State.EXPIRED,
+        "cancel": State.CANCELLED,
+    }[scenario]
+    assert engine.get(1).state == expected
+    assert contact() == 401
+    verify_result(scenario, engine, source, job, record, backend)
+    if scenario != "kill":
+        assert backend.present()
+        core.runner.tick()
+    assert backend.deleted == [job.session_id] and not backend.present()
+    print(f"{scenario}: {engine.get(1).state}, token denied, container removed")
+
+
+def verify_result(scenario, engine, root, job, record, backend):
+    work = engine.accepted_work(1)
+    if scenario != "success":
+        assert work is None
+        return
+    assert backend.worker.run(("sh", "test.sh")) == b"PASS"
+    # The agent's own tool results reached the provider.
+    _, edited, tested = (call["messages"][-1]["content"] for call in record.calls)
+    assert edited == "Edited answer.txt (1 replacement)" and tested == "PASS"
+    assert len(record.activity) == 3
+    print("devcontainer test: exit 1 before OpenCode, PASS after its edit")
+    assert work and work.tip == engine.checkpoint(1).tip
+    git(root, "bundle", "unbundle", "-", data=work.data)
+    assert git(root, "rev-parse", work.tip + "^").decode().strip() == job.base
+    assert git(root, "show", work.tip + ":answer.txt") == b"right\n"
+    print(f"validated {job.base} -> {work.tip}")
+
+
+def provider(scenario, record):
+    def upstream(encoded, abort):
+        try:
+            return respond(encoded, abort)
+        except BaseException as error:
+            record.failure = error
+            raise
+
+    def respond(encoded, abort):
+        index = len(record.calls)
+        record.calls.append(json.loads(encoded))
+        if scenario == "kill":
+            kill_in_container(record.agents[0])
+            before = len(record.beats)
+            assert not abort.wait(6)
+            assert len(record.beats) == before
+            record.killed = True
+            print("dead agent: no heartbeat during its model call")
+        if scenario == "success" and index == 0:
+            start = monotonic()
+            before = len(record.activity)
+            assert not abort.wait(10.5)
+            assert before == len(record.activity) == 1
+            during = [t for t in record.beats if t >= start]
+            assert len(during) >= 2
+            assert all(4.5 <= b - a <= 5.5 for a, b in pairwise(during))
+            print(f"slow model: {during[1] - during[0]:.2f}s heartbeat, no activity")
+        return events(index)
+
+    return OpenRouter(
+        "fixture",
+        True,
+        json.dumps(TRACE["tools"], sort_keys=True),
+        1024,
+        1000,
+        1000,
+        len,
+        upstream,
+    )
+
+
+if __name__ == "__main__":
+    for scenario in ("success", "kill", "refuse", "cancel"):
+        with TemporaryDirectory() as directory, ExitStack() as stack:
+            check(Path(directory), Local(stack), scenario)

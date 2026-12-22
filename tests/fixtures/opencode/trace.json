@@ -5,7 +5,7 @@
         "max_completion_tokens": 1024,
         "messages": [
           {
-            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: darwin\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
+            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: linux\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
             "role": "system"
           },
           {
@@ -26,7 +26,7 @@
         "max_completion_tokens": 1024,
         "messages": [
           {
-            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: darwin\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
+            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: linux\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
             "role": "system"
           },
           {
@@ -66,7 +66,7 @@
         "max_completion_tokens": 1024,
         "messages": [
           {
-            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: darwin\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
+            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: linux\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
             "role": "system"
           },
           {
@@ -125,7 +125,7 @@
         "max_completion_tokens": 1024,
         "messages": [
           {
-            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: darwin\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
+            "content": "Perform the requested edit and test.\n# Your Model\n- Name: synthetic\n- Provider ID: fixture\n- Model ID: synthetic\nToday's date: <date>\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: /fixture\n  Workspace root folder: /fixture\n  Is directory a git repo: no\n  Platform: linux\n  Prefer /fixture/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.\n</env>",
             "role": "system"
           },
           {
@@ -234,7 +234,7 @@
     },
     {
       "function": {
-        "description": "Execute a shell command and return its output. Commands run on macOS using bash. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
+        "description": "Execute a shell command and return its output. Commands run on Linux using sh. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. When output is large, the full result is saved to a file and a truncated preview is returned. Rely on automatic truncation unless filtering the output is more useful. Commands still running after their timeout move to the background. Background commands return immediately, and you will be notified when they complete. The current session ID is available in the OPENCODE_SESSION_ID environment variable.",
         "name": "shell",
         "parameters": {
           "additionalProperties": false,

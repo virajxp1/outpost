@@ -271,29 +271,51 @@ class Worker:
     container_id: str
     active: bool = True
 
-    def run(self, command: tuple[str, ...], *, data: bytes = b"") -> bytes:
+    def _command(self, command: tuple[str, ...]) -> list[str]:
         if not self.active:
             raise DockerError("inactive session")
-        return _exec(
-            [
-                "docker",
-                "--host",
-                self.host,
-                "exec",
-                "-i",
-                "-w",
-                "/workspace",
-                self.container_id,
-                *command,
-            ],
-            data,
-        )
+        return [
+            "docker",
+            "--host",
+            self.host,
+            "exec",
+            "-i",
+            "-w",
+            "/workspace",
+            self.container_id,
+            *command,
+        ]
+
+    def run(self, command: tuple[str, ...], *, data: bytes = b"") -> bytes:
+        return _exec(self._command(command), data)
+
+    @contextmanager
+    def stream(self, command: tuple[str, ...]) -> Generator[subprocess.Popen[bytes]]:
+        """Hold both directions open. The caller must bound every read.
+
+        Leaving stops the local client. The container owns the remote process.
+        """
+        with (
+            client_environment() as env,
+            subprocess.Popen(
+                self._command(command),
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            ) as process,
+        ):
+            try:
+                yield process
+            finally:
+                process.kill()
 
 
 @contextmanager
-def launch(snapshot: Snapshot) -> Generator[Worker]:
+def launch(snapshot: Snapshot, *, opencode: bool = False) -> Generator[Worker]:
     config = parse(snapshot)
-    with Docker().devcontainer() as (host, cid):
+    with Docker().devcontainer(opencode=opencode) as (host, cid):
         worker = Worker(host, cid)
         try:
             worker.run(("tar", "-xf", "-"), data=snapshot.tar())
