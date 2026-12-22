@@ -89,16 +89,21 @@ def prompt(api: API, text: str) -> str:
     return path
 
 
-def messages(api: API, path: str, outcome: str) -> list[dict[str, Any]]:
+def _idle(api: API, path: str) -> list[dict[str, Any]]:
     deadline = time.monotonic() + TIMEOUT
     while time.monotonic() < deadline:
         rows = api(path + "/message")["data"]
         if rows and rows[0]["type"] == "idle":
-            if rows[0]["outcome"] != outcome:
-                raise OSError("Unexpected session outcome")
             return rows
         time.sleep(0.05)
     raise TimeoutError("Session did not return to idle")
+
+
+def messages(api: API, path: str, outcome: str) -> list[dict[str, Any]]:
+    rows = _idle(api, path)
+    if rows[0]["outcome"] != outcome:
+        raise OSError("Unexpected session outcome")
+    return rows
 
 
 def require_success(rows: list[dict[str, Any]]) -> None:
@@ -289,6 +294,8 @@ class Agent:
                 hold(path)
                 assert connection.stdin is not None
                 connection.stdin.close()
+            # Leaving kills the exec clients, even with a reply still in transit.
+            _idle(self.api, path)
         return path
 
 
