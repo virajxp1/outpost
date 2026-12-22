@@ -9,8 +9,8 @@ to this file, so the rules cannot drift apart. Put mechanical checks in
 Read the [vision](docs/product/vision.md) before a non-trivial change. Use the
 [roadmap](docs/product/roadmap.md) for priorities and the
 [architecture overview](docs/architecture/overview.md) for system boundaries.
-Examples and open questions are not settled requirements, so do not build from
-them.
+Examples and open questions are not settled, so do not infer product
+requirements from them.
 
 Before editing, specify the observable change, the problem it solves, testable
 acceptance criteria and what stays out of scope. Use an issue and carry the
