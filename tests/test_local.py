@@ -121,6 +121,29 @@ def test_delete(
 
 
 # WORKER-7
+# CANARY-3
+def test_close_retries_only_failed_sessions() -> None:
+    compute = LocalCompute(lambda: ("", 0), "")
+    other = "6" * 32
+    with patch.object(local.subprocess, "Popen"), patch.object(local, "Docker") as fake:
+        compute.launch(JOB, REQUEST, SecretStr("first"))
+        compute.launch(
+            Assignment(2, other, JOB.repository, JOB.base), REQUEST, SecretStr("second")
+        )
+        remove = fake.return_value.remove_devcontainer
+        remove.side_effect = [DockerError, None, None]
+        with pytest.raises(OSError, match="unconfirmed"):
+            compute.close()
+        assert [call.args for call in remove.call_args_list] == [(SID,), (other,)]
+        compute.close()
+        assert [call.args for call in remove.call_args_list] == [
+            (SID,),
+            (other,),
+            (SID,),
+        ]
+
+
+# WORKER-7
 def test_stuck_worker_is_retried() -> None:
     compute = LocalCompute(lambda: ("", 0), "")
     worker = MagicMock(pid=1)
