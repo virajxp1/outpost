@@ -22,7 +22,7 @@ from test_repositories import TOKEN as INSTALLATION_TOKEN
 from test_runner import Fake
 from typer.testing import CliRunner
 
-from outpost.db.lock import CoreRunning, core_lock
+from outpost.db.lock import CoreRunning, core_lock, owner_lock
 from outpost.features.tasks import TaskEngine, TaskNotFound
 from outpost.kernel.tasks import State, TaskView
 from outpost.listeners import pinned_request
@@ -500,6 +500,7 @@ def test_core_is_only_writer(running: Running, token: Path) -> None:
         for args in commands:
             refused = local(args)
             assert refused.returncode == 1 and "--core" in refused.stderr
+        started = Future[tuple[int, int]]()
         with pytest.raises(CoreRunning):
             run_core(
                 running.path,
@@ -514,7 +515,10 @@ def test_core_is_only_writer(running: Running, token: Path) -> None:
                 stop=Event(),
                 owner_port=0,
                 worker_port=0,
+                started=started,
             )
+        with pytest.raises(CoreRunning):
+            started.result(timeout=0)
         assert running.engine.daily_budget() == 100
         with pytest.raises(TaskNotFound):
             running.engine.get(2)
@@ -528,6 +532,16 @@ def test_lock_follows_links(tmp_path: Path) -> None:
     with core_lock(tmp_path / "db"), pytest.raises(CoreRunning), core_lock(alias):
         pass
     with core_lock(alias):
+        pass
+
+
+# API-6
+def test_core_waits_for_local_command(tmp_path: Path) -> None:
+    path = tmp_path / "db"
+    with owner_lock(path), owner_lock(path):
+        with pytest.raises(CoreRunning), core_lock(path):
+            pass
+    with core_lock(path):
         pass
 
 

@@ -22,6 +22,7 @@ class Fake:
         self.recovered: list[Work] = []
         self.published: list[Work] = []
         self.costs: dict[int, int] = {}
+        self.gone: set[str] = set()
         self.crash = False
         self.retry = False
 
@@ -29,6 +30,9 @@ class Fake:
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
     ) -> None:
         self.launches.append((assignment, token))
+
+    def exited(self, session_id: str) -> bool:
+        return session_id in self.gone
 
     def stop_calls(self, session_id: str) -> dict[int, int]:
         return self.costs
@@ -70,6 +74,28 @@ def submit(engine: TaskEngine, limit: int = 3600) -> None:
             time_limit_seconds=limit,
         )
     )
+
+
+# TASK-16
+@pytest.mark.parametrize("ready", [True, False])
+def test_worker_exit(tmp_path: Path, clock: Clock, ready: bool) -> None:
+    engine = core(tmp_path / "q", 1, clock=clock)
+    fake = Fake()
+    runner = Runner(engine, fake)
+    submit(engine)
+    submit(engine)
+    runner.tick()
+    sid = fake.launches[0][0].session_id
+    if ready:
+        fake.ready(engine)
+    runner.tick()
+    assert engine.get(1).state == (State.RUNNING if ready else State.STARTING)
+    fake.gone.add(sid)
+    runner.tick()
+    # Silence, not a process handle, decides the loss of a running session.
+    assert engine.get(1).state == (State.RUNNING if ready else State.FAILED)
+    assert fake.deleted == ([] if ready else [sid])
+    assert len(fake.launches) == (1 if ready else 2)
 
 
 # TASK-15

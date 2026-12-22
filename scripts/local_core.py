@@ -6,6 +6,7 @@ import secrets
 import signal
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from ssl import PEM_cert_to_DER_cert
@@ -59,7 +60,8 @@ def main(root):
         lambda: (LOCAL, started.result(timeout=10)[1]),
         sha256(PEM_cert_to_DER_cert(cert.read_text())).hexdigest(),
     )
-    with ThreadPoolExecutor(1) as pool:
+    # Closing runs last, after the core stops, even if the core fails.
+    with closing(compute), ThreadPoolExecutor(1) as pool:
         core = pool.submit(
             run_core,
             root / "tasks.db",
@@ -84,7 +86,6 @@ def main(root):
             core.result()
         finally:
             stop.set()
-    compute.close()
     print(f"Stopped. Fake GitHub writes: {remote.writes}")
 
 

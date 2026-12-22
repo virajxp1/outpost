@@ -23,6 +23,10 @@ class Compute(Protocol):
         """Deliver token privately. Never log or persist it."""
         ...
 
+    def exited(self, session_id: str) -> bool:
+        """Return True only for a worker known to be gone. False if unsure."""
+        ...
+
     def stop_calls(self, session_id: str) -> dict[int, int]:
         """Return only confirmed reservation costs in cents, replayable on retry."""
         ...
@@ -59,6 +63,7 @@ class Runner:
     def tick(self) -> None:
         with self._lock:
             self.engine.sweep()
+            self._failed_starts()
             self._exits()
             self._publish()
             try:
@@ -82,6 +87,21 @@ class Runner:
         except OSError:
             _log.warning("Launch failed for task %d", task.number)
             self.engine.launch_failed(task.number, job.session_id)
+
+    def _failed_starts(self) -> None:
+        """Free the slot at once if a worker dies before it is ready.
+
+        Leave a running session to the silence rule, which keeps its checkpoint.
+        """
+        for task in self.engine.starting():
+            assert task.session_id is not None
+            if (
+                self.backend.exited(task.session_id)
+                # It may have become ready before it exited.
+                and self.engine.get(task.number).state == State.STARTING
+            ):
+                _log.warning("Worker exited before ready for task %d", task.number)
+                self.engine.launch_failed(task.number, task.session_id)
 
     def _exits(self) -> None:
         exits = self.engine.pending_exits()

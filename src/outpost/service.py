@@ -14,7 +14,7 @@ from outpost.db.lock import core_lock
 from outpost.features.gateway import Route
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute
-from outpost.listeners import serve
+from outpost.listeners import serve, startup
 
 
 def run_core(
@@ -35,7 +35,7 @@ def run_core(
     started: Future[tuple[int, int]] | None = None,
 ) -> None:
     """Take the queue before restart recovery and keep it until both ports close."""
-    with core_lock(path):
+    with startup(started), core_lock(path):
         core = Core(
             path, owner_token, policy, github, compute, routes, chat_routes=chat_routes
         )

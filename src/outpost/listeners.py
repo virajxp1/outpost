@@ -81,7 +81,8 @@ def _server(app: FastAPI, cert: Path | None = None, key: Path | None = None) -> 
 
 
 @contextmanager
-def _startup(started: Future[tuple[int, int]] | None) -> Generator[None]:
+def startup(started: Future[tuple[int, int]] | None) -> Generator[None]:
+    """Always resolve the future, so a caller never waits on a failed start."""
     try:
         yield
     except BaseException as exc:
@@ -106,7 +107,7 @@ def serve(
     started: Future[tuple[int, int]] | None = None,
 ) -> None:
     """Bind both endpoints before dispatch. Stop all three if any exits."""
-    with _startup(started):
+    with startup(started):
         address = _private(address)
         if not cert.is_file() or not key.is_file():
             raise ValueError("TLS certificate and key files required")

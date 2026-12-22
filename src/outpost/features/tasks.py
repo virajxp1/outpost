@@ -643,6 +643,12 @@ class TaskEngine:
                 raise ValueError("invalid draft URL for this repository")
             return _transition(db, task, State.SUCCEEDED, self._clock(), draft_url)
 
+    def starting(self) -> Sequence[Task]:
+        with Session(self._queue.engine) as db:
+            return db.exec(
+                select(Task).where(col(Task.managed), Task.state == State.STARTING)
+            ).all()
+
     def pending_exits(self) -> Sequence[Task]:
         """A session ID is the durable compute key, even across a launch crash."""
         with Session(self._queue.engine) as db:

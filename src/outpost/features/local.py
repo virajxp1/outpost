@@ -5,7 +5,9 @@ import signal
 import subprocess
 import sys
 from collections.abc import Callable
-from tempfile import TemporaryFile
+from pathlib import Path
+from shutil import rmtree
+from tempfile import TemporaryFile, gettempdir
 
 from pydantic import SecretStr
 
@@ -19,15 +21,19 @@ _COMMAND = (sys.executable, "-m", "outpost.worker.main")
 _ENVIRONMENT = (
     "PATH",
     "HOME",
-    "TMPDIR",
     "DOCKER_HOST",
     "DOCKER_CONTEXT",
     "DOCKER_CONFIG",
 )
 
 
+def _scratch(session_id: str) -> Path:
+    """A killed worker cannot clean up, so the core must know where it wrote."""
+    return Path(gettempdir()) / f"outpost-{session_id}"
+
+
 class LocalCompute:
-    """Workers outlive a core restart. A new core removes them by session ID."""
+    """A stopped core leaves its workers. A new core removes them by session ID."""
 
     def __init__(
         self,
@@ -55,6 +61,9 @@ class LocalCompute:
             base=assignment.base,
             prompt=request.prompt,
         )
+        scratch = _scratch(assignment.session_id)
+        scratch.mkdir(mode=0o700)
+        environment = {k: os.environ[k] for k in _ENVIRONMENT if k in os.environ}
         with TemporaryFile() as data:  # Unlinked, so the token leaves no path.
             data.write(job.encode())
             data.seek(0)
@@ -62,9 +71,13 @@ class LocalCompute:
                 self._command,
                 stdin=data,
                 stdout=subprocess.DEVNULL,
-                env={k: os.environ[k] for k in _ENVIRONMENT if k in os.environ},
+                env=environment | {"TMPDIR": str(scratch)},
                 start_new_session=True,
             )
+
+    def exited(self, session_id: str) -> bool:
+        worker = self._workers.get(session_id)
+        return worker is not None and worker.poll() is not None
 
     def stop_calls(self, session_id: str) -> dict[int, int]:
         """The gateway aborts calls on revocation and settles known costs itself."""
@@ -85,9 +98,12 @@ class LocalCompute:
             Docker().remove_devcontainer(session_id, uncertain=not clean)
         except DockerError:
             raise OSError("Container removal unconfirmed") from None
+        scratch = _scratch(session_id)
+        if scratch.exists():
+            rmtree(scratch)  # An OSError here retries the whole deletion.
         self._workers.pop(session_id, None)
 
     def close(self) -> None:
-        """Remove this process's workers. Skip it to let them outlive a restart."""
+        """Remove this process's workers. Skip it to leave them running."""
         for session_id in list(self._workers):
             self.delete(session_id)

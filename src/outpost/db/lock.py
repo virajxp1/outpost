@@ -18,7 +18,9 @@ def _path(database: Path) -> Path:
 
 
 @contextmanager
-def _hold(fd: int, mode: int) -> Generator[None]:
+def _hold(database: Path, mode: int) -> Generator[None]:
+    """Never remove the file. The operating system drops the lock on exit."""
+    fd = os.open(_path(database), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(fd, mode | fcntl.LOCK_NB)
@@ -31,22 +33,13 @@ def _hold(fd: int, mode: int) -> Generator[None]:
 
 @contextmanager
 def core_lock(database: Path) -> Generator[None]:
-    """Hold for the core's whole life, including its restart recovery.
-
-    Never remove the file. The operating system drops the lock on exit.
-    """
-    fd = os.open(_path(database), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with _hold(fd, fcntl.LOCK_EX):
+    """Hold for the core's whole life, including its restart recovery."""
+    with _hold(database, fcntl.LOCK_EX):
         yield
 
 
 @contextmanager
 def owner_lock(database: Path) -> Generator[None]:
     """Hold for one local command. Several may run at once."""
-    try:
-        fd = os.open(_path(database), os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        yield  # No core has served this queue.
-        return
-    with _hold(fd, fcntl.LOCK_SH):
+    with _hold(database, fcntl.LOCK_SH):
         yield

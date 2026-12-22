@@ -139,6 +139,9 @@ class _Backend:
     ) -> None:
         self.compute.launch(assignment, request, token)
 
+    def exited(self, session_id: str) -> bool:
+        return self.compute.exited(session_id)
+
     def stop_calls(self, session_id: str) -> dict[int, int]:
         return self.compute.stop_calls(session_id)
 

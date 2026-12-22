@@ -53,6 +53,14 @@ def until(ready: Callable[[], bool]) -> None:
         sleep(0.02)
 
 
+@pytest.fixture(autouse=True)
+def temporary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "temporary"
+    path.mkdir()
+    monkeypatch.setattr("tempfile.tempdir", str(path))
+    return path
+
+
 # WORKER-6
 def test_private_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "core-credential")
@@ -79,11 +87,20 @@ def test_private_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     ("seconds", "code", "uncertain"),
     [("0", "0", False), ("0", "1", True), ("60", "0", True)],
 )
-def test_delete(tmp_path: Path, seconds: str, code: str, uncertain: bool) -> None:
+def test_delete(
+    tmp_path: Path, temporary: Path, seconds: str, code: str, uncertain: bool
+) -> None:
     compute = launch(tmp_path / "job", seconds=seconds, code=code)
+    environment = json.loads((tmp_path / "job").read_text())[2]
+    scratch = Path(environment["TMPDIR"])
+    assert scratch.parent == temporary and scratch.stat().st_mode & 0o077 == 0
+    (scratch / "objects.git").mkdir()  # A killed worker leaves these behind.
     worker = compute._workers[SID]  # pyright: ignore[reportPrivateUsage]
     if seconds == "0":
-        until(lambda: worker.poll() is not None)
+        until(lambda: compute.exited(SID))
+    else:
+        assert not compute.exited(SID)
+    assert not compute.exited("6" * 32)
     with patch.object(local, "Docker") as fake:
         remove = fake.return_value.remove_devcontainer
         remove.side_effect = DockerError
@@ -93,12 +110,14 @@ def test_delete(tmp_path: Path, seconds: str, code: str, uncertain: bool) -> Non
         remove.side_effect = None
         compute.close()
         compute.close()  # Nothing is left to remove.
-        assert remove.call_count == 2
+        assert remove.call_count == 2 and not list(temporary.iterdir())
+        scratch.mkdir()
         assert remove.call_args_list[0].args == (SID,)
         assert remove.call_args_list[0].kwargs == {"uncertain": uncertain}
         # A restarted core has no process handle and must assume the worst.
         LocalCompute(lambda: ("", 0), "").delete(SID)
         assert remove.call_args.kwargs == {"uncertain": True}
+        assert not scratch.exists()
 
 
 # WORKER-7

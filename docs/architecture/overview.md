@@ -87,7 +87,9 @@ and scheduling recovery. An effect can repeat after a crash before its
 acknowledgement. Cleanup retains a physical slot until acknowledged.
 The backend reports confirmed costs only. Unknown charges remain reserved.
 [LocalCompute](../../src/outpost/features/local.py) runs each worker as a
-host process that owns one devcontainer. It outlives a core restart. The core
+host process that owns one devcontainer. Stopping the core leaves it running,
+but only heartbeats survive lost contact. A model call or upload during a
+restart ends it, and the task becomes LOST. The core
 sends publication and checkpoint delivery to its
 [publisher](../spec/publication.md). It checks
 the branch against the gated ref inventory and the committed bundle.
