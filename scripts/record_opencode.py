@@ -6,6 +6,7 @@ from pathlib import Path
 
 from outpost.adapters.compute.devcontainer import Snapshot, launch
 from outpost.adapters.compute.docker import ALPINE
+from outpost.adapters.reply import event
 from outpost.kernel.chat import unique_fields
 from outpost.worker.opencode import (
     ESTABLISHED,
@@ -35,7 +36,7 @@ def stream(i):
                 "completion_tokens": 10,
                 "total_tokens": 110 + i,
             }
-        return "data: " + json.dumps(chunk, separators=(",", ":")) + "\n\n"
+        return event(chunk)
 
     if i == 3:
         return frame({"role": "assistant", "content": "Partial"})

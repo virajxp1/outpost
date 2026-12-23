@@ -43,9 +43,14 @@ CALL = json.dumps(
 )[1:-1]
 STREAM = (
     ": OPENROUTER PROCESSING\n\n"
-    'data: {"id":"gen-secret","created":7,"model":"m","system_fingerprint":"fp-secret",'
-    f'"choices":[{{"index":0,{CALL}}}]}}\r\n\r\n'
-    'data: {"id":"gen-secret","choices":[],"usage":{"cost":0.00002}}\n\n'
+    'data: {"id":"gen-secret","object":"chat.completion.chunk",'
+    '"created":7,"model":"'
+    + SMOKE.MODEL
+    + '","system_fingerprint":"fp-secret","choices":[{"index":0,'
+    + CALL
+    + "}]}\r\n\r\n"
+    'data: {"id":"gen-secret","object":"chat.completion.chunk","created":7,'
+    '"model":"' + SMOKE.MODEL + '","choices":[],"usage":{"cost":0.00002}}\n\n'
     "data: [DONE]\n\n"
 )
 
@@ -166,6 +171,26 @@ def test_malformed_choices_fail_cleanly(paid: list[str]) -> None:
     ):
         SMOKE.main(paid)
     assert "AttributeError" not in str(failed.value)
+
+
+# SMOKE-2
+def test_text_answer_fails(paid: list[str]) -> None:
+    text = json.dumps(
+        {
+            "delta": {"role": "assistant", "content": "I did not edit."},
+            "finish_reason": "stop",
+        },
+        separators=(",", ":"),
+    )[1:-1]
+    changed = STREAM.replace(CALL, text)
+    assert changed != STREAM
+    server = Socket([Reply(key_info()), Reply(routes()), Reply(changed.encode())])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match="FAIL"),
+    ):
+        SMOKE.main(paid)
+    assert "data: " in Path(paid[-1]).read_text()
 
 
 # SMOKE-2
