@@ -71,8 +71,9 @@ class Runner:
     def tick(self) -> None:
         with self._lock:
             self.engine.sweep()
-            if self._after_sweep is not None:
-                self._after_sweep()
+        if self._after_sweep is not None:
+            self._after_sweep()
+        with self._lock:
             self._failed_starts()
             self._exits()
             self._publish()

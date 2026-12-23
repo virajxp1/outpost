@@ -25,6 +25,7 @@ from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.access import (
     MAX_ACTIVE_FORWARDS,
     SERVE_HEADERS_INFO,
+    AccessCleanupError,
     AccessDenied,
     AccessKind,
     AccessRequest,
@@ -37,6 +38,7 @@ from outpost.features.access import (
 )
 from outpost.kernel.tasks import Signal, State, TaskRequest
 from outpost.service import run_core
+from outpost.surfaces.cli.client import Client, ServiceError
 
 OWNER = "owner@example.com"
 OWNER_SECRET = "synthetic-owner-secret-0123456789"
@@ -712,11 +714,12 @@ def test_open_racing_close_and_invalid_connection_are_cleaned_up(
 
     _, owner2, _, transport2, access2, session2, _ = live_core(tmp_path / "bad-id")
     path2 = f"/tasks/1/sessions/{session2}/access"
-    for bad in ("x" * 257, "bad/id", "abc?x=1"):
+    for bad in ("", ".", "..", "x" * 257, "bad/id", "abc?x=1"):
         transport2.bad_id = bad
         assert owner2.post(path2, json={"kind": "shell"}).status_code == 403
         assert transport2.closed[-1] == bad
     assert access2.active_connections() == ()
+    assert access2.pending_closures() == ()
 
 
 # ACCESS-1 ACCESS-5
@@ -731,11 +734,12 @@ def test_close_retries_pending_cleanup_and_serve_disable(tmp_path: Path) -> None
     assert access.enable_serve(18500, serve_transport).owner_port == 18500
     transport.fail_close = True
     serve_transport.fail_disable = True
-    access.close()
+    with pytest.raises(AccessCleanupError):
+        access.close()
     assert access.active_connections() == ()
     assert access.pending_closures() == (connection,)
     assert serve_transport.disabled == 0
-    assert serve_transport.disable_attempts == 1
+    assert serve_transport.disable_attempts >= 1
     assert owner.post(path, json={"kind": "agent"}).status_code == 403
     with pytest.raises(AccessDenied):
         access.enable_serve(18501, ServeFake())
@@ -754,6 +758,35 @@ def test_close_retries_pending_cleanup_and_serve_disable(tmp_path: Path) -> None
     partial.fail_enable = False
     access3.close()
     assert partial.disabled == 1
+
+
+# ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_close_wait_for_inflight_open_is_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, owner, _, transport, access, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    entered, release = Event(), Event()
+
+    def hold() -> None:
+        entered.set()
+        assert release.wait(5)
+
+    transport.before_return = hold
+    monkeypatch.setattr("outpost.features.access.CLOSE_WAIT_SECONDS", 0.05)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        request = pool.submit(owner.post, path, json={"kind": "agent"})
+        try:
+            assert entered.wait(5)
+            with pytest.raises(AccessCleanupError):
+                access.close()
+        finally:
+            release.set()
+        assert request.result(timeout=5).status_code == 403
+    assert access.active_connections() == ()
+    assert access.pending_closures() == ()
+    assert transport.closed == ["forward-1"]
 
 
 # ACCESS-1 ACCESS-5
@@ -811,9 +844,25 @@ def test_run_core_uses_private_access_and_closes_on_stop(tmp_path: Path) -> None
         )
         try:
             owner_port, _ = started.result(timeout=5)
+            cli = Client(f"http://{PEER}:{owner_port}", SecretStr(OWNER_SECRET))
+            with pytest.raises(ServiceError, match="Task not found"):
+                cli.status(1)
             client = HTTPConnection(PEER, owner_port, timeout=3)
             headers = {"Authorization": "Bearer " + OWNER_SECRET}
-            client.request("GET", "/tasks/1", headers=headers)
+            client.request(
+                "GET",
+                f"/tasks/1/sessions/{'a' * 32}/access/connection",
+                headers=headers,
+            )
+            reply = client.getresponse()
+            assert reply.status == 403
+            reply.read()
+            bad = {
+                "Authorization": "Bearer " + OWNER_SECRET,
+                "Tailscale-User-Login": "someone@example.com",
+                "Tailscale-Headers-Info": SERVE_HEADERS_INFO,
+            }
+            client.request("GET", "/tasks/1", headers=bad)
             reply = client.getresponse()
             assert reply.status == 403
             reply.read()

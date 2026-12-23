@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from io import BytesIO, FileIO
@@ -99,9 +100,6 @@ def _surface() -> FastAPI:
         return Response(status_code=401)
 
     @app.exception_handler(AccessDenied)
-    async def access_denied(request: Request, exc: Exception) -> Response:
-        return Response(status_code=403)
-
     @app.exception_handler(RepositoryDenied)
     @app.exception_handler(ModelRefused)
     async def refused(request: Request, exc: Exception) -> Response:
@@ -165,22 +163,6 @@ class _Backend:
         return self.publisher.publish(work)
 
 
-class _AccessRunner(Runner):
-    """Reap private session channels after every queue lifecycle step."""
-
-    def __init__(
-        self, engine: TaskEngine, backend: _Backend, access: PrivateAccess
-    ) -> None:
-        super().__init__(engine, backend, after_sweep=access.reap)
-        self._access = access
-
-    def tick(self) -> None:
-        try:
-            super().tick()
-        finally:
-            self._access.reap()
-
-
 def _peer(request: Request) -> str:
     return request.client.host if request.client is not None else ""
 
@@ -216,10 +198,10 @@ class Core:
         self.access = access
         self.publisher = Publisher(engine, policy, installation)
         backend = _Backend(compute, self.publisher)
-        self.runner: Runner = (
-            _AccessRunner(engine, backend, access)
-            if access is not None
-            else Runner(engine, backend)
+        self.runner = Runner(
+            engine,
+            backend,
+            after_sweep=access.reap if access is not None else None,
         )
         gateway = Gateway(engine, routes, chat_routes=chat_routes)
 
@@ -268,17 +250,36 @@ def _owner_only(request: Request, key: str) -> None:
         raise HTTPException(401)
 
 
+_ACCESS_PATH = re.compile(r"/tasks/[0-9]+/sessions/[^/]+/access(?:/|$)")
+
+
+def _claims_identity(request: Request) -> bool:
+    names = (name.lower().replace("_", "-") for name in request.headers.keys())
+    prefixes = (
+        "tailscale-",
+        "x-auth-request-",
+        "x-forwarded-email",
+        "x-forwarded-user",
+    )
+    return any(
+        name.startswith(prefixes)
+        or name in ("remote-user", "x-remote-user", "x-webauth-user")
+        for name in names
+    )
+
+
 def _trusted_boundary(app: FastAPI, access: PrivateAccess) -> None:
     @app.middleware("http")
     async def trusted_owner_boundary(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        try:
-            request.state.owner = access.verify(
-                request.headers, peer=_peer(request), surface="owner"
-            )
-        except AccessDenied:
-            return Response(status_code=403)
+        if _ACCESS_PATH.match(request.url.path) or _claims_identity(request):
+            try:
+                request.state.owner = access.verify(
+                    request.headers, peer=_peer(request), surface="owner"
+                )
+            except AccessDenied:
+                return Response(status_code=403)
         return await call_next(request)
 
 

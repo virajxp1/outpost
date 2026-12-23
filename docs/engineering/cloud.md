@@ -202,7 +202,10 @@ transport, and pass the object as `access=` to [run_core](../../src/outpost/serv
 `run_core` closes active jump channels and disables the Serve route on stop.
 The owner boundary accepts identity only from loopback for the configured
 login, rejects Funnel and untrusted identity headers, and keeps the owner
-bearer secret as a second check. Live agent, shell and single-port forwarding
+bearer secret as a second check. Existing task routes keep working for the
+local loopback CLI with its bearer secret when no identity headers are sent;
+all private access routes and any request claiming identity headers require
+the Serve-injected owner identity. Live agent, shell and single-port forwarding
 requests go through the core jump host to the session's private RFC 1918
 worker address and are torn down when the session closes. The local
 `outpost serve --live` path does not enable `PrivateAccess`. This repository
