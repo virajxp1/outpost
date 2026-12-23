@@ -485,14 +485,48 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _daily_budget(db)
 
+    @staticmethod
+    def _advance_liveness(db: Session, now: float) -> float | None:
+        """Advance the core heartbeat and return its verified previous tick.
+
+        A backward clock rollback starts a fresh timeline instead of leaving a
+        future timestamp that would later be miscounted as outage time.
+        """
+        status = db.get(CoreLiveness, 1)
+        if status is None:
+            db.add(CoreLiveness(id=1, alive_at=now))
+            return None
+        previous = status.alive_at
+        if now < previous:
+            status.alive_at = now
+            return None
+        status.alive_at = now
+        return previous
+
+    def heartbeat(self) -> None:
+        """Record that the core is alive and making progress."""
+        with self._queue.write() as db:
+            self._advance_liveness(db, self._clock())
+
+    def mark_serving(self) -> None:
+        """Start the post-restart silence window only when the core is ready."""
+        with self._queue.write() as db:
+            now = self._clock()
+            self._advance_liveness(db, now)
+            active = db.exec(select(Task).where(col(Task.state).in_(_ACTIVE))).all()
+            for task in active:
+                task.restarted_at = (
+                    now if task.restarted_at is None else max(task.restarted_at, now)
+                )
+
     def restart(self) -> None:
         """Call once on core restart, before processing signals or sweeping."""
         with self._queue.write() as db:
             now = self._clock()
-            status = db.get(CoreLiveness, 1)
-            outage = 0.0 if status is None else max(0.0, now - status.alive_at)
+            previous = self._advance_liveness(db, now)
+            outage = 0.0 if previous is None else max(0.0, now - previous)
             handoff.recover(db, self._queue.work)
-            if outage > 0:
+            if outage > 0 and previous is not None:
                 starting = db.exec(
                     select(Task).where(
                         col(Task.managed), col(Task.state) == State.STARTING
@@ -500,10 +534,7 @@ class TaskEngine:
                 ).all()
                 for task in starting:
                     assert task.claimed_at is not None
-                    since = max(
-                        status.alive_at if status is not None else now,
-                        task.claimed_at,
-                    )
+                    since = max(previous, task.claimed_at)
                     task.startup_grace = float(task.startup_grace or 0.0) + max(
                         0.0, now - since
                     )
@@ -512,10 +543,6 @@ class TaskEngine:
                 .where(col(Task.state).in_(_ACTIVE))
                 .values(restarted_at=now)
             )
-            if status is None:
-                db.add(CoreLiveness(id=1, alive_at=now))
-            else:
-                status.alive_at = max(status.alive_at, now)
 
     def record_launch_intent(
         self, number: int, session_id: str, installation_id: str
@@ -553,6 +580,11 @@ class TaskEngine:
                     installation_id=installation_id,
                 )
             )
+
+    def check_session_active(self, number: int, session_id: str) -> None:
+        """Recheck delivery authority immediately before bootstrapping a worker."""
+        with Session(self._queue.engine) as db:
+            _active_session(db, number, session_id)
 
     def acknowledge_launch(self, session_id: str, machine_name: str) -> None:
         with self._queue.write() as db:
@@ -599,11 +631,7 @@ class TaskEngine:
         """Return only sessions closed by this check."""
         with self._queue.write() as db:
             now = self._clock()
-            status = db.get(CoreLiveness, 1)
-            if status is None:
-                db.add(CoreLiveness(id=1, alive_at=now))
-            elif now > status.alive_at:
-                status.alive_at = now
+            self._advance_liveness(db, now)
             active = db.exec(select(Task).where(col(Task.state).in_(_ACTIVE))).all()
             return [
                 _transition(db, task, due, now)

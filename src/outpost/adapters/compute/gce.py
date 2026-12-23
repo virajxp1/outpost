@@ -213,7 +213,11 @@ def _make_machine(
 
 
 def _machine_from_row(
-    row: Mapping[str, object], policy: GcePolicy, *, check_address: bool = True
+    row: Mapping[str, object],
+    policy: GcePolicy,
+    *,
+    check_address: bool = True,
+    skip_malformed: bool = False,
 ) -> Machine | None:
     raw_labels = row.get("labels")
     if not isinstance(raw_labels, Mapping):
@@ -226,6 +230,8 @@ def _machine_from_row(
     session_id, labels = owned
     name = row.get("name")
     if not isinstance(name, str) or _INSTANCE.fullmatch(name) is None or len(name) > 63:
+        if skip_malformed:
+            return None
         raise GceError("malformed instance name")
     return _make_machine(
         policy,
@@ -274,10 +280,16 @@ class Gce:
         session_id: str | None = None,
         *,
         check_addresses: bool = True,
+        skip_malformed: bool = False,
     ) -> list[Machine]:
         machines: list[Machine] = []
         for row in rows:
-            machine = _machine_from_row(row, self._policy, check_address=False)
+            machine = _machine_from_row(
+                row,
+                self._policy,
+                check_address=False,
+                skip_malformed=skip_malformed,
+            )
             if machine is None:
                 continue
             if session_id is not None and machine.session_id != session_id:
@@ -288,10 +300,17 @@ class Gce:
         return sort_machines(machines)
 
     def _owned(
-        self, session_id: str | None = None, *, check_addresses: bool = True
+        self,
+        session_id: str | None = None,
+        *,
+        check_addresses: bool = True,
+        skip_malformed: bool = False,
     ) -> list[Machine]:
         return self._owned_from_rows(
-            self._rows(), session_id, check_addresses=check_addresses
+            self._rows(),
+            session_id,
+            check_addresses=check_addresses,
+            skip_malformed=skip_malformed,
         )
 
     def _body(self, session_id: str, name: str) -> dict[str, object]:
@@ -430,9 +449,9 @@ class Gce:
             raise
 
     def list_owned(self, session_id: str | None = None) -> list[Machine]:
-        """List owned machines for cleanup, including a bad public address."""
+        """List owned machines for cleanup, including bad addresses and rows."""
         session = self._session_id(session_id) if session_id is not None else None
-        return self._owned(session, check_addresses=False)
+        return self._owned(session, check_addresses=False, skip_malformed=True)
 
     def list(self, session_id: str | None = None) -> list[Machine]:
         session = self._session_id(session_id) if session_id is not None else None
@@ -443,22 +462,21 @@ class Gce:
         policy = self._policy
 
         def present() -> list[Machine] | None:
-            machines = self._owned(session, check_addresses=False)
+            machines = self._owned(session, check_addresses=False, skip_malformed=True)
             return machines or None
 
         def absent() -> bool | None:
-            return True if not self._owned(session, check_addresses=False) else None
+            machines = self._owned(session, check_addresses=False, skip_malformed=True)
+            return True if not machines else None
 
         machines = _poll(present) or []
-        for machine in machines:
+        canonical = machine_name(policy.installation_id, session)
+        names = sorted({machine.name for machine in machines} | {canonical})
+        for name in names:
             try:
-                self._transport.delete_instance(
-                    policy.project, policy.zone, machine.name
-                )
+                self._transport.delete_instance(policy.project, policy.zone, name)
             except Exception:
-                remaining = self._owned(session, check_addresses=False)
-                if any(item.name == machine.name for item in remaining):
-                    raise GceError("instance deletion failed") from None
+                raise GceError("instance deletion failed") from None
         if _poll(absent) is None:
             raise GceError("instance removal could not be confirmed")
 

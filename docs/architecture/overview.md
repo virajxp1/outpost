@@ -94,8 +94,10 @@ Construct one [runner](../../src/outpost/features/runner.py) before serving.
 Its constructor runs restart recovery, then any supplied cloud boot
 reconciler before queued dispatch. Each tick sweeps, retries exits and pending
 publication, then reconciles owned cloud machines before attempting one launch;
-an incomplete reconciliation or provider outage defers only new dispatch. The
-loop waits one second between ticks. In the CLI only `serve` starts it. While a
+an incomplete reconciliation or provider outage defers only new dispatch. Boot
+checkpoint selection precedes reconciliation, and the post-restart silence
+window starts after boot reconciliation finishes. The loop waits one second
+between ticks. In the CLI only `serve` starts it. While a
 core serves the queue, an operating system lock beside the database refuses
 local commands and a second core. Adapters must bound their calls
 because slow operations delay subsequent ticks.

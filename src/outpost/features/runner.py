@@ -1,6 +1,7 @@
 """Single core queue driver. All external effects use trusted, bounded adapters."""
 
 import logging
+from collections.abc import Sequence
 from threading import Event, Lock
 from typing import Protocol
 
@@ -69,8 +70,14 @@ class Runner:
         self._lock = Lock()
         self._reconciler = reconciler
         engine.restart()
-        if reconciler is not None:
-            self._try_reconcile()
+        # Persist recoverable checkpoint selection before reconciliation may
+        # delete compute or consume the 60-second collection window.
+        self._select_recoveries(engine.pending_exits())
+        try:
+            if reconciler is not None:
+                self._try_reconcile()
+        finally:
+            engine.mark_serving()
 
     def run(self, stop: Event) -> None:
         while not stop.is_set():
@@ -88,21 +95,27 @@ class Runner:
 
     def tick(self) -> None:
         with self._lock:
-            self.engine.sweep()
-            self._failed_starts()
-            self._exits()
-            self._publish()
-            if self._reconciler is not None and not self._try_reconcile():
-                _log.warning("Reconciliation pending, dispatch deferred")
-                return
             try:
-                task = self.engine.claim(managed=True)
-            except OSError:
-                _log.warning("Admission unavailable, retrying next tick")
-                return
-            if task is not None:
-                self._launch(task)
+                self.engine.sweep()
+                self._failed_starts()
                 self._exits()
+                self.engine.heartbeat()
+                self._publish()
+                self.engine.heartbeat()
+                if self._reconciler is not None and not self._try_reconcile():
+                    _log.warning("Reconciliation pending, dispatch deferred")
+                    return
+                self.engine.heartbeat()
+                try:
+                    task = self.engine.claim(managed=True)
+                except OSError:
+                    _log.warning("Admission unavailable, retrying next tick")
+                    return
+                if task is not None:
+                    self._launch(task)
+                    self._exits()
+            finally:
+                self.engine.heartbeat()
 
     def _launch(self, task: Task) -> None:
         job = assignment(task)
@@ -135,8 +148,7 @@ class Runner:
                 _log.warning("Worker exited before ready for task %d", task.number)
                 self.engine.launch_failed(task.number, task.session_id)
 
-    def _exits(self) -> None:
-        exits = self.engine.pending_exits()
+    def _select_recoveries(self, exits: Sequence[Task]) -> dict[int, str]:
         # Pin every eligible digest before backend I/O can consume another
         # session's window. Keep only one bundle in memory at a time.
         selected: dict[int, str] = {}
@@ -151,6 +163,11 @@ class Runner:
                     self.engine.mark_recovered(task.number)
                 else:
                     selected[task.number] = digest
+        return selected
+
+    def _exits(self) -> None:
+        exits = self.engine.pending_exits()
+        selected = self._select_recoveries(exits)
         for task in exits:
             if task.number in selected:
                 self._deliver(task.number, selected[task.number])
