@@ -42,7 +42,7 @@ def _clean_policy_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
 
 
-@pytest.mark.parametrize("value", ["true", "1", "TRUE"])
+@pytest.mark.parametrize("value", ["true", "1", "TRUE", "yes", "on"])
 def test_ci_fails_on_unexpected_skip(
     monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:

@@ -338,6 +338,15 @@ check_spec_links(
   "missing link target /docs/foo.md for 'fixture'"
 )
 check_spec_links(
+  "link target escapes repository",
+  spec.sub(
+    "../../tests/fixtures/example/Dockerfile",
+    "../../../../../../../../etc/passwd"
+  ),
+  tests,
+  "link target ../../../../../../../../etc/passwd escapes repository"
+)
+check_spec_links(
   "raw pipe inside a code span",
   spec.sub(
     "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |",
@@ -890,6 +899,25 @@ Dir.mktmpdir("repo[1]") do |root|
   write_spec_tree(root, spec, tests)
   errors = SpecLinks.validate(root)
   abort "Rejected glob-metachar root: #{errors.inspect}" unless errors.empty?
+end
+
+Dir.mktmpdir do |root|
+  prose = "\nText <!-- [a](../../tests/test_missing.py) -->\n" \
+          "[a](../../tests/test_missing.py)\n"
+  document = spec + prose
+  write_spec_tree(root, document, tests)
+  errors = SpecLinks.validate(root)
+  link_line = document.lines.index { |line| line.strip == "[a](../../tests/test_missing.py)" } + 1
+  expected = "docs/spec/example.md:#{link_line}: missing test file tests/test_missing.py"
+  unless errors.length == 1 && errors[0].include?(expected)
+    abort "Wrong comment-scoped line attribution: #{errors.inspect}"
+  end
+end
+
+entries, error = SpecLinks.collect_definitions([File.expand_path("tests/test_ci_skip_policy.py")])
+unless error.nil? &&
+       entries.any? { |entry| entry.fetch("name") == "test_root_conftest_applies_policy_to_repo_probes" }
+  abort "Cannot collect repository policy tests: #{error}"
 end
 
 Dir.mktmpdir do |root|

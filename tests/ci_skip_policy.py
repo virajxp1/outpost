@@ -13,7 +13,7 @@ blocked_nodeids: list[str] = []
 
 
 def _ci_enabled() -> bool:
-    return os.getenv("CI", "").strip().lower() in {"1", "true"}
+    return os.getenv("CI", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _valid_reason(reason: str) -> bool:

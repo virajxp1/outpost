@@ -95,9 +95,14 @@ module SpecLinks
                     }
                 )
 
+    os.environ.pop("PYTEST_ADDOPTS", None)
     paths = [os.path.realpath(path) for path in sys.argv[1:]]
+    original_cwd = os.getcwd()
     base = os.path.commonpath([os.path.dirname(path) for path in paths])
     os.chdir(base)
+    for path in (base, original_cwd):
+        if path not in sys.path:
+            sys.path.insert(0, path)
     relative_paths = [os.path.relpath(path, base) for path in paths]
     collector = Collector()
     buffer = io.StringIO()
@@ -124,8 +129,6 @@ module SpecLinks
     contents = {}
     files = Dir.glob("docs/spec/**/*.md", base: root.to_s).sort.map do |relative|
       root.join(relative).to_s
-    end.reject do |file|
-      Pathname.new(file).relative_path_from(root).to_s == "docs/spec/README.md"
     end
     return ["No spec documents found under docs/spec"] if files.empty?
 
@@ -147,11 +150,14 @@ module SpecLinks
     end
     preload_definitions(test_files.values.sort, contents)
     documents.flat_map do |doc, doc_name, _source, scan|
-      validate_document(doc, doc_name, root, contents, scan)
+      validate_document(
+        doc, doc_name, root, contents, scan,
+        require_table: doc_name != "docs/spec/README.md"
+      )
     end
   end
 
-  def self.validate_document(doc, doc_name, root, contents, scan)
+  def self.validate_document(doc, doc_name, root, contents, scan, require_table: true)
     links = scan.fetch(:links)
     links_by_line = Hash.new { |hash, key| hash[key] = [] }
     links.each { |link| links_by_line[link.fetch("line")] << link }
@@ -180,7 +186,7 @@ module SpecLinks
     end
 
     if requirement_tables.empty?
-      if malformed_tables.empty?
+      if require_table && malformed_tables.empty?
         errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns"
       end
       return errors
@@ -295,7 +301,11 @@ module SpecLinks
     if relative.nil?
       if resolution.path
         target = MarkdownLinks.resolve(doc, resolution.path)
-        unless target&.exist?
+        if target.nil?
+          errors << "#{location}: missing link target #{resolution.path} for '#{label}'"
+        elsif !target_within?(target, root)
+          errors << "#{location}: link target #{resolution.path} escapes repository"
+        elsif !target.exist?
           errors << "#{location}: missing link target #{resolution.path} for '#{label}'"
         end
       end
@@ -327,6 +337,13 @@ module SpecLinks
   end
 
   REQUIREMENT_COLUMNS = %w[id behavior verification].freeze
+
+  def self.target_within?(target, root)
+    relative = target.relative_path_from(root).to_s
+    relative != ".." && !relative.start_with?("../")
+  rescue ArgumentError
+    false
+  end
 
   def self.requirement_header?(cells)
     cells.map { |cell| cell.strip.downcase } == REQUIREMENT_COLUMNS

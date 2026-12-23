@@ -151,7 +151,20 @@ module MarkdownLinks
     tokens = table_parser.parse(text)
     starts = line_starts(text)
     blocks, block_starts = block_masks(tokens, text, starts)
-    search_lines = mask_code_spans(text, blocks, starts)
+    hidden_lines = set()
+    code_lines = set()
+    html_block_lines = set()
+    for token in tokens:
+        if token.map and token.type in ("fence", "code_block", "html_block"):
+            line_range = range(token.map[0] + 1, token.map[1] + 1)
+            hidden_lines.update(line_range)
+            if token.type in ("fence", "code_block"):
+                code_lines.update(line_range)
+            elif token.type == "html_block" and not token.content.lstrip().startswith("<!--"):
+                html_block_lines.update(line_range)
+    visible_lines = mask_comments(text, code_lines | html_block_lines, block_starts)
+    visible_text = "\n".join(visible_lines)
+    search_lines = mask_code_spans(visible_text, blocks, line_starts(visible_text))
 
     def table_cell_count(line):
         text = line.lstrip()
@@ -249,9 +262,6 @@ module MarkdownLinks
 
     tables = []
     links = []
-    hidden_lines = set()
-    code_lines = set()
-    html_block_lines = set()
     headings = []
 
     current = None
@@ -261,18 +271,6 @@ module MarkdownLinks
     cell_index = -1
     heading_tag = None
     for token in tokens:
-        if token.map and token.type in (
-            "fence",
-            "code_block",
-            "html_block",
-        ):
-            line_range = range(token.map[0] + 1, token.map[1] + 1)
-            hidden_lines.update(line_range)
-            if token.type in ("fence", "code_block"):
-                code_lines.update(line_range)
-            elif token.type == "html_block" and not token.content.lstrip().startswith("<!--"):
-                html_block_lines.update(line_range)
-
         if token.type == "table_close":
             if current is not None:
                 tables.append(current)
@@ -343,8 +341,6 @@ module MarkdownLinks
             row_links = []
             cell_index = -1
 
-    visible_lines = mask_comments(text, code_lines | html_block_lines, block_starts)
-
     print(
         json.dumps(
             {
@@ -376,6 +372,8 @@ module MarkdownLinks
       *python_command, "-c", script, *args, stdin_data: stdin.to_s
     )
     [stdout, status.success?, stderr]
+  rescue Errno::ENOENT => e
+    ["", false, e.message]
   end
 
   def self.run_python(script, *args, stdin: nil, error: "Cannot run Python helper")
