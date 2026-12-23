@@ -46,7 +46,7 @@ class _Submitted(BaseModel):
 def read_token(path: Path) -> SecretStr:
     """Raise ValueError unless only the file's owner can read a valid secret."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as file:
             info = os.fstat(fd)
             if (

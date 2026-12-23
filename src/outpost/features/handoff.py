@@ -59,7 +59,7 @@ def assignment(task: Task) -> Assignment | None:
     return Assignment(task.number, task.session_id, task.request.repository, task.base)
 
 
-def _private(directory: Path) -> bool:
+def private_directory(directory: Path) -> bool:
     info = directory.lstat()
     return (
         stat.S_ISDIR(info.st_mode)
@@ -102,7 +102,7 @@ def stage(
         tip=clean.tip,
     )
     directory.mkdir(mode=0o700, exist_ok=True)
-    if not _private(directory):
+    if not private_directory(directory):
         raise PermissionError("Expected a private artifact directory")
     path = directory / f"{record.key}.bundle"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -121,7 +121,7 @@ def read(directory: Path, assigned: Assignment, record: Artifact) -> Work | None
         return None
     path = directory / f"{record.key}.bundle"
     try:
-        if not _private(directory):
+        if not private_directory(directory):
             return None
         info = path.lstat()
         if (
@@ -146,7 +146,7 @@ def discard(directory: Path, key: str) -> None:
         return
     path = directory / f"{key}.bundle"
     try:
-        if _private(directory) and stat.S_ISREG(path.lstat().st_mode):
+        if private_directory(directory) and stat.S_ISREG(path.lstat().st_mode):
             path.unlink()
     except FileNotFoundError:
         pass
@@ -158,7 +158,7 @@ def recover(db: Session, directory: Path) -> None:
     """Serialize cleanup with acceptance, which checks the staged file again."""
     if not directory.exists():
         return
-    if not _private(directory):
+    if not private_directory(directory):
         raise PermissionError("Expected a private artifact directory")
     keep = set(db.exec(select(Artifact.key)))
     for path in directory.glob("*.bundle"):

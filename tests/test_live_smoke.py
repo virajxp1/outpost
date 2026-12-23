@@ -12,7 +12,16 @@ from unittest.mock import patch
 import pytest
 from pydantic import SecretStr
 from support_chat import request as chat
-from support_live import GitHub, Reply, Socket, offline, script
+from support_live import (
+    KEY,
+    GitHub,
+    Reply,
+    Socket,
+    key_info,
+    offline,
+    script,
+    zero_retention,
+)
 from test_repositories import REPO
 
 from outpost.adapters import github_live, openrouter_live
@@ -21,7 +30,6 @@ from outpost.adapters.openrouter import pinned
 from outpost.adapters.openrouter_live import LiveRouter
 
 SMOKE = script("live_smoke")
-KEY = "sk-or-v1-" + "0" * 40
 ARGS = '{"path":"answer.txt","oldString":"wrong","newString":"right"}'
 CALL = json.dumps(
     {
@@ -55,16 +63,8 @@ STREAM = (
 )
 
 
-def key_info(**change: object) -> bytes:
-    tomorrow = (datetime.now(UTC) + timedelta(days=1)).isoformat()
-    info = {"limit": 1, "limit_reset": None, "expires_at": tomorrow}
-    return json.dumps({"data": info | change}).encode()
-
-
 def routes(**change: object) -> bytes:
-    route = {"model_id": SMOKE.MODEL, "tag": SMOKE.PROVIDER, "safety_retention": False}
-    other = {"model_id": "x/y", "tag": "openai", "safety_retention": True}
-    return json.dumps({"data": [other, route | change]}).encode()
+    return zero_retention(SMOKE.MODEL, SMOKE.PROVIDER, **change)
 
 
 @pytest.fixture

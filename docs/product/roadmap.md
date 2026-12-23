@@ -6,21 +6,17 @@ be tested before adding cloud infrastructure.
 
 ## 1. Return a draft from the command line
 
-**Before connecting to GitHub**, use a disposable test repository so a
-mistake cannot affect a real project. Install a GitHub App for Outpost with
-access limited to that repository. Protect the default branch, keep the
-workflow token read-only and restrict Actions secrets to the default branch.
-Exclude repositories using `pull_request_target` or `workflow_run`.
-
-**Complete the local flow.** Run OpenCode in the repository's devcontainer
-using Docker. The core manages the worker, applies model and spending limits,
-checks the proposed commits and publishes one branch for review.
+**Run the first live trial.** The local flow is built and tested against
+stand-ins. The owner prepares a [disposable repository](../engineering/test-repository.md)
+so a mistake cannot affect a real project, then follows the
+[live setup](../engineering/live-setup.md). Correct any difference between
+the real services and their stand-ins.
 
 **Pass when** the command returns a GitHub draft link, cancelling queued work
 starts no session, a budget refusal expires the task and worker loss produces
 `LOST`.
 Run the [local canary](../spec/docker.md#local-end-to-end-canary) and the
-[live smoke checks](../spec/live.md) before a live trial.
+[rehearsal](../spec/live.md#live-core) before the trial.
 
 ## 2. Isolate each cloud session
 

@@ -20,10 +20,10 @@ privately and runs Git in a disposable, resource-limited container with no
 host mounts. Base export uses a separate container with read-only access
 to the trusted object directory. The optional scripted repair
 connects these checks. The [service](../../src/outpost/service.py) runs one
-core that starts local workers and returns drafts to the CLI. Only fake
-GitHub and model transports exist, so no command starts it for real work.
-No cloud deployment runs yet. The owner-run [smoke checks](../spec/live.md)
-are the only code that calls OpenRouter or GitHub.
+core that starts local workers and returns drafts to the CLI. The
+[live core](../spec/live.md#live-core) connects it to GitHub and OpenRouter
+for one disposable test repository. It and the owner-run smoke checks are the
+only code that calls either service. No cloud deployment runs yet.
 Installing and testing the command requires no GitHub App, cloud project
 or paid model access. The [roadmap](../product/roadmap.md)
 describes the path from local execution to phone controls.
@@ -75,7 +75,7 @@ authentication.
 Construct one [runner](../../src/outpost/features/runner.py) before serving.
 Its constructor runs restart recovery. Each tick sweeps, retries exits and
 pending publication, then attempts one launch. The loop waits one second
-between ticks. The CLI does not start it. While a core serves the queue, an
+between ticks. In the CLI only `serve` starts it. While a core serves the queue, an
 operating system lock beside the database refuses local commands and a second
 core. Adapters must bound their calls
 because slow operations delay subsequent ticks.

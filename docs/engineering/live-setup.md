@@ -1,8 +1,12 @@
 # Set up the live checks
 
-These steps prepare one paid model request and one GitHub draft on a
-throwaway repository. You need a Mac or Linux computer with uv, Git and
-OpenSSL. The [live spec](../spec/live.md) says what each check does.
+These steps prepare one paid model request, one GitHub draft on a throwaway
+repository and then one real task that uses both. Do them in this order. You
+need an arm64 computer, such as a Mac with Apple silicon, with uv, Git, Docker,
+OpenSSL and the [GitHub CLI](https://cli.github.com/). Sign in to it with
+`gh auth login` as the owner of the test repository. Run every command from
+your Outpost checkout. The [live spec](../spec/live.md) says what each check
+does.
 
 Keep every secret in one private folder outside any Git checkout:
 
@@ -46,8 +50,8 @@ request refuses a higher price.
 
 ## GitHub check
 
-1. Create a **public** repository with a README and nothing else. Protected
-   branches on GitHub Free
+1. Create a **public** repository with the four [example files](#example-files)
+   and nothing else. Protected branches on GitHub Free
    [need a public repository](https://docs.github.com/en/rest/branches/branch-protection).
    Add no workflows, secrets, environments or collaborators.
 2. Protect the default branch and
@@ -79,6 +83,88 @@ request refuses a higher price.
      --repo OWNER/REPO --app-id APP_ID --installation-id INSTALLATION_ID \
      --private-key-file ~/outpost-live/app.pem
    ```
+
+## Live task
+
+Run this only after both checks above pass.
+
+1. Start Docker and pull the three images listed in the
+   [README](../../README.md#return-a-draft-from-a-local-core).
+2. Save the settings as `~/outpost-live/live.json` with your own repository
+   and IDs. Prices are US cents per million tokens. The daily limit is in cents:
+
+   ```json
+   {
+     "repository": "OWNER/REPO",
+     "app_id": 123,
+     "installation_id": 456,
+     "model": "anthropic/claude-haiku-5.5",
+     "provider": "amazon-bedrock",
+     "input_price": 10,
+     "output_price": 50,
+     "daily_cents": 20
+   }
+   ```
+
+3. Delete `handoff.json` and
+   [record it again](test-repository.md#check-the-settings-with-a-script).
+   The core refuses a record over an hour old.
+4. Run the check. It submits one task, verifies the draft and removes it:
+
+   ```sh
+   uv run --locked --extra core python scripts/check_live_cli.py \
+     ~/outpost-live --live
+   ```
+
+To keep a draft for review, serve the folder instead. Leave it running and
+submit from a second terminal with the options it prints:
+
+```sh
+uv run --locked --extra core outpost serve ~/outpost-live --live
+printf '%s\n' 'Fix lib/add.sh' | uv run --locked outpost submit OWNER/REPO \
+  --seconds 600 --budget-cents 10 --wait --core URL --token-file FILE
+```
+
+The core stops after 50 minutes. To run it again:
+
+1. Close or merge the draft and delete its `outpost/` branch. The gate script
+   accepts only the default branch.
+2. If you closed it, delete `handoff.json` and record that file again. If you
+   merged it, the default branch moved, so delete and record all three files.
+
+Keep the folder as long as you use the repository, because it numbers the
+branches. If a run stops GitHub access, uninstall the App, find the cause,
+record all three gate files again and install the App again. Then put the new
+installation ID in `live.json` and delete `tasks.db.installation-stop`.
+
+### Example files
+
+`.devcontainer.json`
+
+```json
+{"image": "alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"}
+```
+
+`README.md`
+
+```text
+Adds two numbers.
+```
+
+`lib/add.sh`
+
+```sh
+echo $(($1 - $2))
+```
+
+`test.sh`
+
+```sh
+[ "$(sh lib/add.sh 3 1)" = 4 ] && printf PASS
+```
+
+`test.sh` must exit 1 before the fix and print only `PASS` after it. The
+[worker spec](../spec/worker.md) lists the other limits.
 
 ## Clean up
 

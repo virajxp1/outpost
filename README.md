@@ -12,8 +12,9 @@ worker. The [Git handoff](docs/spec/bundles.md) tests proposed commits in
 disposable repositories. Run `uv run --extra core pytest -q tests/test_bundles.py tests/test_bundle_limits.py`
 with Git installed to check accepted and refused bundles. See the
 [isolation check](docs/spec/bundles.md) for the real Docker run.
-Owner-run [live smoke checks](docs/engineering/live-setup.md) try one model
-request and one GitHub draft. Live tasks remain on the [roadmap](docs/product/roadmap.md).
+The [live setup](docs/engineering/live-setup.md) lets the owner try one real
+task on a disposable repository. No live run has happened yet. See the
+[roadmap](docs/product/roadmap.md).
 
 ## Start here
 
@@ -104,6 +105,22 @@ The link is fake. Cancel then exits 1 because the task has ended.
 Without `--wait`, submit returns at once. Run `status NUMBER --wait` later to
 get the link. See the [CLI rules](docs/spec/cli.md) for errors. A core must be
 stopped before you change its daily budget.
+
+## Try a real task
+
+`outpost serve` connects the same core to GitHub and OpenRouter. It spends
+money and opens real drafts, so it accepts only one disposable repository and
+needs `--live`. Prepare the accounts with the [live setup](docs/engineering/live-setup.md).
+
+```sh
+uv run --locked --extra core outpost serve ~/outpost-live --live
+```
+
+Rehearse it first with the images above. This makes no external call:
+
+```sh
+uv run --locked --extra core python scripts/rehearse_live.py
+```
 
 ## Check the local Docker worker
 

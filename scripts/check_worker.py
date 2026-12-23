@@ -22,18 +22,18 @@ from outpost.app import Core
 from outpost.kernel.tasks import State, TaskRequest
 from outpost.worker.main import run
 from outpost.worker.opencode import EXECUTABLE
-from outpost.worker.repository import ANSWER, MODEL, TEST_COMMAND
+from outpost.worker.repository import ANSWER, TEST_COMMAND
 from outpost.worker.tools import TOOLS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from support_chat import TRACE  # noqa: E402
-from test_live_worker import FILES, FIXED, commit  # noqa: E402
+from support_live import repository_turn  # noqa: E402
+from support_worker import FILES, FIXED, LIVE_FILE, commit  # noqa: E402
 from test_openrouter import events  # noqa: E402
 from test_repositories import BRANCH, POLICY, REPO, Fixture  # noqa: E402
 from test_runner import Fake  # noqa: E402
 from test_worker_repository import fixture  # noqa: E402
 
-LIVE_FILE = next(name for name in FILES if name.startswith("lib/"))
 
 
 class Unpublished(Fixture):
@@ -286,20 +286,6 @@ def verify_result(scenario, engine, root, job, record, backend):
     print(f"validated {job.base} -> {work.tip}")
 
 
-def live_event(event):
-    """Point the recorded edit at the ordinary repository."""
-    old = FILES[LIVE_FILE].split("$((", 1)[1].rsplit("))", 1)[0]
-    new = FIXED.decode().split("$((", 1)[1].rsplit("))", 1)[0]
-    for old_text, new_text in (
-        (f'"model":"{MODEL}"', f'"model":"{LIVE_MODEL}"'),
-        (ANSWER, f"/workspace/{LIVE_FILE}"),
-        ("wrong", old),
-        ("right", new),
-    ):
-        event = event.replace(old_text, new_text)
-    return event
-
-
 def provider(scenario, record):
     def upstream(encoded, abort):
         try:
@@ -328,7 +314,7 @@ def provider(scenario, record):
             assert all(4.5 <= b - a <= 5.5 for a, b in pairwise(during))
             print(f"slow model: {during[1] - during[0]:.2f}s heartbeat, no activity")
         if scenario == "live":
-            return [live_event(event) for event in events(index)]
+            return repository_turn(index, LIVE_MODEL)
         return events(index)
 
     return OpenRouter(

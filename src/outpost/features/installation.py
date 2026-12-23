@@ -18,6 +18,11 @@ class InstallationHalted(RepositoryDenied):
     """An earlier stop still awaits the operator. Nothing was sent."""
 
 
+def stop_marker(database: Path) -> Path:
+    database = database.resolve()
+    return database.with_name(database.name + ".installation-stop")
+
+
 class Installation:
     """Hold the App privately so callers cannot skip the lock or the stop.
 
@@ -25,8 +30,7 @@ class Installation:
     """
 
     def __init__(self, database: Path, app: GitHubApp) -> None:
-        database = database.resolve()
-        self._marker = database.with_name(database.name + ".installation-stop")
+        self._marker = stop_marker(database)
         self._app = app
         self._lock = Lock()
         self._stopped = False

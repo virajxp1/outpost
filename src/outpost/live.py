@@ -1,0 +1,355 @@
+"""One core for real work on the disposable test repository.
+
+This process holds both service credentials. Workers never receive them.
+"""
+
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import time
+from collections.abc import Callable
+from concurrent.futures import Future
+from contextlib import closing, nullcontext, suppress
+from hashlib import sha256
+from pathlib import Path
+from ssl import PEM_cert_to_DER_cert
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from typing import Annotated, Any, Self
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    model_validator,
+)
+
+from outpost.adapters.compute.docker import DockerError, require_images
+from outpost.adapters.github import RepositoryDenied
+from outpost.adapters.github_live import installation, refuse_outpost
+from outpost.adapters.openrouter import OpenRouter
+from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
+from outpost.db.lock import CoreRunning, core_lock
+from outpost.features.handoff import private_directory
+from outpost.features.installation import stop_marker
+from outpost.features.local import LocalCompute
+from outpost.features.repositories import RepositoryPolicy
+from outpost.features.tasks import TaskEngine
+from outpost.kernel.chat import unique_fields
+from outpost.kernel.tasks import MAX_INT32, Repository
+from outpost.service import run_core
+from outpost.surfaces.cli.client import read_token
+from outpost.worker.tools import TOOLS
+
+QUEUE = "tasks.db"
+OWNER_TOKEN = "owner-token"
+APP_KEY = "app.pem"
+_LOCAL = "127.0.0.1"
+_EVIDENCE = ("recorded", "before_install", "handoff")
+_EVIDENCE_SECONDS = 3600
+# The one installation token lasts an hour. Stop while it can still be revoked.
+_RUN_SECONDS = 3000
+_MAX_OUTPUT_TOKENS = 1024
+_TOKEN = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[a-z]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b"
+)
+Amount = Annotated[int, Field(gt=0, le=MAX_INT32)]
+
+
+class SetupError(Exception):
+    """A fixed message for the owner. Never includes file contents."""
+
+
+class Settings(BaseModel):
+    """Prices are USD cents per million tokens. The daily limit is USD cents."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    repository: Repository
+    app_id: int = Field(gt=0)
+    installation_id: int = Field(gt=0)
+    model: str = Field(pattern=r"^[\w.-]+/[\w.-]+$")
+    provider: str = Field(pattern=r"^[\w.-]+(/[\w.-]+)*$")
+    input_price: Amount
+    output_price: Amount
+    daily_cents: Amount
+
+    @model_validator(mode="after")
+    def disposable(self) -> Self:
+        refuse_outpost(self.repository)
+        return self
+
+    @property
+    def policy(self) -> RepositoryPolicy:
+        return RepositoryPolicy(self.repository.split("/")[0], self.repository)
+
+
+def _redact(text: str) -> str:
+    return _TOKEN.sub("<redacted>", text)
+
+
+def explain(error: BaseException) -> str:
+    """Name the cause with fixed text and field names, never values."""
+    match error:
+        case SetupError() | RepositoryDenied() | CoreRunning() | DockerError():
+            return _redact(str(error))
+        case ValidationError():
+            fields = {".".join(map(str, item["loc"])) for item in error.errors()}
+            return f"Check live.json: {', '.join(sorted(fields)) or 'repository'}"
+        case FileNotFoundError() if error.filename:
+            return f"Missing {Path(os.fsdecode(error.filename)).name}"
+        case OSError() if error.errno is None and error.args:
+            return _redact(str(error))  # Adapters raise these with fixed text.
+        case ValueError() if type(error) is ValueError:
+            return _redact(str(error))
+        case _:
+            return type(error).__name__
+
+
+def _json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+    except ValueError:
+        raise SetupError(f"{path.name} is not valid JSON") from None
+
+
+def load(root: Path) -> Settings:
+    if not private_directory(root):
+        raise SetupError(f"Only you may have access to {root.name} (chmod 700)")
+    return Settings.model_validate(_json(root / "live.json"))
+
+
+def _evidence(root: Path, policy: RepositoryPolicy) -> dict[str, Any]:
+    """Verify the owner's gate records before any credential is used."""
+    found = {name: _json(root / f"{name}.json") for name in _EVIDENCE}
+    policy.preflight(found["recorded"], found["before_install"])
+    if found["handoff"] != found["recorded"]:
+        raise SetupError("handoff.json differs from recorded.json")
+    age = time.time() - (root / "handoff.json").stat().st_mtime
+    if age < 0 or age > _EVIDENCE_SECONDS:
+        raise SetupError(
+            "handoff.json is over an hour old or from the future. Record it again"
+        )
+    return found
+
+
+def _secret(path: Path) -> SecretStr:
+    path.lstat()  # Report a missing file by name.
+    try:
+        return read_token(path)
+    except ValueError:
+        raise SetupError(
+            f"{path.name} must hold one secret and be readable only by you (chmod 600)"
+        ) from None
+
+
+def _key(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise SetupError(f"Missing {path.name}") from None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise SetupError(
+            f"{path.name} must be a regular file readable only by you (chmod 600)"
+        )
+
+
+def _owner(root: Path) -> SecretStr:
+    path = root / OWNER_TOKEN
+    if path.is_symlink():
+        return _secret(path)
+    if path.exists():
+        try:
+            return _secret(path)
+        except SetupError:
+            if path.is_dir():
+                raise
+            path.unlink()
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as file:
+            file.write(secrets.token_hex(32) + "\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink()
+        raise
+    return _secret(path)
+
+
+def _certificate(folder: Path) -> tuple[Path, Path, str]:
+    """Create the worker listener's identity for this run and return its pin."""
+    cert, key = folder / "cert", folder / "key"
+    try:
+        subprocess.run(
+            [
+                *("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes"),
+                *("-days", "1", "-subj", "/CN=outpost"),
+                *("-keyout", str(key), "-out", str(cert)),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise SetupError("OpenSSL could not create a certificate") from None
+    return cert, key, sha256(PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+
+
+def _route(root: Path, config: Settings) -> OpenRouter:
+    key = _secret(root / "router-key")
+    check_key(key)
+    check_route(key, config.model, config.provider)
+    prices = (config.input_price, config.output_price)
+    return OpenRouter(
+        config.provider,
+        True,
+        TOOLS,
+        _MAX_OUTPUT_TOKENS,
+        *prices,
+        # A token is at least one byte, so this never undercounts the text.
+        lambda data: len(data.encode()),
+        LiveRouter(key, *prices),
+    )
+
+
+def run(
+    root: Path, stop: Event, ready: Callable[[str], None], *, locked: bool = False
+) -> None:
+    """Serve until stop is set. Call ready with the owner URL once it answers."""
+    config = load(root)
+    policy = config.policy
+    evidence = _evidence(root, policy)
+    _key(root / APP_KEY)
+    require_images()
+    path = root / QUEUE
+    if stop.is_set():
+        raise SetupError("Stopped before starting")
+    if stop_marker(path).exists():
+        raise SetupError("An earlier run stopped GitHub access. See the setup steps")
+    # Hold the queue before any service call, so a second core cannot race us.
+    lock = nullcontext() if locked else core_lock(path)
+    with lock:
+        _run_locked(root, config, policy, evidence, path, stop, ready)
+
+
+def _start_core(
+    path: Path,
+    owner: SecretStr,
+    policy: RepositoryPolicy,
+    github: Any,
+    backend: LocalCompute,
+    route: OpenRouter,
+    cert: Path,
+    key: Path,
+    stop: Event,
+    started: Future[tuple[int, int]],
+    model: str,
+) -> Future[None]:
+    core: Future[None] = Future()
+
+    def serve_core() -> None:
+        if not core.set_running_or_notify_cancel():
+            return
+        try:
+            run_core(
+                path,
+                owner,
+                policy,
+                github,
+                backend,
+                {},
+                chat_routes={model: route},
+                address=_LOCAL,
+                cert=cert,
+                key=key,
+                stop=stop,
+                owner_port=0,
+                worker_port=0,
+                started=started,
+                locked=True,
+            )
+        except BaseException as error:
+            core.set_exception(error)
+        else:
+            core.set_result(None)
+
+    Thread(target=serve_core, daemon=True).start()
+    return core
+
+
+def _wait_core(core: Future[None]) -> None:
+    try:
+        core.result(timeout=30)
+    except TimeoutError:
+        raise SetupError("The core did not stop in time") from None
+
+
+def _run_locked(
+    root: Path,
+    config: Settings,
+    policy: RepositoryPolicy,
+    evidence: dict[str, Any],
+    path: Path,
+    stop: Event,
+    ready: Callable[[str], None],
+) -> None:
+    if stop.is_set():
+        raise SetupError("Stopped before starting")
+    owner = _owner(root)
+    route = _route(root, config)
+    if stop.is_set():
+        raise SetupError("Stopped before starting")
+    TaskEngine(path).set_daily_budget(config.daily_cents)
+    app = (config.installation_id, config.app_id, root / APP_KEY)
+    started: Future[tuple[int, int]] = Future()
+    expires = time.time() + _RUN_SECONDS
+    # Order matters: stop the core, then its workers, then revoke the token.
+    with TemporaryDirectory() as folder, installation(*app, evidence) as github:
+        if stop.is_set():
+            raise SetupError("Stopped before starting")
+        cert, key, pin = _certificate(Path(folder))
+        backend = LocalCompute(
+            lambda: (_LOCAL, started.result()[1]), pin, live_model=config.model
+        )
+        with closing(backend):
+            core = _start_core(
+                path,
+                owner,
+                policy,
+                github,
+                backend,
+                route,
+                cert,
+                key,
+                stop,
+                started,
+                config.model,
+            )
+            try:
+                try:
+                    port = started.result(timeout=30)[0]
+                except TimeoutError:
+                    raise SetupError("The core did not start in time") from None
+                ready(f"http://{_LOCAL}:{port}")
+                # Compare clock times, since a wait pauses while a laptop sleeps.
+                while not stop.wait(1) and time.time() < expires:
+                    pass
+                expired = not stop.is_set()
+            finally:
+                stop.set()
+                _wait_core(core)
+    if expired:
+        raise SetupError("Stopped before GitHub access expired. Start again")

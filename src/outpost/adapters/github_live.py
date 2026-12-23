@@ -38,6 +38,11 @@ _DELAYS = (0, 1, 2, 4, 8, 8)
 _EMPTY_LISTINGS = 3
 
 
+def refuse_outpost(repository: str) -> None:
+    if repository.lower() == "virajxp1/outpost":
+        raise ValueError("Outpost is never a target")
+
+
 def _encode(value: bytes) -> bytes:
     return urlsafe_b64encode(value).rstrip(b"=")
 
