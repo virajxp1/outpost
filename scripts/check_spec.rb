@@ -18,7 +18,7 @@ module ChangeSpec
     text.each_line.with_index(1) do |line, number|
       next if hidden.include?(number)
 
-      heading = line.match(/^##\s+(.+)/)
+      heading = line.match(/^ {0,3}##\s+(.+)/)
       if heading
         section = heading[1].strip
         sections[section] = []
@@ -48,6 +48,8 @@ module ChangeSpec
 end
 
 module SpecLinks
+  Resolution = Struct.new(:path, :relative, :test_file, keyword_init: true)
+
   PYTHON_TEST_DEFINITIONS = <<~'PY'.freeze
     import contextlib
     import io
@@ -108,7 +110,7 @@ module SpecLinks
     documents.each do |doc, _doc_name, _source, scan|
       scan.fetch(:links).each do |link|
         resolution = resolve_link(doc, link.fetch("href"), root)
-        file = resolution.fetch(:test_file)
+        file = resolution.test_file
         next unless file
 
         test_files[file.to_s] = file if file.file?
@@ -168,16 +170,13 @@ module SpecLinks
       return
     end
 
-    verification_paths = []
-    resolved = []
-    links.each do |link|
+    resolved = links.map do |link|
       cell = link["cell"]
       resolution = validate_link(
         link.fetch("label"), link.fetch("href"), doc, root, location,
         errors, contents, require_test_name: cell == 2
       )
-      verification_paths << resolution.fetch(:path) if cell == 2 && resolution.fetch(:path)
-      resolved << [cell, resolution.fetch(:relative)] if resolution.fetch(:relative)
+      { cell: cell, path: resolution.path, relative: resolution.relative }
     end
 
     requirement = MarkdownLinks.plain_id(cells[0])
@@ -190,8 +189,10 @@ module SpecLinks
       return
     end
 
-    verification_links = resolved.select { |cell, _relative| cell == 2 }.map(&:last)
+    verification = resolved.select { |item| item.fetch(:cell) == 2 }
+    verification_links = verification.map { |item| item.fetch(:relative) }.compact
     if verification_links.empty?
+      verification_paths = verification.map { |item| item.fetch(:path) }.compact
       if verification_paths.empty?
         errors << "#{location}: requirement #{requirement} has no test link in verification"
       else
@@ -213,10 +214,10 @@ module SpecLinks
     label, href, doc, root, location, errors, contents, require_test_name:
   )
     resolution = resolve_link(doc, href, root)
-    relative = resolution.fetch(:relative)
+    relative = resolution.relative
     return resolution unless relative
 
-    test_file = resolution.fetch(:test_file)
+    test_file = resolution.test_file
     unless test_file.file?
       errors << "#{location}: missing test file #{relative} for '#{label}'"
       return resolution
@@ -248,12 +249,12 @@ module SpecLinks
 
   def self.resolve_link(doc, href, root)
     path = MarkdownLinks.href_path(href)
-    return { path: nil, relative: nil, test_file: nil } unless path
+    return Resolution.new unless path
 
     relative = test_relative(doc, path, root)
-    return { path: path, relative: nil, test_file: nil } unless relative
+    return Resolution.new(path: path) unless relative
 
-    { path: path, relative: relative, test_file: root.join(relative) }
+    Resolution.new(path: path, relative: relative, test_file: root.join(relative))
   end
 
   def self.test_relative(doc, path, root)

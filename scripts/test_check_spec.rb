@@ -17,7 +17,8 @@ valid = template.sub("## What\n", "## What\nCheck the proposed change.\n")
   "filled template" => valid,
   "Windows line endings" => valid.gsub("\n", "\r\n"),
   "Unicode and optional outer pipes" => valid.sub("| Reject blanks | Tested with an empty body |", "拒绝空白 | 通过"),
-  "escaped pipe" => valid.sub("Reject blanks") { 'Reject a \\| b' }
+  "escaped pipe" => valid.sub("Reject blanks") { 'Reject a \\| b' },
+  "indented headings" => valid.gsub(/^## /, "  ## ")
 }.each do |name, body|
   abort "Rejected #{name}" unless ChangeSpec.validate(body).empty?
 end
@@ -42,8 +43,24 @@ indented_evidence = <<~MD
   None.
 MD
 
+raw_html_sections = <<~MD
+  <details>
+  ## What
+  Hidden
+  ## Why
+  Hidden
+  ## Acceptance criteria and verification
+  | Criterion | Evidence |
+  | --- | --- |
+  | A | B |
+  ## Out of scope
+  Hidden
+  </details>
+MD
+
 {
   "indented evidence table" => indented_evidence,
+  "raw HTML sections" => raw_html_sections,
   "missing body" => nil,
   "untouched template" => template,
   "quoted example" => "~~~\n#{valid}~~~",
@@ -453,6 +470,14 @@ check_spec_links(
   tests
 )
 check_spec_links(
+  "crossing backtick before requirement table",
+  "Notes: a `typo line\n" + spec.sub(
+    "| EX-1 | Works. | [test_one, test_two, test_three and test_async](../../tests/test_example.py#checks) |",
+    "| EX-1 | Uses `foo` and works. | [test_one](../../tests/test_example.py) |"
+  ),
+  tests
+)
+check_spec_links(
   "requirement table after multiline code span",
   "Use `example\nend`\n" + spec,
   tests
@@ -607,6 +632,19 @@ Dir.mktmpdir do |root|
   abort "Wrong repeated-link errors: #{errors.inspect}" unless errors.length == 2
   expected.each_with_index do |message, index|
     abort "Wrong repeated-link errors: #{errors.inspect}" unless errors[index].include?(message)
+  end
+end
+
+Dir.mktmpdir do |root|
+  prose = "\nLiteral `](../../tests/test_missing.py)` in prose.\n" \
+          "See [test_missing](../../tests/test_missing.py).\n"
+  document = spec + prose
+  write_spec_tree(root, document, tests)
+  errors = SpecLinks.validate(root)
+  link_line = document.lines.index { |line| line.include?("[test_missing]") } + 1
+  expected = "docs/spec/example.md:#{link_line}: missing test file tests/test_missing.py"
+  unless errors.length == 1 && errors[0].include?(expected)
+    abort "Wrong link line attribution: #{errors.inspect}"
   end
 end
 

@@ -202,38 +202,62 @@ def _write_skip_probe(directory: Path) -> Path:
         "def test_pass_probe() -> None:\n"
         "    assert True\n\n\n"
         "def test_skip_probe() -> None:\n"
-        "    pytest.skip('probe')\n"
+        "    pytest.skip('probe')\n\n\n"
+        "@pytest.mark.xfail\n"
+        "def test_xfail_probe() -> None:\n"
+        "    assert False\n\n\n"
+        "@pytest.mark.xfail\n"
+        "def test_xpass_probe() -> None:\n"
+        "    assert True\n"
     )
     return probe
+
+
+def _run_pytest_probe(
+    probe: Path,
+    cwd: Path,
+    env_value: str,
+    *extra_args: str,
+    plugin: bool = False,
+    tests_on_pythonpath: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["CI"] = env_value
+    if tests_on_pythonpath:
+        tests_dir = Path(__file__).resolve().parent
+        pythonpath = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            str(tests_dir) if not pythonpath else f"{tests_dir}{os.pathsep}{pythonpath}"
+        )
+    else:
+        env.pop("PYTHONPATH", None)
+    command = [sys.executable, "-m", "pytest"]
+    if plugin:
+        command.extend(["-p", "ci_skip_policy"])
+    command.extend([*extra_args, str(probe)])
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
 
 
 def _run_probe_skip(
     env_value: str, *extra_args: str
 ) -> subprocess.CompletedProcess[str]:
-    tests_dir = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="skip_policy_") as tmp:
-        probe = _write_skip_probe(Path(tmp))
-        env = os.environ.copy()
-        env["CI"] = env_value
-        pythonpath = env.get("PYTHONPATH")
-        env["PYTHONPATH"] = (
-            str(tests_dir) if not pythonpath else f"{tests_dir}{os.pathsep}{pythonpath}"
-        )
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pytest",
-                "-p",
-                "ci_skip_policy",
-                *extra_args,
-                str(probe),
-            ],
-            cwd=tmp,
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
+        directory = Path(tmp)
+        probe = _write_skip_probe(directory)
+        return _run_pytest_probe(
+            probe,
+            directory,
+            env_value,
+            *extra_args,
+            plugin=True,
+            tests_on_pythonpath=True,
         )
 
 
@@ -241,17 +265,7 @@ def _run_root_probe_skip(env_value: str) -> subprocess.CompletedProcess[str]:
     repo_root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix="skip_policy_repo_", dir=repo_root) as tmp:
         probe = _write_skip_probe(Path(tmp))
-        env = os.environ.copy()
-        env["CI"] = env_value
-        env.pop("PYTHONPATH", None)
-        return subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", str(probe)],
-            cwd=repo_root,
-            env=env,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        return _run_pytest_probe(probe, repo_root, env_value, "-q")
 
 
 def test_ci_real_session_fails_skip_without_terminal_reporter() -> None:
@@ -267,12 +281,34 @@ def test_ci_real_session_reports_failure_before_summary() -> None:
     assert (
         "unexpected skipped or xfail/xpass test(s) in CI; failing run:" in result.stdout
     )
+    assert "test_xfail_probe" in result.stdout
+    assert "test_xpass_probe" in result.stdout
+    assert "test_skip_probe" in result.stdout
 
 
 def test_non_ci_real_session_permits_skip() -> None:
     result = _run_probe_skip("false")
 
     assert result.returncode == 0
+
+
+def test_ci_real_session_fails_module_skip() -> None:
+    with tempfile.TemporaryDirectory(prefix="skip_policy_module_") as tmp:
+        directory = Path(tmp)
+        probe = directory / "test_module_skip.py"
+        probe.write_text(
+            "import pytest\n\npytest.skip('module', allow_module_level=True)\n"
+        )
+        result = _run_pytest_probe(
+            probe,
+            directory,
+            "true",
+            plugin=True,
+            tests_on_pythonpath=True,
+        )
+
+    assert result.returncode == 1
+    assert "test_module_skip.py" in result.stdout
 
 
 def test_root_conftest_applies_policy_to_repo_probes() -> None:

@@ -16,7 +16,7 @@ module MarkdownLinks
     text = sys.stdin.read()
     lines = text.splitlines()
 
-    def multiline_code_span_lines(content):
+    def multiline_code_span_spans(content):
         starts = [0]
         for index, character in enumerate(content):
             if character == "\n":
@@ -25,7 +25,7 @@ module MarkdownLinks
         def line_of(offset):
             return bisect.bisect_right(starts, offset) - 1
 
-        covered = set()
+        spans = []
         length = len(content)
         index = 0
         while index < length:
@@ -62,16 +62,30 @@ module MarkdownLinks
             first_line = line_of(index)
             last_line = line_of(closing - 1)
             if last_line > first_line:
-                covered.update(range(first_line, last_line + 1))
+                spans.append((first_line, last_line))
             index = closing
-        return covered
+        return spans
+
+    def looks_like_table_row(line):
+        stripped = line.lstrip()
+        while stripped.startswith(">"):
+            stripped = stripped[1:].lstrip()
+        return stripped.count("|") >= 2
+
+    commonmark = MarkdownIt("commonmark")
+    table_parser = MarkdownIt("commonmark").enable("table")
 
     protected_source_lines = set()
-    for token in MarkdownIt("commonmark").parse(text):
+    for token in commonmark.parse(text):
         if token.type == "inline" and token.map and token.content:
             base = token.map[0]
-            for offset in multiline_code_span_lines(token.content):
-                protected_source_lines.add(base + offset)
+            for first_line, last_line in multiline_code_span_spans(token.content):
+                closing_line = base + last_line
+                # A pipe-delimited closing line belongs to a real table row,
+                # not to a code span that wraps the table.
+                if closing_line < len(lines) and looks_like_table_row(lines[closing_line]):
+                    continue
+                protected_source_lines.update(range(base + first_line, closing_line + 1))
 
     def token_text(tokens):
         parts = []
@@ -92,7 +106,16 @@ module MarkdownLinks
     def find_line(start_line, end_line, href, label, used):
         first = max(0, start_line - 1)
         last = min(end_line, len(lines))
-        for needle in (href, label):
+        markers = []
+        if href and label:
+            markers.append("[" + label + "](<" + href + ">")
+            markers.append("[" + label + "](" + href)
+        if href:
+            markers.append("](<" + href + ">")
+            markers.append("](" + href)
+        if label:
+            markers.append("[" + label + "]")
+        for needle in (*markers, href, label):
             if not needle:
                 continue
             for index in range(first, last):
@@ -146,10 +169,11 @@ module MarkdownLinks
     row_links = []
     cell_index = -1
     suppressed_table = False
-    for token in MarkdownIt("commonmark").enable("table").parse(text):
-        if token.map and not suppressed_table and (
-            token.type in ("fence", "code_block")
-            or (token.type == "html_block" and token.content.lstrip().startswith("<!--"))
+    for token in table_parser.parse(text):
+        if token.map and not suppressed_table and token.type in (
+            "fence",
+            "code_block",
+            "html_block",
         ):
             hidden_lines.update(range(token.map[0] + 1, token.map[1] + 1))
 
