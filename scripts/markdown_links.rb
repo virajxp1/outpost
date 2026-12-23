@@ -139,7 +139,12 @@ module MarkdownLinks
   end
 
   def self.fence_marker(line)
-    text = strip_blockquotes(line).strip
+    text = strip_blockquotes(line)
+    spaces = 0
+    spaces += 1 while spaces < text.length && text[spaces] == " "
+    return nil if spaces > 3
+
+    text = text[spaces..-1].to_s
     return nil if text.empty?
 
     char = text[0]
@@ -149,48 +154,58 @@ module MarkdownLinks
     count += 1 while count < text.length && text[count] == char
     return nil if count < 3
 
-    [char, count, text[count..-1].to_s]
+    rest = text[count..-1].to_s
+    return nil if char == "`" && rest.include?("`")
+
+    [char, count, rest.strip]
   end
 
   def self.strip_blockquotes(line)
-    text = line.lstrip
-    while text.start_with?(">")
-      text = text[1..-1].to_s.lstrip
+    text = line
+    loop do
+      spaces = 0
+      spaces += 1 while spaces < text.length && text[spaces] == " "
+      break unless spaces <= 3 && text[spaces] == ">"
+
+      text = text[(spaces + 1)..-1].to_s
+      text = text[1..-1].to_s if text.start_with?(" ", "\t")
     end
     text
   end
 
-  def self.backtick_runs(line)
-    runs = []
+  def self.unmatched_backtick_runs(line)
+    unmatched = []
     i = 0
     while i < line.length
       if line[i] == "`" && !escaped?(line, i)
-        finish = i
-        finish += 1 while finish < line.length && line[finish] == "`"
-        runs << finish - i
-        i = finish
+        run = backtick_run(line, i)
+        closing = closing_backticks(line, i + run, run)
+        if closing
+          i = closing + run
+        else
+          unmatched << run
+          i += run
+        end
       else
         i += 1
       end
     end
-    runs
+    unmatched
   end
 
-  def self.unmatched_backtick_runs(line)
-    runs = backtick_runs(line)
-    unmatched = []
-    index = 0
-    while index < runs.length
-      closing = index + 1
-      closing += 1 while closing < runs.length && runs[closing] != runs[index]
-      if closing < runs.length
-        index = closing + 1
+  def self.backtick_run_lengths(line)
+    lengths = []
+    i = 0
+    while i < line.length
+      if line[i] == "`"
+        run = backtick_run(line, i)
+        lengths << run
+        i += run
       else
-        unmatched << runs[index]
-        index += 1
+        i += 1
       end
     end
-    unmatched
+    lengths
   end
 
   def self.mask_line(line, in_comment)
@@ -251,11 +266,10 @@ module MarkdownLinks
     i = start
     while i < line.length
       if line[i] == "`"
-        finish = i
-        finish += 1 while finish < line.length && line[finish] == "`"
-        return i if finish - i == run
+        length = backtick_run(line, i)
+        return i if length == run
 
-        i = finish
+        i += length
       else
         i += 1
       end

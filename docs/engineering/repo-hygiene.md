@@ -25,9 +25,10 @@ covers the following cases.
   [Tests](../../scripts/test_check_spec.rb) cover valid and drifted spec links.
 - In CI, `pytest` fails when any test is skipped, xfailed, xpassed or a module
   is skipped at collection, unless its pytest node id is listed with a one-line
-  reason in [`tests/conftest.py`](../../tests/conftest.py). Local runs keep
-  pytest's normal behavior. [Tests](../../tests/test_ci_skip_policy.py) cover
-  the test-integrity policy.
+  reason in [`tests/ci_skip_policy.py`](../../tests/ci_skip_policy.py). The root
+  [`conftest.py`](../../conftest.py) loads that plugin for every test directory.
+  Local runs keep pytest's normal behavior.
+  [Tests](../../tests/test_ci_skip_policy.py) cover the test-integrity policy.
 - Workflow files must pass [actionlint](https://github.com/rhysd/actionlint)
   (expressions, contexts and job syntax). `make check` skips this step locally
   when actionlint isn't installed, and CI requires the checksum-verified binary.

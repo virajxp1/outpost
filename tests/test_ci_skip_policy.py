@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
-import conftest as tests_conftest
+import ci_skip_policy as tests_conftest
 import pytest
 
 
@@ -225,8 +225,8 @@ def test_ci_zero_skips_passes(monkeypatch: pytest.MonkeyPatch) -> None:
 def _run_probe_skip(
     env_value: str, *extra_args: str
 ) -> subprocess.CompletedProcess[str]:
-    tests_dir = Path(__file__).resolve().parent
-    with tempfile.TemporaryDirectory(dir=str(tests_dir), prefix=".skip_policy_") as tmp:
+    root = Path(__file__).resolve().parent.parent
+    with tempfile.TemporaryDirectory(dir=str(root), prefix=".skip_policy_") as tmp:
         probe = Path(tmp) / "test_skip_probe.py"
         probe.write_text(
             "import pytest\n\n\n"
@@ -239,7 +239,7 @@ def _run_probe_skip(
         env["CI"] = env_value
         return subprocess.run(
             [sys.executable, "-m", "pytest", *extra_args, str(probe)],
-            cwd=tests_dir.parent,
+            cwd=root,
             env=env,
             check=False,
             capture_output=True,

@@ -51,7 +51,7 @@ module SpecLinks
     root = Pathname.new(root)
     contents = {}
     definitions = {}
-    Dir.glob(root.join("docs/spec/*.md").to_s).sort.flat_map do |file|
+    Dir.glob(root.join("docs/spec/**/*.md").to_s).sort.flat_map do |file|
       doc = Pathname.new(file)
       doc_name = doc.relative_path_from(root).to_s
       next [] if doc_name == "docs/spec/README.md"
@@ -128,7 +128,7 @@ module SpecLinks
       lines[(index + 1)..-1].to_a.each do |_next_line, next_comment, _next_code, next_number|
         break if next_comment.strip.empty?
 
-        runs = MarkdownLinks.backtick_runs(next_comment)
+        runs = MarkdownLinks.backtick_run_lengths(next_comment)
         if runs.any? { |run| unmatched.include?(run) }
           closing_line = next_number
           break
@@ -164,6 +164,10 @@ module SpecLinks
     requirement = MarkdownLinks.plain_id(comment_cells[0])
     if requirement.empty?
       errors << "#{location}: requirement row has an empty ID"
+      return
+    end
+    if comment_cells[1].strip.empty?
+      errors << "#{location}: requirement #{requirement} has an empty Behavior"
       return
     end
 
@@ -234,8 +238,79 @@ module SpecLinks
   end
 
   def self.test_definitions(test_file, contents, definitions)
-    definitions[test_file.to_s] ||= content(test_file, contents)
+    definitions[test_file.to_s] ||= strip_python_literals(content(test_file, contents))
                                     .scan(/^[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)[ \t]*\(/).flatten
+  end
+
+  def self.strip_python_literals(source)
+    state = :normal
+    output = String.new
+    i = 0
+    while i < source.length
+      char = source[i]
+      case state
+      when :comment
+        if char == "\n"
+          output << char
+          state = :normal
+        else
+          output << " "
+        end
+        i += 1
+      when :normal
+        if char == "#"
+          state = :comment
+          output << " "
+          i += 1
+        elsif char == '"' || char == "'"
+          if source[i, 3] == char * 3
+            state = char == '"' ? :triple_double : :triple_single
+            output << "   "
+            i += 3
+          else
+            state = char == '"' ? :double : :single
+            output << " "
+            i += 1
+          end
+        else
+          output << char
+          i += 1
+        end
+      when :double, :single
+        quote = state == :double ? '"' : "'"
+        if char == "\\"
+          output << " "
+          if i + 1 < source.length
+            output << (source[i + 1] == "\n" ? "\n" : " ")
+          end
+          i += 2
+        elsif char == quote
+          state = :normal
+          output << " "
+          i += 1
+        else
+          output << (char == "\n" ? "\n" : " ")
+          i += 1
+        end
+      else
+        terminator = state == :triple_double ? '"""' : "'''"
+        if source[i, 3] == terminator
+          state = :normal
+          output << "   "
+          i += 3
+        elsif char == "\\"
+          output << " "
+          if i + 1 < source.length
+            output << (source[i + 1] == "\n" ? "\n" : " ")
+          end
+          i += 2
+        else
+          output << (char == "\n" ? "\n" : " ")
+          i += 1
+        end
+      end
+    end
+    output
   end
 
   def self.mentions?(file, requirement, contents)

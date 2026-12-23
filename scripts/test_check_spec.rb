@@ -217,6 +217,54 @@ check_spec_links(
   "multiline code spans are not supported"
 )
 check_spec_links(
+  "same-line code span ending with escaped backtick",
+  spec + "\nUse `foo\\` here.\nSee `bar` here.\n",
+  tests
+)
+check_spec_links(
+  "inline triple backticks are not a fence",
+  spec + "\n```inline``` and [broken](../../tests/test_missing.py)\n",
+  tests,
+  "missing test file tests/test_missing.py"
+)
+check_spec_links(
+  "indented fence is not a fence",
+  spec + "\n    ```\n[broken](../../tests/test_missing.py)\n",
+  tests,
+  "missing test file tests/test_missing.py"
+)
+check_spec_links(
+  "empty behavior cell",
+  spec.sub(
+    "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |",
+    "| EX-2 | | [test_four](../../tests/test_example.py) |"
+  ),
+  tests,
+  "requirement EX-2 has an empty Behavior"
+)
+check_spec_links(
+  "test name inside a string literal",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_ghost](../../tests/test_example.py)" },
+  tests + "\n\ndoc = \"\"\"\ndef test_ghost():\n    pass\n\"\"\"\n",
+  "tests/test_example.py has no test test_ghost"
+)
+
+Dir.mktmpdir do |root|
+  nested = File.join(root, "docs/spec/nested/example.md")
+  FileUtils.mkdir_p(File.dirname(nested))
+  File.write(nested, spec.gsub("../../tests/", "../../../tests/"))
+  nested_test = File.join(root, "tests/test_example.py")
+  FileUtils.mkdir_p(File.dirname(nested_test))
+  File.write(nested_test, tests)
+  nested_errors = SpecLinks.validate(root)
+  abort "Rejected nested spec docs: #{nested_errors.join("; ")}" unless nested_errors.empty?
+
+  File.write(nested, spec.gsub("../../tests/", "../../../tests/")
+                         .sub("../../../tests/test_example.py#checks", "../../../tests/test_missing.py"))
+  nested_errors = SpecLinks.validate(root)
+  abort "Accepted broken nested spec link" unless nested_errors.any? { |error| error.include?("missing test file tests/test_missing.py") }
+end
+check_spec_links(
   "renamed test",
   spec,
   tests.sub("def test_two", "def test_renamed"),
