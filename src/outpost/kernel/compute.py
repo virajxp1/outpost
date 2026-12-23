@@ -1,10 +1,11 @@
 """Shared lifecycle contract for disposable Docker and Compute Engine machines."""
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
+from time import sleep
 from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
@@ -33,6 +34,10 @@ PRIVATE_NETWORKS = (
 
 class ComputeError(Exception):
     """A compute resource could not be created, listed, deleted or booted."""
+
+
+class MachineAddressError(ComputeError):
+    """An owned machine violates the private-address policy."""
 
 
 def require_installation_id(value: object) -> str:
@@ -146,12 +151,41 @@ def sort_machines(machines: Iterable[Machine]) -> list[Machine]:
     return sorted(machines, key=lambda item: (item.name, item.session_id))
 
 
+def no_confirmed_costs(session_id: str) -> dict[int, int]:
+    """The gateway aborts calls on revocation and settles known costs itself."""
+    return {}
+
+
+def poll_delays[T](
+    probe: Callable[[], T],
+    done: Callable[[T], bool],
+    *,
+    delays: tuple[float, ...] = CLEANUP_DELAYS,
+    pause: Callable[[float], None] = sleep,
+) -> T:
+    """Poll at the bounded cleanup cadence, returning the last value."""
+    value = probe()
+    for delay in delays:
+        if done(value):
+            return value
+        pause(delay)
+        value = probe()
+    return value
+
+
 @runtime_checkable
 class ComputeAdapter(Protocol):
     """Create, list and delete one machine per session idempotently."""
 
+    @property
+    def installation_id(self) -> str: ...
+
     def create(self, session_id: str) -> Machine:
         """Create or return the session's existing machine. Never duplicate it."""
+        ...
+
+    def list_owned(self, session_id: str | None = None) -> list[Machine]:
+        """List owned machines for cleanup, tolerating unusable remote rows."""
         ...
 
     def list(self, session_id: str | None = None) -> list[Machine]:
@@ -163,8 +197,8 @@ class ComputeAdapter(Protocol):
         ...
 
 
-class WorkerBootstrap(BaseModel):
-    """Shared private L11 worker job. Reveal the token only through encode()."""
+class WorkerTarget(BaseModel):
+    """Validated private core target shared by worker launch configuration."""
 
     model_config = ConfigDict(
         strict=True,
@@ -176,11 +210,6 @@ class WorkerBootstrap(BaseModel):
     address: str
     port: int = Field(ge=1, le=65535)
     pin: str = Field(pattern=PIN_ANCHORED)
-    number: int = Field(ge=1)
-    session_id: str = Field(pattern=SESSION_ANCHORED)
-    token: SecretStr
-    base: str = Field(pattern=SHA1_PATTERN)
-    prompt: str = Field(min_length=1, repr=False)
     live_model: str | None = Field(default=None, min_length=1)
 
     @field_validator("address")
@@ -189,6 +218,36 @@ class WorkerBootstrap(BaseModel):
         if not is_private_address(value):
             raise ValueError("core address must be loopback or RFC 1918")
         return value
+
+
+class WorkerBootstrap(WorkerTarget):
+    """Shared private L11 worker job. Reveal the token only through encode()."""
+
+    number: int = Field(ge=1)
+    session_id: str = Field(pattern=SESSION_ANCHORED)
+    token: SecretStr
+    base: str = Field(pattern=SHA1_PATTERN)
+    prompt: str = Field(min_length=1, repr=False)
+
+    @classmethod
+    def for_target(
+        cls,
+        target: WorkerTarget,
+        *,
+        number: int,
+        session_id: str,
+        token: SecretStr,
+        base: str,
+        prompt: str,
+    ) -> "WorkerBootstrap":
+        data: object = target.model_dump() | {
+            "number": number,
+            "session_id": session_id,
+            "token": token,
+            "base": base,
+            "prompt": prompt,
+        }
+        return cls.model_validate(data)
 
     @field_validator("token")
     @classmethod

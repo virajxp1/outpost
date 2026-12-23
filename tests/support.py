@@ -9,6 +9,7 @@ from typing import Any
 
 from outpost.adapters.git import git
 from outpost.db.queue import Task
+from outpost.features.handoff import Work
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import MAX_INT32
 
@@ -79,3 +80,26 @@ def accept(
         max_bytes=65536,
         max_commits=1,
     )
+
+
+class Publisher:
+    """Idempotent fake publisher with controllable retry failure."""
+
+    def __init__(self) -> None:
+        self.recovered: list[Work] = []
+        self.published: list[Work] = []
+        self.drafts: dict[int, str] = {}
+        self.retry = False
+
+    def recover(self, work: Work) -> None:
+        self.recovered.append(work)
+
+    def publish(self, work: Work) -> str | None:
+        self.published.append(work)
+        url = self.drafts.setdefault(
+            work.assignment.number,
+            f"https://github.com/org/repo/pull/{len(self.drafts) + 1}",
+        )
+        if self.retry:
+            raise OSError
+        return url

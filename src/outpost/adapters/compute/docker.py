@@ -12,7 +12,6 @@ from typing import cast
 from uuid import uuid4
 
 from outpost.kernel.compute import (
-    CLEANUP_DELAYS,
     INSTALLATION_LABEL,
     ComputeError,
     Machine,
@@ -21,6 +20,7 @@ from outpost.kernel.compute import (
     labels_for,
     machine_name,
     parse_machine_labels,
+    poll_delays,
     require_deadline_seconds,
     require_installation_id,
     sort_machines,
@@ -161,6 +161,10 @@ class Docker:
         self._host = local_host()
         self._active: dict[str, str] = {}
 
+    @property
+    def installation_id(self) -> str:
+        return self._installation_id
+
     def _run(self, *args: str, data: str = "") -> str:
         return _call("--host", self._host, *args, data=data)
 
@@ -273,6 +277,10 @@ class Docker:
             raise DockerError("invalid Docker container ID")
         return self._machine(name, container_id, session, labels)
 
+    def list_owned(self, session_id: str | None = None) -> list[Machine]:
+        """List owned containers for cleanup; Docker rows have no bad names."""
+        return self.list(session_id)
+
     def list(self, session_id: str | None = None) -> list[Machine]:
         session = _session_id(session_id) if session_id is not None else None
         return self._machines(session)
@@ -285,11 +293,11 @@ class Docker:
         containers = self._list(labels)
         if uncertain:
             # A daemon may finish creating the worker after the client exits.
-            for delay in CLEANUP_DELAYS:
-                if containers:
-                    break
-                sleep(delay)
-                containers = self._list(labels)
+            containers = poll_delays(
+                lambda: self._list(labels),
+                bool,
+                pause=sleep,
+            )
         for container in containers:
             try:
                 self._run("rm", "--force", container)

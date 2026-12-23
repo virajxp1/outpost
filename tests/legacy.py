@@ -1,4 +1,4 @@
-"""SQLite fixtures captured from the v1–v6 engines with a fixed clock and IDs.
+"""SQLite fixtures captured from the v1–v7 engines with a fixed clock and IDs.
 
 The releases share the same starting queue. Keep the SQL independent of the
 current models and migrations so a change to either cannot change the input.
@@ -99,8 +99,14 @@ UPDATE task SET managed=1 WHERE number=1;
 """
 
 
+_V7 = """
+PRAGMA user_version = 7;
+ALTER TABLE task ADD COLUMN recovery_digest VARCHAR;
+"""
+
+
 def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None:
-    assert 1 <= version <= 6 and (not shipping or version >= 2)
+    assert 1 <= version <= 7 and (not shipping or version >= 2)
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript(_V1)
         db.execute(
@@ -111,7 +117,7 @@ def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None
             "INSERT INTO event VALUES "
             "(1,1,'QUEUED',0.0),(2,1,'STARTING',0.0),(3,2,'QUEUED',0.0)"
         )
-        for additions in (_V2, _V3, _V4, _V5, _V6)[: version - 1]:
+        for additions in (_V2, _V3, _V4, _V5, _V6, _V7)[: version - 1]:
             db.executescript(additions)
         if shipping:
             db.executescript("""

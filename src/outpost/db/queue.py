@@ -29,6 +29,7 @@ class Task(SQLModel, table=True):
     cleaned: bool = False
     recovered: bool = False
     recovery_digest: str | None = None
+    startup_grace: float = 0.0
 
     @property
     def request(self) -> TaskRequest:
@@ -73,6 +74,25 @@ class Reservation(SQLModel, table=True):
     day: str
 
 
+class LaunchIntent(SQLModel, table=True):
+    """Durable provider creation intent recorded before any cloud request."""
+
+    session_id: str = Field(primary_key=True)
+    number: int = Field(foreign_key="task.number", unique=True)
+    installation_id: str
+    machine_name: str | None = None
+    acknowledged: bool = False
+
+
+class CoreLiveness(SQLModel, table=True):
+    """Last persisted core tick, used only to measure verified outage time."""
+
+    id: int = Field(default=1, primary_key=True)
+    alive_at: float
+    serving: bool = False
+    boot_started_at: float | None = None
+
+
 def _create_tables(op: Operations) -> None:
     op.create_table(
         "task",
@@ -108,7 +128,7 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5, 6, 7):
+    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5, 6, 7, 8):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
@@ -189,6 +209,39 @@ def _migrate_runner(connection: sa.Connection, op: Operations, version: int) -> 
     if version == 6:
         op.add_column("task", sa.Column("recovery_digest", sa.String))
         connection.exec_driver_sql("PRAGMA user_version = 7")
+        version = 7
+    if version == 7:
+        op.add_column(
+            "task",
+            sa.Column("startup_grace", sa.Float, nullable=False, server_default="0"),
+        )
+        op.create_table(
+            "launchintent",
+            sa.Column("session_id", sa.String, primary_key=True),
+            sa.Column(
+                "number",
+                sa.Integer,
+                sa.ForeignKey("task.number"),
+                nullable=False,
+                unique=True,
+            ),
+            sa.Column("installation_id", sa.String, nullable=False),
+            sa.Column("machine_name", sa.String),
+            sa.Column(
+                "acknowledged",
+                sa.Boolean,
+                nullable=False,
+                server_default=sa.false(),
+            ),
+        )
+        op.create_table(
+            "coreliveness",
+            sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("alive_at", sa.Float, nullable=False),
+            sa.Column("serving", sa.Boolean, nullable=False, server_default=sa.false()),
+            sa.Column("boot_started_at", sa.Float),
+        )
+        connection.exec_driver_sql("PRAGMA user_version = 8")
 
 
 def _store_id(db: Session) -> UUID:

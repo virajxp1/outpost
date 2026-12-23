@@ -13,6 +13,7 @@ from pydantic import SecretStr
 
 from outpost.adapters.compute.docker import Docker, DockerError
 from outpost.features.handoff import Assignment
+from outpost.kernel.compute import no_confirmed_costs
 from outpost.kernel.tasks import TaskRequest
 from outpost.worker.main import Job
 
@@ -83,8 +84,7 @@ class LocalCompute:
         return worker is not None and worker.poll() is not None
 
     def stop_calls(self, session_id: str) -> dict[int, int]:
-        """The gateway aborts calls on revocation and settles known costs itself."""
-        return {}
+        return no_confirmed_costs(session_id)
 
     def delete(self, session_id: str) -> None:
         worker = self._workers.get(session_id)

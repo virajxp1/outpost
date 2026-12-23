@@ -1,7 +1,7 @@
 """Single core queue driver. All external effects use trusted, bounded adapters."""
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from threading import Event, Lock
 from typing import Protocol
 
@@ -49,44 +49,82 @@ class Backend(Compute, Protocol):
         ...
 
 
+class Reconciler(Protocol):
+    """Reconcile owned cloud machines at boot before dispatching new work."""
+
+    def reconcile(self) -> bool:
+        """Return True once cleanup is complete, False to retry next tick."""
+        ...
+
+
 class Runner:
     def __init__(
         self,
         engine: TaskEngine,
         backend: Backend,
         *,
+        reconciler: Reconciler | None = None,
         after_sweep: Callable[[], None] | None = None,
     ) -> None:
         self.engine = engine
         self.backend = backend
         self._after_sweep = after_sweep
         self._lock = Lock()
+        self._reconciler = reconciler
         engine.restart()
+        # Persist recoverable checkpoint selection before reconciliation may
+        # delete compute or consume the 60-second collection window.
+        self._select_recoveries(engine.pending_exits())
+        try:
+            if reconciler is not None:
+                self._try_reconcile()
+        finally:
+            engine.mark_serving()
 
     def run(self, stop: Event) -> None:
         while not stop.is_set():
             self.tick()
             stop.wait(1)
 
+    def _try_reconcile(self) -> bool:
+        if self._reconciler is None:
+            return True
+        try:
+            return self._reconciler.reconcile()
+        except OSError:
+            _log.warning("Reconciliation pending")
+            return False
+
     def tick(self) -> None:
-        with self._lock:
-            swept = bool(self.engine.sweep())
-        if swept and self._after_sweep is not None:
-            self._after_sweep()
-        with self._lock:
-            self._failed_starts()
-            self._exits()
-            self._publish()
-            task: Task | None = None
-            try:
-                task = self.engine.claim(managed=True)
-            except OSError:
-                _log.warning("Admission unavailable, retrying next tick")
-            if task is not None:
-                self._launch(task)
-                self._exits()
-        if self._after_sweep is not None:
-            self._after_sweep()
+        try:
+            with self._lock:
+                swept = bool(self.engine.sweep())
+            if swept and self._after_sweep is not None:
+                self._after_sweep()
+            with self._lock:
+                try:
+                    self._failed_starts()
+                    self._exits()
+                    self.engine.heartbeat()
+                    self._publish()
+                    self.engine.heartbeat()
+                    if self._reconciler is not None and not self._try_reconcile():
+                        _log.warning("Reconciliation pending, dispatch deferred")
+                        return
+                    self.engine.heartbeat()
+                    task: Task | None = None
+                    try:
+                        task = self.engine.claim(managed=True)
+                    except OSError:
+                        _log.warning("Admission unavailable, retrying next tick")
+                    if task is not None:
+                        self._launch(task)
+                        self._exits()
+                finally:
+                    self.engine.heartbeat()
+        finally:
+            if self._after_sweep is not None:
+                self._after_sweep()
 
     def _launch(self, task: Task) -> None:
         job = assignment(task)
@@ -96,7 +134,11 @@ class Runner:
         except TaskConflict:
             return  # Cancelled or timed out after claim.
         try:
-            self.backend.launch(job, task.request, token)
+            with self.engine.blocking():
+                self.backend.launch(job, task.request, token)
+        except TaskConflict:
+            _log.warning("Launch interrupted for task %d", task.number)
+            self.engine.launch_failed(task.number, job.session_id)
         except OSError:
             _log.warning("Launch failed for task %d", task.number)
             self.engine.launch_failed(task.number, job.session_id)
@@ -116,8 +158,7 @@ class Runner:
                 _log.warning("Worker exited before ready for task %d", task.number)
                 self.engine.launch_failed(task.number, task.session_id)
 
-    def _exits(self) -> None:
-        exits = self.engine.pending_exits()
+    def _select_recoveries(self, exits: Sequence[Task]) -> dict[int, str]:
         # Pin every eligible digest before backend I/O can consume another
         # session's window. Keep only one bundle in memory at a time.
         selected: dict[int, str] = {}
@@ -132,6 +173,11 @@ class Runner:
                     self.engine.mark_recovered(task.number)
                 else:
                     selected[task.number] = digest
+        return selected
+
+    def _exits(self) -> None:
+        exits = self.engine.pending_exits()
+        selected = self._select_recoveries(exits)
         for task in exits:
             if task.number in selected:
                 self._deliver(task.number, selected[task.number])
@@ -144,7 +190,8 @@ class Runner:
             _log.warning("Selected checkpoint unavailable for task %d", number)
             return
         try:
-            self.backend.recover(work)
+            with self.engine.blocking():
+                self.backend.recover(work)
         except OSError:
             _log.warning("Recovery pending for task %d", number)
             return
@@ -154,14 +201,16 @@ class Runner:
         assert task.session_id is not None
         try:
             try:
-                costs = self.backend.stop_calls(task.session_id)
+                with self.engine.blocking():
+                    costs = self.backend.stop_calls(task.session_id)
                 for reservation, cents in costs.items():
                     try:
                         self.engine.settle(reservation, cents, number=task.number)
                     except (ReservationNotFound, ReservationConflict, ValueError):
                         _log.error("Rejected settlement for task %d", task.number)
             finally:
-                self.backend.delete(task.session_id)
+                with self.engine.blocking():
+                    self.backend.delete(task.session_id)
         except OSError:
             _log.warning("Cleanup pending for task %d", task.number)
             return
@@ -173,7 +222,8 @@ class Runner:
             if work is None:
                 continue
             try:
-                url = self.backend.publish(work)
+                with self.engine.blocking():
+                    url = self.backend.publish(work)
             except OSError:
                 _log.warning("Publication pending for task %d", task.number)
                 continue

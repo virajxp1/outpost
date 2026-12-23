@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from sqlmodel import Session
-from support import Clock, accept, core
+from support import Clock, Publisher, accept, core
 
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
@@ -134,13 +134,15 @@ def test_recover_publication(engine: TaskEngine, tmp_path: Path, clock: Clock) -
         with pytest.raises(ValueError):
             engine.finish_publication(1, bad)
 
-    drafts: dict[int, str] = {}
+    publisher = Publisher()
 
-    def publish(core: TaskEngine) -> str:
-        (task,) = core.pending_publications()
-        return drafts.setdefault(
-            task.number, f"https://github.com/org/repo/pull/{len(drafts) + 1}"
-        )
+    def publish(task_engine: TaskEngine) -> str:
+        (task,) = task_engine.pending_publications()
+        work = task_engine.accepted_work(task.number)
+        assert work
+        url = publisher.publish(work)
+        assert url is not None
+        return url
 
     url = publish(engine)
     # Crash after the fake publisher stores the result, before acknowledgement.
@@ -149,7 +151,7 @@ def test_recover_publication(engine: TaskEngine, tmp_path: Path, clock: Clock) -
     reopened.restart()
     assert [t.number for t in reopened.sweep()] == [2]
     assert publish(reopened) == url
-    assert len(drafts) == 1
+    assert len(publisher.drafts) == 1
     assert reopened.finish_publication(1, url).state == State.SUCCEEDED
     assert engine.finish_publication(1, url).draft_url == url
     assert engine.pending_publications() == []

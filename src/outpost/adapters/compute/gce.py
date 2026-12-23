@@ -17,6 +17,7 @@ from outpost.kernel.compute import (
     WORKER_RUNTIME,
     ComputeError,
     Machine,
+    MachineAddressError,
     WorkerBootstrap,
     checked_session_id,
     existing_machine,
@@ -24,6 +25,7 @@ from outpost.kernel.compute import (
     labels_for,
     machine_name,
     parse_machine_labels,
+    poll_delays,
     require_deadline_seconds,
     require_installation_id,
     sort_machines,
@@ -167,21 +169,21 @@ class GceTransport(Protocol):
 def _private_address(row: Mapping[str, object]) -> str:
     interfaces = row.get("networkInterfaces")
     if not isinstance(interfaces, list):
-        raise GceError("malformed network interfaces")
+        raise MachineAddressError("malformed network interfaces")
     items = cast(list[object], interfaces)
     if len(items) != 1:
-        raise GceError("malformed network interfaces")
+        raise MachineAddressError("malformed network interfaces")
     raw_interface = items[0]
     if not isinstance(raw_interface, Mapping):
-        raise GceError("malformed network interfaces")
+        raise MachineAddressError("malformed network interfaces")
     interface = cast(Mapping[str, object], raw_interface)
     if interface.get("accessConfigs") or interface.get("ipv6AccessConfigs"):
-        raise GceError("instance exposes a public address")
+        raise MachineAddressError("instance exposes a public address")
     raw_ip = interface.get("networkIP")
     if not isinstance(raw_ip, str):
-        raise GceError("malformed network address")
+        raise MachineAddressError("malformed network address")
     if not is_private_address(raw_ip, allow_loopback=False):
-        raise GceError("instance address is not private")
+        raise MachineAddressError("instance address is not private")
     return raw_ip
 
 
@@ -203,7 +205,11 @@ def _make_machine(
 
 
 def _machine_from_row(
-    row: Mapping[str, object], policy: GcePolicy, *, check_address: bool = True
+    row: Mapping[str, object],
+    policy: GcePolicy,
+    *,
+    session_id: str | None = None,
+    skip_malformed: bool = False,
 ) -> Machine | None:
     raw_labels = row.get("labels")
     if not isinstance(raw_labels, Mapping):
@@ -213,17 +219,15 @@ def _machine_from_row(
     )
     if owned is None:
         return None
-    session_id, labels = owned
+    session, labels = owned
+    if session_id is not None and session != session_id:
+        return None
     name = row.get("name")
     if not isinstance(name, str) or _INSTANCE.fullmatch(name) is None or len(name) > 63:
+        if skip_malformed:
+            return None
         raise GceError("malformed instance name")
-    return _make_machine(
-        policy,
-        name,
-        session_id,
-        labels,
-        _private_address(row) if check_address else None,
-    )
+    return _make_machine(policy, name, session, labels, None)
 
 
 class Gce:
@@ -233,10 +237,14 @@ class Gce:
         self._policy = GcePolicy.model_validate(policy)
         self._transport = transport
 
+    @property
+    def installation_id(self) -> str:
+        return self._policy.installation_id
+
     def _session_id(self, value: str) -> str:
         return checked_session_id(value, GceError)
 
-    def _rows(self) -> list[Mapping[str, object]]:
+    def _rows(self, *, tolerant: bool = False) -> list[Mapping[str, object]]:
         try:
             listed: object = self._transport.list_instances(
                 self._policy.project, self._policy.zone
@@ -250,6 +258,8 @@ class Gce:
         rows: list[Mapping[str, object]] = []
         for raw in cast(Sequence[object], listed):
             if not isinstance(raw, Mapping):
+                if tolerant:
+                    continue
                 raise GceError("malformed instance list")
             rows.append(cast(Mapping[str, object], raw))
         return rows
@@ -260,24 +270,42 @@ class Gce:
         session_id: str | None = None,
         *,
         check_addresses: bool = True,
+        skip_malformed: bool = False,
+        tolerate_addresses: bool = False,
     ) -> list[Machine]:
         machines: list[Machine] = []
         for row in rows:
-            machine = _machine_from_row(row, self._policy, check_address=False)
+            machine = _machine_from_row(
+                row,
+                self._policy,
+                session_id=session_id,
+                skip_malformed=skip_malformed,
+            )
             if machine is None:
                 continue
-            if session_id is not None and machine.session_id != session_id:
-                continue
             if check_addresses:
-                machine = replace(machine, private_address=_private_address(row))
+                try:
+                    address: str | None = _private_address(row)
+                except MachineAddressError:
+                    if not tolerate_addresses:
+                        raise
+                    address = None
+                machine = replace(machine, private_address=address)
             machines.append(machine)
         return sort_machines(machines)
 
     def _owned(
-        self, session_id: str | None = None, *, check_addresses: bool = True
+        self,
+        session_id: str | None = None,
+        *,
+        check_addresses: bool = True,
+        skip_malformed: bool = False,
     ) -> list[Machine]:
         return self._owned_from_rows(
-            self._rows(), session_id, check_addresses=check_addresses
+            self._rows(tolerant=skip_malformed),
+            session_id,
+            check_addresses=check_addresses,
+            skip_malformed=skip_malformed,
         )
 
     def _body(self, session_id: str, name: str) -> dict[str, object]:
@@ -316,15 +344,26 @@ class Gce:
 
     def _recover_create(self, session: str) -> Machine:
         policy = self._policy
-        rows = self._rows()
-        found = existing_machine(
-            self._owned_from_rows(rows, session, check_addresses=False),
-            policy.installation_id,
-            session,
-            GceError,
+
+        def visible() -> tuple[list[Mapping[str, object]], Machine] | None:
+            rows = self._rows()
+            found = existing_machine(
+                self._owned_from_rows(rows, session, check_addresses=False),
+                policy.installation_id,
+                session,
+                GceError,
+            )
+            return None if found is None else (rows, found)
+
+        seen = poll_delays(
+            visible,
+            lambda item: item is not None,
+            delays=CLEANUP_DELAYS,
+            pause=sleep,
         )
-        if found is None:
+        if seen is None:
             raise GceError("instance creation failed") from None
+        rows, found = seen
         try:
             checked = existing_machine(
                 self._owned_from_rows(rows, session),
@@ -332,7 +371,7 @@ class Gce:
                 session,
                 GceError,
             )
-        except GceError as error:
+        except (GceError, MachineAddressError) as error:
             failure = self._discard(found.name)
             if failure is not None:
                 raise GceError(
@@ -401,7 +440,7 @@ class Gce:
             return self._reply_machine(
                 cast(Mapping[str, object], reply), session, name, expected
             )
-        except GceError as error:
+        except (GceError, MachineAddressError) as error:
             failure = self._discard(name)
             if failure is not None:
                 raise GceError(
@@ -409,36 +448,97 @@ class Gce:
                 ) from None
             raise
 
+    def list_owned(self, session_id: str | None = None) -> list[Machine]:
+        """List owned machines with private addresses tolerated for cleanup."""
+        session = self._session_id(session_id) if session_id is not None else None
+        return self._owned_from_rows(
+            self._rows(tolerant=True),
+            session,
+            check_addresses=True,
+            skip_malformed=True,
+            tolerate_addresses=True,
+        )
+
     def list(self, session_id: str | None = None) -> list[Machine]:
         session = self._session_id(session_id) if session_id is not None else None
         return self._owned(session)
 
+    def _remove_names(
+        self,
+        names: set[str],
+        confirmed: Callable[[], bool],
+    ) -> None:
+        policy = self._policy
+        failed = False
+        for name in sorted(names):
+            try:
+                self._transport.delete_instance(policy.project, policy.zone, name)
+            except Exception:
+                failed = True
+        if failed or not poll_delays(
+            confirmed, bool, delays=CLEANUP_DELAYS, pause=sleep
+        ):
+            raise GceError("instance removal could not be confirmed")
+
+    def _delete(self, session: str) -> None:
+        def snapshot() -> tuple[list[Mapping[str, object]], list[Machine]]:
+            rows = self._rows(tolerant=True)
+            return rows, self._owned_from_rows(
+                rows,
+                session,
+                check_addresses=False,
+                skip_malformed=True,
+            )
+
+        _, machines = poll_delays(
+            snapshot,
+            lambda item: bool(item[1]),
+            delays=CLEANUP_DELAYS,
+            pause=sleep,
+        )
+        names = {machine.name for machine in machines}
+
+        def absent() -> bool:
+            return not self.list_owned(session)
+
+        self._remove_names(names, absent)
+
     def delete(self, session_id: str) -> None:
         session = self._session_id(session_id)
+        self._delete(session)
+
+    def _rows_named(self, name: str) -> Sequence[Mapping[str, object]]:
+        return [row for row in self._rows(tolerant=True) if row.get("name") == name]
+
+    def delete_machine(self, machine: Machine) -> None:
+        """Delete one owned named machine without touching its session peers."""
         policy = self._policy
-        machines = self._owned(session, check_addresses=False)
-        for delay in CLEANUP_DELAYS:
-            if machines:
-                break
-            sleep(delay)
-            machines = self._owned(session, check_addresses=False)
-        for machine in machines:
-            try:
-                self._transport.delete_instance(
-                    policy.project, policy.zone, machine.name
-                )
-            except Exception:
-                remaining = self._owned(session, check_addresses=False)
-                if any(item.name == machine.name for item in remaining):
-                    raise GceError("instance deletion failed") from None
-        remaining = self._owned(session, check_addresses=False)
-        for delay in CLEANUP_DELAYS:
-            if not remaining:
-                break
-            sleep(delay)
-            remaining = self._owned(session, check_addresses=False)
-        if remaining:
-            raise GceError("instance removal could not be confirmed")
+        if machine.installation_id != policy.installation_id:
+            raise GceError("instance is not owned by this installation")
+        session = self._session_id(machine.session_id)
+        if _INSTANCE.fullmatch(machine.name) is None or len(machine.name) > 63:
+            raise GceError("malformed instance name")
+        matching = poll_delays(
+            lambda: self._rows_named(machine.name),
+            bool,
+            delays=CLEANUP_DELAYS,
+            pause=sleep,
+        )
+        if not matching:
+            return  # Already absent; never blindly delete an unlisted name.
+        owned = _machine_from_row(
+            matching[0],
+            policy,
+            session_id=session,
+            skip_malformed=True,
+        )
+        if owned is None:
+            raise GceError("instance is not owned by this installation")
+
+        def absent() -> bool:
+            return not self._rows_named(machine.name)
+
+        self._remove_names({machine.name}, absent)
 
     def _failed_bootstrap(
         self,

@@ -1,10 +1,14 @@
 """Trusted core operations on the local task queue."""
 
-from collections.abc import Callable, Sequence
+import logging
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from io import BytesIO, FileIO
 from math import floor
 from pathlib import Path
+from threading import Event as ThreadEvent
+from threading import Lock, Thread, get_ident
 from time import time
 from uuid import uuid4
 
@@ -12,10 +16,23 @@ from pydantic import SecretStr
 from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, func, select, update
 
-from outpost.db.queue import Artifact, Event, Queue, Reservation, Task
+from outpost.db.queue import (
+    Artifact,
+    CoreLiveness,
+    Event,
+    LaunchIntent,
+    Queue,
+    Reservation,
+    Task,
+)
 from outpost.features import handoff, sessions
 from outpost.features.retries import Retries
 from outpost.features.sessions import SessionDenied
+from outpost.kernel.compute import (
+    ComputeError,
+    machine_name,
+    require_installation_id,
+)
 from outpost.kernel.tasks import (
     ACTIVE_STATES,
     MAX_INT32,
@@ -30,6 +47,9 @@ from outpost.kernel.tasks import (
     within,
 )
 from outpost.kernel.validation import SHA1_ID
+
+_CLOCK_BACKSTEP = 5.0
+_log = logging.getLogger(__name__)
 
 
 class TaskNotFound(Exception):
@@ -65,10 +85,18 @@ _TARGET = {
 }
 
 
-def _active_session(db: Session, number: int, session_id: str) -> Task:
+def _active_session(
+    db: Session, number: int, session_id: str, *, managed: bool = False
+) -> Task:
     task = _get(db, number)
-    if task.state not in ACTIVE_STATES or task.session_id != session_id:
-        raise TaskConflict("inactive or mismatched session")
+    if (
+        task.state not in ACTIVE_STATES
+        or task.session_id != session_id
+        or (managed and not task.managed)
+    ):
+        raise TaskConflict(
+            "no active managed session" if managed else "inactive or mismatched session"
+        )
     return task
 
 
@@ -90,7 +118,16 @@ def _due(task: Task, now: float) -> State | None:
         task.request.time_limit_seconds,
         task.last_contact,
         task.restarted_at,
+        task.startup_grace,
     )
+
+
+def _expire_due(db: Session, task: Task, now: float) -> bool:
+    due = _due(task, now)
+    if due is None:
+        return False
+    _transition(db, task, due, now)
+    return True
 
 
 def _transition(
@@ -174,9 +211,7 @@ def _reserve(
     db: Session, task: Task, cents: int, budget: int, now: float
 ) -> int | None:
     number = task.number
-    due = _due(task, now)
-    if due is not None:
-        _transition(db, task, due, now)
+    if _expire_due(db, task, now):
         return None
     if (
         _total_cents(db, col(Reservation.number) == number) + cents
@@ -214,6 +249,9 @@ class TaskEngine:
         self._clock = clock
         self._admit = admit
         self.retries = Retries(clock)
+        self._block_lock = Lock()
+        self._block_depth: dict[int, int] = {}
+        self._block_heartbeat: tuple[ThreadEvent, Thread] | None = None
 
     def submit_probe(self, request: TaskRequest) -> Task:
         """A disposable fixture is never eligible for ordinary dispatch."""
@@ -284,7 +322,8 @@ class TaskEngine:
         if self._admit is None or not self.retries.due(candidate.number):
             return None
         try:
-            base = self._admit(candidate.request)
+            with self.blocking():
+                base = self._admit(candidate.request)
         except OSError:
             self.retries.failed(candidate.number)
             raise
@@ -345,11 +384,8 @@ class TaskEngine:
         """Trusted bootstrap. Each successful issue replaces the previous token."""
         with self._queue.write() as db:
             task = _active_session(db, number, session_id)
-            now = self._clock()
-            due = _due(task, now)
-            if due is None:
+            if not _expire_due(db, task, self._clock()):
                 return sessions.issue(db, number)
-            _transition(db, task, due, now)
         # Commit timeout and revocation before reporting the refusal.
         raise TaskConflict("session timed out")
 
@@ -475,20 +511,263 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _daily_budget(db)
 
+    @staticmethod
+    def _active_tasks(db: Session) -> Sequence[Task]:
+        return db.exec(select(Task).where(col(Task.state).in_(ACTIVE_STATES))).all()
+
+    @staticmethod
+    def _grant_startup_grace(task: Task, seconds: float) -> None:
+        if seconds > 0:
+            task.startup_grace = float(task.startup_grace or 0.0) + seconds
+
+    @staticmethod
+    def _advance_liveness(db: Session, now: float) -> tuple[float | None, bool]:
+        """Advance the core heartbeat and report its verified previous tick.
+
+        A backward clock rollback starts a fresh timeline instead of leaving a
+        future timestamp that would later be miscounted as outage time.
+        """
+        status = db.get(CoreLiveness, 1)
+        if status is None:
+            db.add(CoreLiveness(id=1, alive_at=now, serving=False, boot_started_at=now))
+            return None, False
+        previous = status.alive_at
+        if now < previous:
+            if previous - now <= _CLOCK_BACKSTEP:
+                return previous, False
+            status.alive_at = now
+            return None, True
+        status.alive_at = now
+        return previous, False
+
+    @staticmethod
+    def _reset_rollback(db: Session, now: float) -> None:
+        status = db.get(CoreLiveness, 1)
+        if (
+            status is not None
+            and status.boot_started_at is not None
+            and status.boot_started_at > now
+        ):
+            status.boot_started_at = now
+        for task in TaskEngine._active_tasks(db):
+            if task.state == State.STARTING and task.managed:
+                task.startup_grace = 0.0
+            if task.restarted_at is not None and task.restarted_at > now:
+                task.restarted_at = now
+            if task.last_contact is not None and task.last_contact > now:
+                task.last_contact = now
+
+    def _advance_with_rollback(
+        self, db: Session, now: float
+    ) -> tuple[float | None, bool]:
+        previous, rolled_back = self._advance_liveness(db, now)
+        if rolled_back:
+            self._reset_rollback(db, now)
+        return previous, rolled_back
+
+    def heartbeat(self) -> None:
+        """Record that the core is alive and making progress."""
+        with self._queue.write() as db:
+            self._advance_with_rollback(db, self._clock())
+
+    def blocking_active(self) -> bool:
+        with self._block_lock:
+            return bool(self._block_depth)
+
+    @contextmanager
+    def blocking(self) -> Generator[None]:
+        """Advance liveness while a potentially slow provider call runs."""
+        tid = get_ident()
+        with self._block_lock:
+            first = not self._block_depth
+            self._block_depth[tid] = self._block_depth.get(tid, 0) + 1
+        try:
+            if first:
+                self.heartbeat()
+                stop = ThreadEvent()
+
+                def beat() -> None:
+                    while not stop.wait(0.5):
+                        try:
+                            self.heartbeat()
+                        except Exception:
+                            _log.warning("Liveness heartbeat failed, retrying")
+
+                thread = Thread(target=beat, daemon=True, name="outpost-liveness")
+                thread.start()
+                with self._block_lock:
+                    self._block_heartbeat = (stop, thread)
+            yield
+        finally:
+            with self._block_lock:
+                depth = self._block_depth.get(tid, 0) - 1
+                if depth > 0:
+                    self._block_depth[tid] = depth
+                else:
+                    self._block_depth.pop(tid, None)
+                finished = not self._block_depth
+                heartbeat = self._block_heartbeat if finished else None
+                if finished:
+                    self._block_heartbeat = None
+            if finished and heartbeat is not None:
+                stop, thread = heartbeat
+                stop.set()
+                thread.join(timeout=1)
+                self.heartbeat()
+
+    def mark_serving(self) -> None:
+        """Start silence and startup timers fairly only when the core is ready."""
+        with self._queue.write() as db:
+            status = db.get(CoreLiveness, 1)
+            if status is not None and status.serving:
+                return
+            now = self._clock()
+            _, rolled_back = self._advance_with_rollback(db, now)
+            for task in self._active_tasks(db):
+                if (
+                    not rolled_back
+                    and task.state == State.STARTING
+                    and task.managed
+                    and task.restarted_at is not None
+                ):
+                    self._grant_startup_grace(task, max(0.0, now - task.restarted_at))
+                task.restarted_at = now
+            status = db.get(CoreLiveness, 1)
+            assert status is not None
+            status.serving = True
+
     def restart(self) -> None:
         """Call once on core restart, before processing signals or sweeping."""
         with self._queue.write() as db:
+            now = self._clock()
+            status = db.get(CoreLiveness, 1)
+            unserved_boot = (
+                None if status is None or status.serving else status.boot_started_at
+            )
+            previous, rolled_back = self._advance_with_rollback(db, now)
             handoff.recover(db, self._queue.work)
-            db.exec(
-                update(Task)
-                .where(col(Task.state).in_(ACTIVE_STATES))
-                .values(restarted_at=self._clock())
+            for task in self._active_tasks(db):
+                if (
+                    not rolled_back
+                    and previous is not None
+                    and task.state == State.STARTING
+                    and task.managed
+                ):
+                    assert task.claimed_at is not None
+                    outage = max(0.0, now - max(previous, task.claimed_at))
+                    boot = 0.0
+                    if unserved_boot is not None:
+                        boot = max(
+                            0.0,
+                            min(previous, now) - max(unserved_boot, task.claimed_at),
+                        )
+                    self._grant_startup_grace(task, outage + boot)
+                task.restarted_at = now
+            updated = db.get(CoreLiveness, 1)
+            assert updated is not None
+            updated.serving = False
+            updated.boot_started_at = now
+
+    def record_launch_intent(
+        self, number: int, session_id: str, installation_id: str
+    ) -> None:
+        """Persist creation intent before issuing any provider request."""
+        try:
+            installation_id = require_installation_id(installation_id)
+        except ComputeError:
+            raise ValueError("invalid installation ID") from None
+        timed_out = False
+        with self._queue.write() as db:
+            task = _active_session(db, number, session_id, managed=True)
+            if _expire_due(db, task, self._clock()):
+                timed_out = True
+            else:
+                existing = db.get(LaunchIntent, session_id)
+                if existing is not None:
+                    if (
+                        existing.number != number
+                        or existing.installation_id != installation_id
+                    ):
+                        raise TaskConflict("creation intent differs")
+                else:
+                    used = db.exec(
+                        select(LaunchIntent).where(col(LaunchIntent.number) == number)
+                    ).first()
+                    if used is not None:
+                        raise TaskConflict("task already has another creation intent")
+                    db.add(
+                        LaunchIntent(
+                            session_id=session_id,
+                            number=number,
+                            installation_id=installation_id,
+                        )
+                    )
+        if timed_out:
+            raise TaskConflict("session timed out")
+
+    def check_session_active(self, number: int, session_id: str) -> None:
+        """Recheck authority and deadlines immediately before worker delivery."""
+        timed_out = False
+        with self._queue.write() as db:
+            task = _active_session(db, number, session_id, managed=True)
+            timed_out = _expire_due(db, task, self._clock())
+        if timed_out:
+            raise TaskConflict("session timed out")
+
+    def acknowledge_launch(self, session_id: str, machine: str) -> None:
+        timed_out = False
+        with self._queue.write() as db:
+            intent = db.get(LaunchIntent, session_id)
+            if intent is None:
+                raise TaskConflict("no creation intent")
+            task = _active_session(db, intent.number, session_id, managed=True)
+            try:
+                expected = machine_name(intent.installation_id, session_id)
+            except ComputeError:
+                raise TaskConflict("invalid creation intent") from None
+            if machine != expected:
+                raise TaskConflict("unexpected machine name")
+            if intent.machine_name not in (None, machine):
+                raise TaskConflict("creation intent differs")
+            if _expire_due(db, task, self._clock()):
+                timed_out = True
+            else:
+                intent.machine_name = machine
+                intent.acknowledged = True
+        if timed_out:
+            raise TaskConflict("session timed out")
+
+    def launch_intents(self) -> Sequence[LaunchIntent]:
+        with Session(self._queue.engine) as db:
+            return db.exec(
+                select(LaunchIntent).order_by(col(LaunchIntent.number))
+            ).all()
+
+    def has_launch_intent(self, session_id: str, installation_id: str) -> bool:
+        with Session(self._queue.engine) as db:
+            intent = db.get(LaunchIntent, session_id)
+            return intent is not None and intent.installation_id == installation_id
+
+    def forget_launch_intent(self, session_id: str, installation_id: str) -> None:
+        with self._queue.write() as db:
+            intent = db.get(LaunchIntent, session_id)
+            if intent is not None and intent.installation_id == installation_id:
+                db.delete(intent)
+
+    def active_sessions(self) -> frozenset[str]:
+        """Managed sessions whose machines this installation may still own."""
+        with Session(self._queue.engine) as db:
+            return frozenset(
+                task.session_id
+                for task in self._active_tasks(db)
+                if task.managed and task.session_id is not None
             )
 
     def sweep(self) -> list[Task]:
         """Return only sessions closed by this check."""
         with self._queue.write() as db:
             now = self._clock()
+            self._advance_with_rollback(db, now)
             active = db.exec(
                 select(Task).where(col(Task.state).in_(ACTIVE_STATES))
             ).all()
