@@ -94,7 +94,8 @@ Construct one [runner](../../src/outpost/features/runner.py) before serving.
 Its constructor runs restart recovery, then any supplied cloud boot
 reconciler before queued dispatch. Each tick sweeps, retries exits and pending
 publication, then reconciles owned cloud machines before attempting one launch;
-an incomplete reconciliation or provider outage defers only new dispatch. Boot
+an inventory outage defers only new dispatch while deletion failures retry
+later without blocking dispatch. Boot
 checkpoint selection precedes reconciliation, and both the post-restart silence
 window and STARTING fairness begin when the boot reconciliation attempt
 completes and the core starts serving, even if inventory was unavailable and
@@ -111,8 +112,8 @@ and scheduling recovery. An effect can repeat after a crash before its
 acknowledgement. Cleanup retains a physical slot until acknowledged.
 The backend reports confirmed costs only. Unknown charges remain reserved.
 Persisted core liveness measures verified outage time from explicit core ticks
-and completed provider calls. Reentrant blocking scopes around admission,
-publication, recovery, launch, verification and compute calls run a background
+and completed provider calls. Thread-safe reentrant blocking scopes around
+admission, publication, recovery, launch and compute calls run a background
 heartbeat, so a hard kill uses the last persisted heartbeat: verified outage
 survives and a long blocked interval stays bounded. Boot-completion fairness
 credits outage plus unserved boot time only to managed STARTING deadlines and

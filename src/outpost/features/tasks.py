@@ -1,5 +1,6 @@
 """Trusted core operations on the local task queue."""
 
+import logging
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -7,7 +8,7 @@ from io import BytesIO, FileIO
 from math import floor
 from pathlib import Path
 from threading import Event as ThreadEvent
-from threading import Lock, Thread
+from threading import Lock, Thread, get_ident
 from time import time
 from uuid import uuid4
 
@@ -45,6 +46,9 @@ from outpost.kernel.tasks import (
     within,
 )
 from outpost.kernel.validation import SHA1_ID
+
+_CLOCK_BACKSTEP = 5.0
+_log = logging.getLogger(__name__)
 
 
 class TaskNotFound(Exception):
@@ -116,6 +120,14 @@ def _due(task: Task, now: float) -> State | None:
         task.restarted_at,
         task.startup_grace,
     )
+
+
+def _expire_due(db: Session, task: Task, now: float) -> bool:
+    due = _due(task, now)
+    if due is None:
+        return False
+    _transition(db, task, due, now)
+    return True
 
 
 def _transition(
@@ -199,9 +211,7 @@ def _reserve(
     db: Session, task: Task, cents: int, budget: int, now: float
 ) -> int | None:
     number = task.number
-    due = _due(task, now)
-    if due is not None:
-        _transition(db, task, due, now)
+    if _expire_due(db, task, now):
         return None
     if (
         _total_cents(db, col(Reservation.number) == number) + cents
@@ -240,7 +250,8 @@ class TaskEngine:
         self._admit = admit
         self.retries = Retries(clock)
         self._block_lock = Lock()
-        self._block_depth = 0
+        self._block_depth: dict[int, int] = {}
+        self._block_heartbeat: tuple[ThreadEvent, Thread] | None = None
 
     def submit_probe(self, request: TaskRequest) -> Task:
         """A disposable fixture is never eligible for ordinary dispatch."""
@@ -373,11 +384,8 @@ class TaskEngine:
         """Trusted bootstrap. Each successful issue replaces the previous token."""
         with self._queue.write() as db:
             task = _active_session(db, number, session_id)
-            now = self._clock()
-            due = _due(task, now)
-            if due is None:
+            if not _expire_due(db, task, self._clock()):
                 return sessions.issue(db, number)
-            _transition(db, task, due, now)
         # Commit timeout and revocation before reporting the refusal.
         raise TaskConflict("session timed out")
 
@@ -525,6 +533,8 @@ class TaskEngine:
             return None, False
         previous = status.alive_at
         if now < previous:
+            if previous - now <= _CLOCK_BACKSTEP:
+                return previous, False
             status.alive_at = now
             return None, True
         status.alive_at = now
@@ -532,6 +542,13 @@ class TaskEngine:
 
     @staticmethod
     def _reset_rollback(db: Session, now: float) -> None:
+        status = db.get(CoreLiveness, 1)
+        if (
+            status is not None
+            and status.boot_started_at is not None
+            and status.boot_started_at > now
+        ):
+            status.boot_started_at = now
         for task in TaskEngine._active_tasks(db):
             if task.state == State.STARTING and task.managed:
                 task.startup_grace = 0.0
@@ -555,44 +572,55 @@ class TaskEngine:
 
     def blocking_active(self) -> bool:
         with self._block_lock:
-            return self._block_depth > 0
+            return bool(self._block_depth)
 
     @contextmanager
     def blocking(self) -> Generator[None]:
         """Advance liveness while a potentially slow provider call runs."""
+        tid = get_ident()
         with self._block_lock:
-            self._block_depth += 1
-            outer = self._block_depth == 1
-        stop = ThreadEvent()
-        thread: Thread | None = None
-        if outer:
-            self.heartbeat()
-
-            def beat() -> None:
-                while not stop.wait(0.5):
-                    try:
-                        self.heartbeat()
-                    except Exception:
-                        return
-
-            thread = Thread(target=beat, daemon=True, name="outpost-liveness")
-            thread.start()
+            first = not self._block_depth
+            self._block_depth[tid] = self._block_depth.get(tid, 0) + 1
         try:
+            if first:
+                self.heartbeat()
+                stop = ThreadEvent()
+
+                def beat() -> None:
+                    while not stop.wait(0.5):
+                        try:
+                            self.heartbeat()
+                        except Exception:
+                            _log.warning("Liveness heartbeat failed, retrying")
+
+                thread = Thread(target=beat, daemon=True, name="outpost-liveness")
+                thread.start()
+                with self._block_lock:
+                    self._block_heartbeat = (stop, thread)
             yield
         finally:
             with self._block_lock:
-                self._block_depth -= 1
-                finished = self._block_depth == 0
-            if outer:
-                stop.set()
-                if thread is not None:
-                    thread.join(timeout=1)
+                depth = self._block_depth.get(tid, 0) - 1
+                if depth > 0:
+                    self._block_depth[tid] = depth
+                else:
+                    self._block_depth.pop(tid, None)
+                finished = not self._block_depth
+                heartbeat = self._block_heartbeat if finished else None
                 if finished:
-                    self.heartbeat()
+                    self._block_heartbeat = None
+            if finished and heartbeat is not None:
+                stop, thread = heartbeat
+                stop.set()
+                thread.join(timeout=1)
+                self.heartbeat()
 
     def mark_serving(self) -> None:
         """Start silence and startup timers fairly only when the core is ready."""
         with self._queue.write() as db:
+            status = db.get(CoreLiveness, 1)
+            if status is not None and status.serving:
+                return
             now = self._clock()
             _, rolled_back = self._advance_with_rollback(db, now)
             for task in self._active_tasks(db):
@@ -651,10 +679,7 @@ class TaskEngine:
         timed_out = False
         with self._queue.write() as db:
             task = _active_session(db, number, session_id, managed=True)
-            now = self._clock()
-            due = _due(task, now)
-            if due is not None:
-                _transition(db, task, due, now)
+            if _expire_due(db, task, self._clock()):
                 timed_out = True
             else:
                 existing = db.get(LaunchIntent, session_id)
@@ -685,11 +710,7 @@ class TaskEngine:
         timed_out = False
         with self._queue.write() as db:
             task = _active_session(db, number, session_id, managed=True)
-            now = self._clock()
-            due = _due(task, now)
-            if due is not None:
-                _transition(db, task, due, now)
-                timed_out = True
+            timed_out = _expire_due(db, task, self._clock())
         if timed_out:
             raise TaskConflict("session timed out")
 
@@ -700,15 +721,15 @@ class TaskEngine:
             if intent is None:
                 raise TaskConflict("no creation intent")
             task = _active_session(db, intent.number, session_id, managed=True)
-            expected = machine_name(intent.installation_id, session_id)
+            try:
+                expected = machine_name(intent.installation_id, session_id)
+            except ComputeError:
+                raise TaskConflict("invalid creation intent") from None
             if machine != expected:
                 raise TaskConflict("unexpected machine name")
             if intent.machine_name not in (None, machine):
                 raise TaskConflict("creation intent differs")
-            now = self._clock()
-            due = _due(task, now)
-            if due is not None:
-                _transition(db, task, due, now)
+            if _expire_due(db, task, self._clock()):
                 timed_out = True
             else:
                 intent.machine_name = machine
@@ -736,14 +757,11 @@ class TaskEngine:
     def active_sessions(self) -> frozenset[str]:
         """Managed sessions whose machines this installation may still own."""
         with Session(self._queue.engine) as db:
-            rows = db.exec(
-                select(Task.session_id).where(
-                    col(Task.managed),
-                    col(Task.session_id).is_not(None),
-                    col(Task.state).in_(_ACTIVE),
-                )
-            ).all()
-            return frozenset(session for session in rows if session is not None)
+            return frozenset(
+                task.session_id
+                for task in self._active_tasks(db)
+                if task.managed and task.session_id is not None
+            )
 
     def sweep(self) -> list[Task]:
         """Return only sessions closed by this check."""

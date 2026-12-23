@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable, Mapping
 from io import BytesIO
 from pathlib import Path
+from threading import Event, Thread
 from typing import cast
 
 import pytest
@@ -16,6 +17,7 @@ from test_compute_contract import FakeGceCloud, make_policy
 from outpost.adapters.compute import gce as gce_module
 from outpost.adapters.compute.gce import AmbiguousCreate, Gce
 from outpost.app import _Backend as AppBackend  # pyright: ignore[reportPrivateUsage]
+from outpost.features import tasks as tasks_module
 from outpost.features.handoff import Work
 from outpost.features.publication import Publisher as PublicationPublisher
 from outpost.features.reconciliation import CloudCompute, Reconciler
@@ -195,7 +197,12 @@ def test_crash_stages_reconcile_without_orphan_or_duplicate(
     rebooted = harness.reboot()
     assert cloud.insert_attempts == 1
     assert rebooted.engine.get(1).state is State.STARTING
-    assert [item.session_id for item in rebooted.engine.launch_intents()] == [session]
+    if stage == "before_request":
+        assert [item.session_id for item in rebooted.engine.launch_intents()] == [
+            session
+        ]
+    else:
+        assert not rebooted.engine.launch_intents()
     assert foreign_name not in cloud.names()
     assert foreign in cloud.names()
 
@@ -203,7 +210,8 @@ def test_crash_stages_reconcile_without_orphan_or_duplicate(
     rebooted.runner.tick()
     assert foreign_name not in cloud.names()
     assert foreign in cloud.names()
-    assert not rebooted.engine.launch_intents()
+    if stage != "before_request":
+        assert not rebooted.engine.launch_intents()
     assert cloud.insert_attempts == 1
 
 
@@ -297,16 +305,16 @@ def test_reconcile_repeats_with_late_list_visibility(
         labels,
         after_lists=cloud.list_calls + 8,
     )
-    # The first cleanup sees no machine and forgets the intent. Repeated runner
-    # ticks still reconcile and remove the late machine as an unknown session
-    # without creating a replacement.
-    for _ in range(5):
+    # The first cleanup sees no machine and retains the durable intent.
+    # Repeated runner ticks reconcile and remove the late machine without
+    # creating a replacement or blindly deleting an unlisted name.
+    for _ in range(12):
         harness.runner.tick()
         clock.now += 1
     assert harness.reconciler.reconcile() is True
     assert name not in cloud.names()
     assert len(cloud.inserts) == 1
-    assert len(cloud.deletes) == 2
+    assert len(cloud.deletes) == 1
 
 
 # COMPUTE-5
@@ -822,15 +830,14 @@ def test_reconcile_skips_malformed_owned_row(tmp_path: Path, clock: Clock) -> No
 
 
 # COMPUTE-5
-def test_gce_delete_confirms_canonical_absence() -> None:
+def test_gce_delete_absent_session_is_noop() -> None:
     cloud = FakeGceCloud()
     policy = make_policy()
     adapter = Gce(policy, cloud)
     session = "a" * 32
-    adapter.delete_created(session)
-    assert cloud.deletes == [
-        (policy.project, policy.zone, machine_name(INSTALLATION, session))
-    ]
+    adapter.delete(session)
+    assert cloud.deletes == []
+    assert machine_name(INSTALLATION, session) not in cloud.names()
 
 
 # COMPUTE-5
@@ -1212,14 +1219,14 @@ def test_gce_create_ignores_malformed_row_for_another_session() -> None:
 
 
 # COMPUTE-5
-def test_gce_delete_created_refuses_unlabeled_canonical_machine() -> None:
+def test_gce_delete_preserves_unlabeled_canonical_machine() -> None:
     cloud = FakeGceCloud()
     policy = make_policy()
     adapter = Gce(policy, cloud)
     session = "a" * 32
     name = machine_name(INSTALLATION, session)
     cloud.seed(policy.project, policy.zone, name, {"team": "foreign"})
-    adapter.delete_created(session)
+    adapter.delete(session)
     assert cloud.deletes == []
     assert name in cloud.names()
 
@@ -1294,7 +1301,7 @@ def test_reconcile_does_not_delete_foreign_canonical_with_intent(
     harness.runner.tick()
     assert name in cloud.names()
     assert cloud.deletes == []
-    assert not harness.engine.launch_intents()
+    assert [item.session_id for item in harness.engine.launch_intents()] == [session]
     assert harness.engine.get(1).cleaned
 
 
@@ -1403,7 +1410,7 @@ def test_reconcile_deletes_active_public_address_machine(
     assert harness.reconciler.reconcile() is True
     assert name not in cloud.names()
     assert cloud.deletes == [(policy.project, policy.zone, name)]
-    assert [item.session_id for item in harness.engine.launch_intents()] == [session]
+    assert not harness.engine.launch_intents()
     assert harness.engine.get(1).state is State.STARTING
 
 
@@ -1449,7 +1456,7 @@ def test_gce_delete_machine_waits_for_omitted_listing() -> None:
 
 
 # COMPUTE-5
-def test_gce_delete_created_removes_owned_peer_with_foreign_canonical() -> None:
+def test_gce_delete_removes_owned_peer_with_foreign_canonical() -> None:
     cloud = FakeGceCloud()
     policy = make_policy()
     adapter = Gce(policy, cloud)
@@ -1462,7 +1469,7 @@ def test_gce_delete_created_removes_owned_peer_with_foreign_canonical() -> None:
         "wrong-name",
         cast(dict[str, object], labels_for(INSTALLATION, session)),
     )
-    adapter.delete_created(session)
+    adapter.delete(session)
     assert cloud.deletes == [(policy.project, policy.zone, "wrong-name")]
     assert "wrong-name" not in cloud.names()
     assert canonical in cloud.names()
@@ -1566,7 +1573,7 @@ def test_gce_delete_attempts_all_names_when_one_fails() -> None:
     cloud.seed(policy.project, policy.zone, "z-owned", labels)
     cloud.fail_name = "a-fail"
     with pytest.raises(ComputeError):
-        adapter.delete_created(session)
+        adapter.delete(session)
     assert "a-fail" in cloud.names()
     assert "z-owned" not in cloud.names()
 
@@ -1591,3 +1598,139 @@ def test_creation_intent_past_deadline_issues_no_provider(
         engine.record_launch_intent(1, task.session_id, INSTALLATION)
     assert engine.get(1).state is State.LOST
     assert not engine.launch_intents()
+
+
+# TASK-18, COMPUTE-5
+def test_blocking_scope_supports_concurrent_threads(
+    tmp_path: Path, clock: Clock
+) -> None:
+    engine = core(tmp_path / "q", 16, clock=clock)
+    entered = Event()
+    release = Event()
+
+    def worker() -> None:
+        with engine.blocking():
+            entered.set()
+            release.wait(2)
+
+    thread = Thread(target=worker)
+    thread.start()
+    assert entered.wait(2)
+    with engine.blocking():
+        assert engine.blocking_active()
+    assert engine.blocking_active()
+    release.set()
+    thread.join(timeout=2)
+    assert not engine.blocking_active()
+
+
+# TASK-18
+def test_blocking_setup_failure_clears_depth(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = core(tmp_path / "q", 16, clock=clock)
+    original = engine.heartbeat
+
+    def broken() -> None:
+        raise RuntimeError("heartbeat unavailable")
+
+    monkeypatch.setattr(engine, "heartbeat", broken)
+    with pytest.raises(RuntimeError):
+        with engine.blocking():
+            pass
+    assert not engine.blocking_active()
+    monkeypatch.setattr(engine, "heartbeat", original)
+    with engine.blocking():
+        assert engine.blocking_active()
+    assert not engine.blocking_active()
+
+
+# TASK-18
+def test_small_clock_backstep_preserves_startup_grace(
+    tmp_path: Path, clock: Clock
+) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit(limit=7200)
+    harness.launch()
+    clock.now = 300
+    harness.runner.tick()
+    clock.now = 420
+    rebooted = harness.reboot()
+    assert rebooted.engine.get(1).startup_grace == 120
+    clock.now = 419.5
+    ntp_step = rebooted.reboot()
+    assert ntp_step.engine.get(1).startup_grace == 120
+
+
+# TASK-18
+def test_boot_rollback_clamps_future_boot_start(tmp_path: Path, clock: Clock) -> None:
+    path = tmp_path / "q"
+    engine = core(path, 16, clock=clock)
+    engine.submit(
+        TaskRequest(
+            repository="org/repo",
+            prompt="test",
+            budget_cents=100,
+            time_limit_seconds=7200,
+        )
+    )
+    task = engine.claim(managed=True)
+    assert task
+    clock.now = 100
+    engine.heartbeat()
+    clock.now = 420
+    boot = core(path, 16, clock=clock)
+    boot.restart()
+    clock.now = 390
+    boot.heartbeat()
+    clock.now = 400
+    boot.heartbeat()
+    clock.now = 410
+    next_core = core(path, 16, clock=clock)
+    next_core.restart()
+    assert next_core.get(1).startup_grace == 20
+
+
+# TASK-18
+def test_repeated_mark_serving_is_idempotent(tmp_path: Path, clock: Clock) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit(limit=7200)
+    harness.launch()
+    clock.now = 100
+    harness.runner.tick()
+    clock.now = 200
+    rebooted = harness.reboot()
+    task = rebooted.engine.get(1)
+    grace, restart = task.startup_grace, task.restarted_at
+    assert grace == 100 and restart == 200
+    clock.now = 260
+    rebooted.engine.mark_serving()
+    task = rebooted.engine.get(1)
+    assert (task.startup_grace, task.restarted_at) == (grace, restart)
+
+
+# COMPUTE-5
+def test_acknowledge_corrupt_intent_is_task_conflict(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = core(tmp_path / "q", 1, clock=clock)
+    engine.submit(
+        TaskRequest(
+            repository="org/repo",
+            prompt="test",
+            budget_cents=100,
+            time_limit_seconds=3600,
+        )
+    )
+    task = engine.claim(managed=True)
+    assert task and task.session_id
+    engine.record_launch_intent(1, task.session_id, INSTALLATION)
+
+    def broken(*args: object) -> str:
+        raise ComputeError("corrupt")
+
+    monkeypatch.setattr(tasks_module, "machine_name", broken)
+    with pytest.raises(TaskConflict):
+        engine.acknowledge_launch(task.session_id, "outpost-name")

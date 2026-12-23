@@ -12,7 +12,6 @@ from outpost.kernel.compute import (
     ComputeAdapter,
     ComputeError,
     Machine,
-    MachineAddressError,
     WorkerBootstrap,
     WorkerTarget,
     machine_name,
@@ -28,11 +27,7 @@ _log = logging.getLogger(__name__)
 class CloudAdapter(ComputeAdapter, Protocol):
     """Cloud compute operations for launch and reconciliation."""
 
-    def delete_created(self, session_id: str) -> None: ...
-
     def delete_machine(self, machine: Machine) -> None: ...
-
-    def verify_private(self, machine: Machine) -> bool | None: ...
 
     def bootstrap(
         self,
@@ -62,10 +57,7 @@ def _delete_owned(
     engine: TaskEngine,
     session_id: str,
 ) -> None:
-    if engine.has_launch_intent(session_id, adapter.installation_id):
-        _blocking_delete(engine, lambda: adapter.delete_created(session_id))
-    else:
-        _blocking_delete(engine, lambda: adapter.delete(session_id))
+    _blocking_delete(engine, lambda: adapter.delete(session_id))
     engine.forget_launch_intent(session_id, adapter.installation_id)
 
 
@@ -181,6 +173,14 @@ class CloudCompute:
         return no_confirmed_costs(session_id)
 
     def delete(self, session_id: str) -> None:
+        try:
+            visible = _blocking_call(
+                self._engine, lambda: self._adapter.list_owned(session_id)
+            )
+        except ComputeError:
+            raise OSError("machine deletion failed") from None
+        if not visible:
+            return  # Keep the durable intent for a later reconciliation lookup.
         _delete_owned(self._adapter, self._engine, session_id)
 
 
@@ -196,7 +196,7 @@ class Reconciler:
         with self._engine.blocking():
             return self._adapter.list_owned()
 
-    def _cleanup(self, session_id: str, machine: Machine | None = None) -> None:
+    def _cleanup(self, session_id: str, machine: Machine | None = None) -> bool:
         try:
             if machine is None:
                 _delete_owned(self._adapter, self._engine, session_id)
@@ -204,6 +204,8 @@ class Reconciler:
                 _delete_machine(self._adapter, self._engine, machine)
         except OSError:
             _log.warning("Machine cleanup pending for session %s", session_id)
+            return False
+        return True
 
     def reconcile(self) -> bool:
         """Return False only when inventory is unavailable."""
@@ -220,10 +222,10 @@ class Reconciler:
             if intent.installation_id == self._installation_id
         }
         orphans = {
-            item.session_id
-            for item in [*machines, *intents]
-            if item.installation_id == self._installation_id
-            and item.session_id not in active
+            machine.session_id
+            for machine in machines
+            if machine.installation_id == self._installation_id
+            and machine.session_id not in active
         }
         for session_id in sorted(orphans):
             self._cleanup(session_id)
@@ -240,24 +242,11 @@ class Reconciler:
                 and intent.machine_name == canonical
                 and machine.name == canonical
             )
-            verified = self._active_trusted(machine, trusted)
-            if verified is None:
-                return False
-            if not verified:
-                self._cleanup(machine.session_id, machine)
+            if not trusted or machine.private_address is None:
+                if self._cleanup(machine.session_id, machine) and (
+                    machine.name == canonical
+                ):
+                    self._engine.forget_launch_intent(
+                        machine.session_id, self._installation_id
+                    )
         return True
-
-    def _active_trusted(self, machine: Machine, trusted: bool) -> bool | None:
-        if not trusted:
-            return False
-        try:
-            verified = _blocking_call(
-                self._engine, lambda: self._adapter.verify_private(machine)
-            )
-        except MachineAddressError:
-            return False
-        except (ComputeError, OSError):
-            _log.warning("Machine verification unavailable, reconciliation pending")
-            return None
-        # A lagging listing that omits the machine leaves it for the next pass.
-        return verified is not False
