@@ -329,6 +329,8 @@ class RepositoryPolicy:
             reason = "GATE-1 through GATE-6: incomplete or unsafe evidence"
         except InspectionUnavailable:
             raise
+        except InstallationStop as error:
+            reason = error.reason
         except RepositoryDenied as error:
             reason = str(error)
         raise InstallationStop(reason)

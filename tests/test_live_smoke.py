@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 from pydantic import SecretStr
 from support_chat import request as chat
-from support_live import GitHub, Reply, Socket, script
+from support_live import GitHub, Reply, Socket, offline, script
 from test_repositories import REPO
 
 from outpost.adapters import github_live, openrouter_live
@@ -384,10 +384,8 @@ def run_github(remote: GitHub) -> None:
     names = {"--app-id": "3", "--installation-id": "17", "--private-key-file": "k"}
     args = [part for pair in names.items() for part in pair]
     with (
-        patch.object(github_live, "request", remote),
+        offline(remote),
         patch.object(SMOKE, "request", remote),
-        patch.object(github_live, "_jwt"),
-        patch.object(github_live.time, "sleep"),
     ):
         SMOKE.main(["github", "--live", "--repo", REPO, *args])
 

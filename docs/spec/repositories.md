@@ -7,7 +7,8 @@ private bare mirror. [Publication](publication.md) rechecks the same gates
 with the assigned task ref verified separately.
 The [GitHub App adapter](../../src/outpost/adapters/github.py)
 holds the installation credential and calls a separate authenticated
-transport. No live transport ships yet; tests use synthetic fixtures. Every
+transport. The [GitHub.com transport](../../src/outpost/adapters/github_live.py)
+uses an installation token. Nothing starts it yet. Tests use synthetic fixtures. Every
 refusal raises `RepositoryDenied` without retaining transport or evidence validation exceptions as context.
 
 | ID | Behavior | Verification |
@@ -18,6 +19,16 @@ refusal raises `RepositoryDenied` without retaining transport or evidence valida
 | REPO-4 | Keep the installation credential inside the adapter. It never appears in representations, logs, exceptions, the mirror or the base bundle sent to a worker. | [test_private_base](../../tests/test_repositories.py), [test_private_evidence](../../tests/test_repositories.py), [test_private_failure](../../tests/test_repositories.py) |
 | REPO-5 | Before installation, require all safeguards and the exact requested scope. Compare recorded settings, access and the complete branch and tag inventory immediately before installation and again at handoff. Reject any added, deleted or moved ref except those PUB-2 and [PUB-4](publication.md) allow, missing workflow review, settings or access drift, or installation mismatch. Before installation leave the App uninstalled. After installation withhold credentials and immediately suspend or uninstall the App. | [test_inventory_drift](../../tests/test_repositories.py), [test_preflight](../../tests/test_repositories.py), [test_settings_drift](../../tests/test_repositories.py), [test_private_failure](../../tests/test_repositories.py), [test_wrong_base](../../tests/test_repositories.py) |
 | REPO-6 | The owner's [check](../../scripts/check_gates.py) reads GATE-1 and GATE-3 to GATE-6 settings with their own GitHub login, using GET requests only. Save evidence only if REPO-2 accepts it and, with `--same-as`, if nothing changed. Stop on a private or forked repository, an organization, another branch, any tag, `.github` or `.gitmodules` file, invitation, deploy key, secret or environment, and on a setting it cannot read. Require `--disposable` and `--synthetic` as the owner's confirmations. | [test_records_evidence, test_unsafe_setting, test_slow_answer, test_needs_confirmation, test_needs_synthetic_confirmation, test_rows_paginates_exactly_full_page, test_failed_output_write_leaves_no_file](../../tests/test_check_gates.py) |
+| REPO-7 | The live transport accepts only one reviewed branch without workflows, no tags and exactly Contents write, Pull requests write and Metadata read. On each inspection reread the installation, its repositories, the default branch, its protection flag and every branch and tag. Refuse a malformed reply or a reply with more than one page. Retry later after a rate limit, a server error, an incomplete reply or a local Git outage. A failed safeguard stops the installation, also during publication, and names its gate. Revoke the token on exit. | [test_publish, test_drift, test_live_limits, test_request, test_bad_reply, test_stop_survives_publication, test_inspect_stop_latches, test_policy_stop_names_gate_once, test_malformed_inventory, test_malformed_installation_reply, test_malformed_token_reply, test_malformed_pull_reply, test_network_missing_git, test_git_unavailable_is_retryable](../../tests/test_github_live.py) |
+
+## Live evidence
+
+The App cannot read protection details, access, Actions or secret settings.
+The transport combines the owner's [recorded evidence](../engineering/test-repository.md)
+for those with fresh reads of everything the App can see. Do not change the
+settings during a run. The reviewed base has no workflows, and the
+[validator](bundles.md) refuses changes under `.github`, so no published
+branch can add one.
 
 ## Calling the policy
 

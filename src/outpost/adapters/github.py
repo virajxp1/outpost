@@ -1,4 +1,4 @@
-"""Core-only GitHub App boundary. No network transport is installed."""
+"""Core-only GitHub App boundary. The network transport is in github_live."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -15,6 +15,8 @@ class InstallationStop(RepositoryDenied):
     """Operator action required. The fixture adapter never changes an installation."""
 
     def __init__(self, reason: str) -> None:
+        # Fixed core text, which may cross the adapter boundary.
+        self.reason = reason
         super().__init__(
             f"{reason}. "
             "Immediately withhold credentials and suspend or uninstall the App"
@@ -63,6 +65,10 @@ class GitHubApp:
             return self._transport.inspect(self._token, repository)
         except OSError:
             failure = InspectionUnavailable("Repository unavailable")
+        except InspectionUnavailable:
+            raise
+        except InstallationStop as error:
+            failure = InstallationStop(error.reason)
         except Exception:
             # Leave the handler before raising to discard credential-bearing context.
             failure = RepositoryDenied("Repository inspection failed")
@@ -86,8 +92,10 @@ class GitHubApp:
     def _call[T](self, operation: Callable[["PublicationTransport"], T]) -> T:
         try:
             return operation(self._writer())
+        except InstallationStop as error:
+            failure: Exception = InstallationStop(error.reason)
         except RepositoryDenied:
-            failure: Exception = RepositoryDenied("Publication denied")
+            failure = RepositoryDenied("Publication denied")
         except OSError:
             failure = OSError("Publication unavailable")
         except Exception as error:

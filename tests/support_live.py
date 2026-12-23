@@ -1,15 +1,21 @@
 """In-memory stand-ins for the two live services. No sockets."""
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO
+from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import SecretStr
-from test_repositories import GRANTS, OWNER, REPO
+from test_repositories import GRANTS, OWNER, REPO, Fixture
 
+from outpost.adapters import github_live
+from outpost.adapters.git import git
 from outpost.adapters.github import InstallationStop
 
 BASE = "a" * 40
@@ -17,9 +23,6 @@ TIP = "b" * 40
 
 
 def script(name: str) -> ModuleType:
-    from importlib.util import module_from_spec, spec_from_file_location
-    from pathlib import Path
-
     path = Path(__file__).parents[1] / "scripts" / f"{name}.py"
     spec = spec_from_file_location(name, path)
     assert spec and spec.loader
@@ -84,6 +87,10 @@ class GitHub:
         self.fail = ""
         self.stale = 0  # Listings that still miss recent changes.
         self.deny = ""
+        self.source = Path()
+        self.tags: list[str] = []
+        self.suspended: str | None = None
+        self.on_push: Callable[[], None] = lambda: None
 
     def __call__(
         self, auth: SecretStr, path: str, method: str = "GET", body: Any = None
@@ -117,13 +124,17 @@ class GitHub:
                     "account": {"login": OWNER},
                     "repository_selection": "selected",
                     "permissions": self.permissions,
-                    "suspended_at": None,
+                    "suspended_at": self.suspended,
                 }
             case "/installation/repositories":
                 rows = [{"full_name": name} for name in self.repositories]
                 return {"total_count": len(rows), "repositories": rows}
             case "":
                 return {"full_name": REPO, "default_branch": self.default}
+            case "/tags":
+                return self.tags
+            case "/branches":
+                return [self.branch(name) for name in self.refs]
             case "/pulls":
                 return self.pulls_for(query)
             case _ if route.startswith("/git/ref/heads/"):
@@ -181,6 +192,17 @@ class GitHub:
             case _:
                 raise InstallationStop(f"Unexpected {method} {route}")
 
+    def network(self, folder: Path, token: SecretStr, *args: str) -> None:
+        """Replaces the adapter's Git transfer. Use the local source repository."""
+        assert token.get_secret_value() == "issued"
+        assert args[-2] == f"https://github.com/{REPO}.git"
+        if args[0] == "push":
+            self.on_push()
+        git(folder, *args[:-2], str(self.source), args[-1])
+        if args[0] == "push":
+            tip, ref = args[-1].split(":")
+            self.refs[ref.removeprefix("refs/heads/")] = tip
+
     def branch(self, name: str) -> dict[str, Any]:
         protected = name == self.default and self.protected
         return {
@@ -202,3 +224,26 @@ class GitHub:
         }
         self.pulls.append(pull)
         return pull
+
+
+@contextmanager
+def offline(remote: GitHub) -> Generator[None]:
+    """Give the adapter this remote in place of its key, HTTPS and Git."""
+    with (
+        patch.object(github_live, "request", remote),
+        patch.object(github_live, "_network", remote.network),
+        patch.object(github_live, "_jwt"),
+        patch.object(github_live.time, "sleep"),
+    ):
+        yield
+
+
+def evidence(remote: GitHub) -> dict[str, Any]:
+    """What the owner's gate check would record for this remote."""
+    review = Fixture(remote.refs[remote.default]).snapshots()[0]
+    ref = f"refs/heads/{remote.default}"
+    review["default_branch"] = remote.default
+    review["protection"] |= {"branch": remote.default}  # pyright: ignore[reportOperatorIssue]
+    review["refs"] = {ref: {"sha": remote.refs[remote.default], "workflows": []}}
+    review["environments"] = []
+    return {name: review for name in ("recorded", "before_install", "handoff")}
