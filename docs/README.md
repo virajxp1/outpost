@@ -10,6 +10,7 @@
 | What should I look for in review? | [Code standards](engineering/standards.md) |
 | What does GitHub enforce? | [Repository controls](engineering/repo-hygiene.md) |
 | How do we gate the first GitHub connection? | [Test repository](engineering/test-repository.md) |
+| How do I run the first live checks? | [Live setup](engineering/live-setup.md) |
 
 Keep each fact in one place and link to it. Follow the
 [shared rules](../AGENTS.md) when the product or plan changes.

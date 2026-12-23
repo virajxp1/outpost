@@ -22,7 +22,8 @@ to the trusted object directory. The optional scripted repair
 connects these checks. The [service](../../src/outpost/service.py) runs one
 core that starts local workers and returns drafts to the CLI. Only fake
 GitHub and model transports exist, so no command starts it for real work.
-No cloud deployment or live model client runs yet.
+No cloud deployment runs yet. The owner-run [smoke checks](../spec/live.md)
+are the only code that calls OpenRouter or GitHub.
 Installing and testing the command requires no GitHub App, cloud project
 or paid model access. The [roadmap](../product/roadmap.md)
 describes the path from local execution to phone controls.

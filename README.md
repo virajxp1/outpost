@@ -12,7 +12,8 @@ worker. The [Git handoff](docs/spec/bundles.md) tests proposed commits in
 disposable repositories. Run `uv run --extra core pytest -q tests/test_bundles.py tests/test_bundle_limits.py`
 with Git installed to check accepted and refused bundles. See the
 [isolation check](docs/spec/bundles.md) for the real Docker run.
-Live GitHub and model connections remain on the [roadmap](docs/product/roadmap.md).
+Owner-run [live smoke checks](docs/engineering/live-setup.md) try one model
+request and one GitHub draft. Live tasks remain on the [roadmap](docs/product/roadmap.md).
 
 ## Start here
 

@@ -1,0 +1,88 @@
+# Set up the live checks
+
+These steps prepare one paid model request and one GitHub draft on a
+throwaway repository. You need a Mac or Linux computer with uv, Git and
+OpenSSL. The [live spec](../spec/live.md) says what each check does.
+
+Keep every secret in one private folder outside any Git checkout:
+
+```sh
+mkdir -m 700 ~/outpost-live
+```
+
+## Model check
+
+1. Open [OpenRouter privacy settings](https://openrouter.ai/settings/privacy).
+   Turn on zero data retention for every model group. For Safety Retention
+   choose **ZDR only**. Without it, OpenRouter
+   [still allows providers that keep prompts to detect abuse](https://openrouter.ai/docs/guides/features/zdr).
+2. Open [Credits](https://openrouter.ai/settings/credits). Add the smallest
+   amount and leave auto top-up off. The balance is the most you can lose.
+   Add no provider keys of your own, because a key limit
+   [ignores their spend](https://openrouter.ai/docs/guides/overview/auth/management-api-keys).
+3. Open [Keys](https://openrouter.ai/keys) and create a key named
+   `outpost-live`. Set the credit limit to **$1**, no reset, and an expiry of
+   **one day**. Copy the key. OpenRouter shows it once.
+4. Save it. Paste the key after running this, then press Return:
+
+   ```sh
+   (umask 077; read -rs k; printf '%s\n' "$k" > ~/outpost-live/router-key)
+   ```
+
+5. Run the check once. It costs a fraction of a cent:
+
+   ```sh
+   uv run --locked python scripts/live_smoke.py model --live \
+     --key-file ~/outpost-live/router-key --out ~/outpost-live/reply.sse
+   ```
+
+6. Read `reply.sse` before sharing it. It should hold only the test edit.
+
+The script uses `anthropic/claude-haiku-5.5` on `amazon-bedrock` with reasoning off. On
+2026-12-22 the [zero-retention list](https://openrouter.ai/api/v1/endpoints/zdr)
+showed it without safety retention at $0.10 per million input tokens and
+$0.50 per million output tokens. The script checks the list again and the
+request refuses a higher price.
+
+## GitHub check
+
+1. Create a **public** repository with a README and nothing else. Protected
+   branches on GitHub Free
+   [need a public repository](https://docs.github.com/en/rest/branches/branch-protection).
+   Add no workflows, secrets, environments or collaborators.
+2. Complete the [test repository checklist](test-repository.md). It says when
+   to install the App below.
+3. Create the App. Click your picture, then **Settings**, **Developer
+   settings**, **GitHub Apps**, **New GitHub App**.
+   - Enter any name and your repository's address as the homepage.
+   - Under Webhook, clear **Active**.
+   - Under Repository permissions set **Contents** and **Pull requests** to
+     **Read and write**. Metadata becomes read-only by itself. Set no others.
+   - Choose **Only on this account**, then **Create GitHub App**.
+4. Note the **App ID** on the App's page. Under its
+   [private keys](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps)
+   create a key. Move the download and protect it:
+
+   ```sh
+   mv ~/Downloads/YOUR-APP*.pem ~/outpost-live/app.pem
+   chmod 600 ~/outpost-live/app.pem
+   ```
+
+5. On the App's page click **Install App**, then **Install**. Choose **Only
+   select repositories** and pick the test repository. The number at the end
+   of the next page's address is the installation ID.
+6. Run the check:
+
+   ```sh
+   uv run --locked python scripts/live_smoke.py github --live \
+     --repo OWNER/REPO --app-id APP_ID --installation-id INSTALLATION_ID \
+     --private-key-file ~/outpost-live/app.pem
+   ```
+
+## Clean up
+
+1. Delete the key on the [Keys](https://openrouter.ai/keys) page.
+2. In GitHub open **Settings**, **Applications**, **Installed GitHub Apps**,
+   **Configure**. Click **Uninstall**. Do this at once if a check fails.
+3. Delete the App's private key, the `~/outpost-live` folder and, when you
+   are done testing, the repository.

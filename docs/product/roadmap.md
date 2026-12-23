@@ -19,7 +19,8 @@ checks the proposed commits and publishes one branch for review.
 **Pass when** the command returns a GitHub draft link, cancelling queued work
 starts no session, a budget refusal expires the task and worker loss produces
 `LOST`.
-Run the [local canary](../spec/docker.md#local-end-to-end-canary) before a live trial.
+Run the [local canary](../spec/docker.md#local-end-to-end-canary) and the
+[live smoke checks](../spec/live.md) before a live trial.
 
 ## 2. Isolate each cloud session
 
