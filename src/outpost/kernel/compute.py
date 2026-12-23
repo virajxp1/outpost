@@ -155,6 +155,9 @@ def no_confirmed_costs(session_id: str) -> dict[int, int]:
 class ComputeAdapter(Protocol):
     """Create, list and delete one machine per session idempotently."""
 
+    @property
+    def installation_id(self) -> str: ...
+
     def create(self, session_id: str) -> Machine:
         """Create or return the session's existing machine. Never duplicate it."""
         ...
@@ -203,6 +206,26 @@ class WorkerBootstrap(WorkerTarget):
     token: SecretStr
     base: str = Field(pattern=SHA1_PATTERN)
     prompt: str = Field(min_length=1, repr=False)
+
+    @classmethod
+    def for_target(
+        cls,
+        target: WorkerTarget,
+        *,
+        number: int,
+        session_id: str,
+        token: SecretStr,
+        base: str,
+        prompt: str,
+    ) -> "WorkerBootstrap":
+        data: object = target.model_dump() | {
+            "number": number,
+            "session_id": session_id,
+            "token": token,
+            "base": base,
+            "prompt": prompt,
+        }
+        return cls.model_validate(data)
 
     @field_validator("token")
     @classmethod

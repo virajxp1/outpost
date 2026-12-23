@@ -306,7 +306,8 @@ class TaskEngine:
         if self._admit is None or not self.retries.due(candidate.number):
             return None
         try:
-            base = self._admit(candidate.request)
+            with self.blocking():
+                base = self._admit(candidate.request)
         except OSError:
             self.retries.failed(candidate.number)
             raise
@@ -524,11 +525,13 @@ class TaskEngine:
             if task.restarted_at is not None and task.restarted_at > now:
                 task.restarted_at = now
 
-    def _advance_with_rollback(self, db: Session, now: float) -> float | None:
+    def _advance_with_rollback(
+        self, db: Session, now: float
+    ) -> tuple[float | None, bool]:
         previous, rolled_back = self._advance_liveness(db, now)
         if rolled_back:
             self._reset_rollback(db, now)
-        return previous
+        return previous, rolled_back
 
     def heartbeat(self) -> None:
         """Record that the core is alive and making progress."""
@@ -564,9 +567,7 @@ class TaskEngine:
         """Start silence and startup timers fairly only when the core is ready."""
         with self._queue.write() as db:
             now = self._clock()
-            _, rolled_back = self._advance_liveness(db, now)
-            if rolled_back:
-                self._reset_rollback(db, now)
+            _, rolled_back = self._advance_with_rollback(db, now)
             active = db.exec(select(Task).where(col(Task.state).in_(_ACTIVE))).all()
             for task in active:
                 if (
@@ -686,15 +687,21 @@ class TaskEngine:
                 select(LaunchIntent).order_by(col(LaunchIntent.number))
             ).all()
 
-    def has_launch_intent(self, session_id: str) -> bool:
+    def has_launch_intent(self, session_id: str, installation_id: str) -> bool:
         with Session(self._queue.engine) as db:
-            return db.get(LaunchIntent, session_id) is not None
+            intent = db.get(LaunchIntent, session_id)
+            return intent is not None and intent.installation_id == installation_id
 
-    def forget_launch_intent(self, session_id: str) -> None:
+    def forget_launch_intent(self, session_id: str, installation_id: str) -> None:
         with self._queue.write() as db:
             intent = db.get(LaunchIntent, session_id)
-            if intent is not None:
+            if intent is not None and intent.installation_id == installation_id:
                 db.delete(intent)
+
+    def blocking_active(self) -> bool:
+        with Session(self._queue.engine) as db:
+            status = db.get(CoreLiveness, 1)
+            return status is not None and status.blocked_at is not None
 
     def active_sessions(self) -> frozenset[str]:
         """Managed sessions whose machines this installation may still own."""

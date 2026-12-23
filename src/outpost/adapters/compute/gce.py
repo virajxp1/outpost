@@ -453,30 +453,48 @@ class Gce:
         session = self._session_id(session_id) if session_id is not None else None
         return self._owned(session)
 
-    def _delete(self, session: str, *, created: bool) -> None:
+    def _remove_names(
+        self,
+        names: set[str],
+        confirm: Callable[[], bool | None],
+    ) -> None:
         policy = self._policy
-
-        def owned() -> list[Machine]:
-            return self._owned(session, check_addresses=False, skip_malformed=True)
-
-        def present() -> list[Machine] | None:
-            machines = owned()
-            return machines or None
-
-        def absent() -> bool | None:
-            return True if not owned() else None
-
-        machines = _poll(present) or []
-        names = {machine.name for machine in machines}
-        if created:
-            names.add(machine_name(policy.installation_id, session))
         for name in sorted(names):
             try:
                 self._transport.delete_instance(policy.project, policy.zone, name)
             except Exception:
                 raise GceError("instance deletion failed") from None
-        if _poll(absent) is None:
+        if _poll(confirm) is None:
             raise GceError("instance removal could not be confirmed")
+
+    def _delete(self, session: str, *, created: bool) -> None:
+        owned_rows: list[Mapping[str, object]] = []
+        machines: list[Machine] = []
+        for attempt in range(len(CLEANUP_DELAYS) + 1):
+            owned_rows = self._rows(tolerant=True)
+            machines = self._owned_from_rows(
+                owned_rows,
+                session,
+                check_addresses=False,
+                skip_malformed=True,
+            )
+            if machines:
+                break
+            if attempt < len(CLEANUP_DELAYS):
+                sleep(CLEANUP_DELAYS[attempt])
+        names = {machine.name for machine in machines}
+        canonical = machine_name(self._policy.installation_id, session)
+        if created:
+            occupying = any(row.get("name") == canonical for row in owned_rows)
+            if occupying and canonical not in names:
+                raise GceError("instance name is not owned by this installation")
+            names.add(canonical)
+
+        def absent() -> bool | None:
+            remaining = self._owned(session, check_addresses=False, skip_malformed=True)
+            return True if not remaining else None
+
+        self._remove_names(names, absent)
 
     def delete(self, session_id: str) -> None:
         session = self._session_id(session_id)
@@ -495,13 +513,28 @@ class Gce:
         session = self._session_id(machine.session_id)
         if _INSTANCE.fullmatch(machine.name) is None or len(machine.name) > 63:
             raise GceError("malformed instance name")
-        try:
-            self._transport.delete_instance(policy.project, policy.zone, machine.name)
-        except Exception:
-            raise GceError("instance deletion failed") from None
-        remaining = self._owned(session, check_addresses=False, skip_malformed=True)
-        if any(item.name == machine.name for item in remaining):
-            raise GceError("instance deletion failed")
+        rows = self._rows(tolerant=True)
+        matching = [row for row in rows if row.get("name") == machine.name]
+        if not matching:
+            return  # Already absent; never blindly delete an unlisted name.
+        owned = _machine_from_row(
+            matching[0],
+            policy,
+            session_id=session,
+            skip_malformed=True,
+        )
+        if owned is None:
+            raise GceError("instance is not owned by this installation")
+
+        def absent() -> bool | None:
+            current = self._rows(tolerant=True)
+            return (
+                None
+                if any(row.get("name") == machine.name for row in current)
+                else True
+            )
+
+        self._remove_names({machine.name}, absent)
 
     def _failed_bootstrap(
         self,

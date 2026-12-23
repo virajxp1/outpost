@@ -180,7 +180,8 @@ class Runner:
             _log.warning("Selected checkpoint unavailable for task %d", number)
             return
         try:
-            self.backend.recover(work)
+            with self.engine.blocking():
+                self.backend.recover(work)
         except OSError:
             _log.warning("Recovery pending for task %d", number)
             return
@@ -190,7 +191,8 @@ class Runner:
         assert task.session_id is not None
         try:
             try:
-                costs = self.backend.stop_calls(task.session_id)
+                with self.engine.blocking():
+                    costs = self.backend.stop_calls(task.session_id)
                 for reservation, cents in costs.items():
                     try:
                         self.engine.settle(reservation, cents, number=task.number)
@@ -209,7 +211,8 @@ class Runner:
             if work is None:
                 continue
             try:
-                url = self.backend.publish(work)
+                with self.engine.blocking():
+                    url = self.backend.publish(work)
             except OSError:
                 _log.warning("Publication pending for task %d", task.number)
                 continue

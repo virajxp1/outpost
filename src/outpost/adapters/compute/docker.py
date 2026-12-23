@@ -161,6 +161,10 @@ class Docker:
         self._host = local_host()
         self._active: dict[str, str] = {}
 
+    @property
+    def installation_id(self) -> str:
+        return self._installation_id
+
     def _run(self, *args: str, data: str = "") -> str:
         return _call("--host", self._host, *args, data=data)
 

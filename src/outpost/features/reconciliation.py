@@ -9,6 +9,7 @@ from pydantic import SecretStr
 from outpost.features.handoff import Assignment
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.compute import (
+    ComputeAdapter,
     ComputeError,
     Machine,
     WorkerBootstrap,
@@ -23,17 +24,8 @@ _log = logging.getLogger(__name__)
 
 
 @runtime_checkable
-class CloudAdapter(Protocol):
-    """Installation-scoped cloud operations for launch and reconciliation."""
-
-    @property
-    def installation_id(self) -> str: ...
-
-    def create(self, session_id: str) -> Machine: ...
-
-    def list_owned(self, session_id: str | None = None) -> list[Machine]: ...
-
-    def delete(self, session_id: str) -> None: ...
+class CloudAdapter(ComputeAdapter, Protocol):
+    """Cloud compute operations for launch and reconciliation."""
 
     def delete_created(self, session_id: str) -> None: ...
 
@@ -52,7 +44,7 @@ def _delete_owned(
     engine: TaskEngine,
     session_id: str,
 ) -> None:
-    created = engine.has_launch_intent(session_id)
+    created = engine.has_launch_intent(session_id, adapter.installation_id)
     try:
         with engine.blocking():
             if created:
@@ -61,7 +53,7 @@ def _delete_owned(
                 adapter.delete(session_id)
     except ComputeError:
         raise OSError("machine deletion failed") from None
-    engine.forget_launch_intent(session_id)
+    engine.forget_launch_intent(session_id, adapter.installation_id)
 
 
 def _delete_machine(
@@ -116,16 +108,13 @@ class CloudCompute:
         base: str,
         prompt: str,
     ) -> WorkerBootstrap:
-        return WorkerBootstrap(
-            address=self._target.address,
-            port=self._target.port,
-            pin=self._target.pin,
+        return WorkerBootstrap.for_target(
+            self._target,
             number=number,
             session_id=session_id,
             token=token,
             base=base,
             prompt=prompt,
-            live_model=self._target.live_model,
         )
 
     def launch(
@@ -193,21 +182,14 @@ class Reconciler:
         with self._engine.blocking():
             return self._adapter.list_owned()
 
-    def _delete_session(self, session_id: str) -> bool:
+    def _cleanup(self, session_id: str, machine: Machine | None = None) -> None:
         try:
-            _delete_owned(self._adapter, self._engine, session_id)
+            if machine is None:
+                _delete_owned(self._adapter, self._engine, session_id)
+            else:
+                _delete_machine(self._adapter, self._engine, machine)
         except OSError:
             _log.warning("Machine cleanup pending for session %s", session_id)
-            return False
-        return True
-
-    def _delete_machine(self, machine: Machine) -> bool:
-        try:
-            _delete_machine(self._adapter, self._engine, machine)
-        except OSError:
-            _log.warning("Machine cleanup pending for session %s", machine.session_id)
-            return False
-        return True
 
     def reconcile(self) -> bool:
         """Return False only when inventory is unavailable."""
@@ -230,7 +212,7 @@ class Reconciler:
             and item.session_id not in active
         }
         for session_id in sorted(orphans):
-            self._delete_session(session_id)
+            self._cleanup(session_id)
         for machine in machines:
             if machine.installation_id != self._installation_id:
                 continue
@@ -244,5 +226,5 @@ class Reconciler:
                 or intent.machine_name != canonical
                 or machine.name != canonical
             ):
-                self._delete_machine(machine)
+                self._cleanup(machine.session_id, machine)
         return True

@@ -16,10 +16,17 @@ from test_compute_contract import FakeGceCloud, make_policy
 from outpost.adapters.compute import gce as gce_module
 from outpost.adapters.compute.gce import AmbiguousCreate, Gce
 from outpost.app import _Backend as AppBackend  # pyright: ignore[reportPrivateUsage]
+from outpost.features.handoff import Work
 from outpost.features.publication import Publisher as PublicationPublisher
 from outpost.features.reconciliation import CloudCompute, Reconciler
 from outpost.features.runner import Runner
-from outpost.kernel.compute import labels_for, machine_name
+from outpost.features.tasks import TaskEngine
+from outpost.kernel.compute import (
+    ComputeError,
+    Machine,
+    labels_for,
+    machine_name,
+)
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
@@ -1178,3 +1185,175 @@ def test_gce_create_ignores_malformed_row_for_another_session() -> None:
     machine = adapter.create("a" * 32)
     assert machine.name == machine_name(INSTALLATION, "a" * 32)
     assert "Bad_Name" in cloud.names()
+
+
+# COMPUTE-5
+def test_gce_delete_created_refuses_unlabeled_canonical_machine() -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    session = "a" * 32
+    name = machine_name(INSTALLATION, session)
+    cloud.seed(policy.project, policy.zone, name, {"team": "foreign"})
+    with pytest.raises(ComputeError):
+        adapter.delete_created(session)
+    assert cloud.deletes == []
+    assert name in cloud.names()
+
+
+# COMPUTE-5
+def test_gce_delete_machine_rejects_forged_ownership() -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    session = "a" * 32
+    cloud.seed(policy.project, policy.zone, "foreign-instance", {"team": "foreign"})
+    forged = Machine(
+        name="foreign-instance",
+        id="foreign-instance",
+        installation_id=INSTALLATION,
+        session_id=session,
+        labels=labels_for(INSTALLATION, session),
+    )
+    with pytest.raises(ComputeError):
+        adapter.delete_machine(forged)
+    assert cloud.deletes == []
+    assert "foreign-instance" in cloud.names()
+
+
+class LaggingDeleteCloud(FakeGceCloud):
+    """Keep returning a deleted row for a short listing lag."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stale: dict[str, object] | None = None
+        self.stale_lists = 0
+
+    def delete_instance(self, project: str, zone: str, name: str) -> None:
+        row = self.instances.get((project, zone, name))
+        if row is not None:
+            self.stale = dict(row)
+        super().delete_instance(project, zone, name)
+        self.stale_lists = 2
+
+    def list_instances(self, project: str, zone: str) -> list[dict[str, object]]:
+        rows = super().list_instances(project, zone)
+        if self.stale is not None and self.stale_lists > 0:
+            self.stale_lists -= 1
+            rows.append(dict(self.stale))
+        return rows
+
+
+# COMPUTE-5
+def test_gce_delete_machine_waits_for_lagging_removal_confirmation() -> None:
+    cloud = LaggingDeleteCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    machine = adapter.create("a" * 32)
+    adapter.delete_machine(machine)
+    assert cloud.deletes == [(policy.project, policy.zone, machine.name)]
+    assert machine.name not in cloud.names()
+
+
+# COMPUTE-5
+def test_reconcile_does_not_delete_foreign_canonical_with_intent(
+    tmp_path: Path, clock: Clock
+) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit()
+    session, _ = harness.launch()
+    name = machine_name(INSTALLATION, session)
+    cloud.instances.clear()
+    policy = make_policy()
+    cloud.seed(policy.project, policy.zone, name, {"team": "foreign"})
+    harness.engine.cancel(1)
+    harness.runner.tick()
+    assert name in cloud.names()
+    assert cloud.deletes == []
+    assert [item.session_id for item in harness.engine.launch_intents()] == [session]
+    assert not harness.engine.get(1).cleaned
+
+
+# TASK-18, COMPUTE-5
+def test_admission_runs_inside_blocking_marker(tmp_path: Path, clock: Clock) -> None:
+    path = tmp_path / "q"
+    seen: list[bool] = []
+    holder: list[TaskEngine] = []
+
+    def admit(request: TaskRequest) -> str:
+        seen.append(holder[0].blocking_active())
+        return example_bundle()[0]
+
+    engine = TaskEngine(path, capacity=1, clock=clock, admit=admit)
+    engine.set_daily_budget(100)
+    holder.append(engine)
+    engine.submit(
+        TaskRequest(
+            repository="org/repo",
+            prompt="test",
+            budget_cents=100,
+            time_limit_seconds=3600,
+        )
+    )
+    assert engine.claim(managed=True) is not None
+    assert seen == [True]
+    assert not engine.blocking_active()
+
+
+# TASK-18, COMPUTE-5
+def test_publish_runs_inside_blocking_marker(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = FakeGceCloud()
+    publisher = Publisher()
+    harness = Harness(tmp_path / "q", clock, cloud, publisher)
+    harness.submit()
+    session, token = harness.launch()
+    harness.engine.worker_contact(1, session, token, Signal.READY)
+    accept(harness.engine, 1, session, token)
+    original = publisher.publish
+    seen: list[bool] = []
+
+    def checked(work: Work) -> str | None:
+        seen.append(harness.engine.blocking_active())
+        return original(work)
+
+    monkeypatch.setattr(publisher, "publish", checked)
+    harness.runner.tick()
+    assert seen == [True]
+    assert harness.engine.get(1).state is State.SUCCEEDED
+    assert not harness.engine.blocking_active()
+
+
+# TASK-18, COMPUTE-5
+def test_delivery_runs_inside_blocking_marker(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = FakeGceCloud()
+    publisher = Publisher()
+    harness = Harness(tmp_path / "q", clock, cloud, publisher)
+    harness.submit()
+    session, token = harness.launch()
+    harness.engine.worker_contact(1, session, token, Signal.READY)
+    harness.engine.save_checkpoint(
+        1,
+        session,
+        token,
+        BytesIO(example_bundle()[2]),
+        max_bytes=65536,
+        max_commits=1,
+    )
+    clock.now = 60
+    assert harness.engine.sweep()[0].state is State.LOST
+    original = publisher.recover
+    seen: list[bool] = []
+
+    def checked(work: Work) -> None:
+        seen.append(harness.engine.blocking_active())
+        original(work)
+
+    monkeypatch.setattr(publisher, "recover", checked)
+    harness.runner.tick()
+    assert seen == [True]
+    assert not harness.engine.blocking_active()
