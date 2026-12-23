@@ -105,6 +105,8 @@ SPLIT = [
     [
         [chunk(tool(name="edit", arguments=EDIT)), *end("tool_calls")],
         [*SPLIT, *end("tool_calls")],
+        # Claude starts the arguments of every call with an empty part.
+        [SPLIT[0], chunk(tool(arguments="")), *SPLIT[1:], *end("tool_calls")],
         [": OPENROUTER PROCESSING\n\n", *SPLIT, ": x\n\n", *end("tool_calls")],
         [chunk({"content": "I will edit it."}), *SPLIT, *end("tool_calls")],
         [chunk(EMPTY | {"reasoning": None, "refusal": None}), *SPLIT]
@@ -179,8 +181,8 @@ SPLIT = [
         ],
     ],
     ids=(
-        "whole split comment text nulls empties dated dashed openai null-end "
-        "repeated-id crlf cr deferred-name name-before-id"
+        "whole split empty-part comment text nulls empties dated dashed openai "
+        "null-end repeated-id crlf cr deferred-name name-before-id"
     ).split(),
 )
 def test_tool_call_shapes(events: list[str]) -> None:

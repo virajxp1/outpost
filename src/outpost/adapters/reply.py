@@ -132,6 +132,8 @@ class _Reply:
         self.content += delta.content or ""
         for call in calls:
             if not (call.function.name or call.function.arguments or call.id):
+                if self.name or self.call_id:
+                    continue  # A started call may have an empty part.
                 raise ValueError("empty tool call")
             if call.id:
                 if self.call_id and call.id != self.call_id:
