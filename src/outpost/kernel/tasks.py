@@ -78,6 +78,7 @@ _NEXT = {
     State.RUNNING: {State.SHIPPING} | _ACTIVE_EXITS,
     State.SHIPPING: {State.SUCCEEDED, State.FAILED},
 }
+ACTIVE_STATES = frozenset({State.STARTING, State.RUNNING})
 
 
 FINAL = frozenset(State) - _NEXT.keys()

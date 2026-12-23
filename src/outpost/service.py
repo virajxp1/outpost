@@ -12,6 +12,7 @@ from outpost.adapters.github import GitHubApp
 from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
 from outpost.db.lock import core_lock
+from outpost.features.access import AccessCleanupError, PrivateAccess
 from outpost.features.gateway import Route
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute
@@ -27,6 +28,7 @@ def run_core(
     routes: Mapping[str, Route],
     *,
     chat_routes: Mapping[str, OpenRouter] | None = None,
+    access: PrivateAccess | None = None,
     address: str,
     cert: Path,
     key: Path,
@@ -38,19 +40,37 @@ def run_core(
 ) -> None:
     """Take the queue before restart recovery and keep it until both ports close."""
     lock = nullcontext() if locked else core_lock(path)
-    with startup(started), lock:
-        core = Core(
-            path, owner_token, policy, github, compute, routes, chat_routes=chat_routes
-        )
-        serve(
-            core.owner,
-            core.worker,
-            core.runner,
-            address,
-            cert,
-            key,
-            stop,
-            owner_port,
-            worker_port,
-            started,
-        )
+    try:
+        with startup(started), lock:
+            core = Core(
+                path,
+                owner_token,
+                policy,
+                github,
+                compute,
+                routes,
+                chat_routes=chat_routes,
+                access=access,
+            )
+            serve(
+                core.owner,
+                core.worker,
+                core.runner,
+                address,
+                cert,
+                key,
+                stop,
+                owner_port,
+                worker_port,
+                started,
+            )
+    except BaseException as error:
+        if access is not None:
+            try:
+                access.close()
+            except AccessCleanupError as cleanup:
+                error.add_note(f"Access cleanup incomplete: {cleanup}")
+        raise
+    else:
+        if access is not None:
+            access.close()

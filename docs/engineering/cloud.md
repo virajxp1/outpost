@@ -183,11 +183,45 @@ sudo -u "$core_user" env HOME=/var/lib/outpost \
   'from pathlib import Path; from outpost.features.registry import CoreStorage; print(CoreStorage.open(Path("/var/lib/outpost"), require_mount=True).identity.pin)'
 ```
 
-The core's owner listener stays on loopback; private owner access through
-Tailscale belongs to the phase 2 access work. Worker VMs belong to
-`outpost-workers`, have tag `outpost-worker`, no external IP and no service
-account. Launch them with the core's private address and persisted pin; phase 2
-worker compute owns their lifecycle and reconciliation of interrupted launches.
+The core's owner listener stays on loopback. Expose it only through Tailscale
+Serve on a tailnet restricted to the owner; never enable Tailscale Funnel or
+bind the owner listener to a public interface. On the core VM, configure the
+private route to the owner port printed or chosen at startup:
+
+```sh
+owner_port=8080
+tailscale serve --bg --https=443 "http://127.0.0.1:${owner_port}"
+tailscale serve status
+```
+
+Serve injects `Tailscale-User-Login` and `Tailscale-Headers-Info` after
+removing any client-supplied copies. The cloud launcher must construct
+`PrivateAccess(owner_login, JumpHost(...))` with that same owner login, enable
+its Serve route for the loopback owner port through an injected Serve
+transport, and pass the object as `access=` to [run_core](../../src/outpost/service.py);
+`run_core` closes active jump channels and disables the Serve route on stop.
+The owner boundary accepts identity only from loopback for the configured
+login, rejects Funnel and untrusted identity headers, and keeps the owner
+bearer secret as a second check. Existing task routes keep working for the
+local loopback CLI with its bearer secret when no identity headers are sent;
+all private access routes and any request claiming identity headers require
+the Serve-injected owner identity. The owner can discover an active session
+with `GET /tasks/<number>/access/session` before opening a channel; a session
+ID alone grants no access. Live agent, shell and single-port forwarding
+requests go through the core jump host to the session's private RFC 1918
+worker address and are torn down when the session closes. The local
+`outpost serve --live` path does not enable `PrivateAccess`. This repository
+keeps the Serve and jump-host transports injected and fake until the phase 2
+cloud canary supplies and verifies real ones; do not treat these checks as a
+live route. Do not expose the worker listener through Serve or allow non-owner
+tailnet access. Offline checks are in [the access spec](../spec/access.md); the
+phase 2 cloud canary must still prove the actual private route and refusals on
+a real VM.
+
+Worker VMs belong to `outpost-workers`, have tag `outpost-worker`, no external
+IP and no service account. Launch them with the core's private address and
+persisted pin; phase 2 worker compute owns their lifecycle and reconciliation
+of interrupted launches.
 
 ## Teardown
 

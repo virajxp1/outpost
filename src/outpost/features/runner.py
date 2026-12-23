@@ -1,7 +1,7 @@
 """Single core queue driver. All external effects use trusted, bounded adapters."""
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from threading import Event, Lock
 from typing import Protocol
 
@@ -64,9 +64,11 @@ class Runner:
         backend: Backend,
         *,
         reconciler: Reconciler | None = None,
+        after_sweep: Callable[[], None] | None = None,
     ) -> None:
         self.engine = engine
         self.backend = backend
+        self._after_sweep = after_sweep
         self._lock = Lock()
         self._reconciler = reconciler
         engine.restart()
@@ -94,28 +96,35 @@ class Runner:
             return False
 
     def tick(self) -> None:
-        with self._lock:
-            try:
-                self.engine.sweep()
-                self._failed_starts()
-                self._exits()
-                self.engine.heartbeat()
-                self._publish()
-                self.engine.heartbeat()
-                if self._reconciler is not None and not self._try_reconcile():
-                    _log.warning("Reconciliation pending, dispatch deferred")
-                    return
-                self.engine.heartbeat()
+        try:
+            with self._lock:
+                swept = bool(self.engine.sweep())
+            if swept and self._after_sweep is not None:
+                self._after_sweep()
+            with self._lock:
                 try:
-                    task = self.engine.claim(managed=True)
-                except OSError:
-                    _log.warning("Admission unavailable, retrying next tick")
-                    return
-                if task is not None:
-                    self._launch(task)
+                    self._failed_starts()
                     self._exits()
-            finally:
-                self.engine.heartbeat()
+                    self.engine.heartbeat()
+                    self._publish()
+                    self.engine.heartbeat()
+                    if self._reconciler is not None and not self._try_reconcile():
+                        _log.warning("Reconciliation pending, dispatch deferred")
+                        return
+                    self.engine.heartbeat()
+                    task: Task | None = None
+                    try:
+                        task = self.engine.claim(managed=True)
+                    except OSError:
+                        _log.warning("Admission unavailable, retrying next tick")
+                    if task is not None:
+                        self._launch(task)
+                        self._exits()
+                finally:
+                    self.engine.heartbeat()
+        finally:
+            if self._after_sweep is not None:
+                self._after_sweep()
 
     def _launch(self, task: Task) -> None:
         job = assignment(task)

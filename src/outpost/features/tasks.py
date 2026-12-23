@@ -34,6 +34,7 @@ from outpost.kernel.compute import (
     require_installation_id,
 )
 from outpost.kernel.tasks import (
+    ACTIVE_STATES,
     MAX_INT32,
     MAX_ROWID,
     Signal,
@@ -76,7 +77,6 @@ def _get(db: Session, number: int) -> Task:
     return task
 
 
-_ACTIVE = (State.STARTING, State.RUNNING)
 _CONTACT = (Signal.HEARTBEAT, Signal.READY)
 _TARGET = {
     Signal.READY: State.RUNNING,
@@ -90,7 +90,7 @@ def _active_session(
 ) -> Task:
     task = _get(db, number)
     if (
-        task.state not in _ACTIVE
+        task.state not in ACTIVE_STATES
         or task.session_id != session_id
         or (managed and not task.managed)
     ):
@@ -134,7 +134,7 @@ def _transition(
     db: Session, task: Task, state: State, now: float, draft_url: str | None = None
 ) -> Task:
     check_transition(task.state, state)
-    if task.state in _ACTIVE and state not in _ACTIVE:
+    if task.state in ACTIVE_STATES and state not in ACTIVE_STATES:
         sessions.revoke(db, task.number)
     change = update(Task).where(
         col(Task.number) == task.number, col(Task.state) == task.state
@@ -293,7 +293,7 @@ class TaskEngine:
         budget = _daily_budget(db)
         if budget is None:
             raise ValueError("claim requires a daily budget")
-        occupied = col(Task.state).in_(_ACTIVE)
+        occupied = col(Task.state).in_(ACTIVE_STATES)
         occupied |= col(Task.managed) & ~col(Task.cleaned)
         active = select(func.count()).select_from(Task).where(occupied)
         if (
@@ -375,7 +375,7 @@ class TaskEngine:
         """Close an ambiguous launch even if the clock regressed during I/O."""
         with self._queue.write() as db:
             task = _get(db, number)
-            if task.session_id != session_id or task.state not in _ACTIVE:
+            if task.session_id != session_id or task.state not in ACTIVE_STATES:
                 return
             now = max(self._clock(), _report_floor(task, include_contact=True))
             _transition(db, task, _due(task, now) or State.FAILED, now)
@@ -407,7 +407,7 @@ class TaskEngine:
                 state = _apply_signal(db, task, signal, self._clock(), None).state
             except TaskConflict:
                 raise SessionDenied from None
-            if state in _ACTIVE:
+            if state in ACTIVE_STATES:
                 return state
         # A valid but late request closed the task. Do not roll that back.
         raise SessionDenied
@@ -513,7 +513,7 @@ class TaskEngine:
 
     @staticmethod
     def _active_tasks(db: Session) -> Sequence[Task]:
-        return db.exec(select(Task).where(col(Task.state).in_(_ACTIVE))).all()
+        return db.exec(select(Task).where(col(Task.state).in_(ACTIVE_STATES))).all()
 
     @staticmethod
     def _grant_startup_grace(task: Task, seconds: float) -> None:
@@ -768,7 +768,9 @@ class TaskEngine:
         with self._queue.write() as db:
             now = self._clock()
             self._advance_with_rollback(db, now)
-            active = db.exec(select(Task).where(col(Task.state).in_(_ACTIVE))).all()
+            active = db.exec(
+                select(Task).where(col(Task.state).in_(ACTIVE_STATES))
+            ).all()
             return [
                 _transition(db, task, due, now)
                 for task in active
@@ -953,7 +955,7 @@ class TaskEngine:
                 select(Task)
                 .where(
                     col(Task.managed),
-                    col(Task.state).not_in(_ACTIVE),
+                    col(Task.state).not_in(ACTIVE_STATES),
                     ~col(Task.cleaned) | recovery,
                 )
                 .order_by(col(Task.number))
@@ -1004,6 +1006,6 @@ class TaskEngine:
     def mark_cleaned(self, number: int) -> None:
         with self._queue.write() as db:
             task = _get(db, number)
-            if not task.managed or task.state in _ACTIVE:
+            if not task.managed or task.state in ACTIVE_STATES:
                 raise TaskConflict("no cleanup due")
             task.cleaned = True

@@ -4,7 +4,7 @@ from outpost.adapters.compute.docker import Docker, DockerError
 from outpost.adapters.git import BundleError
 from outpost.features.repair import verify_repair
 from outpost.features.tasks import SessionDenied, TaskEngine
-from outpost.kernel.tasks import Signal, State, TaskConflict
+from outpost.kernel.tasks import ACTIVE_STATES, Signal, State, TaskConflict
 
 
 def run_probe(engine: TaskEngine, docker: Docker, *, code: bool = False) -> bool:
@@ -41,6 +41,6 @@ def run_probe(engine: TaskEngine, docker: Docker, *, code: bool = False) -> bool
         try:
             engine.signal(number, session, Signal.FAILURE)
         except TaskConflict:
-            if engine.get(number).state in (State.STARTING, State.RUNNING):
+            if engine.get(number).state in ACTIVE_STATES:
                 raise
         raise
