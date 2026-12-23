@@ -170,6 +170,11 @@ class NetworkPlan:
     def worker_listener(self) -> tuple[str, int]:
         return str(self.core_address), self.gateway_port
 
+    @property
+    def worker_authority(self) -> str:
+        host, port = self.worker_listener
+        return f"{host}:{port}"
+
 
 def _pin(value: object) -> str:
     pin = pin_text(value)
@@ -290,8 +295,7 @@ def _storage_state(root: Path) -> _StorageState:
     )
 
 
-def _has_durable_state(root: Path) -> bool:
-    state = _storage_state(root)
+def _has_durable_facts(state: _StorageState) -> bool:
     return bool(
         state.work
         or state.mirrors
@@ -299,6 +303,10 @@ def _has_durable_state(root: Path) -> bool:
         or state.marker
         or (state.database and not state.database_empty)
     )
+
+
+def _has_durable_state(root: Path) -> bool:
+    return _has_durable_facts(_storage_state(root))
 
 
 def _open_identity(root: Path) -> GatewayIdentity:
@@ -325,9 +333,7 @@ def _gateway_present(root: Path) -> bool:
 
 def _check_database(root: Path) -> None:
     state = _storage_state(root)
-    if not state.database and (
-        state.work or state.mirrors or state.gateway or state.marker
-    ):
+    if not state.database and _has_durable_facts(state):
         raise CloudDenied("Core database is missing from existing core storage")
 
 
@@ -388,20 +394,26 @@ class CoreStorage:
 
     @classmethod
     def _layout(
-        cls, root: Path, *, require_mount: bool, create: bool = True
+        cls, root: Path, *, require_mount: bool, recovery: bool = False
     ) -> tuple[Path, Path, Path, Path]:
         if require_mount and not os.path.ismount(root):
             raise CloudDenied("Core storage must be a mounted persistent disk")
         _private_directory(
-            root, "Core storage must be an owner-only directory", create=create
+            root,
+            "Core storage must be an owner-only directory",
+            create=not recovery,
         )
         resolved = root.resolve()
-        _check_database(resolved)
+        if recovery:
+            if not _storage_state(resolved).database:
+                raise CloudDenied("Core database is missing from existing core storage")
+        else:
+            _check_database(resolved)
         mirrors = resolved / MIRRORS
         _private_directory(
             mirrors,
             "Core mirror storage must be an owner-only directory",
-            create=create,
+            create=True,
         )
         return resolved, resolved / DATABASE, mirrors, resolved / GATEWAY
 
@@ -423,27 +435,6 @@ class CoreStorage:
         )
 
     @classmethod
-    def _recovery_layout(
-        cls, root: Path, *, require_mount: bool
-    ) -> tuple[Path, Path, Path, Path]:
-        if require_mount and not os.path.ismount(root):
-            raise CloudDenied("Core storage must be a mounted persistent disk")
-        _private_directory(
-            root, "Core storage must be an owner-only directory", create=False
-        )
-        resolved = root.resolve()
-        state = _storage_state(resolved)
-        if not state.database:
-            raise CloudDenied("Core database is missing from existing core storage")
-        mirrors = resolved / MIRRORS
-        _private_directory(
-            mirrors,
-            "Core mirror storage must be an owner-only directory",
-            create=True,
-        )
-        return resolved, resolved / DATABASE, mirrors, resolved / GATEWAY
-
-    @classmethod
     def rotate(
         cls,
         root: Path,
@@ -452,8 +443,8 @@ class CoreStorage:
         require_mount: bool = False,
     ) -> "CoreStorage":
         """Explicitly replace the gateway identity even when the old one is unusable."""
-        resolved, database, mirrors, gateway = cls._recovery_layout(
-            root, require_mount=require_mount
+        resolved, database, mirrors, gateway = cls._layout(
+            root, require_mount=require_mount, recovery=True
         )
         identity = _cloud_identity(lambda: rotate_gateway_identity(gateway, days=days))
         _ensure_marker(resolved)
@@ -587,11 +578,7 @@ class CloudPolicy:
         if type(method) is not str or method != "POST":
             raise CloudDenied("Only an approved model POST is allowed")
         checked, parts = _https_parts(url, "Invalid model URL")
-        if (
-            parts.query
-            or parts.netloc
-            != f"{self.network.core_address}:{self.network.gateway_port}"
-        ):
+        if parts.query or parts.netloc != self.network.worker_authority:
             raise CloudDenied("Model request must use the private core listener")
         match = _MODEL_ROUTE.fullmatch(parts.path)
         if match is None:
