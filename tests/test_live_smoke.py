@@ -289,7 +289,7 @@ def test_accepted_key_limits(
         (Reply(key_info(expires_at="2000-01-01T00:00:00Z")), "expired"),
         (Reply(key_info(expires_at="2999-01-01T00:00:00")), "expire"),
         (Reply(key_info(expires_at=7)), "expire"),
-        (Reply(key_info(limit=0)), "unknown limits"),
+        (Reply(key_info(limit=0)), "credit limit is 0"),
         (Reply(key_info(limit=True)), "unknown limits"),
         (Reply(key_info(limit_reset="secret")), "unknown limits"),
         (Reply(key_info(limit_reset=["daily"])), "unknown limits"),

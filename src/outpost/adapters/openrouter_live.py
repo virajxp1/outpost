@@ -89,6 +89,8 @@ def check_key(
     limit, reset, expires = info["limit"], info["limit_reset"], info["expires_at"]
     capped = type(limit) in (int, float) and limit > 0
     if accept_limits is not None:
+        if limit == 0 and type(limit) in (int, float):
+            raise ValueError("The key's credit limit is 0, so it cannot pay")
         # Name only known values, so a reply is never quoted.
         if not (capped or limit is None) or reset not in _RESETS:
             raise ValueError("OpenRouter reported unknown limits for the key")
