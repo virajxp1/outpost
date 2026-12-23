@@ -208,9 +208,11 @@ def _certificate(folder: Path) -> tuple[Path, Path, str]:
     return cert, key, sha256(PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
 
 
-def _route(root: Path, config: Settings) -> OpenRouter:
+def _route(
+    root: Path, config: Settings, accept_limits: Callable[[str], None] | None
+) -> OpenRouter:
     key = _secret(root / "router-key")
-    check_key(key)
+    check_key(key, accept_limits)
     check_route(key, config.model, config.provider)
     prices = (config.input_price, config.output_price)
     return OpenRouter(
@@ -226,9 +228,17 @@ def _route(root: Path, config: Settings) -> OpenRouter:
 
 
 def run(
-    root: Path, stop: Event, ready: Callable[[str], None], *, locked: bool = False
+    root: Path,
+    stop: Event,
+    ready: Callable[[str], None],
+    *,
+    accept_limits: Callable[[str], None] | None = None,
+    locked: bool = False,
 ) -> None:
-    """Serve until stop is set. Call ready with the owner URL once it answers."""
+    """Serve until stop is set. Call ready with the owner URL once it answers.
+
+    accept_limits is the owner's override in check_key.
+    """
     config = load(root)
     policy = config.policy
     evidence = _evidence(root, policy)
@@ -242,7 +252,7 @@ def run(
     # Hold the queue before any service call, so a second core cannot race us.
     lock = nullcontext() if locked else core_lock(path)
     with lock:
-        _run_locked(root, config, policy, evidence, path, stop, ready)
+        _run_locked(root, config, policy, evidence, path, stop, ready, accept_limits)
 
 
 def _start_core(
@@ -305,11 +315,12 @@ def _run_locked(
     path: Path,
     stop: Event,
     ready: Callable[[str], None],
+    accept_limits: Callable[[str], None] | None,
 ) -> None:
     if stop.is_set():
         raise SetupError("Stopped before starting")
     owner = _owner(root)
-    route = _route(root, config)
+    route = _route(root, config, accept_limits)
     if stop.is_set():
         raise SetupError("Stopped before starting")
     TaskEngine(path).set_daily_budget(config.daily_cents)

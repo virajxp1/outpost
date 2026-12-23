@@ -279,6 +279,13 @@ def serve(
     live: Annotated[
         bool, typer.Option("--live", help="Approve paid calls and real drafts.")
     ] = False,
+    accept_key_limits: Annotated[
+        bool,
+        typer.Option(
+            "--accept-key-limits",
+            help="Allow a model key above $1, with a reset or a later expiry.",
+        ),
+    ] = False,
 ) -> None:
     """Run a core for the disposable test repository until Ctrl-C."""
     if not live:
@@ -301,8 +308,11 @@ def serve(
     def ready(url: str) -> None:
         typer.echo(f"--core {url} --token-file {root / core.OWNER_TOKEN}")
 
+    def warn(limits: str) -> None:
+        typer.echo(limits, err=True)
+
     try:
-        core.run(root, stop, ready)
+        core.run(root, stop, ready, accept_limits=warn if accept_key_limits else None)
     except Exception as error:
         typer.echo(f"Core stopped. {core.explain(error)}", err=True)
         raise typer.Exit(1) from None

@@ -101,6 +101,10 @@ def sanitize(events):
                 yield ": redacted line\n"
 
 
+def _warn(limits):
+    print(limits, file=sys.stderr, flush=True)
+
+
 def model(args):
     if os.path.lexists(args.out):
         raise FileExistsError(f"{args.out} exists. Choose a new file")
@@ -111,7 +115,7 @@ def model(args):
             f"{args.key_file} must hold the OpenRouter key and be readable only "
             "by you (chmod 600)"
         ) from None
-    check_key(key)
+    check_key(key, _warn if args.accept_key_limits else None)
     check_route(key, MODEL, PROVIDER)
     body = json.dumps(REQUEST | {"provider": pinned(PROVIDER)})
     # Claim the file first, so a paid reply always has a place to go.
@@ -201,6 +205,11 @@ def main(argv=None):
     paid.set_defaults(run=model)
     paid.add_argument("--key-file", type=Path, required=True)
     paid.add_argument("--out", type=Path, required=True, help="new fixture file")
+    paid.add_argument(
+        "--accept-key-limits",
+        action="store_true",
+        help="allow a key above $1, with a reset or a later expiry",
+    )
     draft = commands.add_parser("github", help="one draft on the test repository")
     draft.set_defaults(run=github)
     draft.add_argument("--repo", required=True, metavar="OWNER/REPO")

@@ -245,6 +245,82 @@ def test_uncapped_key(paid: list[str], change: dict[str, object]) -> None:
 
 # SMOKE-3
 @pytest.mark.parametrize(
+    ("change", "warning"),
+    [
+        (
+            {
+                "limit": 50,
+                "limit_reset": "monthly",
+                "expires_at": "2999-01-01T00:00:00Z",
+            },
+            "credit limit 50 USD, reset monthly, expiry 2999-01-01T00:00:00+00:00",
+        ),
+        (
+            {"limit": None, "expires_at": None},
+            "credit limit none, reset none, expiry none",
+        ),
+    ],
+)
+def test_accepted_key_limits(
+    paid: list[str],
+    capsys: pytest.CaptureFixture[str],
+    change: dict[str, object],
+    warning: str,
+) -> None:
+    server = Socket(
+        [Reply(key_info(**change)), Reply(routes()), Reply(STREAM.encode())]
+    )
+    with patch.object(openrouter_live, "HTTPSConnection", server):
+        SMOKE.main([*paid, "--accept-key-limits"])
+    printed = capsys.readouterr()
+    assert warning in printed.err and "PASS model" in printed.out
+    assert KEY not in printed.err + printed.out
+    # The flag leaves the routing, price ceiling and output cap in place.
+    body = server.requests[2][2]
+    assert body["provider"]["zdr"] is True and body["max_tokens"] == 256
+    assert body["provider"]["max_price"]["completion"] == 0.5
+
+
+# SMOKE-3
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        (Reply(b"secret", 401), "HTTP 401"),
+        (Reply(key_info(expires_at="2000-01-01T00:00:00Z")), "expired"),
+        (Reply(key_info(expires_at="2999-01-01T00:00:00")), "expire"),
+        (Reply(key_info(expires_at=7)), "expire"),
+        (Reply(key_info(limit=0)), "unknown limits"),
+        (Reply(key_info(limit=True)), "unknown limits"),
+        (Reply(key_info(limit_reset="secret")), "unknown limits"),
+        (Reply(key_info(limit_reset=["daily"])), "unknown limits"),
+    ],
+)
+def test_accepted_limits_need_a_working_key(
+    paid: list[str], capsys: pytest.CaptureFixture[str], reply: Reply, message: str
+) -> None:
+    server = Socket([reply])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match=message) as failed,
+    ):
+        SMOKE.main([*paid, "--accept-key-limits"])
+    assert "secret" not in str(failed.value) + capsys.readouterr().err
+    assert len(server.requests) == 1 and not Path(paid[-1]).exists()
+
+
+# SMOKE-3
+def test_accepted_limits_keep_the_route_check(paid: list[str]) -> None:
+    server = Socket([Reply(key_info(limit=50)), Reply(routes(safety_retention=True))])
+    with (
+        patch.object(openrouter_live, "HTTPSConnection", server),
+        pytest.raises(SystemExit, match="zero retention"),
+    ):
+        SMOKE.main([*paid, "--accept-key-limits"])
+    assert len(server.requests) == 2 and not Path(paid[-1]).exists()
+
+
+# SMOKE-3
+@pytest.mark.parametrize(
     "change",
     [
         {"tag": "openai"},
