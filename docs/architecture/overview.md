@@ -139,6 +139,25 @@ bundle and compares the result tree to the expected tree. After cleanup
 the core checks session access and signals acceptance in the private queue.
 No publisher consumes this queue.
 
+## Cloud compute
+
+The shared [compute contract](../../src/outpost/kernel/compute.py) defines
+idempotent create, list and delete for one machine per session, with durable
+installation and session labels, deterministic naming and deletion of absent
+machines as a safe no-op. The [Docker adapter](../../src/outpost/adapters/compute/docker.py)
+and the [GCE adapter](../../src/outpost/adapters/compute/gce.py) both run the
+same contract tests.
+
+The GCE adapter requires an explicit policy for a dedicated project, private
+network and subnet, pinned image and provider-enforced deletion deadline. It
+requests no public address and no attached service account. The cloud
+transport is injected for offline fake-cloud tests; no live GCP client,
+credentials or provisioning path exists yet. Bootstrap delivers the L11 job,
+including its one-session token and pinned core identity, only through the
+private transport channel. A failed bootstrap revokes access and removes the
+instance. Reconciliation, dedicated networking setup and live cloud proof
+remain later cloud work; see the [compute spec](../spec/compute.md).
+
 ## Worker contact
 
 The [session canary](../spec/sessions.md) exercises the in-process boundary

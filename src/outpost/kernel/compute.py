@@ -1,0 +1,164 @@
+"""Shared lifecycle contract for disposable Docker and Compute Engine machines."""
+
+import json
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from hashlib import sha256
+from ipaddress import IPv4Address, IPv4Network
+from typing import Protocol, runtime_checkable
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+
+INSTALLATION_LABEL = "outpost-installation"
+SESSION_LABEL = "outpost-session"
+LABEL_KEYS = frozenset((INSTALLATION_LABEL, SESSION_LABEL))
+MAX_DEADLINE_SECONDS = 8 * 60 * 60
+WORKER_RUNTIME = "outpost.worker.main"
+_SESSION = re.compile(r"[0-9a-f]{32}")
+_INSTALLATION = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_PIN = re.compile(r"[0-9a-f]{64}")
+_PRIVATE = tuple(
+    IPv4Network(network)
+    for network in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
+
+
+class ComputeError(Exception):
+    """A compute resource could not be created, listed, deleted or booted."""
+
+
+def require_installation_id(value: object) -> str:
+    if not isinstance(value, str) or _INSTALLATION.fullmatch(value) is None:
+        raise ComputeError("invalid installation ID")
+    return value
+
+
+def require_session_id(value: object) -> str:
+    if not isinstance(value, str) or _SESSION.fullmatch(value) is None:
+        raise ComputeError("invalid session ID")
+    return value
+
+
+def require_deadline_seconds(value: int) -> int:
+    if type(value) is not int or not 0 < value <= MAX_DEADLINE_SECONDS:
+        raise ComputeError("invalid deletion deadline")
+    return value
+
+
+def labels_for(installation_id: str, session_id: str) -> dict[str, str]:
+    return {
+        INSTALLATION_LABEL: require_installation_id(installation_id),
+        SESSION_LABEL: require_session_id(session_id),
+    }
+
+
+def machine_name(installation_id: str, session_id: str) -> str:
+    """Return one provider-safe name per installation and session."""
+    installation = require_installation_id(installation_id)
+    session = require_session_id(session_id)
+    digest = sha256(installation.encode()).hexdigest()[:8]
+    return f"outpost-{digest}-{session}"
+
+
+def parse_machine_labels(
+    raw: Mapping[str, object], installation_id: str
+) -> tuple[str, dict[str, str]] | None:
+    """Keep only this installation's contract labels, ignoring unrelated ones."""
+    installation = require_installation_id(installation_id)
+    if raw.get(INSTALLATION_LABEL) != installation:
+        return None
+    session = raw.get(SESSION_LABEL)
+    if not isinstance(session, str) or _SESSION.fullmatch(session) is None:
+        return None
+    return session, {
+        INSTALLATION_LABEL: installation,
+        SESSION_LABEL: session,
+    }
+
+
+def is_private_address(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        address = IPv4Address(value)
+    except ValueError:
+        return False
+    return any(address in network for network in _PRIVATE)
+
+
+@dataclass(frozen=True)
+class Machine:
+    """A machine owned by one installation for one session."""
+
+    name: str
+    id: str
+    installation_id: str
+    session_id: str
+    labels: Mapping[str, str]
+    private_address: str | None = None
+
+
+@runtime_checkable
+class ComputeAdapter(Protocol):
+    """Create, list and delete one machine per session idempotently."""
+
+    def create(self, session_id: str) -> Machine:
+        """Create or return the session's existing machine. Never duplicate it."""
+        ...
+
+    def list(self, session_id: str | None = None) -> list[Machine]:
+        """List machines owned by this installation, excluding unrelated labels."""
+        ...
+
+    def delete(self, session_id: str) -> None:
+        """Remove the session's machine. Deleting an absent machine is safe."""
+        ...
+
+
+class WorkerBootstrap(BaseModel):
+    """Private L11 worker input. Reveal the token only through encode()."""
+
+    model_config = ConfigDict(
+        strict=True,
+        extra="forbid",
+        frozen=True,
+        hide_input_in_errors=True,
+    )
+
+    address: str
+    port: int = Field(ge=1, le=65535)
+    pin: str = Field(pattern=r"^[0-9a-f]{64}$")
+    number: int = Field(ge=1)
+    session_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    token: SecretStr
+    base: str = Field(pattern=r"^[0-9a-f]{40}$")
+    prompt: str = Field(min_length=1, repr=False)
+    live_model: str | None = Field(default=None, min_length=1)
+
+    @field_validator("address")
+    @classmethod
+    def private_core(cls, value: str) -> str:
+        if not is_private_address(value):
+            raise ValueError("core address must be loopback or RFC 1918")
+        return value
+
+    @field_validator("token")
+    @classmethod
+    def nonempty_token(cls, value: SecretStr) -> SecretStr:
+        secret = value.get_secret_value()
+        if (
+            not secret
+            or not secret.isascii()
+            or not secret.isprintable()
+            or " " in secret
+        ):
+            raise ValueError("invalid session token")
+        return value
+
+    def encode(self) -> bytes:
+        """Return the job bytes for private one-session delivery only."""
+        data = self.model_dump(exclude_none=True, mode="json")
+        data["token"] = self.token.get_secret_value()
+        return json.dumps(data).encode()
