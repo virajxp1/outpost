@@ -111,12 +111,13 @@ and scheduling recovery. An effect can repeat after a crash before its
 acknowledgement. Cleanup retains a physical slot until acknowledged.
 The backend reports confirmed costs only. Unknown charges remain reserved.
 Persisted core liveness measures verified outage time from explicit core ticks
-and completed provider calls. Admission, publication, recovery and compute
-calls carry a blocking marker while a background heartbeat advances liveness,
-so a hard kill uses the last persisted heartbeat: verified outage survives and
-a long blocked interval stays bounded. Boot-completion fairness applies that
-grace only to managed STARTING deadlines and the post-restart RUNNING silence
-window, never to actual task expiry or normal running silence.
+and completed provider calls. Reentrant blocking scopes around admission,
+publication, recovery, launch, verification and compute calls run a background
+heartbeat, so a hard kill uses the last persisted heartbeat: verified outage
+survives and a long blocked interval stays bounded. Boot-completion fairness
+credits outage plus unserved boot time only to managed STARTING deadlines and
+the post-restart RUNNING silence window, never to actual task expiry or normal
+running silence.
 [LocalCompute](../../src/outpost/features/local.py) runs each worker as a
 host process that owns one devcontainer. Stopping the core leaves it running,
 but only heartbeats survive lost contact. A model call or upload during a

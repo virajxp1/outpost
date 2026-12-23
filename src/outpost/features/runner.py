@@ -125,7 +125,8 @@ class Runner:
         except TaskConflict:
             return  # Cancelled or timed out after claim.
         try:
-            self.backend.launch(job, task.request, token)
+            with self.engine.blocking():
+                self.backend.launch(job, task.request, token)
         except TaskConflict:
             _log.warning("Launch interrupted for task %d", task.number)
             self.engine.launch_failed(task.number, job.session_id)
@@ -199,7 +200,8 @@ class Runner:
                     except (ReservationNotFound, ReservationConflict, ValueError):
                         _log.error("Rejected settlement for task %d", task.number)
             finally:
-                self.backend.delete(task.session_id)
+                with self.engine.blocking():
+                    self.backend.delete(task.session_id)
         except OSError:
             _log.warning("Cleanup pending for task %d", task.number)
             return

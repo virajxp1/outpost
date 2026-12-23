@@ -12,7 +12,6 @@ from typing import cast
 from uuid import uuid4
 
 from outpost.kernel.compute import (
-    CLEANUP_DELAYS,
     INSTALLATION_LABEL,
     ComputeError,
     Machine,
@@ -21,6 +20,7 @@ from outpost.kernel.compute import (
     labels_for,
     machine_name,
     parse_machine_labels,
+    poll_delays,
     require_deadline_seconds,
     require_installation_id,
     sort_machines,
@@ -293,11 +293,11 @@ class Docker:
         containers = self._list(labels)
         if uncertain:
             # A daemon may finish creating the worker after the client exits.
-            for delay in CLEANUP_DELAYS:
-                if containers:
-                    break
-                sleep(delay)
-                containers = self._list(labels)
+            containers = poll_delays(
+                lambda: self._list(labels),
+                bool,
+                pause=sleep,
+            )
         for container in containers:
             try:
                 self._run("rm", "--force", container)

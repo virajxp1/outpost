@@ -1,10 +1,11 @@
 """Shared lifecycle contract for disposable Docker and Compute Engine machines."""
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
+from time import sleep
 from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
@@ -153,6 +154,23 @@ def sort_machines(machines: Iterable[Machine]) -> list[Machine]:
 def no_confirmed_costs(session_id: str) -> dict[int, int]:
     """The gateway aborts calls on revocation and settles known costs itself."""
     return {}
+
+
+def poll_delays[T](
+    probe: Callable[[], T],
+    done: Callable[[T], bool],
+    *,
+    delays: tuple[float, ...] = CLEANUP_DELAYS,
+    pause: Callable[[float], None] = sleep,
+) -> T:
+    """Poll at the bounded cleanup cadence, returning the last value."""
+    value = probe()
+    for delay in delays:
+        if done(value):
+            return value
+        pause(delay)
+        value = probe()
+    return value
 
 
 @runtime_checkable

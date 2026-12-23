@@ -89,7 +89,8 @@ class CoreLiveness(SQLModel, table=True):
 
     id: int = Field(default=1, primary_key=True)
     alive_at: float
-    blocked_at: float | None = None
+    serving: bool = False
+    boot_started_at: float | None = None
 
 
 def _create_tables(op: Operations) -> None:
@@ -237,7 +238,8 @@ def _migrate_runner(connection: sa.Connection, op: Operations, version: int) -> 
             "coreliveness",
             sa.Column("id", sa.Integer, primary_key=True),
             sa.Column("alive_at", sa.Float, nullable=False),
-            sa.Column("blocked_at", sa.Float),
+            sa.Column("serving", sa.Boolean, nullable=False, server_default=sa.false()),
+            sa.Column("boot_started_at", sa.Float),
         )
         connection.exec_driver_sql("PRAGMA user_version = 8")
 

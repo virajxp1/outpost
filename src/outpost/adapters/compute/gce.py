@@ -25,6 +25,7 @@ from outpost.kernel.compute import (
     labels_for,
     machine_name,
     parse_machine_labels,
+    poll_delays,
     require_deadline_seconds,
     require_installation_id,
     sort_machines,
@@ -166,13 +167,7 @@ class GceTransport(Protocol):
 
 
 def _wait[T](probe: Callable[[], T], done: Callable[[T], bool]) -> T:
-    value = probe()
-    for delay in CLEANUP_DELAYS:
-        if done(value):
-            return value
-        sleep(delay)
-        value = probe()
-    return value
+    return poll_delays(probe, done, delays=CLEANUP_DELAYS, pause=sleep)
 
 
 def _poll[T](probe: Callable[[], T | None]) -> T | None:
@@ -464,13 +459,38 @@ class Gce:
         confirmed: Callable[[], bool],
     ) -> None:
         policy = self._policy
+        failed = False
         for name in sorted(names):
             try:
                 self._transport.delete_instance(policy.project, policy.zone, name)
             except Exception:
-                raise GceError("instance deletion failed") from None
-        if _poll(lambda: True if confirmed() else None) is None:
+                failed = True
+        if _poll(lambda: True if confirmed() else None) is None or failed:
             raise GceError("instance removal could not be confirmed")
+
+    def verify_private(self, machine: Machine) -> bool | None:
+        """Check one named owned row without validating its session peers."""
+        policy = self._policy
+        if machine.installation_id != policy.installation_id:
+            raise MachineAddressError("instance is not owned by this installation")
+        session = self._session_id(machine.session_id)
+        rows = self._rows(tolerant=True)
+        matching = [row for row in rows if row.get("name") == machine.name]
+        if not matching:
+            return None
+        owned = _machine_from_row(
+            matching[0],
+            policy,
+            session_id=session,
+            skip_malformed=True,
+        )
+        if owned is None:
+            return False
+        try:
+            _private_address(matching[0])
+        except MachineAddressError:
+            return False
+        return True
 
     def _delete(self, session: str, *, created: bool) -> None:
         def snapshot() -> tuple[list[Mapping[str, object]], list[Machine]]:

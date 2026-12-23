@@ -32,6 +32,8 @@ class CloudAdapter(ComputeAdapter, Protocol):
 
     def delete_machine(self, machine: Machine) -> None: ...
 
+    def verify_private(self, machine: Machine) -> bool | None: ...
+
     def bootstrap(
         self,
         machine: Machine,
@@ -40,13 +42,17 @@ class CloudAdapter(ComputeAdapter, Protocol):
     ) -> None: ...
 
 
+def _blocking_call[T](engine: TaskEngine, action: Callable[[], T]) -> T:
+    with engine.blocking():
+        return action()
+
+
 def _blocking_delete(
     engine: TaskEngine,
     action: Callable[[], None],
 ) -> None:
     try:
-        with engine.blocking():
-            action()
+        _blocking_call(engine, action)
     except ComputeError:
         raise OSError("machine deletion failed") from None
 
@@ -120,6 +126,14 @@ class CloudCompute:
             prompt=prompt,
         )
 
+    def _fatal_conflict(self, number: int, session_id: str) -> bool:
+        current = self._engine.get(number)
+        return (
+            current.managed
+            and current.session_id == session_id
+            and current.state in (State.STARTING, State.RUNNING)
+        )
+
     def launch(
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
     ) -> None:
@@ -135,12 +149,7 @@ class CloudCompute:
                 assignment.number, assignment.session_id, self._installation_id
             )
         except TaskConflict:
-            current = self._engine.get(assignment.number)
-            if (
-                current.managed
-                and current.session_id == assignment.session_id
-                and current.state in (State.STARTING, State.RUNNING)
-            ):
+            if self._fatal_conflict(assignment.number, assignment.session_id):
                 raise  # Conflicting intent is a real launch failure.
             return  # Cancelled or closed before any provider request.
         try:
@@ -151,12 +160,7 @@ class CloudCompute:
         try:
             self._engine.acknowledge_launch(assignment.session_id, machine.name)
         except TaskConflict:
-            current = self._engine.get(assignment.number)
-            if (
-                current.managed
-                and current.session_id == assignment.session_id
-                and current.state in (State.STARTING, State.RUNNING)
-            ):
+            if self._fatal_conflict(assignment.number, assignment.session_id):
                 raise  # Unexpected machine name or intent is a launch failure.
             return  # Closed or timed out while creating; cleanup removes machine.
         try:
@@ -247,11 +251,13 @@ class Reconciler:
         if not trusted:
             return False
         try:
-            self._adapter.list(machine.session_id)
+            verified = _blocking_call(
+                self._engine, lambda: self._adapter.verify_private(machine)
+            )
         except MachineAddressError:
             return False
         except (ComputeError, OSError):
             _log.warning("Machine verification unavailable, reconciliation pending")
             return None
         # A lagging listing that omits the machine leaves it for the next pass.
-        return True
+        return verified is not False

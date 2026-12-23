@@ -1100,7 +1100,6 @@ def test_hard_kill_during_blocked_call_preserves_verified_outage(
     harness.launch()
     clock.now = 100
     harness.runner.tick()
-    harness.engine.begin_blocking()
     clock.now = 220
     rebooted = harness.reboot()
     assert rebooted.engine.get(1).startup_grace == 120
@@ -1114,7 +1113,6 @@ def test_hard_kill_during_long_blocked_call_uses_last_heartbeat(
     harness = Harness(tmp_path / "q", clock, cloud)
     harness.submit(limit=7200)
     harness.launch()
-    harness.engine.begin_blocking()
     clock.now = 600
     harness.engine.heartbeat()
     clock.now = 610
@@ -1468,3 +1466,128 @@ def test_gce_delete_created_removes_owned_peer_with_foreign_canonical() -> None:
     assert cloud.deletes == [(policy.project, policy.zone, "wrong-name")]
     assert "wrong-name" not in cloud.names()
     assert canonical in cloud.names()
+
+
+# TASK-18
+def test_clock_rollback_clamps_future_last_contact(
+    tmp_path: Path, clock: Clock
+) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit(limit=7200)
+    session, token = harness.launch()
+    harness.engine.worker_contact(1, session, token, Signal.READY)
+    for step in range(50, 301, 50):
+        clock.now = step
+        harness.engine.worker_contact(1, session, token, Signal.HEARTBEAT)
+    harness.runner.tick()
+    clock.now = 100
+    rebooted = harness.reboot()
+    task = rebooted.engine.get(1)
+    assert task.state is State.RUNNING
+    assert task.last_contact == 100
+    assert (
+        rebooted.engine.worker_contact(1, session, token, Signal.HEARTBEAT)
+        is State.RUNNING
+    )
+    clock.now = 159
+    rebooted.runner.tick()
+    assert rebooted.engine.get(1).state is State.RUNNING
+    clock.now = 160
+    rebooted.runner.tick()
+    assert rebooted.engine.get(1).state is State.LOST
+
+
+# TASK-18, COMPUTE-5
+def test_blocking_scope_is_reentrant(tmp_path: Path, clock: Clock) -> None:
+    engine = core(tmp_path / "q", 16, clock=clock)
+    with engine.blocking():
+        assert engine.blocking_active()
+        with engine.blocking():
+            assert engine.blocking_active()
+        assert engine.blocking_active()
+    assert not engine.blocking_active()
+
+
+# TASK-18
+def test_boot_crash_before_serving_credits_boot_and_outage(
+    tmp_path: Path, clock: Clock
+) -> None:
+    path = tmp_path / "q"
+    cloud = FakeGceCloud()
+    harness = Harness(path, clock, cloud)
+    harness.submit(limit=7200)
+    harness.launch()
+    clock.now = 100
+    harness.runner.tick()
+    clock.now = 200
+    boot = core(path, 16, clock=clock)
+    boot.restart()
+    clock.now = 270
+    boot.heartbeat()
+    clock.now = 280
+    next_core = core(path, 16, clock=clock)
+    next_core.restart()
+    assert next_core.get(1).startup_grace == 180
+
+
+# COMPUTE-5
+def test_reconcile_keeps_healthy_canonical_with_public_wrong_peer(
+    tmp_path: Path, clock: Clock
+) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit()
+    session, _ = harness.launch()
+    canonical = machine_name(INSTALLATION, session)
+    policy = make_policy()
+    cloud.seed(
+        policy.project,
+        policy.zone,
+        "public-wrong",
+        cast(dict[str, object], labels_for(INSTALLATION, session)),
+        public=True,
+    )
+    assert harness.reconciler.reconcile() is True
+    assert canonical in cloud.names()
+    assert "public-wrong" not in cloud.names()
+    assert cloud.deletes == [(policy.project, policy.zone, "public-wrong")]
+    assert [item.session_id for item in harness.engine.launch_intents()] == [session]
+
+
+# COMPUTE-5
+def test_gce_delete_attempts_all_names_when_one_fails() -> None:
+    cloud = FailingDeleteCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    session = "a" * 32
+    labels = cast(dict[str, object], labels_for(INSTALLATION, session))
+    cloud.seed(policy.project, policy.zone, "a-fail", labels)
+    cloud.seed(policy.project, policy.zone, "z-owned", labels)
+    cloud.fail_name = "a-fail"
+    with pytest.raises(ComputeError):
+        adapter.delete_created(session)
+    assert "a-fail" in cloud.names()
+    assert "z-owned" not in cloud.names()
+
+
+# TASK-9, COMPUTE-5
+def test_creation_intent_past_deadline_issues_no_provider(
+    tmp_path: Path, clock: Clock
+) -> None:
+    engine = core(tmp_path / "q", 1, clock=clock)
+    engine.submit(
+        TaskRequest(
+            repository="org/repo",
+            prompt="test",
+            budget_cents=100,
+            time_limit_seconds=7200,
+        )
+    )
+    task = engine.claim(managed=True)
+    assert task and task.session_id
+    clock.now = 360
+    with pytest.raises(TaskConflict):
+        engine.record_launch_intent(1, task.session_id, INSTALLATION)
+    assert engine.get(1).state is State.LOST
+    assert not engine.launch_intents()
