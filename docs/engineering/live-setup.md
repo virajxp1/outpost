@@ -2,9 +2,11 @@
 
 These steps prepare one paid model request, one GitHub draft on a throwaway
 repository and then one real task that uses both. Do them in this order. You
-need an arm64 computer, such as a Mac with Apple silicon, with uv, Git, Docker
-and OpenSSL. The
-[live spec](../spec/live.md) says what each check does.
+need an arm64 computer, such as a Mac with Apple silicon, with uv, Git, Docker,
+OpenSSL and the [GitHub CLI](https://cli.github.com/). Sign in to it with
+`gh auth login` as the owner of the test repository. Run every command from
+your Outpost checkout. The [live spec](../spec/live.md) says what each check
+does.
 
 Keep every secret in one private folder outside any Git checkout:
 
