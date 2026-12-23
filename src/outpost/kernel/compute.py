@@ -159,6 +159,10 @@ class ComputeAdapter(Protocol):
         """Create or return the session's existing machine. Never duplicate it."""
         ...
 
+    def list_owned(self, session_id: str | None = None) -> list[Machine]:
+        """List owned machines for cleanup, tolerating unusable remote rows."""
+        ...
+
     def list(self, session_id: str | None = None) -> list[Machine]:
         """List machines owned by this installation, excluding unrelated labels."""
         ...
@@ -168,8 +172,8 @@ class ComputeAdapter(Protocol):
         ...
 
 
-class WorkerBootstrap(BaseModel):
-    """Shared private L11 worker job. Reveal the token only through encode()."""
+class WorkerTarget(BaseModel):
+    """Validated private core target shared by worker launch configuration."""
 
     model_config = ConfigDict(
         strict=True,
@@ -181,11 +185,6 @@ class WorkerBootstrap(BaseModel):
     address: str
     port: int = Field(ge=1, le=65535)
     pin: str = Field(pattern=PIN_ANCHORED)
-    number: int = Field(ge=1)
-    session_id: str = Field(pattern=SESSION_ANCHORED)
-    token: SecretStr
-    base: str = Field(pattern=SHA1_PATTERN)
-    prompt: str = Field(min_length=1, repr=False)
     live_model: str | None = Field(default=None, min_length=1)
 
     @field_validator("address")
@@ -194,6 +193,16 @@ class WorkerBootstrap(BaseModel):
         if not is_private_address(value):
             raise ValueError("core address must be loopback or RFC 1918")
         return value
+
+
+class WorkerBootstrap(WorkerTarget):
+    """Shared private L11 worker job. Reveal the token only through encode()."""
+
+    number: int = Field(ge=1)
+    session_id: str = Field(pattern=SESSION_ANCHORED)
+    token: SecretStr
+    base: str = Field(pattern=SHA1_PATTERN)
+    prompt: str = Field(min_length=1, repr=False)
 
     @field_validator("token")
     @classmethod

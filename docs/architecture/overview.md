@@ -95,9 +95,9 @@ Its constructor runs restart recovery, then any supplied cloud boot
 reconciler before queued dispatch. Each tick sweeps, retries exits and pending
 publication, then reconciles owned cloud machines before attempting one launch;
 an incomplete reconciliation or provider outage defers only new dispatch. Boot
-checkpoint selection precedes reconciliation, and the post-restart silence
-window starts after boot reconciliation finishes. The loop waits one second
-between ticks. In the CLI only `serve` starts it. While a
+checkpoint selection precedes reconciliation, and both the post-restart silence
+window and STARTING fairness account for boot reconciliation before the first
+tick serves work. The loop waits one second between ticks. In the CLI only `serve` starts it. While a
 core serves the queue, an operating system lock beside the database refuses
 local commands and a second core. Adapters must bound their calls
 because slow operations delay subsequent ticks.
@@ -109,9 +109,11 @@ Use idempotent effects keyed by session, including deletion of absent compute
 and scheduling recovery. An effect can repeat after a crash before its
 acknowledgement. Cleanup retains a physical slot until acknowledged.
 The backend reports confirmed costs only. Unknown charges remain reserved.
-Persisted core liveness measures verified outage time so restart grace applies
-only to managed STARTING deadlines, never to actual task expiry or normal
-running silence.
+Persisted core liveness measures verified outage time from explicit core ticks
+and completed provider calls, without crediting an unfinished provider call as
+outage. Boot-completion fairness applies that grace only to managed STARTING
+deadlines and the post-restart RUNNING silence window, never to actual task
+expiry or normal running silence.
 [LocalCompute](../../src/outpost/features/local.py) runs each worker as a
 host process that owns one devcontainer. Stopping the core leaves it running,
 but only heartbeats survive lost contact. A model call or upload during a

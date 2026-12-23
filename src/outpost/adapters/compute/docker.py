@@ -273,6 +273,10 @@ class Docker:
             raise DockerError("invalid Docker container ID")
         return self._machine(name, container_id, session, labels)
 
+    def list_owned(self, session_id: str | None = None) -> list[Machine]:
+        """List owned containers for cleanup; Docker rows have no bad names."""
+        return self.list(session_id)
+
     def list(self, session_id: str | None = None) -> list[Machine]:
         session = _session_id(session_id) if session_id is not None else None
         return self._machines(session)

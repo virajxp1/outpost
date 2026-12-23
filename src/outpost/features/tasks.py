@@ -1,6 +1,7 @@
 """Trusted core operations on the local task queue."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from io import BytesIO, FileIO
 from math import floor
@@ -24,7 +25,11 @@ from outpost.db.queue import (
 from outpost.features import handoff, sessions
 from outpost.features.retries import Retries
 from outpost.features.sessions import SessionDenied
-from outpost.kernel.compute import ComputeError, require_installation_id
+from outpost.kernel.compute import (
+    ComputeError,
+    machine_name,
+    require_installation_id,
+)
 from outpost.kernel.tasks import (
     MAX_INT32,
     MAX_ROWID,
@@ -78,6 +83,13 @@ def _active_session(db: Session, number: int, session_id: str) -> Task:
     task = _get(db, number)
     if task.state not in _ACTIVE or task.session_id != session_id:
         raise TaskConflict("inactive or mismatched session")
+    return task
+
+
+def _active_managed(db: Session, number: int, session_id: str) -> Task:
+    task = _get(db, number)
+    if not task.managed or task.session_id != session_id or task.state not in _ACTIVE:
+        raise TaskConflict("no active managed session")
     return task
 
 
@@ -486,8 +498,8 @@ class TaskEngine:
             return _daily_budget(db)
 
     @staticmethod
-    def _advance_liveness(db: Session, now: float) -> float | None:
-        """Advance the core heartbeat and return its verified previous tick.
+    def _advance_liveness(db: Session, now: float) -> tuple[float | None, bool]:
+        """Advance the core heartbeat and report its verified previous tick.
 
         A backward clock rollback starts a fresh timeline instead of leaving a
         future timestamp that would later be miscounted as outage time.
@@ -495,35 +507,89 @@ class TaskEngine:
         status = db.get(CoreLiveness, 1)
         if status is None:
             db.add(CoreLiveness(id=1, alive_at=now))
-            return None
+            return None, False
         previous = status.alive_at
         if now < previous:
             status.alive_at = now
-            return None
+            return None, True
         status.alive_at = now
+        return previous, False
+
+    @staticmethod
+    def _reset_rollback(db: Session, now: float) -> None:
+        active = db.exec(select(Task).where(col(Task.state).in_(_ACTIVE))).all()
+        for task in active:
+            if task.state == State.STARTING and task.managed:
+                task.startup_grace = 0.0
+            if task.restarted_at is not None and task.restarted_at > now:
+                task.restarted_at = now
+
+    def _advance_with_rollback(self, db: Session, now: float) -> float | None:
+        previous, rolled_back = self._advance_liveness(db, now)
+        if rolled_back:
+            self._reset_rollback(db, now)
         return previous
 
     def heartbeat(self) -> None:
         """Record that the core is alive and making progress."""
         with self._queue.write() as db:
-            self._advance_liveness(db, self._clock())
+            self._advance_with_rollback(db, self._clock())
 
-    def mark_serving(self) -> None:
-        """Start the post-restart silence window only when the core is ready."""
+    def begin_blocking(self) -> None:
+        """Mark a provider call in flight so a hard kill cannot credit its time."""
         with self._queue.write() as db:
             now = self._clock()
-            self._advance_liveness(db, now)
+            self._advance_with_rollback(db, now)
+            status = db.get(CoreLiveness, 1)
+            assert status is not None
+            status.blocked_at = now
+
+    def end_blocking(self) -> None:
+        with self._queue.write() as db:
+            now = self._clock()
+            self._advance_with_rollback(db, now)
+            status = db.get(CoreLiveness, 1)
+            assert status is not None
+            status.blocked_at = None
+
+    @contextmanager
+    def blocking(self) -> Generator[None]:
+        self.begin_blocking()
+        try:
+            yield
+        finally:
+            self.end_blocking()
+
+    def mark_serving(self) -> None:
+        """Start silence and startup timers fairly only when the core is ready."""
+        with self._queue.write() as db:
+            now = self._clock()
+            _, rolled_back = self._advance_liveness(db, now)
+            if rolled_back:
+                self._reset_rollback(db, now)
             active = db.exec(select(Task).where(col(Task.state).in_(_ACTIVE))).all()
             for task in active:
-                task.restarted_at = (
-                    now if task.restarted_at is None else max(task.restarted_at, now)
-                )
+                if (
+                    not rolled_back
+                    and task.state == State.STARTING
+                    and task.managed
+                    and task.restarted_at is not None
+                ):
+                    boot = max(0.0, now - task.restarted_at)
+                    task.startup_grace = float(task.startup_grace or 0.0) + boot
+                task.restarted_at = now
 
     def restart(self) -> None:
         """Call once on core restart, before processing signals or sweeping."""
         with self._queue.write() as db:
             now = self._clock()
-            previous = self._advance_liveness(db, now)
+            status = db.get(CoreLiveness, 1)
+            interrupted = status is not None and status.blocked_at is not None
+            previous, rolled_back = self._advance_liveness(db, now)
+            if interrupted:
+                previous = None  # Time in an uncompleted provider call is unverified.
+            if rolled_back:
+                self._reset_rollback(db, now)
             outage = 0.0 if previous is None else max(0.0, now - previous)
             handoff.recover(db, self._queue.work)
             if outage > 0 and previous is not None:
@@ -543,6 +609,9 @@ class TaskEngine:
                 .where(col(Task.state).in_(_ACTIVE))
                 .values(restarted_at=now)
             )
+            updated = db.get(CoreLiveness, 1)
+            assert updated is not None
+            updated.blocked_at = None
 
     def record_launch_intent(
         self, number: int, session_id: str, installation_id: str
@@ -553,13 +622,7 @@ class TaskEngine:
         except ComputeError:
             raise ValueError("invalid installation ID") from None
         with self._queue.write() as db:
-            task = _get(db, number)
-            if (
-                not task.managed
-                or task.session_id != session_id
-                or task.state not in _ACTIVE
-            ):
-                raise TaskConflict("no active managed session")
+            _active_managed(db, number, session_id)
             existing = db.get(LaunchIntent, session_id)
             if existing is not None:
                 if (
@@ -582,32 +645,50 @@ class TaskEngine:
             )
 
     def check_session_active(self, number: int, session_id: str) -> None:
-        """Recheck delivery authority immediately before bootstrapping a worker."""
-        with Session(self._queue.engine) as db:
-            _active_session(db, number, session_id)
+        """Recheck authority and deadlines immediately before worker delivery."""
+        timed_out = False
+        with self._queue.write() as db:
+            task = _active_managed(db, number, session_id)
+            now = self._clock()
+            due = _due(task, now)
+            if due is not None:
+                _transition(db, task, due, now)
+                timed_out = True
+        if timed_out:
+            raise TaskConflict("session timed out")
 
-    def acknowledge_launch(self, session_id: str, machine_name: str) -> None:
+    def acknowledge_launch(self, session_id: str, machine: str) -> None:
+        timed_out = False
         with self._queue.write() as db:
             intent = db.get(LaunchIntent, session_id)
             if intent is None:
                 raise TaskConflict("no creation intent")
-            task = _get(db, intent.number)
-            if (
-                not task.managed
-                or task.session_id != session_id
-                or task.state not in _ACTIVE
-            ):
-                raise TaskConflict("no active managed session")
-            if intent.machine_name not in (None, machine_name):
+            task = _active_managed(db, intent.number, session_id)
+            expected = machine_name(intent.installation_id, session_id)
+            if machine != expected:
+                raise TaskConflict("unexpected machine name")
+            if intent.machine_name not in (None, machine):
                 raise TaskConflict("creation intent differs")
-            intent.machine_name = machine_name
-            intent.acknowledged = True
+            now = self._clock()
+            due = _due(task, now)
+            if due is not None:
+                _transition(db, task, due, now)
+                timed_out = True
+            else:
+                intent.machine_name = machine
+                intent.acknowledged = True
+        if timed_out:
+            raise TaskConflict("session timed out")
 
     def launch_intents(self) -> Sequence[LaunchIntent]:
         with Session(self._queue.engine) as db:
             return db.exec(
                 select(LaunchIntent).order_by(col(LaunchIntent.number))
             ).all()
+
+    def has_launch_intent(self, session_id: str) -> bool:
+        with Session(self._queue.engine) as db:
+            return db.get(LaunchIntent, session_id) is not None
 
     def forget_launch_intent(self, session_id: str) -> None:
         with self._queue.write() as db:
@@ -631,7 +712,7 @@ class TaskEngine:
         """Return only sessions closed by this check."""
         with self._queue.write() as db:
             now = self._clock()
-            self._advance_liveness(db, now)
+            self._advance_with_rollback(db, now)
             active = db.exec(select(Task).where(col(Task.state).in_(_ACTIVE))).all()
             return [
                 _transition(db, task, due, now)
