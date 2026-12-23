@@ -21,9 +21,9 @@ without renumbering the rest or reusing their IDs.
 
 ## Example
 
-This fictional example shows how to connect a requirement to a test.
+This example shows how to connect a requirement to a test.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
-| SEARCH-1 | When a search has no matches, the page displays “No results”. | `SEARCH-1 shows the empty result message` |
-| SEARCH-2 | When a search times out, the page offers a retry. | `SEARCH-2 offers a retry on timeout` |
+| CLI-5 | With no arguments or with --help, show commands and exit successfully. | [test_help](../../tests/test_cli.py) |
+| CLI-2 | When given an unknown command, the CLI names the unexpected argument on standard error and exits with status 2. | [test_rejects_unknown_commands](../../tests/test_cli.py) |

@@ -15,7 +15,7 @@ class _Reporter:
     def __init__(self) -> None:
         self.messages: list[str] = []
 
-    def write_sep(self, sep: str, title: str) -> None:
+    def write_sep(self, sep: str, title: str, **markup: bool) -> None:
         self.messages.append(title)
 
 
@@ -28,7 +28,7 @@ def _session(
         return terminal if reporter and name == "terminalreporter" else None
 
     config = SimpleNamespace(pluginmanager=SimpleNamespace(get_plugin=get_plugin))
-    session = SimpleNamespace(config=config, exitstatus=exitstatus)
+    session = SimpleNamespace(config=config, exitstatus=exitstatus, testsfailed=0)
     return cast(pytest.Session, session), terminal
 
 
@@ -140,6 +140,35 @@ def test_allowlist_requires_a_reason(monkeypatch: pytest.MonkeyPatch) -> None:
     assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
 
 
+def test_runtestloop_marks_session_failed_before_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CI", "true")
+    _report_skip("tests/test_example.py::test_skipped")
+    session, _ = _session()
+    loop = tests_conftest.pytest_runtestloop(session)
+    next(loop)
+    with pytest.raises(StopIteration):
+        loop.send(True)
+
+    assert session.testsfailed == 1
+
+
+def test_runtestloop_ignores_allowlisted_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setitem(
+        tests_conftest.SKIP_ALLOWLIST, "tests/test_example.py::test_allowed", "Reason"
+    )
+    _report_skip("tests/test_example.py::test_allowed")
+    session, _ = _session()
+    loop = tests_conftest.pytest_runtestloop(session)
+    next(loop)
+    with pytest.raises(StopIteration):
+        loop.send(True)
+
+    assert session.testsfailed == 0
+
+
 def test_existing_failure_status_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CI", "true")
     _report_skip("tests/test_example.py::test_skipped")
@@ -185,6 +214,8 @@ def _run_probe_skip(
         probe = Path(tmp) / "test_skip_probe.py"
         probe.write_text(
             "import pytest\n\n\n"
+            "def test_pass_probe() -> None:\n"
+            "    assert True\n\n\n"
             "def test_skip_probe() -> None:\n"
             "    pytest.skip('probe')\n"
         )
@@ -204,6 +235,15 @@ def test_ci_real_session_fails_skip_without_terminal_reporter() -> None:
     result = _run_probe_skip("true", "-p", "no:terminal")
 
     assert result.returncode == 1
+
+
+def test_ci_real_session_reports_failure_before_summary() -> None:
+    result = _run_probe_skip("true")
+
+    assert result.returncode == 1
+    assert (
+        "unexpected skipped or xfail/xpass test(s) in CI; failing run:" in result.stdout
+    )
 
 
 def test_non_ci_real_session_permits_skip() -> None:

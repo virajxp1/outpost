@@ -10,6 +10,7 @@ module MarkdownLinks
     offset = 0
     while (match = LINK.match(line, offset))
       offset = match.end(0)
+      next if escaped?(line, match.begin(0))
       next if masked && masked[match.begin(0)] == " "
 
       label = match[1]
@@ -24,25 +25,32 @@ module MarkdownLinks
     links
   end
 
+  def self.escaped?(text, index)
+    count = 0
+    i = index - 1
+    while i >= 0 && text[i] == "\\"
+      count += 1
+      i -= 1
+    end
+    count.odd?
+  end
+
   def self.resolve(doc, path)
     Pathname.new(doc.to_s).dirname.join(path).cleanpath
   end
 
-  def self.row_cells(row, masked = nil, limit = nil)
-    split_row(row, masked, limit).map { |raw, _mask| raw }
+  def self.row_cells(row, masked = nil)
+    split_row(row, masked).map { |raw, _mask| raw }
   end
 
-  def self.split_row(row, masked = nil, limit = nil)
+  def self.split_row(row, masked = nil)
     mask = masked || row
-    lead = 0
-    lead += 1 while lead < row.length && row[lead] =~ /\s/
-    trail = row.length
-    trail -= 1 while trail > lead && row[trail - 1] =~ /\s/
+    lead, trail = trim_bounds(row)
     start_idx = lead
     end_idx = trail
-    start_idx += 1 if start_idx < end_idx && mask[start_idx] == "|"
-    if end_idx > start_idx && mask[end_idx - 1] == "|" &&
-       (end_idx - 1 == 0 || mask[end_idx - 2] != "\\")
+    start_idx += 1 if start_idx < end_idx && row[start_idx] == "|"
+    if end_idx > start_idx && row[end_idx - 1] == "|" &&
+       !escaped?(row, end_idx - 1)
       end_idx -= 1
     end
 
@@ -50,8 +58,7 @@ module MarkdownLinks
     cell_start = start_idx
     i = start_idx
     while i < end_idx
-      if mask[i] == "|" && (i == 0 || mask[i - 1] != "\\") &&
-         (limit.nil? || segments.size < limit - 1)
+      if row[i] == "|" && !escaped?(row, i)
         segments << [cell_start, i]
         cell_start = i + 1
       end
@@ -63,11 +70,16 @@ module MarkdownLinks
     end
   end
 
-  def self.trim_pair(raw, mask)
+  def self.trim_bounds(text)
     lead = 0
-    lead += 1 while lead < raw.length && raw[lead] =~ /\s/
-    trail = raw.length
-    trail -= 1 while trail > lead && raw[trail - 1] =~ /\s/
+    lead += 1 while lead < text.length && text[lead] =~ /\s/
+    trail = text.length
+    trail -= 1 while trail > lead && text[trail - 1] =~ /\s/
+    [lead, trail]
+  end
+
+  def self.trim_pair(raw, mask)
+    lead, trail = trim_bounds(raw)
     [raw[lead...trail].to_s, mask[lead...trail].to_s]
   end
 
@@ -130,7 +142,7 @@ module MarkdownLinks
         next
       end
 
-      if line[i] == "`"
+      if line[i] == "`" && !escaped?(line, i)
         run = backtick_run(line, i)
         closing = closing_backticks(line, i + run, run)
         if closing
@@ -141,7 +153,7 @@ module MarkdownLinks
         end
       end
 
-      if line[i, 4] == "<!--"
+      if line[i, 4] == "<!--" && !escaped?(line, i)
         masked[i, 4] = mask_text(line[i, 4])
         in_comment = true
         i += 4

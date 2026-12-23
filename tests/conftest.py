@@ -1,4 +1,5 @@
 import os
+from collections.abc import Generator
 from typing import Protocol, cast
 
 import pytest
@@ -8,7 +9,7 @@ from support_validation import validation_cli as validation_cli
 
 
 class _TerminalReporter(Protocol):
-    def write_sep(self, sep: str, title: str) -> None: ...
+    def write_sep(self, sep: str, title: str, **markup: bool) -> None: ...
 
 
 # Map a pytest node id, such as tests/test_file.py::test_name, to a one-line
@@ -36,6 +37,10 @@ def _record(nodeid: str) -> None:
         blocked_nodeids.append(nodeid)
 
 
+def _unexpected_nodeids() -> list[str]:
+    return [nodeid for nodeid in blocked_nodeids if not _is_allowlisted(nodeid)]
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
     blocked_nodeids.clear()
 
@@ -50,11 +55,21 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
         _record(report.nodeid)
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtestloop(session: pytest.Session) -> Generator[None, object, object]:
+    result = yield
+    if _ci_enabled():
+        unexpected = _unexpected_nodeids()
+        if unexpected:
+            session.testsfailed += len(unexpected)
+    return result
+
+
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if not _ci_enabled():
         return
 
-    unexpected = [nodeid for nodeid in blocked_nodeids if not _is_allowlisted(nodeid)]
+    unexpected = _unexpected_nodeids()
     if not unexpected:
         return
 
@@ -67,6 +82,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
             "=",
             f"{len(unexpected)} unexpected skipped or xfail/xpass test(s) in CI; "
             "failing run: " + ", ".join(unexpected),
+            red=True,
         )
     if session.exitstatus == pytest.ExitCode.OK:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED

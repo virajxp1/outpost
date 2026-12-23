@@ -45,74 +45,107 @@ end
 module SpecLinks
   def self.validate(root)
     root = Pathname.new(root)
+    contents = {}
+    definitions = {}
     Dir.glob(root.join("docs/spec/*.md").to_s).sort.flat_map do |file|
       doc = Pathname.new(file)
       doc_name = doc.relative_path_from(root).to_s
       next [] if doc_name == "docs/spec/README.md"
 
-      errors = []
-      requirement_table = false
-      found_table = false
-      MarkdownLinks.live_lines(File.read(file)).each do |line, masked, number|
-        cells = MarkdownLinks.row_cells(line, masked, 3)
-        if requirement_header?(cells)
-          requirement_table = true
-          found_table = true
-          next
-        end
-        if requirement_table && (line.strip.empty? || !masked.include?("|"))
-          requirement_table = false
-        end
-        next if requirement_table && separator_row?(cells)
-
-        MarkdownLinks.local_links(line, masked).each do |label, _url, path|
-          relative = test_relative(doc, path, root)
-          next unless relative
-
-          test_file = root.join(relative)
-          unless test_file.file?
-            errors << "#{doc_name}:#{number}: missing test file #{relative} for '#{label}'"
-            next
-          end
-
-          definitions = test_definitions(test_file)
-          label.scan(/\btest_\w+\b/).uniq.each do |name|
-            next if definitions.include?(name)
-
-            errors << "#{doc_name}:#{number}: #{relative} has no test #{name}"
-          end
-        end
-
-        next unless requirement_table
-
-        row_cells = MarkdownLinks.split_row(line, masked, 3)
-        requirement = MarkdownLinks.plain_id(row_cells[0] ? row_cells[0][0] : "")
-        next if requirement.empty?
-
-        verification = row_cells[2]
-        verification_raw = verification ? verification[0] : ""
-        verification_mask = verification ? verification[1] : ""
-        verification_links = MarkdownLinks.local_links(verification_raw, verification_mask)
-                                        .map { |_label, _url, path| test_relative(doc, path, root) }
-                                        .compact
-        if verification_links.empty?
-          errors << "#{doc_name}:#{number}: requirement #{requirement} has no test link in verification"
-        else
-          existing = verification_links.map { |relative| root.join(relative) }.select(&:file?)
-          if !existing.empty? && existing.none? { |f| mentions?(f, requirement) }
-            errors << "#{doc_name}:#{number}: requirement #{requirement} is not mentioned in any linked test file"
-          end
-        end
-      end
-      unless found_table
-        errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns"
-      end
-      errors
+      validate_document(doc, doc_name, root, contents, definitions)
     end
   end
 
+  def self.validate_document(doc, doc_name, root, contents, definitions)
+    errors = []
+    requirement_table = false
+    header_pending = false
+    found_table = false
+    MarkdownLinks.live_lines(File.read(doc.to_s)).each do |line, masked, number|
+      location = "#{doc_name}:#{number}"
+      cells = MarkdownLinks.split_row(line, masked)
+      raw_cells = cells.map { |raw, _mask| raw }
+      if header_pending
+        header_pending = false
+        if separator_row?(raw_cells) && cells.length == 3
+          requirement_table = true
+          found_table = true
+          next
+        else
+          errors << "#{location}: missing separator after requirement table header"
+        end
+      end
+      if requirement_header?(raw_cells)
+        header_pending = true
+        requirement_table = false
+        next
+      end
+      if requirement_table && (line.strip.empty? || !line.include?("|"))
+        requirement_table = false
+      end
+
+      if requirement_table
+        validate_requirement_row(cells, doc, root, location, errors, contents, definitions)
+      else
+        MarkdownLinks.local_links(line, masked).each do |label, _url, path|
+          validate_link(label, path, doc, root, location, errors, contents, definitions)
+        end
+      end
+    end
+    errors << "#{doc_name}: missing separator after requirement table header" if header_pending
+    errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns" unless found_table
+    errors
+  end
+
+  def self.validate_requirement_row(cells, doc, root, location, errors, contents, definitions)
+    resolved = cells.map do |raw, mask|
+      MarkdownLinks.local_links(raw, mask).map do |label, _url, path|
+        validate_link(label, path, doc, root, location, errors, contents, definitions)
+      end.compact
+    end
+    if cells.length != 3
+      errors << "#{location}: requirement row has #{cells.length} cells; expected 3"
+      return
+    end
+
+    requirement = MarkdownLinks.plain_id(cells[0][0])
+    if requirement.empty?
+      errors << "#{location}: requirement row has an empty ID"
+      return
+    end
+
+    verification_links = resolved[2]
+    if verification_links.empty?
+      errors << "#{location}: requirement #{requirement} has no test link in verification"
+    else
+      existing = verification_links.map { |relative| root.join(relative) }.select(&:file?)
+      if !existing.empty? && existing.none? { |f| mentions?(f, requirement, contents) }
+        errors << "#{location}: requirement #{requirement} is not mentioned in any linked test file"
+      end
+    end
+  end
+
+  def self.validate_link(label, path, doc, root, location, errors, contents, definitions)
+    relative = test_relative(doc, path, root)
+    return nil unless relative
+
+    test_file = root.join(relative)
+    unless test_file.file?
+      errors << "#{location}: missing test file #{relative} for '#{label}'"
+      return relative
+    end
+
+    definitions_list = test_definitions(test_file, contents, definitions)
+    label.scan(/\btest_\w+\b/).uniq.each do |name|
+      next if definitions_list.include?(name)
+
+      errors << "#{location}: #{relative} has no test #{name}"
+    end
+    relative
+  end
+
   def self.requirement_header?(cells)
-    return false unless cells.length >= 3
+    return false unless cells.length == 3
 
     cells[0].strip.downcase == "id" &&
       cells[1].strip.downcase == "behavior" &&
@@ -133,12 +166,17 @@ module SpecLinks
     nil
   end
 
-  def self.test_definitions(test_file)
-    File.read(test_file.to_s).scan(/^[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)[ \t]*\(/).flatten
+  def self.content(file, contents)
+    contents[file.to_s] ||= File.read(file.to_s)
   end
 
-  def self.mentions?(file, requirement)
-    File.read(file.to_s).match?(/(?<![A-Za-z0-9])#{Regexp.escape(requirement)}(?![A-Za-z0-9])/)
+  def self.test_definitions(test_file, contents, definitions)
+    definitions[test_file.to_s] ||= content(test_file, contents)
+                                    .scan(/^[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)[ \t]*\(/).flatten
+  end
+
+  def self.mentions?(file, requirement, contents)
+    content(file, contents).match?(/(?<![A-Za-z0-9_-])#{Regexp.escape(requirement)}(?![A-Za-z0-9_-])/)
   end
 end
 

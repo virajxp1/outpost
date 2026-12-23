@@ -123,6 +123,47 @@ check_spec_links(
   "no requirement table"
 )
 check_spec_links(
+  "requirement table without separator",
+  spec.sub("| --- | --- | --- |\n", ""),
+  tests,
+  "missing separator after requirement table header"
+)
+check_spec_links(
+  "escaped backticks around verification link",
+  spec.sub(
+    "| EX-1 | Works. | [test_one, test_two, test_three and test_async](../../tests/test_example.py#checks) |"
+  ) do
+    "| EX-1 | Works. | \\` [test_one, test_two, test_three and test_async](../../tests/test_example.py#checks) \\` |"
+  end,
+  tests
+)
+check_spec_links(
+  "escaped comment marker",
+  spec.sub("| EX-1 | Works. |") { "| EX-1 | Literal \\<!-- marker. |" },
+  tests
+)
+check_spec_links(
+  "requirement ID inside a longer token",
+  spec,
+  tests.sub("# EX-1\n", "# MY_EX-1\n"),
+  "requirement EX-1 is not mentioned in any linked test file"
+)
+check_spec_links(
+  "raw pipe inside a code span",
+  spec.sub(
+    "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |",
+    "| EX-2 | Uses `a | b`. | [test_four](../../tests/test_example.py) |"
+  ),
+  tests,
+  "requirement row has 4 cells; expected 3"
+)
+check_spec_links(
+  "blank requirement ID",
+  spec.sub("| EX-2 |", "| |"),
+  tests,
+  "requirement row has an empty ID"
+)
+check_spec_links(
   "renamed test",
   spec,
   tests.sub("def test_two", "def test_renamed"),
@@ -169,6 +210,7 @@ Dir.mktmpdir do |root|
   ignored = <<~MD
 
     Inline `[fake](../../tests/test_missing.py)` and <!-- [hidden](../../tests/test_missing.py) -->.
+    Escaped \\[fake](../../tests/test_missing.py).
     ```markdown
     [fenced](../../tests/test_missing.py)
     ```
