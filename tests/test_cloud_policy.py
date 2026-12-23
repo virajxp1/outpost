@@ -17,7 +17,11 @@ from support import example_bundle
 
 from outpost.adapters.git import git
 from outpost.features import identity as identity_module
-from outpost.features.identity import IdentityDenied
+from outpost.features.identity import (
+    IdentityDenied,
+    create_gateway_identity,
+    load_gateway_identity,
+)
 from outpost.features.registry import (
     MAX_DOWNLOAD_BYTES,
     CloudDenied,
@@ -26,7 +30,6 @@ from outpost.features.registry import (
     GatewayIdentity,
     NetworkPlan,
     Reply,
-    create_gateway_identity,
 )
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, TaskRequest
@@ -547,6 +550,40 @@ def test_storage_refuses_missing_durable_state(tmp_path: Path) -> None:
     with pytest.raises(CloudDenied):
         CoreStorage.open(backup_root)
     assert backup.is_dir()
+
+
+# CLOUD-5
+def test_identity_cleanup_uses_literal_names_and_checks_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir(mode=0o700)
+    decoy = parent / ".a-tmp-unrelated"
+    decoy.mkdir(mode=0o700)
+    literal = create_gateway_identity(parent / "[a]", days=1)
+    assert decoy.exists() and literal.cert.is_file()
+
+    private = tmp_path / "private-parent"
+    private.mkdir(mode=0o700)
+    identity = create_gateway_identity(private / "id", days=1)
+    sibling = private / ".id-tmp-sibling"
+    sibling.mkdir(mode=0o700)
+    private.chmod(0o755)
+    with pytest.raises(IdentityDenied):
+        load_gateway_identity(private / "id")
+    assert sibling.exists() and identity.cert.is_file()
+    private.chmod(0o700)
+
+    original = identity_module.sync_directory
+
+    def fail_parent(path: Path) -> None:
+        if path.resolve() == parent.resolve():
+            raise OSError("injected")
+        original(path)
+
+    monkeypatch.setattr(identity_module, "sync_directory", fail_parent)
+    created = create_gateway_identity(parent / "synced", days=1)
+    assert created.cert.is_file()
 
 
 # CLOUD-5

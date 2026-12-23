@@ -144,6 +144,8 @@ def _generate_identity(folder: Path, *, days: int) -> None:
 
 @contextmanager
 def _locked_parent(parent: Path) -> Generator[None]:
+    if not private_directory_for_write(parent):
+        raise IdentityDenied("Gateway identity parent must be owner-only")
     try:
         fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
@@ -158,15 +160,6 @@ def _locked_parent(parent: Path) -> Generator[None]:
         os.close(fd)
 
 
-def load_gateway_identity(folder: Path) -> GatewayIdentity:
-    parent = folder.parent
-    with _locked_parent(parent):
-        identity = _load_identity(folder)
-        _clean_stale(parent, f".{folder.name}-tmp-")
-        _clean_stale(parent, f".{folder.name}-backup-")
-        return identity
-
-
 def _missing(path: Path) -> bool:
     try:
         path.lstat()
@@ -177,19 +170,59 @@ def _missing(path: Path) -> bool:
     return False
 
 
-def _backups(folder: Path) -> list[Path]:
+def _sibling_prefix(folder: Path, kind: str) -> str:
+    return f".{folder.name}-{kind}-"
+
+
+def _matching(folder: Path, kind: str) -> list[Path]:
+    prefix = _sibling_prefix(folder, kind)
     try:
-        return list(folder.parent.glob(f".{folder.name}-backup-*"))
+        return [
+            path for path in folder.parent.iterdir() if path.name.startswith(prefix)
+        ]
     except OSError:
         raise IdentityDenied("Could not inspect gateway identity") from None
+
+
+def _backups(folder: Path) -> list[Path]:
+    return _matching(folder, "backup")
 
 
 def has_identity_backup(folder: Path) -> bool:
     return bool(_backups(folder))
 
 
+def _cleanup_failure(strict: bool) -> None:
+    if strict:
+        raise IdentityDenied("Could not clean stale gateway identity")
+    _log.warning("Could not remove previous gateway identity")
+
+
+def _clean_matching(folder: Path, kind: str, *, strict: bool) -> None:
+    try:
+        entries = _matching(folder, kind)
+    except IdentityDenied:
+        if strict:
+            raise
+        _log.warning("Could not inspect stale gateway identity")
+        return
+    for path in entries:
+        try:
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                rmtree(path)
+            else:
+                path.unlink()
+        except OSError:
+            _cleanup_failure(strict)
+
+
+def _clean_stale(folder: Path, kind: str) -> None:
+    _clean_matching(folder, kind, strict=True)
+
+
 def _remove_backups(folder: Path) -> None:
-    _clean_matching(folder.parent, f".{folder.name}-backup-", strict=False)
+    _clean_matching(folder, "backup", strict=False)
 
 
 def _restore_backup(backup: Path, folder: Path) -> None:
@@ -208,52 +241,38 @@ def _sync_parent(parent: Path) -> None:
         raise IdentityDenied("Could not persist gateway identity") from None
 
 
-def _clean_matching(parent: Path, prefix: str, *, strict: bool) -> None:
+def load_gateway_identity(folder: Path) -> GatewayIdentity:
+    with _locked_parent(folder.parent):
+        identity = _load_identity(folder)
+        _clean_stale(folder, "tmp")
+        _clean_stale(folder, "backup")
+        return identity
+
+
+@contextmanager
+def _staged_locked(folder: Path, *, days: int) -> Generator[tuple[Path, str]]:
+    _clean_stale(folder, "tmp")
+    prefix = _sibling_prefix(folder, "tmp")
     try:
-        entries = list(parent.glob(f"{prefix}*"))
+        temporary = Path(mkdtemp(dir=folder.parent, prefix=prefix))
     except OSError:
-        if strict:
-            raise IdentityDenied("Could not clean stale gateway identity") from None
-        _log.warning("Could not inspect stale gateway identity")
-        return
-    for path in entries:
-        try:
-            info = path.lstat()
-            if stat.S_ISDIR(info.st_mode):
-                rmtree(path)
-            else:
-                path.unlink()
-        except OSError:
-            if strict:
-                raise IdentityDenied("Could not clean stale gateway identity") from None
-            _log.warning("Could not remove previous gateway identity")
-
-
-def _clean_stale(parent: Path, prefix: str) -> None:
-    _clean_matching(parent, prefix, strict=True)
+        raise IdentityDenied("Could not create gateway identity") from None
+    try:
+        _generate_identity(temporary, days=days)
+        validated = _load_identity(temporary)
+        yield temporary, validated.pin
+    finally:
+        if temporary.exists():
+            rmtree(temporary, ignore_errors=True)
 
 
 @contextmanager
 def _staged_identity(folder: Path, *, days: int) -> Generator[tuple[Path, str]]:
     if type(days) is not int or not 1 <= days <= 3650:
         raise IdentityDenied("Invalid identity lifetime")
-    parent = folder.parent
-    if not private_directory_for_write(parent):
-        raise IdentityDenied("Gateway identity parent must be owner-only")
-    prefix = f".{folder.name}-tmp-"
-    with _locked_parent(parent):
-        _clean_stale(parent, prefix)
-        try:
-            temporary = Path(mkdtemp(dir=parent, prefix=prefix))
-        except OSError:
-            raise IdentityDenied("Could not create gateway identity") from None
-        try:
-            _generate_identity(temporary, days=days)
-            validated = _load_identity(temporary)
-            yield temporary, validated.pin
-        finally:
-            if temporary.exists():
-                rmtree(temporary, ignore_errors=True)
+    with _locked_parent(folder.parent):
+        with _staged_locked(folder, days=days) as staged:
+            yield staged
 
 
 def _install_staged(
@@ -263,15 +282,40 @@ def _install_staged(
     error: str,
     *,
     on_failure: Callable[[], None] | None = None,
-) -> GatewayIdentity:
+) -> tuple[GatewayIdentity, bool]:
     try:
         temporary.rename(folder)
     except OSError:
         if on_failure is not None:
             on_failure()
         raise IdentityDenied(error) from None
-    _sync_parent(folder.parent)
-    return _identity_paths(folder, pin)
+    try:
+        _sync_parent(folder.parent)
+    except IdentityDenied:
+        _log.warning("Could not persist gateway identity directory")
+        return _identity_paths(folder, pin), False
+    return _identity_paths(folder, pin), True
+
+
+def open_gateway_identity(
+    folder: Path, *, required: Callable[[], bool]
+) -> GatewayIdentity:
+    """Load or create the identity atomically under one parent lock."""
+    with _locked_parent(folder.parent):
+        if _missing(folder):
+            if required():
+                raise IdentityDenied(
+                    "Gateway identity is missing from existing core storage"
+                )
+            with _staged_locked(folder, days=365) as (temporary, pin):
+                identity, _ = _install_staged(
+                    temporary, folder, pin, "Could not create gateway identity"
+                )
+                return identity
+        identity = _load_identity(folder)
+        _clean_stale(folder, "tmp")
+        _clean_stale(folder, "backup")
+        return identity
 
 
 def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
@@ -279,9 +323,10 @@ def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
     with _staged_identity(folder, days=days) as (temporary, pin):
         if not _missing(folder):
             raise IdentityExists("Gateway identity already exists")
-        return _install_staged(
+        identity, _ = _install_staged(
             temporary, folder, pin, "Could not create gateway identity"
         )
+        return identity
 
 
 def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
@@ -290,24 +335,28 @@ def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
         if _missing(folder):
             if not _backups(folder):
                 raise IdentityDenied("Gateway identity is missing")
-            identity = _install_staged(
+            identity, synced = _install_staged(
                 temporary, folder, pin, "Could not rotate gateway identity"
             )
-            _remove_backups(folder)
-            _sync_parent(folder.parent)
+            if synced:
+                _remove_backups(folder)
+                _sync_parent(folder.parent)
             return identity
-        backup = folder.parent / f".{folder.name}-backup-{secrets.token_hex(4)}"
+        backup = (
+            folder.parent / f"{_sibling_prefix(folder, 'backup')}{secrets.token_hex(4)}"
+        )
         try:
             folder.rename(backup)
         except OSError:
             raise IdentityDenied("Could not rotate gateway identity") from None
-        identity = _install_staged(
+        identity, synced = _install_staged(
             temporary,
             folder,
             pin,
             "Could not rotate gateway identity",
             on_failure=lambda: _restore_backup(backup, folder),
         )
-        _remove_backups(folder)
-        _sync_parent(folder.parent)
+        if synced:
+            _remove_backups(folder)
+            _sync_parent(folder.parent)
         return identity

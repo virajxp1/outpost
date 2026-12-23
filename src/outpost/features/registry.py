@@ -20,10 +20,8 @@ from urllib.parse import SplitResult, urljoin, urlsplit
 from outpost.features.identity import (
     GatewayIdentity,
     IdentityDenied,
-    IdentityExists,
-    create_gateway_identity,
     has_identity_backup,
-    load_gateway_identity,
+    open_gateway_identity,
     rotate_gateway_identity,
 )
 from outpost.kernel.compute import PRIVATE_NETWORKS
@@ -265,25 +263,9 @@ def _has_durable_state(root: Path) -> bool:
 
 def _open_identity(root: Path) -> GatewayIdentity:
     folder = root / GATEWAY
-    try:
-        folder.lstat()
-    except FileNotFoundError:
-        if _has_durable_state(root):
-            raise CloudDenied(
-                "Gateway identity is missing from existing core storage"
-            ) from None
-        try:
-            return create_gateway_identity(folder)
-        except IdentityExists:
-            if not private_directory_for_write(folder):
-                raise CloudDenied("Gateway identity already exists") from None
-        except IdentityDenied as error:
-            raise CloudDenied(str(error)) from None
-    except OSError:
-        raise CloudDenied("Gateway identity directory must be owner-only") from None
-    if not private_directory_for_write(folder):
-        raise CloudDenied("Gateway identity directory must be owner-only")
-    return _cloud_identity(lambda: load_gateway_identity(folder))
+    return _cloud_identity(
+        lambda: open_gateway_identity(folder, required=lambda: _has_durable_state(root))
+    )
 
 
 def _gateway_present(root: Path) -> bool:
