@@ -40,14 +40,15 @@ from outpost.kernel.validation import (
     GCP_PROJECT,
     GCP_REGION,
     GCP_ZONE,
-    PIN_PATTERN,
     SESSION_ID,
     SESSION_PATTERN,
     SLUG,
+    pin_text,
     pins_match,
 )
 from outpost.private import (
     create_private_file,
+    ensure_private_directory,
     private_directory_for_write,
     private_regular,
     sync_directory,
@@ -169,9 +170,10 @@ class NetworkPlan:
 
 
 def _pin(value: object) -> str:
-    if type(value) is not str or not PIN_PATTERN.fullmatch(value):
+    pin = pin_text(value)
+    if pin is None:
         raise CloudDenied("Invalid gateway pin")
-    return value
+    return pin
 
 
 def _verify_pin(expected: str, presented: object) -> None:
@@ -330,14 +332,7 @@ def _check_database(root: Path) -> None:
 
 
 def _private_directory(path: Path, error: str, *, create: bool) -> None:
-    if create:
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-        except OSError:
-            raise CloudDenied(error) from None
-    if not private_directory_for_write(path):
+    if not ensure_private_directory(path, create=create):
         raise CloudDenied(error)
 
 
@@ -462,6 +457,7 @@ class Reply:
     status: int
     location: str | None = field(default=None, repr=False)
     body: bytes = field(default=b"", repr=False)
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -499,6 +495,21 @@ def _https_parts(url: object, error: str) -> tuple[str, SplitResult]:
     ):
         raise CloudDenied(error)
     return checked, parts
+
+
+def _valid_reply(reply: object, remaining: int) -> Reply:
+    if (
+        type(reply) is not Reply
+        or type(reply.status) is not int
+        or type(reply.body) is not bytes
+        or type(reply.complete) is not bool
+    ):
+        raise CloudDenied("Invalid registry reply")
+    if not reply.complete:
+        raise CloudDenied("Incomplete registry reply")
+    if len(reply.body) > remaining:
+        raise CloudDenied("Registry reply is too large")
+    return reply
 
 
 class CloudPolicy:
@@ -597,15 +608,7 @@ class CloudPolicy:
         redirects = 0
         remaining = self.max_download_bytes
         while True:
-            reply = fetch(current, remaining + 1)
-            if (
-                type(reply) is not Reply
-                or type(reply.status) is not int
-                or type(reply.body) is not bytes
-            ):
-                raise CloudDenied("Invalid registry reply")
-            if len(reply.body) > remaining:
-                raise CloudDenied("Registry reply is too large")
+            reply = _valid_reply(fetch(current, remaining + 1), remaining)
             remaining -= len(reply.body)
             if reply.status == 200:
                 return Download(current, reply.body)

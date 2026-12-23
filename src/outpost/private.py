@@ -49,22 +49,28 @@ def _sync(path: Path, flags: int) -> None:
         os.close(fd)
 
 
-def create_private_file(
-    path: Path, data: bytes = b"", *, exclusive: bool = True
-) -> bool:
+def create_private_file(path: Path, data: bytes = b"") -> bool:
     """Create a mode-0600 file and flush its bytes; False if it already exists."""
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else 0)
     try:
-        fd = os.open(path, flags, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
-        if exclusive:
-            return False
-        raise
+        return False
     with os.fdopen(fd, "wb") as file:
         file.write(data)
         file.flush()
         os.fsync(file.fileno())
     return True
+
+
+def ensure_private_directory(path: Path, *, create: bool = True) -> bool:
+    if create:
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            return False
+    return private_directory_for_write(path)
 
 
 def sync_file(path: Path) -> None:

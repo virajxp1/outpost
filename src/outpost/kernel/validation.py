@@ -29,10 +29,14 @@ PIN_ANCHORED = f"^{HEX64}$"
 PIN_PATTERN = re.compile(PIN_ANCHORED)
 
 
+def pin_text(value: object) -> str | None:
+    if type(value) is not str or not PIN_PATTERN.fullmatch(value):
+        return None
+    return value
+
+
 def pins_match(left: object, right: object) -> bool:
     """Compare two canonical SHA-256 certificate pins in constant time."""
-    if type(left) is not str or type(right) is not str:
-        return False
-    if not PIN_PATTERN.fullmatch(left) or not PIN_PATTERN.fullmatch(right):
-        return False
-    return compare_digest(left, right)
+    first = pin_text(left)
+    second = pin_text(right)
+    return first is not None and second is not None and compare_digest(first, second)

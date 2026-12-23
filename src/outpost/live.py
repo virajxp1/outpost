@@ -174,8 +174,9 @@ def _owner(root: Path) -> SecretStr:
                 raise
             path.unlink()
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
+    if not create_private_file(temporary, (secrets.token_hex(32) + "\n").encode()):
+        raise OSError("Owner token temporary path already exists")
     try:
-        create_private_file(temporary, (secrets.token_hex(32) + "\n").encode())
         os.replace(temporary, path)
     except BaseException:
         with suppress(OSError):

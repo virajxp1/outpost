@@ -192,13 +192,17 @@ installation; do not delete a disk, snapshot or project you have not checked.
 2. Delete the core VM, then its data disk. Deleting the disk destroys the
    database, mirrors, handoff artifacts and gateway identity. Keep a snapshot
    only if you need a private backup, and protect or delete it with the data.
+
+   ```sh
+   gcloud compute instances delete outpost-core --zone="$zone"
+   gcloud compute disks delete outpost-core-data --zone="$zone"
+   ```
+
 3. Delete the firewall rules, router/NAT, subnets and VPC. Delete each rule
    you created; omit `outpost-allow-operator-iap` if you already removed it for
    startup scripts:
 
    ```sh
-   gcloud compute instances delete outpost-core --zone="$zone"
-   gcloud compute disks delete outpost-core-data --zone="$zone"
    gcloud compute firewall-rules delete \
      outpost-deny-worker-egress outpost-allow-worker-core \
      outpost-deny-worker-ingress outpost-deny-core-ingress \

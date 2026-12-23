@@ -91,7 +91,8 @@ def stage(
     if not private_directory(directory):
         raise PermissionError("Expected a private artifact directory")
     path = directory / f"{record.key}.bundle"
-    create_private_file(path, clean.bundle)
+    if not create_private_file(path, clean.bundle):
+        raise FileExistsError(path)
     sync_directory(directory)
     sync_directory(directory.parent)
     return record

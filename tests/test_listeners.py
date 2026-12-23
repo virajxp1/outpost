@@ -1,9 +1,7 @@
 """Real sockets and an ephemeral self-signed leaf, with no public network."""
 
 import ssl
-import subprocess
 from concurrent.futures import Future, ThreadPoolExecutor
-from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Event
@@ -11,6 +9,7 @@ from threading import Event
 import pytest
 from fastapi import FastAPI, Request
 
+from outpost.features.identity import create_gateway_identity
 from outpost.listeners import pinned_request, serve
 
 LOCAL = "127.0.0.1"
@@ -26,28 +25,10 @@ class Loop:
 
 
 def identity(tmp_path: Path) -> tuple[Path, Path, str]:
-    key, cert = tmp_path / "key", tmp_path / "cert"
-    subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=offline",
-            "-keyout",
-            key,
-            "-out",
-            cert,
-        ],
-        check=True,
-        stderr=subprocess.DEVNULL,
-    )
-    return cert, key, sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    parent = tmp_path / "identity-parent"
+    parent.mkdir(mode=0o700, exist_ok=True)
+    gateway = create_gateway_identity(parent / "identity", days=1)
+    return gateway.cert, gateway.key, gateway.pin
 
 
 # API-1

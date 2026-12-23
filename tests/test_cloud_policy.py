@@ -265,6 +265,9 @@ def test_redirect_limit_and_download_size(tmp_path: Path) -> None:
     with pytest.raises(CloudDenied):
         limited.download(url, bounded)
     assert bounded.limits == [5]
+    incomplete = Fetch({url: Reply(200, body=b"12", complete=False)})
+    with pytest.raises(CloudDenied):
+        limited.download(url, incomplete)
 
     start = "https://ghcr.io/v2/tester/sample/start"
     target = "https://ghcr.io/v2/tester/sample/target"
