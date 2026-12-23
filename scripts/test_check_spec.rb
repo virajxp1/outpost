@@ -82,10 +82,13 @@ extra_table = valid.sub(
   "| A | B |\n\n| C | |"
 )
 
+comment_in_table = valid.sub("| --- | --- |", "<!-- x -->\n| --- | --- |")
+
 {
   "indented evidence table" => indented_evidence,
   "raw HTML sections" => raw_html_sections,
   "malformed table after blank line" => extra_table,
+  "comment between table header and divider" => comment_in_table,
   "missing body" => nil,
   "untouched template" => template,
   "quoted example" => "~~~\n#{valid}~~~",
@@ -202,9 +205,24 @@ check_spec_links(
   "no requirement table with ID, Behavior and Verification columns"
 )
 check_spec_links(
-  "multiline code span with table lines",
+  "table-like multiline code span is validated",
   spec + "\nUse `example\n| ID | Behavior | Verification |\n| --- | --- | --- |\nend` in prose.\n",
+  tests,
+  "requirement row has 1 cells; expected 3"
+)
+check_spec_links(
+  "unrelated secondary table",
+  spec + "\n| Field | Behavior |\n| --- | --- |\n| a | b |\n",
   tests
+)
+check_spec_links(
+  "requirement row with extra cell",
+  spec.sub(
+    "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |",
+    "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) | junk |"
+  ),
+  tests,
+  "requirement row has 4 cells; expected 3"
 )
 check_spec_links(
   "legacy test-name header rejected",
@@ -298,7 +316,7 @@ check_spec_links(
     "| EX-2 | Uses `a | b`. | [test_four](../../tests/test_example.py) |"
   ),
   tests,
-  "requirement EX-2 has no test link in verification"
+  "requirement row has 4 cells; expected 3"
 )
 check_spec_links(
   "blank requirement ID",
@@ -595,6 +613,14 @@ check_spec_links(
   tests
 )
 check_spec_links(
+  "stray backtick before requirement table",
+  "See `note\n" + spec.sub(
+    "| EX-1 | Works. | [test_one, test_two, test_three and test_async](../../tests/test_example.py#checks) |",
+    "| EX-1 | Uses ` here. | [test_one](../../tests/test_example.py) |"
+  ),
+  tests
+)
+check_spec_links(
   "requirement table after multiline code span",
   "Use `example\nend`\n" + spec,
   tests
@@ -603,27 +629,28 @@ check_spec_links(
   "pipe-heavy closing prose for multiline code span",
   spec + "\nUse `example\n| ID | Behavior | Verification |\n| --- | --- | --- |\n" \
          "| OLD-1 | Old | None |\nend` in prose with a | b | c\n",
-  tests
+  tests,
+  [
+    "requirement OLD-1 has no test link in verification",
+    "requirement end` in prose with a has no test link in verification"
+  ]
 )
 check_spec_links(
   "multiline code span ending on table row line",
   "Notes: `example\n| ID | Behavior | Verification |\n| --- | --- | --- |\n" \
   "| OLD-1 | Old | [test_one](../../tests/test_example.py) |` done.\n",
   tests,
-  "no requirement table with ID, Behavior and Verification columns"
+  "requirement row has 4 cells; expected 3"
 )
-blockquoted_code_span = <<~MD
-  > Use `example
+blockquoted_table = <<~MD
   > | ID | Behavior | Verification |
   > | --- | --- | --- |
   > | EX-1 | Works | [test_one](../../tests/test_example.py) |
-  > end` in prose.
 MD
 check_spec_links(
-  "blockquoted multiline code span table",
-  blockquoted_code_span,
-  tests,
-  "no requirement table with ID, Behavior and Verification columns"
+  "blockquoted requirement table",
+  blockquoted_table,
+  tests
 )
 
 Dir.mktmpdir do |root|
@@ -822,7 +849,8 @@ Dir.mktmpdir do |root|
   File.write(bad_test, "# EX-2\ndef broken(:\n    pass\n")
   errors = SpecLinks.validate(root)
   expected = "docs/spec/example.md:4: cannot collect tests in tests/test_bad.py"
-  unless errors.length == 1 && errors[0].include?(expected)
+  unless errors.length == 1 && errors[0].include?(expected) &&
+         errors[0].include?("SyntaxError")
     abort "Wrong broken-test diagnostic: #{errors.inspect}"
   end
 end

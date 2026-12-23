@@ -48,8 +48,8 @@ module ChangeSpec
     errors = missing.map { |key| "Fill in '## #{key}'" }
 
     # A Markdown row can omit the outer pipes. A blank line ends the table.
-    table = section_lines.fetch(ACCEPTANCE, []).each_with_object([]) do |(number, line), rows|
-      rows << line unless hidden.include?(number)
+    table = section_lines.fetch(ACCEPTANCE, []).map do |number, line|
+      hidden.include?(number) ? "" : line
     end
     table = table.drop_while { |line| !line.start_with?("|") }
     block = table.take_while { |line| !line.empty? }
@@ -110,6 +110,7 @@ module SpecLinks
             plugins=[collector],
         )
     if result not in (0, 5):
+        sys.stderr.write(buffer.getvalue())
         raise SystemExit(result)
     print("__MARKER__" + json.dumps(collector.items))
   PY
@@ -186,18 +187,23 @@ module SpecLinks
       end
       table.fetch("rows").each do |row|
         location = "#{doc_name}:#{row.fetch("line")}"
+        cells = row.fetch("cells")
         validate_requirement_row(
-          row.fetch("cells"), doc, root, location, errors, contents,
-          links_by_line[row.fetch("line")]
+          cells, doc, root, location, errors, contents,
+          links_by_line[row.fetch("line")],
+          raw_cells: row.fetch("raw_cells", cells.length)
         )
       end
     end
     errors
   end
 
-  def self.validate_requirement_row(cells, doc, root, location, errors, contents, links)
-    if cells.length != 3
-      errors << "#{location}: requirement row has #{cells.length} cells; expected 3"
+  def self.validate_requirement_row(
+    cells, doc, root, location, errors, contents, links, raw_cells: nil
+  )
+    raw_cells ||= cells.length
+    if raw_cells != 3
+      errors << "#{location}: requirement row has #{raw_cells} cells; expected 3"
       return
     end
 
@@ -288,8 +294,8 @@ module SpecLinks
     definitions_list = test_definitions(test_file, contents)
     names = test_names(label, definitions_list)
     resolution.test_names = names
-    if definition_error?(test_file, contents)
-      errors << "#{location}: cannot collect tests in #{relative}"
+    if (message = definition_error(test_file, contents))
+      errors << "#{location}: cannot collect tests in #{relative}: #{message}"
       return resolution
     end
     return resolution if names.empty?
@@ -311,12 +317,8 @@ module SpecLinks
   end
 
   def self.requirement_like_header?(cells)
-    return false if cells.empty?
-
     labels = cells.map { |cell| cell.strip.downcase }
-    labels[0] == "id" || labels.any? do |label|
-      ["behavior", "verification", "test name"].include?(label)
-    end
+    (labels & ["id", "behavior", "verification", "test name"]).length >= 2
   end
 
   def self.resolve_link(doc, href, root)
@@ -355,10 +357,11 @@ module SpecLinks
 
     @definition_cache ||= {}
     @definition_errors ||= {}
-    entries = collect_definitions(files.map(&:to_s))
-    if entries.nil?
+    entries, error = collect_definitions(files.map(&:to_s))
+    if error
       files.each do |file|
-        store_definitions(file, contents, collect_definitions([file.to_s]))
+        file_entries, file_error = collect_definitions([file.to_s])
+        store_definitions(file, contents, file_entries, file_error)
       end
       return
     end
@@ -373,14 +376,15 @@ module SpecLinks
     end
   end
 
-  def self.store_definitions(file, contents, entries)
+  def self.store_definitions(file, contents, entries, error)
     key = definition_key(file, contents)
-    if entries.nil?
+    if error
       @definition_cache[key] = []
-      @definition_errors[key] = true
+      @definition_errors[key] = error
       return
     end
 
+    @definition_errors.delete(key)
     real = File.realpath(file.to_s)
     @definition_cache[key] = entries
       .select { |entry| entry.fetch("path") == real }
@@ -389,20 +393,30 @@ module SpecLinks
   end
 
   def self.collect_definitions(paths)
-    stdout, success = MarkdownLinks.python_output(PYTHON_TEST_DEFINITIONS, *paths)
-    return nil unless success
+    stdout, success, stderr = MarkdownLinks.python_output(PYTHON_TEST_DEFINITIONS, *paths)
+    return [nil, pytest_error(stderr)] unless success
 
     payload = stdout.lines.reverse.find { |line| line.start_with?(DEFINITIONS_MARKER) }
-    return nil unless payload
+    return [nil, "missing test definitions output"] unless payload
 
-    JSON.parse(payload.delete_prefix(DEFINITIONS_MARKER))
-  rescue JSON::ParserError
-    nil
+    [JSON.parse(payload.delete_prefix(DEFINITIONS_MARKER)), nil]
+  rescue JSON::ParserError => e
+    [nil, e.message]
   end
 
-  def self.definition_error?(test_file, contents)
+  def self.pytest_error(stderr)
+    lines = stderr.lines.map(&:strip).reject(&:empty?)
+    details = lines.select do |line|
+      line.start_with?("E ", "ERROR ", "FAILED ")
+    end
+    return details.first(12).join("; ") unless details.empty?
+
+    lines.last || "pytest collection failed"
+  end
+
+  def self.definition_error(test_file, contents)
     @definition_errors ||= {}
-    @definition_errors[definition_key(test_file, contents)] == true
+    @definition_errors[definition_key(test_file, contents)]
   end
 
   def self.test_definitions(test_file, contents)
@@ -410,7 +424,8 @@ module SpecLinks
     @definition_cache ||= {}
     return @definition_cache[key] if @definition_cache.key?(key)
 
-    store_definitions(test_file, contents, collect_definitions([test_file.to_s]))
+    entries, error = collect_definitions([test_file.to_s])
+    store_definitions(test_file, contents, entries, error)
     @definition_cache[key]
   end
 

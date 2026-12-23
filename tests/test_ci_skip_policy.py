@@ -7,8 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
-import ci_skip_policy as skip_policy
 import pytest
+
+import tests.ci_skip_policy as skip_policy
 
 
 def _session(

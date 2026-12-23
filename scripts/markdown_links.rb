@@ -2,6 +2,7 @@
 
 require "digest"
 require "json"
+require "open3"
 require "pathname"
 require "uri"
 
@@ -61,25 +62,6 @@ module MarkdownLinks
             if character == "\n":
                 starts.append(index + 1)
         return starts
-
-    def multiline_code_span_spans(content):
-        starts = line_starts(content)
-        length = len(content)
-        spans = []
-        for index, closing in code_spans(content):
-            first_line = bisect.bisect_right(starts, index) - 1
-            last_line = bisect.bisect_right(starts, closing - 1) - 1
-            if last_line <= first_line:
-                continue
-            line_start = starts[last_line]
-            line_end = content.find("\n", line_start)
-            if line_end < 0:
-                line_end = length
-            before = content[line_start:closing - 1]
-            line_text = content[line_start:line_end]
-            after = content[closing:line_end]
-            spans.append((first_line, last_line, before, line_text, after))
-        return spans
 
     def mask_comments(source, ignored_lines):
         masked = []
@@ -141,27 +123,30 @@ module MarkdownLinks
                 masked[line_number][position - starts[line_number]] = " "
         return ["".join(characters) for characters in masked]
 
-    commonmark = MarkdownIt("commonmark")
     table_parser = MarkdownIt("commonmark").enable("table")
     search_lines = mask_code_spans(text)
 
-    protected_source_lines = set()
-    for token in commonmark.parse(text):
-        if token.type == "inline" and token.map and token.content:
-            base = token.map[0]
-            for first_line, last_line, before, line_text, after in multiline_code_span_spans(
-                token.content
-            ):
-                # A closing backtick inside pipe-separated cells belongs to a
-                # real table row, not to a code span that wraps the table.
-                if (
-                    "|" in before
-                    and line_text.count("|") >= 2
-                    and "`" in after
-                ):
-                    continue
-                closing_line = base + last_line
-                protected_source_lines.update(range(base + first_line, closing_line + 1))
+    def table_cell_count(line):
+        text = line.lstrip()
+        while text.startswith(">"):
+            text = text[1:].lstrip()
+        text = text.strip()
+        if text.startswith("|"):
+            text = text[1:]
+        if text.endswith("|"):
+            text = text[:-1]
+        count = 1
+        escaped = False
+        for character in text:
+            if escaped:
+                escaped = False
+                continue
+            if character == "\\":
+                escaped = True
+                continue
+            if character == "|":
+                count += 1
+        return count
 
     def token_text(tokens):
         parts = []
@@ -247,10 +232,9 @@ module MarkdownLinks
     row = None
     row_links = []
     cell_index = -1
-    suppressed_table = False
     heading_tag = None
     for token in table_parser.parse(text):
-        if token.map and not suppressed_table and token.type in (
+        if token.map and token.type in (
             "fence",
             "code_block",
             "html_block",
@@ -263,23 +247,15 @@ module MarkdownLinks
                 html_block_lines.update(line_range)
 
         if token.type == "table_close":
-            if not suppressed_table and current is not None:
+            if current is not None:
                 tables.append(current)
             current = None
             section = None
             row = None
             row_links = []
             cell_index = -1
-            suppressed_table = False
-            continue
-        if suppressed_table:
             continue
         if token.type == "table_open":
-            if token.map and token.map[0] in protected_source_lines:
-                suppressed_table = True
-                hidden_lines.update(range(token.map[0] + 1, token.map[1] + 1))
-                current = None
-                continue
             current = {
                 "line": (token.map[0] + 1) if token.map else 1,
                 "header": [],
@@ -294,8 +270,11 @@ module MarkdownLinks
         elif token.type == "tbody_open":
             section = "body"
         elif token.type == "tr_open":
+            line_number = (token.map[0] + 1) if token.map else 1
+            raw_line = lines[line_number - 1] if line_number <= len(lines) else ""
             row = {
-                "line": (token.map[0] + 1) if token.map else 1,
+                "line": line_number,
+                "raw_cells": table_cell_count(raw_line),
                 "cells": [],
             }
             row_links = []
@@ -366,17 +345,18 @@ module MarkdownLinks
   end
 
   def self.python_output(script, *args, stdin: nil)
-    stdout = IO.popen(python_command + ["-c", script, *args], "r+") do |io|
-      io.write(stdin) if stdin
-      io.close_write
-      io.read
-    end
-    [stdout, $?.success?]
+    stdout, stderr, status = Open3.capture3(
+      *python_command, "-c", script, *args, stdin_data: stdin.to_s
+    )
+    [stdout, status.success?, stderr]
   end
 
   def self.run_python(script, *args, stdin: nil, error: "Cannot run Python helper")
-    stdout, success = python_output(script, *args, stdin: stdin)
-    abort error unless success
+    stdout, success, stderr = python_output(script, *args, stdin: stdin)
+    unless success
+      message = stderr.strip
+      abort(message.empty? ? error : "#{error}: #{message}")
+    end
 
     stdout
   end
