@@ -97,7 +97,7 @@ complete SSE events, include numeric USD `usage.cost` in the final choice
 event and honor a cancellation event even during a blocked read. The core
 checks access every 50 ms during delivery. It buffers the reply before
 returning it, so callers receive no incremental output. Offline tests add
-synthetic costs to the recording. No network transport ships here.
+synthetic costs to the recording. The [live transport](../spec/live.md) meets the same contract.
 
 ## Worker boundary
 
@@ -108,5 +108,10 @@ scoped core endpoint. The container receives neither the token nor a
 provider key. Each model request signals agent activity. The heartbeat
 thread never calls that callback.
 
-The core owns the container and requests its deletion. The worker accepts
-only the fixture repository. Arbitrary repositories remain outside this path.
+The core owns the container and requests its deletion. Without a live model
+the worker accepts only the fixture repository. With one it accepts a
+[small text repository](../spec/worker.md) and still drives the same three
+turns: one edit, one test, one closing message. It replaces the four recorded
+tool definitions with an exact edit and `sh test.sh`, because the model would
+otherwise be offered tools that OpenCode denies. A task that needs more turns,
+more than one edited file or a larger repository fails.

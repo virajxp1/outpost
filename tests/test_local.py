@@ -82,6 +82,21 @@ def test_private_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert compute.stop_calls(SID) == {}
 
 
+# WORKER-8
+def test_live_model_launch(tmp_path: Path) -> None:
+    command = (sys.executable, "-c", _RECORD, str(tmp_path / "job"), "0", "0")
+    compute = LocalCompute(
+        lambda: ("127.0.0.1", 7),
+        "pin",
+        command=command,
+        live_model="vendor/model",
+    )
+    compute.launch(JOB, REQUEST, SecretStr("session-token"))
+    until((tmp_path / "job").exists)
+    job, _, _ = json.loads((tmp_path / "job").read_text())
+    assert job["live_model"] == "vendor/model"
+
+
 # WORKER-7
 @pytest.mark.parametrize(
     ("seconds", "code", "uncertain"),

@@ -41,10 +41,12 @@ class LocalCompute:
         pin: str,
         *,
         command: tuple[str, ...] = _COMMAND,
+        live_model: str | None = None,
     ) -> None:
         self._endpoint = endpoint
         self._pin = pin
         self._command = command
+        self._live_model = live_model
         self._workers: dict[str, subprocess.Popen[bytes]] = {}
 
     def launch(
@@ -60,6 +62,7 @@ class LocalCompute:
             token=token,
             base=assignment.base,
             prompt=request.prompt,
+            live_model=self._live_model,
         )
         scratch = _scratch(assignment.session_id)
         scratch.mkdir(mode=0o700)

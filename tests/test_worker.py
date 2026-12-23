@@ -46,13 +46,19 @@ def test_session(failure: str) -> None:
     ):
         launch = MagicMock()
 
-        def drive(agent: object, prompt: str, model: Callable[[bytes], bytes]) -> None:
-            assert prompt == "repair"
+        def drive(
+            agent: object,
+            prompt: str,
+            model: Callable[[bytes], bytes],
+            sources: tuple[str, ...],
+        ) -> str:
+            assert (prompt, sources) == ("repair", ("answer.txt",))
             assert calls[-1] == "ready" and not progress
             assert model(b"chat") == b"stream"
             if failure == "heartbeat":
                 assert killed.wait(2)
                 raise PermissionError
+            return "answer.txt"
 
         repair.side_effect = drive
         agent = server.return_value.__enter__.return_value
@@ -83,7 +89,7 @@ def test_session(failure: str) -> None:
             # The tested tree holds the committed answer and the base test.
             tested = Snapshot.of({"answer.txt": b"right\n", "test.sh": b"test"})
             assert worker.run.call_args.kwargs["data"] == tested.tar()
-            server.assert_called_once_with(worker)
+            server.assert_called_once_with(worker, ("answer.txt",))
         else:
             with pytest.raises(OSError):
                 execute()
@@ -152,7 +158,10 @@ def test_read_answer(tmp_path: Path, kind: str) -> None:
     elif kind != "missing":
         answer.write_bytes(b"x" * (5000 if kind == "large" else 5))
     result = subprocess.run(
-        ["sh", "-c", main.READ_ANSWER], cwd=tmp_path, capture_output=True, check=False
+        ["sh", "-c", main.read_file("answer.txt")],
+        cwd=tmp_path,
+        capture_output=True,
+        check=False,
     )
     assert (result.returncode == 0) == (kind in ("file", "large"))
     assert len(result.stdout) == {"file": 5, "large": 4097}.get(kind, 0)

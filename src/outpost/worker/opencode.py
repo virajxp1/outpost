@@ -13,7 +13,7 @@ import secrets
 import select
 import subprocess
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPResponse, parse_headers
@@ -23,16 +23,17 @@ from typing import Any, cast
 from outpost.adapters.compute.devcontainer import Worker
 from outpost.adapters.compute.docker import OPENCODE_ROOT, DockerError
 from outpost.kernel.chat import unique_fields
+from outpost.worker import repository
 
 VERSION = "2.4.6"
 # The arm64 executable, identical in the image and the GitHub release archive.
 EXECUTABLE = f"{OPENCODE_ROOT}/usr/local/bin/opencode"
 SHA256 = "eba88cd0ad9a9ef3064538972f8fe581f3ddfb979233c37a698df57bd06a15c9"
+WORKSPACE = "/workspace"
 HOST = "127.0.0.1"
 API_PORT = 4096
 MODEL_PORT = 4097
 TIMEOUT = 15
-MAX_REQUEST = 65536
 MAX_REPLY = 1 << 20
 LISTEN = "0A"
 ESTABLISHED = "01"
@@ -49,7 +50,7 @@ exec {EXECUTABLE} serve --hostname {HOST} --port {API_PORT} </dev/null
 """
 
 
-def config() -> dict[str, object]:
+def config(sources: Sequence[str] = (repository.FIXTURE_SOURCE,)) -> dict[str, object]:
     return {
         "update": "disable",
         "snapshots": False,
@@ -58,15 +59,18 @@ def config() -> dict[str, object]:
         "agents": {"build": {"system": "Perform the requested edit and test."}},
         "permissions": [
             {"action": "*", "resource": "*", "effect": "deny"},
-            {"action": "edit", "resource": "answer.txt", "effect": "allow"},
-            {"action": "shell", "resource": "sh test.sh", "effect": "allow"},
+            *(
+                {"action": "edit", "resource": source, "effect": "allow"}
+                for source in sources
+            ),
+            {"action": "shell", "resource": repository.TEST_COMMAND, "effect": "allow"},
         ],
         "providers": {
             "fixture": {
                 "package": "@opencode/ai/providers/openai-compatible",
                 "settings": {"baseURL": f"http://{HOST}:{MODEL_PORT}/v1"},
                 "models": {
-                    "synthetic": {
+                    repository.MODEL: {
                         "capabilities": {"tools": True},
                         "limit": {"context": 65536, "output": 1024},
                     }
@@ -82,7 +86,10 @@ type API = Callable[..., dict[str, Any]]
 def prompt(api: API, text: str) -> str:
     session = api(
         "session",
-        {"title": "Example", "model": {"id": "synthetic", "providerID": "fixture"}},
+        {
+            "title": "Example",
+            "model": {"id": repository.MODEL, "providerID": "fixture"},
+        },
     )["data"]
     path = "session/" + session["id"]
     api(path + "/prompt", {"text": text})
@@ -106,7 +113,16 @@ def messages(api: API, path: str, outcome: str) -> list[dict[str, Any]]:
     return rows
 
 
-def require_success(rows: list[dict[str, Any]]) -> None:
+def _relative(path: object) -> str:
+    """Models may address a listed file from the workspace root."""
+    text = path if isinstance(path, str) else ""
+    return text.removeprefix(f"{WORKSPACE}/").removeprefix("./")
+
+
+def require_success(
+    rows: list[dict[str, Any]], sources: Sequence[str] = (repository.FIXTURE_SOURCE,)
+) -> str:
+    """Return the one edited file."""
     match rows:
         case [
             {"type": "idle", "outcome": "succeeded"},
@@ -118,7 +134,7 @@ def require_success(rows: list[dict[str, Any]]) -> None:
                         "name": "shell",
                         "state": {
                             "status": "completed",
-                            "input": {"command": "sh test.sh"},
+                            "input": {"command": repository.TEST_COMMAND},
                             "metadata": {"exit": code, "truncated": False},
                             "content": [{"type": "text", "text": "PASS"}],
                         },
@@ -132,14 +148,14 @@ def require_success(rows: list[dict[str, Any]]) -> None:
                         "name": "edit",
                         "state": {
                             "status": "completed",
-                            "input": {"path": "answer.txt"},
+                            "input": {"path": edited},
                         },
                     }
                 ],
             },
             {"type": "user"},
-        ] if type(code) is int and code == 0:
-            return
+        ] if _relative(edited) in sources and type(code) is int and code == 0:
+            return _relative(edited)
         case _:
             raise OSError("Expected a completed edit and successful test")
 
@@ -251,7 +267,7 @@ class Agent:
 
     def _receive(self, connection: subprocess.Popen[bytes]) -> bytes:
         pipe = BufferedReader(Pipe(connection, self.process))
-        line = pipe.readline(MAX_REQUEST)
+        line = pipe.readline(repository.MAX_REQUEST)
         try:
             headers = parse_headers(pipe)
             length = int(headers["Content-Length"] or 0)
@@ -260,7 +276,7 @@ class Agent:
         if (
             line != b"POST /v1/chat/completions HTTP/1.1\r\n"
             or "Authorization" in headers
-            or not 0 < length <= MAX_REQUEST
+            or not 0 < length <= repository.MAX_REQUEST
         ):
             raise OSError("Unexpected model request")
         body = pipe.read(length)
@@ -300,7 +316,9 @@ class Agent:
 
 
 @contextmanager
-def server(worker: Worker) -> Generator[Agent]:
+def server(
+    worker: Worker, sources: Sequence[str] = (repository.FIXTURE_SOURCE,)
+) -> Generator[Agent]:
     """Start the pinned executable. The launch must have mounted its image."""
     digest = worker.run(("sha256sum", EXECUTABLE)).decode()
     if digest.split()[:1] != [SHA256]:
@@ -308,7 +326,7 @@ def server(worker: Worker) -> Generator[Agent]:
     password = secrets.token_urlsafe()
     with worker.stream(("sh", "-c", _START)) as process:
         # Pass both through stdin to keep them out of host process listings.
-        _send(process, f"{password}\n{json.dumps(config())}\n".encode())
+        _send(process, f"{password}\n{json.dumps(config(sources))}\n".encode())
         pipe = BufferedReader(Pipe(process, process))
         pid = pipe.readline(16).decode().strip()
         if not re.fullmatch("[1-9][0-9]*", pid):
@@ -325,7 +343,12 @@ def server(worker: Worker) -> Generator[Agent]:
             agent.kill()
 
 
-def repair(agent: Agent, text: str, model: Callable[[bytes], bytes]) -> None:
+def repair(
+    agent: Agent,
+    text: str,
+    model: Callable[[bytes], bytes],
+    sources: Sequence[str] = (repository.FIXTURE_SOURCE,),
+) -> str:
     """Require the recorded edit and test. Only its three turns are supported."""
     path = agent.exchange(text, 3, model)
-    require_success(messages(agent.api, path, "succeeded"))
+    return require_success(messages(agent.api, path, "succeeded"), sources)
