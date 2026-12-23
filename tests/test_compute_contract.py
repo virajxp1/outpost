@@ -21,6 +21,7 @@ from outpost.kernel.compute import (
     MAX_DEADLINE_SECONDS,
     SESSION_LABEL,
     WORKER_RUNTIME,
+    ComputeAdapter,
     ComputeError,
     Machine,
     WorkerBootstrap,
@@ -78,14 +79,26 @@ class FakeDockerCloud:
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
         self.containers: dict[str, dict[str, object]] = {}
+        self.pending: list[tuple[int, str, dict[str, str]]] = []
         self.ambiguous_next = False
+        self.ps_calls = 0
 
     def seed(self, name: str, labels: dict[str, str]) -> None:
         cid = hashlib.sha256(f"{name}:{len(self.containers)}".encode()).hexdigest()
         self.containers[cid] = {"name": name, "labels": dict(labels)}
 
+    def seed_later(self, name: str, labels: dict[str, str], *, after_ps: int) -> None:
+        self.pending.append((after_ps, name, labels))
+
     def names(self) -> set[str]:
         return {cast(str, info["name"]) for info in self.containers.values()}
+
+    def _settle(self) -> None:
+        self.ps_calls += 1
+        ready = [item for item in self.pending if self.ps_calls >= item[0]]
+        self.pending = [item for item in self.pending if self.ps_calls < item[0]]
+        for _, delayed_name, delayed_labels in ready:
+            self.seed(delayed_name, delayed_labels)
 
     def run(
         self, args: list[str], **kwargs: object
@@ -116,6 +129,7 @@ class FakeDockerCloud:
                 raise subprocess.TimeoutExpired(args, 1, output=b"private")
             return subprocess.CompletedProcess(args, 0, cid.encode())
         if operation == "ps":
+            self._settle()
             filters = [
                 arg.removeprefix("--filter=label=")
                 for arg in rest
@@ -159,6 +173,7 @@ class FakeGceCloud:
         self.ambiguous_next = False
         self.fail_bootstrap: Exception | None = None
         self.public_reply = False
+        self.omit_labels_reply = False
 
     def seed(
         self,
@@ -189,9 +204,8 @@ class FakeGceCloud:
         self.inserts.append((project, zone, name, stored))
         if (project, zone, name) in self.instances:
             raise RuntimeError("already exists")
-        row = {
+        row: dict[str, object] = {
             "name": name,
-            "labels": stored.get("labels"),
             "networkInterfaces": [
                 {
                     "networkIP": "10.0.0.5",
@@ -203,6 +217,8 @@ class FakeGceCloud:
                 }
             ],
         }
+        if not self.omit_labels_reply:
+            row["labels"] = stored.get("labels")
         self.instances[(project, zone, name)] = row
         if self.ambiguous_next:
             self.ambiguous_next = False
@@ -228,14 +244,8 @@ class FakeGceCloud:
             raise failure
 
 
-class ContractAdapter(Protocol):
-    def create(self, session_id: str) -> Machine: ...
-    def list(self, session_id: str | None = None) -> list[Machine]: ...
-    def delete(self, session_id: str) -> None: ...
-
-
 class ContractHarness(Protocol):
-    adapter: ContractAdapter
+    adapter: ComputeAdapter
 
     def seed(self, name: str, labels: dict[str, str]) -> None: ...
     def raw_names(self) -> set[str]: ...
@@ -247,7 +257,7 @@ class DockerHarness:
         self.cloud = FakeDockerCloud()
         monkeypatch.setenv("DOCKER_HOST", HOST)
         monkeypatch.setattr(subprocess, "run", self.cloud.run)
-        self.adapter: ContractAdapter = Docker(installation_id=INSTALLATION)
+        self.adapter: ComputeAdapter = Docker(installation_id=INSTALLATION)
 
     def seed(self, name: str, labels: dict[str, str]) -> None:
         self.cloud.seed(name, labels)
@@ -263,7 +273,7 @@ class GceHarness:
     def __init__(self) -> None:
         self.cloud = FakeGceCloud()
         self.policy = make_policy()
-        self.adapter: ContractAdapter = Gce(self.policy, self.cloud)
+        self.adapter: ComputeAdapter = Gce(self.policy, self.cloud)
 
     def seed(self, name: str, labels: dict[str, str]) -> None:
         self.cloud.seed(
@@ -292,6 +302,7 @@ def harness(
 # COMPUTE-1
 def test_contract_create_list_delete(harness: ContractHarness) -> None:
     adapter = harness.adapter
+    assert isinstance(adapter, ComputeAdapter)
     machine = adapter.create(SESSION)
     assert machine.installation_id == INSTALLATION
     assert machine.session_id == SESSION
@@ -423,6 +434,18 @@ def test_docker_contract_uses_isolated_canonical_container(
     ]
     assert delete_list
     assert f"--filter=label={INSTALLATION_LABEL}={INSTALLATION}" in delete_list[-1]
+
+
+# COMPUTE-1 COMPUTE-2
+def test_docker_delete_waits_for_ambiguous_create_to_materialize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = DockerHarness(monkeypatch)
+    name = machine_name(INSTALLATION, SESSION)
+    service.cloud.seed_later(name, labels_for(INSTALLATION, SESSION), after_ps=3)
+    service.adapter.delete(SESSION)
+    assert service.adapter.list() == []
+    assert service.raw_names() == set()
 
 
 # COMPUTE-2
@@ -594,6 +617,60 @@ def test_gce_rejects_public_address_in_create_reply() -> None:
     assert cloud.inserts and len(cloud.inserts) == 1
 
 
+# COMPUTE-3
+def test_gce_rejects_create_reply_without_contract_labels() -> None:
+    cloud = FakeGceCloud()
+    cloud.omit_labels_reply = True
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    with pytest.raises(ComputeError):
+        adapter.create(SESSION)
+    name = machine_name(INSTALLATION, SESSION)
+    assert cloud.deletes == [(policy.project, policy.zone, name)]
+    assert adapter.list() == []
+    assert len(cloud.inserts) == 1
+
+
+# COMPUTE-3
+def test_gce_delete_removes_owned_instance_with_public_address() -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    name = machine_name(INSTALLATION, SESSION)
+    cloud.seed(
+        policy.project,
+        policy.zone,
+        name,
+        {INSTALLATION_LABEL: INSTALLATION, SESSION_LABEL: SESSION},
+        public=True,
+    )
+    with pytest.raises(ComputeError):
+        adapter.list()
+    adapter.delete(SESSION)
+    assert cloud.deletes == [(policy.project, policy.zone, name)]
+    assert adapter.list() == []
+
+
+# COMPUTE-3
+def test_gce_public_instance_does_not_block_other_session() -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    cloud.seed(
+        policy.project,
+        policy.zone,
+        machine_name(INSTALLATION, SESSION),
+        {INSTALLATION_LABEL: INSTALLATION, SESSION_LABEL: SESSION},
+        public=True,
+    )
+    other = adapter.create(OTHER_SESSION)
+    assert other.session_id == OTHER_SESSION
+    adapter.delete(OTHER_SESSION)
+    assert adapter.list(OTHER_SESSION) == []
+    adapter.delete(SESSION)
+    assert adapter.list() == []
+
+
 # COMPUTE-4
 def test_bootstrap_payload_is_private_and_pinned(
     caplog: pytest.LogCaptureFixture,
@@ -601,6 +678,8 @@ def test_bootstrap_payload_is_private_and_pinned(
     job = make_job()
     encoded = job.encode()
     parsed = main.Job.model_validate_json(encoded)
+    assert issubclass(main.Job, WorkerBootstrap)
+    assert isinstance(parsed, WorkerBootstrap)
     assert parsed.token.get_secret_value() == TOKEN
     assert parsed.address == "127.0.0.1"
     assert parsed.pin == PIN

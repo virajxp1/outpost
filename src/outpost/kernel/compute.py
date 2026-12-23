@@ -12,16 +12,15 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 INSTALLATION_LABEL = "outpost-installation"
 SESSION_LABEL = "outpost-session"
-LABEL_KEYS = frozenset((INSTALLATION_LABEL, SESSION_LABEL))
 MAX_DEADLINE_SECONDS = 8 * 60 * 60
 WORKER_RUNTIME = "outpost.worker.main"
 _SESSION = re.compile(r"[0-9a-f]{32}")
 _INSTALLATION = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_COMMIT = re.compile(r"[0-9a-f]{40}")
-_PIN = re.compile(r"[0-9a-f]{64}")
-_PRIVATE = tuple(
-    IPv4Network(network)
-    for network in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+LOOPBACK = IPv4Network("127.0.0.0/8")
+PRIVATE_NETWORKS = (
+    IPv4Network("10.0.0.0/8"),
+    IPv4Network("172.16.0.0/12"),
+    IPv4Network("192.168.0.0/16"),
 )
 
 
@@ -78,14 +77,17 @@ def parse_machine_labels(
     }
 
 
-def is_private_address(value: object) -> bool:
+def is_private_address(value: object, *, allow_loopback: bool = True) -> bool:
     if not isinstance(value, str):
         return False
     try:
         address = IPv4Address(value)
     except ValueError:
         return False
-    return any(address in network for network in _PRIVATE)
+    networks = (
+        PRIVATE_NETWORKS if not allow_loopback else (LOOPBACK,) + PRIVATE_NETWORKS
+    )
+    return any(address in network for network in networks)
 
 
 @dataclass(frozen=True)
@@ -118,7 +120,7 @@ class ComputeAdapter(Protocol):
 
 
 class WorkerBootstrap(BaseModel):
-    """Private L11 worker input. Reveal the token only through encode()."""
+    """Shared private L11 worker job. Reveal the token only through encode()."""
 
     model_config = ConfigDict(
         strict=True,

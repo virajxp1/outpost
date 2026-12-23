@@ -144,9 +144,11 @@ No publisher consumes this queue.
 The shared [compute contract](../../src/outpost/kernel/compute.py) defines
 idempotent create, list and delete for one machine per session, with durable
 installation and session labels, deterministic naming and deletion of absent
-machines as a safe no-op. The [Docker adapter](../../src/outpost/adapters/compute/docker.py)
-and the [GCE adapter](../../src/outpost/adapters/compute/gce.py) both run the
-same contract tests.
+machines as a safe no-op. It also owns the shared private-address rules and
+the single L11 worker job schema used by the worker process. The
+[Docker adapter](../../src/outpost/adapters/compute/docker.py) and the
+[GCE adapter](../../src/outpost/adapters/compute/gce.py) both run the same
+contract tests.
 
 The GCE adapter requires an explicit policy for a dedicated project, private
 network and subnet, pinned image and provider-enforced deletion deadline. It

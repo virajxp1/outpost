@@ -6,20 +6,21 @@ not make live GCP calls or hold credentials.
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from ipaddress import IPv4Address, IPv4Network
+from dataclasses import replace
 from typing import Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from outpost.kernel.compute import (
-    MAX_DEADLINE_SECONDS,
     WORKER_RUNTIME,
     ComputeError,
     Machine,
     WorkerBootstrap,
+    is_private_address,
     labels_for,
     machine_name,
     parse_machine_labels,
+    require_deadline_seconds,
     require_installation_id,
     require_session_id,
 )
@@ -27,10 +28,6 @@ from outpost.kernel.compute import (
 _PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
 _ZONE = re.compile(r"[a-z]+-[a-z]+[0-9]+-[a-z]")
 _INSTANCE = re.compile(r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?")
-_PRIVATE = tuple(
-    IPv4Network(network)
-    for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
-)
 
 
 class GceError(ComputeError):
@@ -59,7 +56,7 @@ class GcePolicy(BaseModel):
     image: str
     network: str
     subnet: str
-    deadline_seconds: int = Field(gt=0, le=MAX_DEADLINE_SECONDS)
+    deadline_seconds: int
     machine_type: str = "e2-medium"
 
     @field_validator("installation_id")
@@ -88,6 +85,14 @@ class GcePolicy(BaseModel):
     @classmethod
     def resource(cls, value: str) -> str:
         return _identifier(value, "resource")
+
+    @field_validator("deadline_seconds")
+    @classmethod
+    def deadline(cls, value: int) -> int:
+        try:
+            return require_deadline_seconds(value)
+        except ComputeError:
+            raise ValueError("invalid deletion deadline") from None
 
 
 class GceTransport(Protocol):
@@ -138,16 +143,14 @@ def _private_address(row: Mapping[str, object]) -> str | None:
         return None
     if not isinstance(raw_ip, str):
         raise GceError("malformed network address")
-    try:
-        address = IPv4Address(raw_ip)
-    except ValueError:
-        raise GceError("malformed network address") from None
-    if not any(address in network for network in _PRIVATE):
+    if not is_private_address(raw_ip, allow_loopback=False):
         raise GceError("instance address is not private")
-    return str(address)
+    return raw_ip
 
 
-def _machine_from_row(row: Mapping[str, object], policy: GcePolicy) -> Machine | None:
+def _machine_from_row(
+    row: Mapping[str, object], policy: GcePolicy, *, check_address: bool = True
+) -> Machine | None:
     raw_labels = row.get("labels")
     if not isinstance(raw_labels, Mapping):
         return None
@@ -166,7 +169,7 @@ def _machine_from_row(row: Mapping[str, object], policy: GcePolicy) -> Machine |
         installation_id=policy.installation_id,
         session_id=session_id,
         labels=labels,
-        private_address=_private_address(row),
+        private_address=_private_address(row) if check_address else None,
     )
 
 
@@ -183,7 +186,9 @@ class Gce:
         except ComputeError:
             raise GceError("invalid session ID") from None
 
-    def _owned(self, session_id: str | None = None) -> list[Machine]:
+    def _owned(
+        self, session_id: str | None = None, *, check_addresses: bool = True
+    ) -> list[Machine]:
         try:
             listed: object = self._transport.list_instances(
                 self._policy.project, self._policy.zone
@@ -198,11 +203,14 @@ class Gce:
         for raw in cast(Sequence[object], listed):
             if not isinstance(raw, Mapping):
                 raise GceError("malformed instance list")
-            machine = _machine_from_row(cast(Mapping[str, object], raw), self._policy)
+            row = cast(Mapping[str, object], raw)
+            machine = _machine_from_row(row, self._policy, check_address=False)
             if machine is None:
                 continue
             if session_id is not None and machine.session_id != session_id:
                 continue
+            if check_addresses:
+                machine = replace(machine, private_address=_private_address(row))
             machines.append(machine)
         return sorted(machines, key=lambda item: (item.name, item.session_id))
 
@@ -267,18 +275,17 @@ class Gce:
         expected: dict[str, str],
     ) -> Machine:
         policy = self._policy
-        if reply.get("name", name) != name:
+        if reply.get("name") != name:
             raise GceError("unexpected instance name")
         raw_labels = reply.get("labels")
-        if raw_labels is not None:
-            if not isinstance(raw_labels, Mapping):
-                raise GceError("malformed instance reply")
-            owned = parse_machine_labels(
-                cast(Mapping[str, object], raw_labels),
-                policy.installation_id,
-            )
-            if owned is None or owned[0] != session:
-                raise GceError("unexpected instance labels")
+        if not isinstance(raw_labels, Mapping):
+            raise GceError("malformed instance reply")
+        owned = parse_machine_labels(
+            cast(Mapping[str, object], raw_labels),
+            policy.installation_id,
+        )
+        if owned is None or owned[0] != session or owned[1] != expected:
+            raise GceError("unexpected instance labels")
         private_address = _private_address(reply)
         return Machine(
             name=name,
@@ -323,16 +330,16 @@ class Gce:
     def delete(self, session_id: str) -> None:
         session = self._session_id(session_id)
         policy = self._policy
-        for machine in self._owned(session):
+        for machine in self._owned(session, check_addresses=False):
             try:
                 self._transport.delete_instance(
                     policy.project, policy.zone, machine.name
                 )
             except Exception:
-                remaining = self._owned(session)
+                remaining = self._owned(session, check_addresses=False)
                 if any(item.name == machine.name for item in remaining):
                     raise GceError("instance deletion failed") from None
-        if self._owned(session):
+        if self._owned(session, check_addresses=False):
             raise GceError("instance removal could not be confirmed")
 
     def _failed_bootstrap(
@@ -375,6 +382,3 @@ class Gce:
             if isinstance(error, Exception):
                 raise GceError("worker bootstrap failed") from None
             raise
-
-
-GCE = Gce

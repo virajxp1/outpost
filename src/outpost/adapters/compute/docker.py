@@ -114,10 +114,15 @@ def local_host(*, timeout: float = 15) -> str:
     return host
 
 
+def _session_id(session_id: str) -> str:
+    try:
+        return require_session_id(session_id)
+    except ComputeError:
+        raise DockerError("invalid session ID") from None
+
+
 def _session_label(session_id: str) -> str:
-    if not re.fullmatch("[0-9a-f]{32}", session_id):
-        raise DockerError("invalid session ID")
-    return f"outpost.session={session_id}"
+    return f"outpost.session={_session_id(session_id)}"
 
 
 def require_images() -> None:
@@ -208,16 +213,9 @@ class Docker:
             )
         return sorted(machines, key=lambda item: (item.name, item.session_id))
 
-    @staticmethod
-    def _valid_session(session_id: str) -> str:
-        try:
-            return require_session_id(session_id)
-        except ComputeError:
-            raise DockerError("invalid session ID") from None
-
     def create(self, session_id: str) -> Machine:
         """Create or return the session's isolated container idempotently."""
-        session = self._valid_session(session_id)
+        session = _session_id(session_id)
         existing = self._machines(session)
         if len(existing) > 1:
             raise DockerError("duplicate compute resources")
@@ -264,12 +262,12 @@ class Docker:
         )
 
     def list(self, session_id: str | None = None) -> list[Machine]:
-        session = self._valid_session(session_id) if session_id is not None else None
+        session = _session_id(session_id) if session_id is not None else None
         return self._machines(session)
 
     def delete(self, session_id: str) -> None:
-        session = self._valid_session(session_id)
-        self._cleanup(self._labels(session), uncertain=False)
+        session = _session_id(session_id)
+        self._cleanup(self._labels(session), uncertain=True)
 
     def _cleanup(self, labels: tuple[str, ...], *, uncertain: bool) -> None:
         containers = self._list(labels)

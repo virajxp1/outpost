@@ -22,6 +22,7 @@ from outpost.kernel.tasks import TaskRequest
 from outpost.worker import main
 
 SID = "5" * 32
+PIN = "b" * 64
 JOB = Assignment(1, SID, "team/repo", "a" * 40)
 REQUEST = TaskRequest(
     repository="team/repo", prompt="private é", time_limit_seconds=9, budget_cents=9
@@ -40,7 +41,7 @@ sys.exit(int(sys.argv[3]))
 
 def launch(path: Path, *, seconds: str, code: str = "0") -> LocalCompute:
     command = (sys.executable, "-c", _RECORD, str(path), seconds, code)
-    compute = LocalCompute(lambda: ("127.0.0.1", 7), "pin", command=command)
+    compute = LocalCompute(lambda: ("127.0.0.1", 7), PIN, command=command)
     compute.launch(JOB, REQUEST, SecretStr("session-token"))
     until(path.exists)
     return compute
@@ -69,7 +70,7 @@ def test_private_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert job == dict(
         address="127.0.0.1",
         port=7,
-        pin="pin",
+        pin=PIN,
         number=1,
         session_id=SID,
         token="session-token",
@@ -87,7 +88,7 @@ def test_live_model_launch(tmp_path: Path) -> None:
     command = (sys.executable, "-c", _RECORD, str(tmp_path / "job"), "0", "0")
     compute = LocalCompute(
         lambda: ("127.0.0.1", 7),
-        "pin",
+        PIN,
         command=command,
         live_model="vendor/model",
     )
@@ -138,7 +139,7 @@ def test_delete(
 # WORKER-7
 # CANARY-3
 def test_close_retries_only_failed_sessions() -> None:
-    compute = LocalCompute(lambda: ("", 0), "")
+    compute = LocalCompute(lambda: ("127.0.0.1", 7), PIN)
     other = "6" * 32
     with patch.object(local.subprocess, "Popen"), patch.object(local, "Docker") as fake:
         compute.launch(JOB, REQUEST, SecretStr("first"))
@@ -197,7 +198,7 @@ def test_worker_requests() -> None:
     job = main.Job(
         address="127.0.0.1",
         port=7,
-        pin="pin",
+        pin=PIN,
         number=1,
         session_id=SID,
         token=SecretStr("session-token"),
@@ -211,7 +212,7 @@ def test_worker_requests() -> None:
             assert send.call_args.args == (
                 "127.0.0.1",
                 7,
-                "pin",
+                PIN,
                 method,
                 path,
                 "session-token",
@@ -241,7 +242,7 @@ def test_worker_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     job = dict(
         address="127.0.0.1",
         port=7,
-        pin="",
+        pin=PIN,
         number=1,
         session_id=SID,
         token="session-token",
