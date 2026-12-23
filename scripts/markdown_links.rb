@@ -7,6 +7,7 @@ require "uri"
 
 module MarkdownLinks
   PYTHON_SCAN = <<~'PY'.freeze
+    import bisect
     import json
     import sys
 
@@ -14,32 +15,63 @@ module MarkdownLinks
 
     text = sys.stdin.read()
     lines = text.splitlines()
-    common_tokens = MarkdownIt("commonmark").parse(text)
-    paragraph_inlines = []
-    in_paragraph = False
-    for token in common_tokens:
-        if token.type == "paragraph_open":
-            in_paragraph = True
-        elif token.type == "paragraph_close":
-            in_paragraph = False
-        elif token.type == "inline" and in_paragraph and token.map:
-            paragraph_inlines.append(token)
 
-    def table_allowed(header_index):
-        header = " ".join(lines[header_index].split()) if header_index < len(lines) else ""
-        if not header:
-            return True
-        for token in paragraph_inlines:
-            start, end = token.map
-            if not start <= header_index < end:
+    def multiline_code_span_lines(content):
+        starts = [0]
+        for index, character in enumerate(content):
+            if character == "\n":
+                starts.append(index + 1)
+
+        def line_of(offset):
+            return bisect.bisect_right(starts, offset) - 1
+
+        covered = set()
+        length = len(content)
+        index = 0
+        while index < length:
+            character = content[index]
+            if character == "\\":
+                if index + 1 < length and content[index + 1] != "\n":
+                    index += 2
+                else:
+                    index += 1
                 continue
-            for child in token.children or []:
-                if child.type != "code_inline":
+            if character != "`":
+                index += 1
+                continue
+            run_end = index
+            while run_end < length and content[run_end] == "`":
+                run_end += 1
+            run = run_end - index
+            search = run_end
+            closing = None
+            while search < length:
+                if content[search] != "`":
+                    search += 1
                     continue
-                content = " ".join(child.content.split())
-                if header in content:
-                    return False
-        return True
+                candidate_end = search
+                while candidate_end < length and content[candidate_end] == "`":
+                    candidate_end += 1
+                if candidate_end - search == run:
+                    closing = candidate_end
+                    break
+                search = candidate_end
+            if closing is None:
+                index = run_end
+                continue
+            first_line = line_of(index)
+            last_line = line_of(closing - 1)
+            if last_line > first_line:
+                covered.update(range(first_line, last_line + 1))
+            index = closing
+        return covered
+
+    protected_source_lines = set()
+    for token in MarkdownIt("commonmark").parse(text):
+        if token.type == "inline" and token.map and token.content:
+            base = token.map[0]
+            for offset in multiline_code_span_lines(token.content):
+                protected_source_lines.add(base + offset)
 
     def token_text(tokens):
         parts = []
@@ -105,31 +137,45 @@ module MarkdownLinks
         return found
 
     tables = []
-    table_links = []
-    accepted_ranges = []
+    links = []
     hidden_lines = set()
+
     current = None
     section = None
     row = None
     row_links = []
     cell_index = -1
+    suppressed_table = False
     for token in MarkdownIt("commonmark").enable("table").parse(text):
-        if token.map and (
-            token.type == "fence"
+        if token.map and not suppressed_table and (
+            token.type in ("fence", "code_block")
             or (token.type == "html_block" and token.content.lstrip().startswith("<!--"))
         ):
             hidden_lines.update(range(token.map[0] + 1, token.map[1] + 1))
+
+        if token.type == "table_close":
+            if not suppressed_table and current is not None:
+                tables.append(current)
+            current = None
+            section = None
+            row = None
+            row_links = []
+            cell_index = -1
+            suppressed_table = False
+            continue
+        if suppressed_table:
+            continue
         if token.type == "table_open":
+            if token.map and token.map[0] in protected_source_lines:
+                suppressed_table = True
+                hidden_lines.update(range(token.map[0] + 1, token.map[1] + 1))
+                current = None
+                continue
             current = {
                 "line": (token.map[0] + 1) if token.map else 1,
                 "header": [],
                 "rows": [],
             }
-            allowed = table_allowed(token.map[0]) if token.map else True
-            if allowed and token.map:
-                accepted_ranges.append((token.map[0], token.map[1]))
-            if not allowed:
-                current = False
         elif token.type == "thead_open":
             section = "head"
         elif token.type == "tbody_open":
@@ -145,40 +191,29 @@ module MarkdownLinks
             if row is not None:
                 cell_index += 1
                 row["cells"].append("")
-        elif token.type == "inline" and row is not None:
-            if current is not False:
+        elif token.type == "inline":
+            if row is not None and current is not None:
                 row["cells"][cell_index] = token.content.strip()
                 row_links.extend(
                     collect_links(token.children or [], row["line"], row["line"], cell_index)
                 )
+            elif current is None and token.map:
+                start, end = token.map
+                links.extend(
+                    collect_links(token.children or [], start + 1, end, None)
+                )
         elif token.type == "tr_close":
-            if current is not False and row is not None:
+            if current is not None and row is not None:
                 if section == "head":
                     current["header"] = row["cells"]
-                    table_links.extend(row_links)
+                    links.extend(row_links)
                 else:
                     current["rows"].append(row)
-                    table_links.extend(row_links)
+                    links.extend(row_links)
             row = None
             row_links = []
             cell_index = -1
-        elif token.type == "table_close":
-            if current is not False and current is not None:
-                tables.append(current)
-            current = None
-            section = None
 
-    links = []
-    for token in common_tokens:
-        if token.type != "inline" or not token.map:
-            continue
-        start, end = token.map
-        if any(start < range_end and end > range_start for range_start, range_end in accepted_ranges):
-            continue
-        links.extend(
-            collect_links(token.children or [], start + 1, end, None)
-        )
-    links.extend(table_links)
     print(
         json.dumps(
             {

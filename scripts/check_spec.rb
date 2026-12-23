@@ -107,10 +107,10 @@ module SpecLinks
     test_files = {}
     documents.each do |doc, _doc_name, _source, scan|
       scan.fetch(:links).each do |link|
-        resolved = resolve_test_link(doc, link.fetch("href"), root)
-        next unless resolved
+        resolution = resolve_link(doc, link.fetch("href"), root)
+        file = resolution.fetch(:test_file)
+        next unless file
 
-        _relative, file = resolved
         test_files[file.to_s] = file if file.file?
       end
     end
@@ -172,13 +172,12 @@ module SpecLinks
     resolved = []
     links.each do |link|
       cell = link["cell"]
-      path = MarkdownLinks.href_path(link.fetch("href"))
-      verification_paths << path if cell == 2 && path
-      relative = validate_link(
+      resolution = validate_link(
         link.fetch("label"), link.fetch("href"), doc, root, location,
         errors, contents, require_test_name: cell == 2
       )
-      resolved << [cell, relative] if relative
+      verification_paths << resolution.fetch(:path) if cell == 2 && resolution.fetch(:path)
+      resolved << [cell, resolution.fetch(:relative)] if resolution.fetch(:relative)
     end
 
     requirement = MarkdownLinks.plain_id(cells[0])
@@ -213,20 +212,21 @@ module SpecLinks
   def self.validate_link(
     label, href, doc, root, location, errors, contents, require_test_name:
   )
-    resolved = resolve_test_link(doc, href, root)
-    return nil unless resolved
+    resolution = resolve_link(doc, href, root)
+    relative = resolution.fetch(:relative)
+    return resolution unless relative
 
-    relative, test_file = resolved
+    test_file = resolution.fetch(:test_file)
     unless test_file.file?
       errors << "#{location}: missing test file #{relative} for '#{label}'"
-      return relative
+      return resolution
     end
-    return relative unless require_test_name
+    return resolution unless require_test_name
 
-    names = label.scan(/(?<![\p{L}\p{N}_])test_[\p{L}\p{N}_]+/).uniq
+    names = label.scan(/(?<![\p{L}\p{N}_])test[\p{L}\p{N}_]*/).uniq
     if names.empty?
       errors << "#{location}: #{relative} link '#{label}' names no test"
-      return relative
+      return resolution
     end
 
     definitions_list = test_definitions(test_file, contents)
@@ -235,7 +235,7 @@ module SpecLinks
 
       errors << "#{location}: #{relative} has no test #{name}"
     end
-    relative
+    resolution
   end
 
   def self.requirement_header?(cells)
@@ -246,14 +246,14 @@ module SpecLinks
       cells[2].strip.downcase == "verification"
   end
 
-  def self.resolve_test_link(doc, href, root)
+  def self.resolve_link(doc, href, root)
     path = MarkdownLinks.href_path(href)
-    return nil unless path
+    return { path: nil, relative: nil, test_file: nil } unless path
 
     relative = test_relative(doc, path, root)
-    return nil unless relative
+    return { path: path, relative: nil, test_file: nil } unless relative
 
-    [relative, root.join(relative)]
+    { path: path, relative: relative, test_file: root.join(relative) }
   end
 
   def self.test_relative(doc, path, root)

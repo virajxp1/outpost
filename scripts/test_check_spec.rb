@@ -22,7 +22,28 @@ valid = template.sub("## What\n", "## What\nCheck the proposed change.\n")
   abort "Rejected #{name}" unless ChangeSpec.validate(body).empty?
 end
 
+indented_evidence = <<~MD
+  ## What
+
+  Change.
+
+  ## Why
+
+  Reason.
+
+  ## Acceptance criteria and verification
+
+      | Criterion | Evidence |
+      | --- | --- |
+      | A | B |
+
+  ## Out of scope
+
+  None.
+MD
+
 {
+  "indented evidence table" => indented_evidence,
   "missing body" => nil,
   "untouched template" => template,
   "quoted example" => "~~~\n#{valid}~~~",
@@ -402,6 +423,52 @@ check_spec_links(
   "non-ASCII test name",
   spec.sub("[test_four](../../tests/test_example.py)") { "[test_café](../../tests/test_example.py)" },
   tests + "\n\ndef test_café():\n    pass\n"
+)
+check_spec_links(
+  "test names without underscores",
+  spec.sub("[test_four](../../tests/test_example.py)") do
+    "[test1 and testVersion](../../tests/test_example.py)"
+  end,
+  tests + "\n\ndef test1():\n    pass\n\n\ndef testVersion():\n    pass\n"
+)
+check_spec_links(
+  "unmatched backticks across table rows",
+  spec.sub(
+    "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |"
+  ) do
+    "| EX-2 | Uses `a | [test_four](../../tests/test_example.py) |\n" \
+      "| EX-3 | Uses b` | [test_five](../../tests/test_example.py) |"
+  end,
+  tests + "\n# EX-3\ndef test_five():\n    pass\n"
+)
+check_spec_links(
+  "prose link immediately before requirement table",
+  "See [broken](../../tests/test_missing.py)\n" + spec,
+  tests,
+  "missing test file tests/test_missing.py"
+)
+check_spec_links(
+  "preceding code span equal to table header",
+  "Use `| ID | Behavior | Verification |`\n" + spec,
+  tests
+)
+check_spec_links(
+  "requirement table after multiline code span",
+  "Use `example\nend`\n" + spec,
+  tests
+)
+blockquoted_code_span = <<~MD
+  > Use `example
+  > | ID | Behavior | Verification |
+  > | --- | --- | --- |
+  > | EX-1 | Works | [test_one](../../tests/test_example.py) |
+  > end` in prose.
+MD
+check_spec_links(
+  "blockquoted multiline code span table",
+  blockquoted_code_span,
+  tests,
+  "no requirement table with ID, Behavior and Verification columns"
 )
 
 Dir.mktmpdir do |root|
