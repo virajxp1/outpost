@@ -528,7 +528,7 @@ def test_storage_refuses_damaged_identity_and_linked_state(tmp_path: Path) -> No
 def test_storage_refuses_missing_durable_state(tmp_path: Path) -> None:
     missing_gateway = tmp_path / "missing-gateway"
     storage = CoreStorage.open(missing_gateway)
-    storage.database.touch(mode=0o600)
+    storage.database.write_bytes(b"state")
     rmtree(storage.gateway)
     with pytest.raises(CloudDenied):
         CoreStorage.open(missing_gateway)
@@ -547,6 +547,15 @@ def test_storage_refuses_missing_durable_state(tmp_path: Path) -> None:
     with pytest.raises(CloudDenied):
         CoreStorage.open(backup_root)
     assert backup.is_dir()
+
+
+# CLOUD-5
+def test_open_finishes_fresh_bootstrap(tmp_path: Path) -> None:
+    root = tmp_path / "bootstrap"
+    root.mkdir(mode=0o700)
+    (root / "tasks.db").touch(mode=0o600)
+    storage = CoreStorage.open(root)
+    assert storage.identity.pin and storage.database.exists()
 
 
 # CLOUD-5

@@ -32,7 +32,7 @@ gcloud compute networks subnets create outpost-core \
   --network=outpost --region="$region" --range=10.42.0.0/24
 gcloud compute networks subnets create outpost-workers \
   --network=outpost --region="$region" --range=10.42.1.0/24 \
-  --no-enable-private-google-access
+  --no-enable-private-ip-google-access
 
 gcloud compute routers create outpost-core-router \
   --network=outpost --region="$region"

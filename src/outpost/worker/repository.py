@@ -7,7 +7,7 @@ from pathlib import Path
 from outpost.adapters.compute.devcontainer import DevcontainerError, Snapshot, parse
 from outpost.adapters.git import BundleError, git, index_pack, require_commit
 from outpost.features.bundles import MAX_BASE_BYTES
-from outpost.kernel.validation import SHA1_ID
+from outpost.kernel.validation import PATH_SEGMENT_PATTERN, SHA1_ID
 
 ANSWER = "answer.txt"
 FIXTURE_SOURCE = ANSWER
@@ -25,7 +25,7 @@ MAX_FILES = 40
 MAX_TEXT = 24 << 10
 MAX_REQUEST = 64 << 10
 # Plain names only: no hidden files, options or permission wildcards.
-_PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*")
+_PATH = re.compile(rf"(?:{PATH_SEGMENT_PATTERN}/)*{PATH_SEGMENT_PATTERN}")
 _MODES = ("100644", "100755")
 # Files that would change the agent's own instructions.
 _AGENT = {"agents.md", "claude.md", "context.md", "opencode.json", "opencode.jsonc"}

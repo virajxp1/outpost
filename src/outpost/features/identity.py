@@ -5,7 +5,7 @@ import logging
 import os
 import secrets
 import stat
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
@@ -29,6 +29,10 @@ _log = logging.getLogger(__name__)
 
 class IdentityDenied(Exception):
     """Refuse this gateway identity operation with fixed text."""
+
+
+class IdentityExists(IdentityDenied):
+    """Another opener already created the gateway identity directory."""
 
 
 @dataclass(frozen=True)
@@ -252,17 +256,32 @@ def _staged_identity(folder: Path, *, days: int) -> Generator[tuple[Path, str]]:
                 rmtree(temporary, ignore_errors=True)
 
 
+def _install_staged(
+    temporary: Path,
+    folder: Path,
+    pin: str,
+    error: str,
+    *,
+    on_failure: Callable[[], None] | None = None,
+) -> GatewayIdentity:
+    try:
+        temporary.rename(folder)
+    except OSError:
+        if on_failure is not None:
+            on_failure()
+        raise IdentityDenied(error) from None
+    _sync_parent(folder.parent)
+    return _identity_paths(folder, pin)
+
+
 def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
     """Create one new TLS identity at a fresh owner-only directory."""
     with _staged_identity(folder, days=days) as (temporary, pin):
         if not _missing(folder):
-            raise IdentityDenied("Gateway identity already exists")
-        try:
-            temporary.rename(folder)
-        except OSError:
-            raise IdentityDenied("Could not create gateway identity") from None
-        _sync_parent(folder.parent)
-        return _identity_paths(folder, pin)
+            raise IdentityExists("Gateway identity already exists")
+        return _install_staged(
+            temporary, folder, pin, "Could not create gateway identity"
+        )
 
 
 def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
@@ -271,25 +290,24 @@ def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
         if _missing(folder):
             if not _backups(folder):
                 raise IdentityDenied("Gateway identity is missing")
-            try:
-                temporary.rename(folder)
-            except OSError:
-                raise IdentityDenied("Could not rotate gateway identity") from None
-            _sync_parent(folder.parent)
+            identity = _install_staged(
+                temporary, folder, pin, "Could not rotate gateway identity"
+            )
             _remove_backups(folder)
             _sync_parent(folder.parent)
-            return _identity_paths(folder, pin)
+            return identity
         backup = folder.parent / f".{folder.name}-backup-{secrets.token_hex(4)}"
         try:
             folder.rename(backup)
         except OSError:
             raise IdentityDenied("Could not rotate gateway identity") from None
-        try:
-            temporary.rename(folder)
-        except OSError:
-            _restore_backup(backup, folder)
-            raise IdentityDenied("Could not rotate gateway identity") from None
-        _sync_parent(folder.parent)
+        identity = _install_staged(
+            temporary,
+            folder,
+            pin,
+            "Could not rotate gateway identity",
+            on_failure=lambda: _restore_backup(backup, folder),
+        )
         _remove_backups(folder)
         _sync_parent(folder.parent)
-        return _identity_paths(folder, pin)
+        return identity

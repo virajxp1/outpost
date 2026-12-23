@@ -5,6 +5,8 @@ from hmac import compare_digest
 
 GCP_NAME_ID = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
 GCP_NAME = re.compile(GCP_NAME_ID)
+INSTALLATION_ID = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+INSTALLATION = re.compile(INSTALLATION_ID)
 GCP_PROJECT_ID = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
 GCP_PROJECT = re.compile(GCP_PROJECT_ID)
 GCP_REGION_ID = r"[a-z]+-[a-z]+[0-9]+"
@@ -15,6 +17,7 @@ SHA1 = "[0-9a-f]{40}"
 SHA1_PATTERN = f"^{SHA1}$"
 SHA1_ID = re.compile(SHA1_PATTERN)
 SLUG_SEGMENT_PATTERN = r"[A-Za-z0-9_.-]+"
+PATH_SEGMENT_PATTERN = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
 SLUG_PATTERN = f"{SLUG_SEGMENT_PATTERN}/{SLUG_SEGMENT_PATTERN}"
 SLUG_ANCHORED = f"^{SLUG_PATTERN}$"
 SLUG = re.compile(SLUG_ANCHORED)

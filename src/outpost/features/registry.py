@@ -9,6 +9,7 @@ for owner-approved models.
 import os
 import re
 import socket
+import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv4Network, ip_address
@@ -19,6 +20,7 @@ from urllib.parse import SplitResult, urljoin, urlsplit
 from outpost.features.identity import (
     GatewayIdentity,
     IdentityDenied,
+    IdentityExists,
     create_gateway_identity,
     has_identity_backup,
     load_gateway_identity,
@@ -48,6 +50,8 @@ from outpost.kernel.validation import (
 from outpost.private import (
     private_directory_for_write,
     private_regular,
+    sync_directory,
+    sync_file,
 )
 
 _HOST = re.compile(rf"{GCP_NAME_ID}(?:\.{GCP_NAME_ID})+")
@@ -235,12 +239,14 @@ def _mirrors_have_content(root: Path) -> bool:
 def _has_durable_state(root: Path) -> bool:
     database = root / DATABASE
     try:
-        database.lstat()
-        return True
+        info = database.lstat()
     except FileNotFoundError:
         pass
     except OSError:
         return True
+    else:
+        if info.st_size > 0 or not stat.S_ISREG(info.st_mode):
+            return True
     try:
         if _work_directories(root):
             return True
@@ -268,9 +274,11 @@ def _open_identity(root: Path) -> GatewayIdentity:
             ) from None
         try:
             return create_gateway_identity(folder)
-        except IdentityDenied as error:
+        except IdentityExists:
             if not private_directory_for_write(folder):
-                raise CloudDenied(str(error)) from None
+                raise CloudDenied("Gateway identity already exists") from None
+        except IdentityDenied as error:
+            raise CloudDenied(str(error)) from None
     except OSError:
         raise CloudDenied("Gateway identity directory must be owner-only") from None
     if not private_directory_for_write(folder):
@@ -316,16 +324,19 @@ def _ensure_database(database: Path) -> None:
     try:
         fd = os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
+        try:
+            private_regular(database, writable=True)
+        except OSError:
+            raise CloudDenied("Core database must be a private regular file") from None
         return
     except OSError:
         raise CloudDenied("Cannot create core database") from None
+    os.close(fd)
     try:
-        try:
-            os.fsync(fd)
-        except OSError:
-            raise CloudDenied("Cannot create core database") from None
-    finally:
-        os.close(fd)
+        sync_file(database)
+        sync_directory(database.parent)
+    except OSError:
+        raise CloudDenied("Cannot persist core database") from None
 
 
 def _cloud_identity(operation: Callable[[], GatewayIdentity]) -> GatewayIdentity:
@@ -383,8 +394,8 @@ class CoreStorage:
         resolved, database, mirrors, gateway = cls._layout(
             root, require_mount=require_mount
         )
-        identity = _open_identity(resolved)
         _ensure_database(database)
+        identity = _open_identity(resolved)
         return cls(
             resolved,
             database,

@@ -1,7 +1,6 @@
 """Shared lifecycle contract for disposable Docker and Compute Engine machines."""
 
 import json
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
@@ -11,6 +10,7 @@ from typing import Protocol, runtime_checkable
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from outpost.kernel.validation import (
+    INSTALLATION,
     PIN_ANCHORED,
     SESSION_ANCHORED,
     SESSION_ID,
@@ -22,7 +22,7 @@ SESSION_LABEL = "outpost-session"
 MAX_DEADLINE_SECONDS = 8 * 60 * 60
 CLEANUP_DELAYS = (0.2, 0.5, 1.0)
 WORKER_RUNTIME = "outpost.worker.main"
-_INSTALLATION = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_INSTALLATION = INSTALLATION
 LOOPBACK = IPv4Network("127.0.0.0/8")
 PRIVATE_NETWORKS = (
     IPv4Network("10.0.0.0/8"),
