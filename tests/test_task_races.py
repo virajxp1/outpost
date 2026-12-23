@@ -81,6 +81,7 @@ def test_cancel_claim_race_has_one_serialized_outcome(tmp_path: Path) -> None:
         assert current.session_id == cancelled.session_id == claimed.session_id
 
 
+# TASK-5
 def test_cancel_after_claim_keeps_session_across_reopen(tmp_path: Path) -> None:
     path = tmp_path / "tasks.sqlite"
     engine = core(path, capacity=1)

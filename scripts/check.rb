@@ -4,6 +4,8 @@ require "pathname"
 require "set"
 require "yaml"
 
+require_relative "markdown_links"
+
 if ENV.key?("PR_TITLE") && !ENV["PR_TITLE"].match?(/\A[a-z]+(?:\([^()\s]+\))?!?: \S.*\z/)
   abort "Expected a Conventional Commits title, e.g. docs: explain setup"
 end
@@ -15,17 +17,18 @@ errors = []
 paths.grep(/\.md\z/).each do |file|
   next unless File.file?(file)
 
-  File.foreach(file).with_index(1) do |line, number|
-    line.scan(/\[[^\]]*\]\(([^)\s]+)\)/) do |url,|
-      next if url.match?(%r{\A(?:[a-zA-Z][\w+.-]*:|//|[?#])})
+  scan = MarkdownLinks.scan_document(File.read(file))
+  scan.fetch(:links).each do |link|
+    url = link.fetch("href")
+    path = MarkdownLinks.href_path(url)
+    next unless path
 
-      target = Pathname(file).dirname.join(url.split(/[?#]/).first).cleanpath.to_s
-      next if paths.include?(target) && File.file?(target)
-      next if target == "."
-      next if File.directory?(target) && paths.any? { |path| path.start_with?("#{target}/") }
+    target = MarkdownLinks.resolve(file, path)&.to_s
+    next if target && paths.include?(target) && File.file?(target)
+    next if target == "."
+    next if target && File.directory?(target) && paths.any? { |path| path.start_with?("#{target}/") }
 
-      errors << "#{file}:#{number}: missing tracked link target #{url}"
-    end
+    errors << "#{file}:#{link.fetch("line")}: missing tracked link target #{url}"
   end
 end
 

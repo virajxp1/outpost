@@ -57,7 +57,7 @@ def cli(monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     return fake
 
 
-# DOCKER-1, DOCKER-2
+# DOCKER-1, DOCKER-2, COMPUTE-2
 def test_launch_and_cleanup(cli: FakeDocker) -> None:
     docker = Docker()
     with docker.worker(SESSION) as container:

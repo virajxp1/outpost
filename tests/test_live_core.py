@@ -593,7 +593,7 @@ def test_images_need_arm64_and_a_pull() -> None:
             docker.require_images()
 
 
-# LIVE-3
+# LIVE-3, CLI-14
 def test_serve_command(folder: Path) -> None:
     def run(
         root: Path, stop: Event, ready: Callable[[str], None], *, accept_limits: object

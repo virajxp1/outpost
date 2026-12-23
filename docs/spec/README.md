@@ -21,9 +21,11 @@ without renumbering the rest or reusing their IDs.
 
 ## Example
 
-This fictional example shows how to connect a requirement to a test.
+This fictional example shows how to connect a requirement to a test:
 
-| ID | Behavior | Test name |
+```markdown
+| ID | Behavior | Verification |
 | --- | --- | --- |
-| SEARCH-1 | When a search has no matches, the page displays “No results”. | `SEARCH-1 shows the empty result message` |
-| SEARCH-2 | When a search times out, the page offers a retry. | `SEARCH-2 offers a retry on timeout` |
+| SEARCH-1 | When a search has no matches, the page displays “No results”. | [test_empty_result](../../tests/test_search.py) |
+| SEARCH-2 | When a search times out, the page offers a retry. | [test_timeout_retry](../../tests/test_search.py) |
+```

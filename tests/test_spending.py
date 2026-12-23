@@ -66,7 +66,7 @@ def test_daily_limit_spans_tasks(tmp_path: Path, clock: Clock) -> None:
     assert engine.get(first).state == State.STARTING
 
 
-# SPEND-1
+# SPEND-1, TASK-4
 def test_reserve_rejects_bad_input(engine: TaskEngine, tmp_path: Path) -> None:
     number, session = start(engine)
     for cents in (0, -1, 2**31, True, 1.5):
@@ -231,7 +231,7 @@ def test_ledger_persists_and_v2_database_migrates(tmp_path: Path, clock: Clock) 
     assert migrated.spent_today() == 2
 
 
-# SPEND-2
+# SPEND-2, TASK-4
 def test_claim_waits_while_daily_budget_is_spent(tmp_path: Path, clock: Clock) -> None:
     engine = open_engine(tmp_path / "local.db", clock, capacity=2, daily=10)
     number, session = start(engine, budget=50)
