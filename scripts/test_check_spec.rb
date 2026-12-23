@@ -33,6 +33,10 @@ valid = template.sub("## What\n", "## What\nCheck the proposed change.\n")
   "unclosed comment in backtick fence" => valid.sub(
     "External links.",
     "External links.\n```html\n\n<!-- unclosed\n```"
+  ),
+  "comment marker inside pre block" => valid.sub(
+    "External links.",
+    "External links.\n<pre>\n<!--\n</pre>"
   )
 }.each do |name, body|
   abort "Rejected #{name}" unless ChangeSpec.validate(body).empty?
@@ -206,7 +210,15 @@ check_spec_links(
   "legacy test-name header rejected",
   spec.sub("| ID | Behavior | Verification |", "| ID | Behavior | Test name |"),
   tests,
-  "no requirement table with ID, Behavior and Verification columns"
+  "requirement table header must be ID, Behavior and Verification"
+)
+check_spec_links(
+  "malformed requirement table beside valid table",
+  spec + "\n| ID | Behavior | Verification | Extra |\n" \
+         "| --- | --- | --- | --- |\n" \
+         "| OLD-1 | Stale | None | x |\n",
+  tests,
+  "requirement table header must be ID, Behavior and Verification"
 )
 check_spec_links(
   "parametrized test with colons",
@@ -395,6 +407,21 @@ check_spec_links(
   ),
   tests,
   "requirement EX-2 has an empty Behavior"
+)
+check_spec_links(
+  "comment-only behavior cell",
+  spec.sub(
+    "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |",
+    "| EX-2 | <!-- todo --> | [test_four](../../tests/test_example.py) |"
+  ),
+  tests,
+  "requirement EX-2 has an empty Behavior"
+)
+check_spec_links(
+  "prose verification label",
+  spec.sub("[test_four](../../tests/test_example.py)", "[test the flow](../../tests/test_example.py)"),
+  tests + "\n\ndef test_flow():\n    pass\n",
+  "tests/test_example.py link 'test the flow' names no test"
 )
 check_spec_links(
   "test name inside a string literal",
@@ -783,6 +810,20 @@ Dir.mktmpdir do |root|
   expected = "docs/spec/example.md:#{link_line}: missing test file tests/test_missing.py"
   unless errors.length == 1 && errors[0].include?(expected)
     abort "Wrong reference-link line attribution: #{errors.inspect}"
+  end
+end
+
+Dir.mktmpdir do |root|
+  write_spec_tree(root, spec.sub(
+    "[test_four](../../tests/test_example.py)",
+    "[test_bad](../../tests/test_bad.py)"
+  ), tests)
+  bad_test = File.join(root, "tests/test_bad.py")
+  File.write(bad_test, "# EX-2\ndef broken(:\n    pass\n")
+  errors = SpecLinks.validate(root)
+  expected = "docs/spec/example.md:4: cannot collect tests in tests/test_bad.py"
+  unless errors.length == 1 && errors[0].include?(expected)
+    abort "Wrong broken-test diagnostic: #{errors.inspect}"
   end
 end
 

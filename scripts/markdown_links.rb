@@ -239,6 +239,7 @@ module MarkdownLinks
     links = []
     hidden_lines = set()
     code_lines = set()
+    html_block_lines = set()
     headings = []
 
     current = None
@@ -258,6 +259,8 @@ module MarkdownLinks
             hidden_lines.update(line_range)
             if token.type in ("fence", "code_block"):
                 code_lines.update(line_range)
+            elif token.type == "html_block" and not token.content.lstrip().startswith("<!--"):
+                html_block_lines.update(line_range)
 
         if token.type == "table_close":
             if not suppressed_table and current is not None:
@@ -313,7 +316,7 @@ module MarkdownLinks
                     )
                 heading_tag = None
             if row is not None and current is not None:
-                row["cells"][cell_index] = token.content.strip()
+                row["cells"][cell_index] = token_text(token.children or []).strip()
                 row_links.extend(
                     collect_links(token.children or [], row["line"], row["line"], cell_index)
                 )
@@ -334,7 +337,7 @@ module MarkdownLinks
             row_links = []
             cell_index = -1
 
-    visible_lines = mask_comments(text, code_lines)
+    visible_lines = mask_comments(text, code_lines | html_block_lines)
 
     print(
         json.dumps(
@@ -353,7 +356,8 @@ module MarkdownLinks
   def self.python_command
     @python_command ||= begin
       venv = File.expand_path("../.venv/bin/python", __dir__)
-      if File.executable?(venv)
+      if File.executable?(venv) &&
+         system(venv, "-c", "import markdown_it", out: File::NULL, err: File::NULL)
         [venv]
       else
         ["uv", "run", "--locked", "--extra", "core", "python"]
@@ -361,13 +365,18 @@ module MarkdownLinks
     end
   end
 
-  def self.run_python(script, *args, stdin: nil, error: "Cannot run Python helper")
+  def self.python_output(script, *args, stdin: nil)
     stdout = IO.popen(python_command + ["-c", script, *args], "r+") do |io|
       io.write(stdin) if stdin
       io.close_write
       io.read
     end
-    abort error unless $?.success?
+    [stdout, $?.success?]
+  end
+
+  def self.run_python(script, *args, stdin: nil, error: "Cannot run Python helper")
+    stdout, success = python_output(script, *args, stdin: stdin)
+    abort error unless success
 
     stdout
   end

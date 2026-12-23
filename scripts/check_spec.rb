@@ -110,7 +110,6 @@ module SpecLinks
             plugins=[collector],
         )
     if result not in (0, 5):
-        sys.stderr.write(buffer.getvalue())
         raise SystemExit(result)
     print("__MARKER__" + json.dumps(collector.items))
   PY
@@ -149,13 +148,20 @@ module SpecLinks
     links = scan.fetch(:links)
     links_by_line = Hash.new { |hash, key| hash[key] = [] }
     links.each { |link| links_by_line[link.fetch("line")] << link }
-    requirement_tables = scan.fetch(:tables).select { |table| requirement_header?(table.fetch("header")) }
+    tables = scan.fetch(:tables)
+    requirement_tables = tables.select { |table| requirement_header?(table.fetch("header")) }
+    malformed_tables = tables.select do |table|
+      header = table.fetch("header")
+      !requirement_header?(header) && requirement_like_header?(header)
+    end
     requirement_lines = {}
     requirement_tables.each do |table|
       table.fetch("rows").each { |row| requirement_lines[row.fetch("line")] = true }
     end
 
-    errors = []
+    errors = malformed_tables.map do |table|
+      "#{doc_name}:#{table.fetch("line")}: requirement table header must be ID, Behavior and Verification"
+    end
     links.each do |link|
       next if requirement_lines[link.fetch("line")]
 
@@ -167,7 +173,9 @@ module SpecLinks
     end
 
     if requirement_tables.empty?
-      errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns"
+      if malformed_tables.empty?
+        errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns"
+      end
       return errors
     end
 
@@ -248,9 +256,9 @@ module SpecLinks
   end
 
   def self.test_names(label, definitions = nil)
-    names = label.scan(/(?<![\p{L}\p{N}_])test[\p{L}\p{N}_]*/).uniq
-    names.reject do |name|
-      name == "tests" && !Array(definitions).include?("tests")
+    definitions = Array(definitions)
+    label.scan(/(?<![\p{L}\p{N}_])test[\p{L}\p{N}_]*/).uniq.select do |name|
+      definitions.include?(name) || name.match?(/\Atest(?:_|[A-Z0-9])/)
     end
   end
 
@@ -258,9 +266,9 @@ module SpecLinks
     label, href, doc, root, location, errors, contents, require_test_name:
   )
     resolution = resolve_link(doc, href, root)
+    resolution.test_names = require_test_name ? test_names(label) : []
     relative = resolution.relative
     if relative.nil?
-      resolution.test_names = require_test_name ? test_names(label) : []
       if resolution.path
         target = MarkdownLinks.resolve(doc, resolution.path)
         unless target&.exist?
@@ -272,7 +280,6 @@ module SpecLinks
 
     test_file = resolution.test_file
     unless test_file.file?
-      resolution.test_names = require_test_name ? test_names(label) : []
       errors << "#{location}: missing test file #{relative} for '#{label}'"
       return resolution
     end
@@ -281,6 +288,10 @@ module SpecLinks
     definitions_list = test_definitions(test_file, contents)
     names = test_names(label, definitions_list)
     resolution.test_names = names
+    if definition_error?(test_file, contents)
+      errors << "#{location}: cannot collect tests in #{relative}"
+      return resolution
+    end
     return resolution if names.empty?
 
     names.each do |name|
@@ -297,6 +308,15 @@ module SpecLinks
     cells[0].strip.downcase == "id" &&
       cells[1].strip.downcase == "behavior" &&
       cells[2].strip.downcase == "verification"
+  end
+
+  def self.requirement_like_header?(cells)
+    return false if cells.empty?
+
+    labels = cells.map { |cell| cell.strip.downcase }
+    labels[0] == "id" || labels.any? do |label|
+      ["behavior", "verification", "test name"].include?(label)
+    end
   end
 
   def self.resolve_link(doc, href, root)
@@ -334,8 +354,17 @@ module SpecLinks
     return if files.empty?
 
     @definition_cache ||= {}
+    @definition_errors ||= {}
+    entries = collect_definitions(files.map(&:to_s))
+    if entries.nil?
+      files.each do |file|
+        store_definitions(file, contents, collect_definitions([file.to_s]))
+      end
+      return
+    end
+
     by_path = Hash.new { |hash, key| hash[key] = [] }
-    collect_definitions(files.map(&:to_s)).each do |entry|
+    entries.each do |entry|
       by_path[entry.fetch("path")] << entry.fetch("name")
     end
     files.each do |file|
@@ -344,27 +373,45 @@ module SpecLinks
     end
   end
 
+  def self.store_definitions(file, contents, entries)
+    key = definition_key(file, contents)
+    if entries.nil?
+      @definition_cache[key] = []
+      @definition_errors[key] = true
+      return
+    end
+
+    real = File.realpath(file.to_s)
+    @definition_cache[key] = entries
+      .select { |entry| entry.fetch("path") == real }
+      .map { |entry| entry.fetch("name") }
+      .uniq
+  end
+
   def self.collect_definitions(paths)
-    stdout = MarkdownLinks.run_python(
-      PYTHON_TEST_DEFINITIONS, *paths,
-      error: "Cannot list tests in #{paths.join(", ")}"
-    )
+    stdout, success = MarkdownLinks.python_output(PYTHON_TEST_DEFINITIONS, *paths)
+    return nil unless success
+
     payload = stdout.lines.reverse.find { |line| line.start_with?(DEFINITIONS_MARKER) }
-    abort "Cannot read test definitions" unless payload
+    return nil unless payload
 
     JSON.parse(payload.delete_prefix(DEFINITIONS_MARKER))
+  rescue JSON::ParserError
+    nil
+  end
+
+  def self.definition_error?(test_file, contents)
+    @definition_errors ||= {}
+    @definition_errors[definition_key(test_file, contents)] == true
   end
 
   def self.test_definitions(test_file, contents)
     key = definition_key(test_file, contents)
-    real = File.realpath(test_file.to_s)
     @definition_cache ||= {}
-    @definition_cache[key] ||= begin
-      collect_definitions([test_file.to_s])
-        .select { |entry| entry.fetch("path") == real }
-        .map { |entry| entry.fetch("name") }
-        .uniq
-    end
+    return @definition_cache[key] if @definition_cache.key?(key)
+
+    store_definitions(test_file, contents, collect_definitions([test_file.to_s]))
+    @definition_cache[key]
   end
 
   def self.mentions?(file, requirement, contents)
