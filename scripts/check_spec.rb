@@ -12,15 +12,7 @@ module ChangeSpec
   def self.validate(body)
     sections = {}
     section = nil
-    fence = nil
-    body.to_s.gsub(/<!--.*?(?:-->|\z)/m, "").each_line do |line|
-      if fence
-        fence = nil if line.strip.start_with?(fence)
-        next
-      end
-      fence = line[/^ {0,3}(`{3,}|~{3,})/, 1]
-      next if fence
-
+    MarkdownLinks.live_lines(body.to_s, mask_code: false).each do |_raw, line, _number|
       heading = line.match(/^##\s+(.+)/)
       if heading
         section = heading[1].strip
@@ -45,14 +37,12 @@ module ChangeSpec
   end
 
   def self.complete_row?(row)
-    cells = row.delete_prefix("|").delete_suffix("|").split(/(?<!\\)\|/, -1)
+    cells = MarkdownLinks.row_cells(row)
     cells.size == 2 && cells.all? { |cell| cell.match?(/[[:alnum:]]/) }
   end
 end
 
 module SpecLinks
-  TABLE_ROW = /\A\s*\|/.freeze
-
   def self.validate(root)
     root = Pathname.new(root)
     Dir.glob(root.join("docs/spec/*.md").to_s).sort.flat_map do |file|
@@ -60,18 +50,22 @@ module SpecLinks
       doc_name = doc.relative_path_from(root).to_s
       next [] if doc_name == "docs/spec/README.md"
 
+      errors = []
       requirement_table = false
-      MarkdownLinks.live_lines(File.read(file)).flat_map do |line, number|
-        errors = []
-        stripped = line.strip
-        if stripped.match?(/\A\|\s*ID\s*\|\s*Behavior\s*\|\s*Verification\s*\|\z/i)
+      found_table = false
+      MarkdownLinks.live_lines(File.read(file)).each do |line, masked, number|
+        cells = MarkdownLinks.row_cells(line, masked, 3)
+        if requirement_header?(cells)
           requirement_table = true
-          next []
+          found_table = true
+          next
         end
-        requirement_table = false if requirement_table && !stripped.match?(TABLE_ROW)
-        next [] if requirement_table && stripped.match?(/\A\|[\s:|-]+\|?\z/)
+        if requirement_table && (line.strip.empty? || !masked.include?("|"))
+          requirement_table = false
+        end
+        next if requirement_table && separator_row?(cells)
 
-        MarkdownLinks.local_links(line).each do |label, _url, path|
+        MarkdownLinks.local_links(line, masked).each do |label, _url, path|
           relative = test_relative(doc, path, root)
           next unless relative
 
@@ -89,27 +83,44 @@ module SpecLinks
           end
         end
 
-        if requirement_table && stripped.match?(TABLE_ROW)
-          cells = table_cells(line)
-          requirement = cells[0].to_s.strip
-          unless requirement.empty?
-            verification = cells[2].to_s.strip
-            verification_links = MarkdownLinks.local_links(verification)
-                                         .map { |_label, _url, path| test_relative(doc, path, root) }
-                                         .compact
-            if verification_links.empty?
-              errors << "#{doc_name}:#{number}: requirement #{requirement} has no test link in verification"
-            else
-              existing = verification_links.map { |relative| root.join(relative) }.select(&:file?)
-              if !existing.empty? && existing.none? { |f| mentions?(f, requirement) }
-                errors << "#{doc_name}:#{number}: requirement #{requirement} is not mentioned in any linked test file"
-              end
-            end
+        next unless requirement_table
+
+        row_cells = MarkdownLinks.split_row(line, masked, 3)
+        requirement = MarkdownLinks.plain_id(row_cells[0] ? row_cells[0][0] : "")
+        next if requirement.empty?
+
+        verification = row_cells[2]
+        verification_raw = verification ? verification[0] : ""
+        verification_mask = verification ? verification[1] : ""
+        verification_links = MarkdownLinks.local_links(verification_raw, verification_mask)
+                                        .map { |_label, _url, path| test_relative(doc, path, root) }
+                                        .compact
+        if verification_links.empty?
+          errors << "#{doc_name}:#{number}: requirement #{requirement} has no test link in verification"
+        else
+          existing = verification_links.map { |relative| root.join(relative) }.select(&:file?)
+          if !existing.empty? && existing.none? { |f| mentions?(f, requirement) }
+            errors << "#{doc_name}:#{number}: requirement #{requirement} is not mentioned in any linked test file"
           end
         end
-        errors
       end
+      unless found_table
+        errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns"
+      end
+      errors
     end
+  end
+
+  def self.requirement_header?(cells)
+    return false unless cells.length >= 3
+
+    cells[0].strip.downcase == "id" &&
+      cells[1].strip.downcase == "behavior" &&
+      ["verification", "test name"].include?(cells[2].strip.downcase)
+  end
+
+  def self.separator_row?(cells)
+    !cells.empty? && cells.all? { |cell| cell.match?(/\A:?-+:?\z/) }
   end
 
   def self.test_relative(doc, path, root)
@@ -128,11 +139,6 @@ module SpecLinks
 
   def self.mentions?(file, requirement)
     File.read(file.to_s).match?(/(?<![A-Za-z0-9])#{Regexp.escape(requirement)}(?![A-Za-z0-9])/)
-  end
-
-  def self.table_cells(line)
-    row = line.strip.delete_prefix("|").delete_suffix("|")
-    row.split(/(?<!\\)\|/, 3)
   end
 end
 

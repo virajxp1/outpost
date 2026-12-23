@@ -16,7 +16,7 @@ class _TerminalReporter(Protocol):
 # intentionally skipped tests today, so keep this empty unless a skip is
 # verified as legitimate for every CI environment.
 SKIP_ALLOWLIST: dict[str, str] = {}
-_blocked: list[str] = []
+blocked_nodeids: list[str] = []
 
 
 def _ci_enabled() -> bool:
@@ -32,12 +32,12 @@ def _is_allowlisted(nodeid: str) -> bool:
 
 
 def _record(nodeid: str) -> None:
-    if nodeid not in _blocked:
-        _blocked.append(nodeid)
+    if nodeid not in blocked_nodeids:
+        blocked_nodeids.append(nodeid)
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
-    _blocked.clear()
+    blocked_nodeids.clear()
 
 
 def pytest_collectreport(report: pytest.CollectReport) -> None:
@@ -54,7 +54,7 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if not _ci_enabled():
         return
 
-    unexpected = [nodeid for nodeid in _blocked if not _is_allowlisted(nodeid)]
+    unexpected = [nodeid for nodeid in blocked_nodeids if not _is_allowlisted(nodeid)]
     if not unexpected:
         return
 

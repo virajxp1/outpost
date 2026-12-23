@@ -96,6 +96,33 @@ check_spec_links(
   tests.sub("EX-2", "AUTH-1A")
 )
 check_spec_links(
+  "backticked requirement and test name",
+  spec.sub("| EX-1 |", "| `EX-1` |").sub("[test_one,", "[`test_one`,"),
+  tests
+)
+check_spec_links(
+  "bold requirement ID",
+  spec.sub("| EX-2 |", "| **EX-2** |"),
+  tests
+)
+check_spec_links(
+  "code span containing comment marker",
+  spec.sub("| EX-1 | Works. |", "| EX-1 | Documents `<!--` here. |"),
+  tests
+)
+no_outer = spec.lines.map do |line|
+  next line unless line.start_with?("|")
+
+  line.delete_prefix("| ").sub(/ \|\n?\z/, "\n")
+end.join
+check_spec_links("requirement table without outer pipes", no_outer, tests)
+check_spec_links(
+  "missing requirement table",
+  "# Notes\n\nNo requirement table.\n",
+  tests,
+  "no requirement table"
+)
+check_spec_links(
   "renamed test",
   spec,
   tests.sub("def test_two", "def test_renamed"),
@@ -145,6 +172,11 @@ Dir.mktmpdir do |root|
     ```markdown
     [fenced](../../tests/test_missing.py)
     ```
+    ````markdown
+    ```python
+    [nested](../../tests/test_missing.py)
+    ```
+    ````
   MD
   write_spec_tree(root, spec + ignored, tests)
   File.write(

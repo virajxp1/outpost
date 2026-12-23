@@ -45,19 +45,14 @@ def _collect_report(nodeid: str, *, skipped: bool = True) -> pytest.CollectRepor
     return cast(pytest.CollectReport, SimpleNamespace(nodeid=nodeid, skipped=skipped))
 
 
-def _reset_policy_state() -> None:
-    tests_conftest.pytest_sessionstart(cast(pytest.Session, SimpleNamespace()))
-
-
 def _report_skip(nodeid: str) -> None:
     tests_conftest.pytest_runtest_logreport(_test_report(nodeid, skipped=True))
 
 
 @pytest.fixture(autouse=True)
-def _clean_policy_state() -> Iterator[None]:
-    _reset_policy_state()
+def _clean_policy_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(tests_conftest, "blocked_nodeids", [])
     yield
-    _reset_policy_state()
 
 
 @pytest.mark.parametrize("value", ["true", "1", "TRUE"])
