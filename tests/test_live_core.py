@@ -488,6 +488,16 @@ def test_cleanup_spares_absent_ref(
     assert list(remote.refs) == [remote.default]
 
 
+# LIVE-4
+def test_no_pass_without_a_verified_draft(folder: Path, remote: GitHub) -> None:
+    with (
+        rehearsal(remote),
+        patch.object(CHECK, "_serve", return_value=None),
+        pytest.raises(SystemExit, match="No draft was verified"),
+    ):
+        CHECK.main([str(folder), "--live"])
+
+
 # LIVE-3
 def test_check_holds_queue_lock(folder: Path, remote: GitHub) -> None:
     original = CHECK._serve

@@ -228,6 +228,8 @@ def _check_locked(root, config, repository, path):
         raise abandon_error
     if failure is not None:
         raise failure
+    if proof is None:
+        raise live.SetupError("No draft was verified")
     print(f"PASS live task: {proof}. It is closed and its branch is deleted")
 
 
