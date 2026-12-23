@@ -275,10 +275,22 @@ def _open_identity(root: Path) -> GatewayIdentity:
         raise CloudDenied("Gateway identity directory must be owner-only") from None
     if not private_directory_for_write(folder):
         raise CloudDenied("Gateway identity directory must be owner-only")
+    return _cloud_identity(lambda: load_gateway_identity(folder))
+
+
+def _gateway_present(root: Path) -> bool:
+    folder = root / GATEWAY
     try:
-        return load_gateway_identity(folder)
-    except IdentityDenied as error:
-        raise CloudDenied(str(error)) from None
+        folder.lstat()
+        return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    try:
+        return has_identity_backup(folder)
+    except IdentityDenied:
+        return True
 
 
 def _check_database(root: Path) -> None:
@@ -294,8 +306,33 @@ def _check_database(root: Path) -> None:
     for path in work_directories:
         if not private_directory_for_write(path):
             raise CloudDenied("Core artifact storage must be an owner-only directory")
-    if missing and (work_directories or _mirrors_have_content(root)):
+    if missing and (
+        work_directories or _mirrors_have_content(root) or _gateway_present(root)
+    ):
         raise CloudDenied("Core database is missing from existing core storage")
+
+
+def _ensure_database(database: Path) -> None:
+    try:
+        fd = os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return
+    except OSError:
+        raise CloudDenied("Cannot create core database") from None
+    try:
+        try:
+            os.fsync(fd)
+        except OSError:
+            raise CloudDenied("Cannot create core database") from None
+    finally:
+        os.close(fd)
+
+
+def _cloud_identity(operation: Callable[[], GatewayIdentity]) -> GatewayIdentity:
+    try:
+        return operation()
+    except IdentityDenied as error:
+        raise CloudDenied(str(error)) from None
 
 
 @dataclass(frozen=True)
@@ -347,6 +384,7 @@ class CoreStorage:
             root, require_mount=require_mount
         )
         identity = _open_identity(resolved)
+        _ensure_database(database)
         return cls(
             resolved,
             database,
@@ -364,10 +402,7 @@ class CoreStorage:
         resolved, database, mirrors, gateway = cls._layout(
             root, require_mount=require_mount
         )
-        try:
-            identity = rotate_gateway_identity(gateway, days=days)
-        except IdentityDenied as error:
-            raise CloudDenied(str(error)) from None
+        identity = _cloud_identity(lambda: rotate_gateway_identity(gateway, days=days))
         return cls(
             resolved,
             database,
@@ -412,6 +447,8 @@ def _url_text(url: object, error: str) -> str:
 
 def _https_parts(url: object, error: str) -> tuple[str, SplitResult]:
     checked = _url_text(url, error)
+    if not checked.startswith("https://"):
+        raise CloudDenied(error)
     try:
         parts = urlsplit(checked)
     except ValueError:
@@ -499,7 +536,7 @@ class CloudPolicy:
     def registry_request(self, method: str, url: str) -> str:
         if type(method) is not str or method not in ("GET", "HEAD"):
             raise CloudDenied("Only registry downloads are allowed")
-        checked, parts = _https_parts(url, "Invalid registry URL")
+        _, parts = _https_parts(url, "Invalid registry URL")
         try:
             port = parts.port
         except ValueError:
@@ -512,7 +549,8 @@ class CloudPolicy:
             or port not in (None, 443)
         ):
             raise CloudDenied("Registry endpoint is not approved")
-        return checked
+        query = f"?{parts.query}" if parts.query else ""
+        return f"https://{hostname}{parts.path}{query}"
 
     def download(self, url: str, fetch: Callable[[str, int], Reply]) -> Download:
         """Follow allowlisted redirects; fetch gets remaining + 1 as its read cap."""

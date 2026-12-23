@@ -41,6 +41,22 @@ def private_regular(path: Path, *, writable: bool = False) -> None:
         raise PermissionError("Expected a private regular file")
 
 
+def sync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def private_read(path: Path, limit: int) -> bytes:
     """Read an owner-only regular file without following links."""
     if type(limit) is not int or limit < 0:

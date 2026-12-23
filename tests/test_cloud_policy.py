@@ -183,6 +183,7 @@ def test_refuse_registry_uploads(tmp_path: Path, method: str) -> None:
         "https://token@ghcr.io/v2/",
         "https://ghcr.io/v2/#fragment",
         "https://ghcr.io/v2/#",
+        "HTTPS://ghcr.io/v2/",
         "ftp://ghcr.io/v2/",
     ],
 )
@@ -207,6 +208,17 @@ def test_refuse_redirect_outside_allowlist(tmp_path: Path) -> None:
     loop = Fetch({start: Reply(302, location=start)})
     with pytest.raises(CloudDenied):
         cloud.download(start, loop)
+    equivalent = Fetch(
+        {
+            start: Reply(
+                302,
+                location="https://ghcr.io:443/v2/tester/sample/manifests/latest",
+            )
+        }
+    )
+    with pytest.raises(CloudDenied):
+        cloud.download(start, equivalent)
+    assert equivalent.urls == [start]
     missing = Fetch({start: Reply(302)})
     with pytest.raises(CloudDenied):
         cloud.download(start, missing)
@@ -491,6 +503,7 @@ def test_storage_refuses_damaged_identity_and_linked_state(tmp_path: Path) -> No
     outside_db = tmp_path / "outside.db"
     outside_db.write_bytes(b"")
     outside_db.chmod(0o600)
+    storage.database.unlink()
     storage.database.symlink_to(outside_db)
     with pytest.raises(CloudDenied):
         CoreStorage.open(linked_db)
@@ -522,7 +535,8 @@ def test_storage_refuses_missing_durable_state(tmp_path: Path) -> None:
 
     missing_db = tmp_path / "missing-db"
     storage = CoreStorage.open(missing_db)
-    (storage.mirrors / "sample.git").mkdir(mode=0o700)
+    assert storage.database.stat().st_mode & 0o777 == 0o600
+    storage.database.unlink()
     with pytest.raises(CloudDenied):
         CoreStorage.open(missing_db)
 

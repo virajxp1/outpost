@@ -16,7 +16,12 @@ from tempfile import mkdtemp
 from time import time
 
 from outpost.adapters.openssl import OpenSslError, run_openssl
-from outpost.private import private_directory_for_write, private_read
+from outpost.private import (
+    private_directory_for_write,
+    private_read,
+    sync_directory,
+    sync_file,
+)
 
 _MAX_IDENTITY_BYTES = 1 << 20
 _log = logging.getLogger(__name__)
@@ -126,19 +131,22 @@ def _generate_identity(folder: Path, *, days: int) -> None:
     try:
         key.chmod(0o600)
         cert.chmod(0o600)
+        sync_file(key)
+        sync_file(cert)
+        sync_directory(folder)
     except OSError:
-        raise IdentityDenied("OpenSSL could not create the gateway identity") from None
+        raise IdentityDenied("Could not persist gateway identity") from None
 
 
 @contextmanager
-def _locked_parent(parent: Path, *, exclusive: bool = True) -> Generator[None]:
+def _locked_parent(parent: Path) -> Generator[None]:
     try:
         fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         raise IdentityDenied("Could not lock gateway identity directory") from None
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            fcntl.flock(fd, fcntl.LOCK_EX)
         except OSError:
             raise IdentityDenied("Could not lock gateway identity directory") from None
         yield
@@ -177,11 +185,7 @@ def has_identity_backup(folder: Path) -> bool:
 
 
 def _remove_backups(folder: Path) -> None:
-    for backup in _backups(folder):
-        try:
-            rmtree(backup)
-        except OSError:
-            _log.warning("Could not remove previous gateway identity")
+    _clean_matching(folder.parent, f".{folder.name}-backup-", strict=False)
 
 
 def _restore_backup(backup: Path, folder: Path) -> None:
@@ -193,11 +197,21 @@ def _restore_backup(backup: Path, folder: Path) -> None:
         ) from None
 
 
-def _clean_stale(parent: Path, prefix: str) -> None:
+def _sync_parent(parent: Path) -> None:
+    try:
+        sync_directory(parent)
+    except OSError:
+        raise IdentityDenied("Could not persist gateway identity") from None
+
+
+def _clean_matching(parent: Path, prefix: str, *, strict: bool) -> None:
     try:
         entries = list(parent.glob(f"{prefix}*"))
     except OSError:
-        raise IdentityDenied("Could not clean stale gateway identity") from None
+        if strict:
+            raise IdentityDenied("Could not clean stale gateway identity") from None
+        _log.warning("Could not inspect stale gateway identity")
+        return
     for path in entries:
         try:
             info = path.lstat()
@@ -206,7 +220,13 @@ def _clean_stale(parent: Path, prefix: str) -> None:
             else:
                 path.unlink()
         except OSError:
-            raise IdentityDenied("Could not clean stale gateway identity") from None
+            if strict:
+                raise IdentityDenied("Could not clean stale gateway identity") from None
+            _log.warning("Could not remove previous gateway identity")
+
+
+def _clean_stale(parent: Path, prefix: str) -> None:
+    _clean_matching(parent, prefix, strict=True)
 
 
 @contextmanager
@@ -241,6 +261,7 @@ def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
             temporary.rename(folder)
         except OSError:
             raise IdentityDenied("Could not create gateway identity") from None
+        _sync_parent(folder.parent)
         return _identity_paths(folder, pin)
 
 
@@ -254,7 +275,9 @@ def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
                 temporary.rename(folder)
             except OSError:
                 raise IdentityDenied("Could not rotate gateway identity") from None
+            _sync_parent(folder.parent)
             _remove_backups(folder)
+            _sync_parent(folder.parent)
             return _identity_paths(folder, pin)
         backup = folder.parent / f".{folder.name}-backup-{secrets.token_hex(4)}"
         try:
@@ -266,5 +289,7 @@ def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
         except OSError:
             _restore_backup(backup, folder)
             raise IdentityDenied("Could not rotate gateway identity") from None
+        _sync_parent(folder.parent)
         _remove_backups(folder)
+        _sync_parent(folder.parent)
         return _identity_paths(folder, pin)

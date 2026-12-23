@@ -14,7 +14,7 @@ from sqlmodel import Session, select
 from outpost.db.queue import Artifact, Task
 from outpost.features.bundles import validate_result
 from outpost.kernel.validation import SESSION_ID
-from outpost.private import private_directory, private_read
+from outpost.private import private_directory, private_read, sync_directory
 
 
 @dataclass(frozen=True)
@@ -58,14 +58,6 @@ def assignment(task: Task) -> Assignment | None:
     return Assignment(task.number, task.session_id, task.request.repository, task.base)
 
 
-def _sync(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def stage(
     directory: Path,
     assigned: Assignment,
@@ -100,8 +92,8 @@ def stage(
         file.write(clean.bundle)
         file.flush()
         os.fsync(file.fileno())
-    _sync(directory)
-    _sync(directory.parent)
+    sync_directory(directory)
+    sync_directory(directory.parent)
     return record
 
 
