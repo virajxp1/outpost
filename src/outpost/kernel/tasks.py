@@ -12,6 +12,8 @@ from pydantic import (
     model_validator,
 )
 
+from outpost.kernel.validation import SLUG_ANCHORED
+
 # Limits stored in SQLite stay within a signed 32-bit integer.
 MAX_INT32 = 2**31 - 1
 # Task numbers and reservation IDs are positive SQLite rowids.
@@ -26,7 +28,7 @@ def _reject_dot_segments(value: str) -> str:
 
 Repository = Annotated[
     str,
-    Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"),
+    Field(pattern=SLUG_ANCHORED),
     AfterValidator(_reject_dot_segments),
 ]
 

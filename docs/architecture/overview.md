@@ -23,10 +23,28 @@ connects these checks. The [service](../../src/outpost/service.py) runs one
 core that starts local workers and returns drafts to the CLI. The
 [live core](../spec/live.md#live-core) connects it to GitHub and OpenRouter
 for one disposable test repository. It and the owner-run smoke checks are the
-only code that calls either service. No cloud deployment runs yet.
-Installing and testing the command requires no GitHub App, cloud project
-or paid model access. The [roadmap](../product/roadmap.md)
-describes the path from local execution to phone controls.
+only code that calls either service. No cloud deployment runs yet; the
+[cloud boundary](#cloud-deployment-boundary) defines its first network and
+persistent storage policy. Installing and testing the command requires no
+GitHub App, cloud project or paid model access. The
+[roadmap](../product/roadmap.md) describes the path from local execution to
+phone controls.
+
+## Cloud deployment boundary
+
+The [cloud policy](../../src/outpost/features/registry.py) defines the
+dedicated project network, private worker listener and persistent core storage
+layout for a cloud deployment. The intended deployment gives workers no public
+address or service account; DNS and outbound traffic go only through core
+services. A cloud core must pin its gateway TLS identity on the persistent
+disk, allow only approved model routes and allowlisted registry downloads, and
+retain the task database, mirrors, handoff artifacts and gateway identity
+across restart. The offline policy checks cover those rules and the storage
+primitive; wiring them into a live core and proving network isolation belong to
+the [roadmap phase 2 cloud canary](../product/roadmap.md#2-isolate-each-cloud-session).
+The [cloud setup guide](../engineering/cloud.md) covers manual first setup,
+teardown and the residual risk of permitted registries and CI. The
+[cloud spec](../spec/cloud.md) links the offline policy and storage checks.
 
 ## Design for the first task
 

@@ -10,6 +10,7 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlmodel import Field, Session, SQLModel
 
+from outpost.kernel.layout import work_name
 from outpost.kernel.tasks import MAX_INT32, State, TaskRequest, TaskView, within
 
 
@@ -219,7 +220,7 @@ class Queue:
             connection = db.connection()
             _migrate(connection, create=create)
             self._store = _store_id(db)
-            self.work = path.with_name(f"{path.name}.work-{self._store.hex}")
+            self.work = path.with_name(work_name(path.name, self._store.hex))
             if capacity is not None:
                 saved = connection.exec_driver_sql(
                     "SELECT capacity FROM settings"

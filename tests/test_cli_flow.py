@@ -323,6 +323,8 @@ def test_token_file(tmp_path: Path, token: Path) -> None:
         assert invoke(core, token, "status", "1")[0] == 2
         token.write_bytes(b"\xff" * 40)
         assert invoke(core, token, "status", "1")[0] == 2
+        token.write_bytes(b"a" * 4097)
+        assert invoke(core, token, "status", "1")[0] == 2
         for path in (tmp_path / "missing", tmp_path):
             assert invoke(core, path, "status", "1")[0] == 2
     assert not service.requests

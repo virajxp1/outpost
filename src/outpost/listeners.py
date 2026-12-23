@@ -5,7 +5,6 @@ from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from hashlib import sha256
-from hmac import compare_digest
 from http.client import HTTPSConnection
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -17,6 +16,7 @@ from fastapi import FastAPI
 from uvicorn import Config, Server
 
 from outpost.kernel.compute import is_private_address
+from outpost.kernel.validation import pins_match
 
 
 class QueueLoop(Protocol):
@@ -51,7 +51,7 @@ def pinned_request(
         if not isinstance(client.sock, ssl.SSLSocket):
             raise ssl.SSLError("Missing TLS")
         leaf = client.sock.getpeercert(binary_form=True)
-        if not leaf or not compare_digest(sha256(leaf).hexdigest(), pin):
+        if not leaf or not pins_match(pin, sha256(leaf).hexdigest()):
             raise ssl.SSLError("Unexpected core certificate")
         client.request(method, path, body, {"Authorization": f"Bearer {token}"})
         reply = client.getresponse()

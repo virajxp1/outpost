@@ -1,8 +1,6 @@
 """Owner requests to a running core. Needs no server dependencies."""
 
-import os
 import re
-import stat
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from time import monotonic, sleep
@@ -10,6 +8,7 @@ from time import monotonic, sleep
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from outpost.kernel.owner import owner_key
+from outpost.kernel.private import private_read
 from outpost.kernel.tasks import FINAL, MAX_ROWID, State, TaskRequest, TaskView
 
 _URL = re.compile(r"http://127\.0\.0\.1:([0-9]{1,5})/?")
@@ -46,16 +45,7 @@ class _Submitted(BaseModel):
 def read_token(path: Path) -> SecretStr:
     """Raise ValueError unless only the file's owner can read a valid secret."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as file:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_mode & 0o077
-            ):
-                raise ValueError
-            token = SecretStr(file.read(4096).decode("ascii").removesuffix("\n"))
+        token = SecretStr(private_read(path, 4096).decode("ascii").removesuffix("\n"))
         owner_key(token)
     except (OSError, ValueError):
         raise ValueError(

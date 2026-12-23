@@ -34,6 +34,7 @@ from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute, Runner
 from outpost.features.tasks import SessionDenied, TaskEngine, TaskNotFound
 from outpost.kernel.owner import owner_key
+from outpost.kernel.routes import TASK_PREFIX
 from outpost.kernel.tasks import Signal, TaskConflict, TaskRequest, TaskView
 
 RECEIVE_SECONDS = 30
@@ -186,7 +187,7 @@ class Core:
 
         _owner_routes(self.owner, engine, key, approve)
 
-        prefix = "/tasks/{number:int}/{session}/"
+        prefix = TASK_PREFIX
 
         @self.worker.get(prefix + "base")
         def base(number: int, session: str, request: Request) -> Response:

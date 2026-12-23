@@ -1,0 +1,490 @@
+"""Cloud egress policy and persistent core storage for the first deployment.
+
+The core owns the only durable copy of task state, mirrors, artifacts and the
+gateway identity. Workers resolve names through the core, fetch registry
+content only through the core's allowlist and call only the pinned model route
+for owner-approved models.
+"""
+
+import os
+import re
+import socket
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from ipaddress import IPv4Address, IPv4Network, ip_address
+from pathlib import Path
+from typing import cast
+from urllib.parse import urljoin, urlsplit
+
+from outpost.features.identity import (
+    GatewayIdentity,
+    IdentityDenied,
+    create_gateway_identity,
+    load_gateway_identity,
+)
+from outpost.features.private import (
+    private_directory_for_write,
+    private_regular,
+)
+from outpost.kernel.layout import (
+    DATABASE,
+    GATEWAY,
+    MIRRORS,
+    work_glob,
+)
+from outpost.kernel.routes import task_path
+from outpost.kernel.tasks import MAX_INT32, within
+from outpost.kernel.validation import (
+    PIN_PATTERN,
+    RFC1918_NETWORKS,
+    SESSION_ID,
+    SESSION_PATTERN,
+    SLUG,
+    pins_match,
+)
+
+_GCP_NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
+_REGION = re.compile(r"[a-z]+-[a-z]+[0-9]+")
+_ZONE = re.compile(r"[a-z]+-[a-z]+[0-9]+-[a-z]")
+_HOST = re.compile(
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
+)
+_MODEL_ROUTE = re.compile(
+    task_path(
+        r"(?P<number>[1-9][0-9]*)",
+        rf"(?P<session>{SESSION_PATTERN})",
+        "model",
+    )
+)
+_MAX_URL = 4096
+_MAX_REDIRECTS = 5
+MAX_DOWNLOAD_BYTES = 64 << 20
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+# Hosts permitted for pinned image and devcontainer feature downloads.
+# Update only with policy evidence; the cloud canary verifies live redirects.
+DEFAULT_REGISTRIES = frozenset(
+    {
+        "auth.docker.io",
+        "ghcr.io",
+        "mcr.microsoft.com",
+        "pkg-containers.githubusercontent.com",
+        "production.cloudflare.docker.com",
+        "registry-1.docker.io",
+    }
+)
+
+
+class CloudDenied(Exception):
+    """Refuse this cloud network or storage operation with fixed text."""
+
+
+@dataclass(frozen=True)
+class NetworkPlan:
+    """Dedicated project network with a private worker listener on the core."""
+
+    project: str
+    region: str = "us-central1"
+    zone: str = "us-central1-a"
+    network: str = "outpost"
+    core_subnet: str = "outpost-core"
+    worker_subnet: str = "outpost-workers"
+    core_cidr: IPv4Network = IPv4Network("10.42.0.0/24")
+    worker_cidr: IPv4Network = IPv4Network("10.42.1.0/24")
+    core_address: IPv4Address = IPv4Address("10.42.0.2")
+    resolver: IPv4Address = IPv4Address("10.42.0.2")
+    gateway_port: int = 8443
+
+    def __post_init__(self) -> None:
+        self._validate_names()
+        self._validate_addresses()
+
+    def _validate_names(self) -> None:
+        if type(self.project) is not str or not _PROJECT.fullmatch(self.project):
+            raise CloudDenied("Invalid project name")
+        if (
+            type(self.region) is not str
+            or type(self.zone) is not str
+            or not _REGION.fullmatch(self.region)
+            or not _ZONE.fullmatch(self.zone)
+            or not self.zone.startswith(self.region + "-")
+        ):
+            raise CloudDenied("Invalid region or zone")
+        for name, label in (
+            (self.network, "network"),
+            (self.core_subnet, "core subnet"),
+            (self.worker_subnet, "worker subnet"),
+        ):
+            if (
+                type(name) is not str
+                or not _GCP_NAME.fullmatch(name)
+                or name == "default"
+            ):
+                raise CloudDenied(f"Invalid {label}")
+        if self.core_subnet == self.worker_subnet:
+            raise CloudDenied("Core and worker subnets must differ")
+
+    def _validate_addresses(self) -> None:
+        if (
+            type(self.core_cidr) is not IPv4Network
+            or type(self.worker_cidr) is not IPv4Network
+            or type(self.core_address) is not IPv4Address
+            or type(self.resolver) is not IPv4Address
+        ):
+            raise CloudDenied("Invalid network address type")
+        for cidr in (self.core_cidr, self.worker_cidr):
+            if not any(cidr.subnet_of(private) for private in RFC1918_NETWORKS):
+                raise CloudDenied("Subnets must use RFC 1918 addresses")
+        if self.core_cidr.overlaps(self.worker_cidr):
+            raise CloudDenied("Core and worker subnets must not overlap")
+        if self.core_cidr.prefixlen > 29 or self.worker_cidr.prefixlen > 29:
+            raise CloudDenied("Subnets must have room for reserved addresses")
+        reserved = {
+            self.core_cidr.network_address,
+            self.core_cidr.network_address + 1,
+            self.core_cidr.broadcast_address - 1,
+            self.core_cidr.broadcast_address,
+        }
+        if self.resolver != self.core_address:
+            raise CloudDenied("Resolver must run on the core address")
+        for address in (self.core_address, self.resolver):
+            if (
+                not any(address in private for private in RFC1918_NETWORKS)
+                or address not in self.core_cidr
+                or address in reserved
+            ):
+                raise CloudDenied(
+                    "Core address and resolver must use usable private core addresses"
+                )
+        if type(self.gateway_port) is not int or not 1024 <= self.gateway_port <= 65535:
+            raise CloudDenied("Invalid gateway port")
+
+    @property
+    def worker_listener(self) -> tuple[str, int]:
+        return str(self.core_address), self.gateway_port
+
+
+def _pin(value: object) -> str:
+    if type(value) is not str or not PIN_PATTERN.fullmatch(value):
+        raise CloudDenied("Invalid gateway pin")
+    return value
+
+
+def _verify_pin(expected: str, presented: object) -> None:
+    if not pins_match(expected, presented):
+        raise CloudDenied("Untrusted gateway pin")
+
+
+def _host(value: object) -> str:
+    if type(value) is not str or not _HOST.fullmatch(value):
+        raise CloudDenied("Invalid host name")
+    try:
+        ip_address(value)
+    except ValueError:
+        try:
+            socket.inet_aton(value)
+        except OSError:
+            return value
+    raise CloudDenied("Host must not be an IP address")
+
+
+def _model(value: object) -> str:
+    if type(value) is not str or not SLUG.fullmatch(value):
+        raise CloudDenied("Invalid model name")
+    return value
+
+
+def _values(
+    values: object, parse: Callable[[object], str], label: str
+) -> frozenset[str]:
+    if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
+        raise CloudDenied(f"Invalid {label} list")
+    try:
+        return frozenset(parse(value) for value in cast(Iterable[object], values))
+    except TypeError:
+        raise CloudDenied(f"Invalid {label} list") from None
+
+
+def _work_directories(root: Path) -> list[Path]:
+    try:
+        return list(root.glob(work_glob(DATABASE)))
+    except OSError:
+        raise CloudDenied(
+            "Core artifact storage must be an owner-only directory"
+        ) from None
+
+
+def _has_durable_state(root: Path) -> bool:
+    database = root / DATABASE
+    try:
+        database.lstat()
+        return True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    try:
+        if _work_directories(root):
+            return True
+    except CloudDenied:
+        return True
+    try:
+        return next((root / MIRRORS).iterdir(), None) is not None
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _open_identity(root: Path) -> GatewayIdentity:
+    folder = root / GATEWAY
+    try:
+        folder.lstat()
+    except FileNotFoundError:
+        if _has_durable_state(root):
+            raise CloudDenied(
+                "Gateway identity is missing from existing core storage"
+            ) from None
+        try:
+            return create_gateway_identity(folder)
+        except IdentityDenied as error:
+            if not private_directory_for_write(folder):
+                raise CloudDenied(str(error)) from None
+    except OSError:
+        raise CloudDenied("Gateway identity directory must be owner-only") from None
+    if not private_directory_for_write(folder):
+        raise CloudDenied("Gateway identity directory must be owner-only")
+    try:
+        return load_gateway_identity(folder)
+    except IdentityDenied as error:
+        raise CloudDenied(str(error)) from None
+
+
+def _check_database(root: Path) -> None:
+    database = root / DATABASE
+    try:
+        private_regular(database, writable=True)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        raise CloudDenied("Core database must be a private regular file") from None
+    for path in _work_directories(root):
+        if not private_directory_for_write(path):
+            raise CloudDenied("Core artifact storage must be an owner-only directory")
+
+
+@dataclass(frozen=True)
+class CoreStorage:
+    """Owner-only persistent layout for one core's durable files."""
+
+    root: Path
+    database: Path
+    mirrors: Path
+    gateway: Path
+    identity: GatewayIdentity
+
+    @classmethod
+    def open(cls, root: Path, *, require_mount: bool = False) -> "CoreStorage":
+        if require_mount and not os.path.ismount(root):
+            raise CloudDenied("Core storage must be a mounted persistent disk")
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            try:
+                root.mkdir(mode=0o700)
+            except FileExistsError:
+                pass
+            except OSError:
+                raise CloudDenied("Cannot create core storage") from None
+        except OSError:
+            raise CloudDenied("Core storage must be an owner-only directory") from None
+        if not private_directory_for_write(root):
+            raise CloudDenied("Core storage must be an owner-only directory")
+        resolved = root.resolve()
+        _check_database(resolved)
+        mirrors = resolved / MIRRORS
+        try:
+            mirrors.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            raise CloudDenied("Cannot create core mirror storage") from None
+        if not private_directory_for_write(mirrors):
+            raise CloudDenied("Core mirror storage must be an owner-only directory")
+        identity = _open_identity(resolved)
+        return cls(
+            resolved,
+            resolved / DATABASE,
+            mirrors,
+            resolved / GATEWAY,
+            identity,
+        )
+
+
+@dataclass(frozen=True)
+class Reply:
+    """One registry response; fetch stops at the supplied byte cap."""
+
+    status: int
+    location: str | None = field(default=None, repr=False)
+    body: bytes = field(default=b"", repr=False)
+
+
+@dataclass(frozen=True)
+class Download:
+    """The final allowlisted URL and its verified body."""
+
+    url: str = field(repr=False)
+    data: bytes = field(repr=False)
+
+
+def _url_text(url: object, error: str) -> str:
+    if (
+        type(url) is not str
+        or not url
+        or len(url) > _MAX_URL
+        or any(ord(char) < 0x20 or ord(char) == 0x7F or char in "\\ " for char in url)
+    ):
+        raise CloudDenied(error)
+    return url
+
+
+class CloudPolicy:
+    """Only approved names, downloads and pinned model requests are allowed."""
+
+    def __init__(
+        self,
+        network: NetworkPlan,
+        pin: str,
+        models: Iterable[str],
+        *,
+        registries: Iterable[str] = DEFAULT_REGISTRIES,
+        max_download_bytes: int = MAX_DOWNLOAD_BYTES,
+    ) -> None:
+        if type(network) is not NetworkPlan:
+            raise CloudDenied("Invalid network plan")
+        if type(max_download_bytes) is not int or not within(
+            max_download_bytes, 1, MAX_INT32
+        ):
+            raise CloudDenied("Invalid download size limit")
+        self.network = network
+        self.pin = _pin(pin)
+        self.models = _values(models, _model, "model")
+        self.registries = _values(registries, _host, "registry")
+        self.max_download_bytes = max_download_bytes
+
+    def verify_pin(self, presented: object) -> None:
+        _verify_pin(self.pin, presented)
+
+    def resolve(self, name: str, *, via: IPv4Address) -> str:
+        if type(via) is not IPv4Address or via != self.network.resolver:
+            raise CloudDenied("Name resolution must use the core resolver")
+        host = _host(name)
+        if host not in self.registries:
+            raise CloudDenied("Name is not approved")
+        return host
+
+    def model_route(self, number: int, session: str, model: str) -> str:
+        if type(number) is not int or not within(number, 1, MAX_INT32):
+            raise CloudDenied("Invalid task number")
+        if type(session) is not str or not SESSION_ID.fullmatch(session):
+            raise CloudDenied("Invalid session id")
+        chosen = _model(model)
+        if chosen not in self.models:
+            raise CloudDenied("Model is not approved")
+        host = str(self.network.core_address)
+        return (
+            f"https://{host}:{self.network.gateway_port}"
+            f"{task_path(number, session, 'model')}"
+        )
+
+    def authorize_model(self, method: str, url: str, *, pin: object, model: str) -> str:
+        self.verify_pin(pin)
+        if type(method) is not str or method != "POST":
+            raise CloudDenied("Only an approved model POST is allowed")
+        checked = _url_text(url, "Invalid model URL")
+        try:
+            parts = urlsplit(checked)
+        except ValueError:
+            raise CloudDenied("Invalid model URL") from None
+        if (
+            parts.scheme != "https"
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or "#" in checked
+            or parts.netloc
+            != f"{self.network.core_address}:{self.network.gateway_port}"
+        ):
+            raise CloudDenied("Model request must use the private core listener")
+        match = _MODEL_ROUTE.fullmatch(parts.path)
+        if match is None:
+            raise CloudDenied("Model request path is not allowed")
+        expected = self.model_route(
+            int(match.group("number")), match.group("session"), model
+        )
+        if checked != expected:
+            raise CloudDenied("Model request is not the approved route")
+        return expected
+
+    def registry_request(self, method: str, url: str) -> str:
+        if type(method) is not str or method not in ("GET", "HEAD"):
+            raise CloudDenied("Only registry downloads are allowed")
+        checked = _url_text(url, "Invalid registry URL")
+        try:
+            parts = urlsplit(checked)
+            port = parts.port
+        except ValueError:
+            raise CloudDenied("Invalid registry URL") from None
+        hostname = parts.hostname
+        if (
+            parts.scheme != "https"
+            or hostname is None
+            or parts.username is not None
+            or parts.password is not None
+            or "#" in checked
+            or hostname not in self.registries
+            or parts.netloc not in (hostname, f"{hostname}:443")
+            or port not in (None, 443)
+        ):
+            raise CloudDenied("Registry endpoint is not approved")
+        return checked
+
+    def download(self, url: str, fetch: Callable[[str, int], Reply]) -> Download:
+        """Follow allowlisted redirects; fetch gets remaining + 1 as its read cap."""
+        current = self.registry_request("GET", url)
+        seen = {current}
+        redirects = 0
+        remaining = self.max_download_bytes
+        while True:
+            reply = fetch(current, remaining + 1)
+            if (
+                type(reply) is not Reply
+                or type(reply.status) is not int
+                or type(reply.body) is not bytes
+            ):
+                raise CloudDenied("Invalid registry reply")
+            if len(reply.body) > remaining:
+                raise CloudDenied("Registry reply is too large")
+            remaining -= len(reply.body)
+            if reply.status == 200:
+                return Download(current, reply.body)
+            if reply.status in _REDIRECT_STATUSES:
+                if redirects >= _MAX_REDIRECTS:
+                    raise CloudDenied("Too many registry redirects")
+                if type(reply.location) is not str or not reply.location.strip():
+                    raise CloudDenied("Registry redirect has no location")
+                try:
+                    target = urljoin(current, reply.location)
+                except ValueError:
+                    raise CloudDenied("Invalid registry redirect") from None
+                following = self.registry_request("GET", target)
+                if following in seen:
+                    raise CloudDenied("Registry redirect loop")
+                seen.add(following)
+                redirects += 1
+                current = following
+                continue
+            raise CloudDenied("Registry request failed")

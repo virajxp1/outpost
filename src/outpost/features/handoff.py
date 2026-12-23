@@ -2,8 +2,6 @@
 
 import logging
 import os
-import re
-import stat
 from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO, FileIO
@@ -14,8 +12,12 @@ from sqlmodel import Session, select
 
 from outpost.db.queue import Artifact, Task
 from outpost.features.bundles import validate_result
-
-_KEY = re.compile("[0-9a-f]{32}")
+from outpost.features.private import (
+    is_private_regular,
+    private_directory,
+    private_read,
+)
+from outpost.kernel.validation import SESSION_ID
 
 
 @dataclass(frozen=True)
@@ -57,15 +59,6 @@ def assignment(task: Task) -> Assignment | None:
     if not task.base or not task.session_id:
         return None
     return Assignment(task.number, task.session_id, task.request.repository, task.base)
-
-
-def private_directory(directory: Path) -> bool:
-    info = directory.lstat()
-    return (
-        stat.S_ISDIR(info.st_mode)
-        and not info.st_mode & 0o077
-        and info.st_uid == os.getuid()
-    )
 
 
 def _sync(directory: Path) -> None:
@@ -117,24 +110,16 @@ def stage(
 
 def read(directory: Path, assigned: Assignment, record: Artifact) -> Work | None:
     """Return the exact verified bytes, never a path for a later reopen."""
-    if not _KEY.fullmatch(record.key):
+    if not SESSION_ID.fullmatch(record.key):
         return None
     path = directory / f"{record.key}.bundle"
     try:
         if not private_directory(directory):
             return None
-        info = path.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or not info.st_mode & stat.S_IRUSR
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-            or info.st_size != record.size
-        ):
-            return None
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
-            data = file.read(record.size + 1)
+        data = private_read(path, record.size)
     except OSError:
+        return None
+    if len(data) != record.size:
         return None
     work = Work(assigned, record.tip, record.digest, data)
     return work if work.intact() else None
@@ -142,11 +127,11 @@ def read(directory: Path, assigned: Assignment, record: Artifact) -> Work | None
 
 def discard(directory: Path, key: str) -> None:
     """A committed replacement must survive cleanup failure. Retry on restart."""
-    if not _KEY.fullmatch(key):
+    if not SESSION_ID.fullmatch(key):
         return
     path = directory / f"{key}.bundle"
     try:
-        if private_directory(directory) and stat.S_ISREG(path.lstat().st_mode):
+        if private_directory(directory) and is_private_regular(path.lstat()):
             path.unlink()
     except FileNotFoundError:
         pass

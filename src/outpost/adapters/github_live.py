@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import re
-import stat
 import subprocess
 import time
 from base64 import b64encode, urlsafe_b64encode
@@ -28,6 +27,8 @@ from outpost.adapters.github import (
     Snapshot,
     Target,
 )
+from outpost.features.openssl import OpenSslError, run_openssl
+from outpost.features.private import private_regular
 
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
 _LIMITS = "GATE-2: expected one reviewed branch and exact write grants"
@@ -50,29 +51,25 @@ def _encode(value: bytes) -> bytes:
 def _jwt(app_id: int, key: Path) -> SecretStr:
     """Sign with OpenSSL, so the private key never enters this process."""
     try:
-        info = key.lstat()
+        private_regular(key)
     except FileNotFoundError:
         raise InstallationStop("Missing App private key") from None
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
-    ):
-        raise InstallationStop("Only you may have access to the App's private key")
+    except PermissionError:
+        raise InstallationStop(
+            "Only you may have access to the App's private key"
+        ) from None
     now = int(time.time())
     claims = {"iss": str(app_id), "iat": now - 60, "exp": now + 480}
     header = _encode(b'{"alg":"RS256","typ":"JWT"}')
     data = header + b"." + _encode(json.dumps(claims).encode())
     try:
-        signature = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", str(key), "-passin", "pass:"],
+        signature = run_openssl(
+            ["dgst", "-sha256", "-sign", str(key), "-passin", "pass:"],
             input=data,
-            capture_output=True,
-            check=True,
             timeout=5,
-            env={"PATH": os.environ["PATH"]},
-        ).stdout
-    except subprocess.SubprocessError:
+            error="Cannot sign with the App's private key",
+        )
+    except OpenSslError:
         raise InstallationStop("Cannot sign with the App's private key") from None
     return SecretStr((data + b"." + _encode(signature)).decode())
 
