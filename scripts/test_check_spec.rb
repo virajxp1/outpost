@@ -58,8 +58,16 @@ def check_spec_links(label, spec, tests, expected = nil)
     if expected.nil?
       abort "Rejected #{label}: #{errors.join("; ")}" unless errors.empty?
     else
+      expected = [expected] unless expected.is_a?(Array)
       abort "Accepted #{label}" if errors.empty?
-      abort "Wrong error for #{label}: #{errors.join("; ")}" unless errors.any? { |error| error.include?(expected) }
+      if errors.length != expected.length
+        abort "Wrong error count for #{label}: #{errors.join("; ")}"
+      end
+      expected.each_with_index do |error, index|
+        next if errors[index].include?(error)
+
+        abort "Wrong error for #{label}: #{errors.join("; ")}"
+      end
     end
   end
 end
@@ -126,7 +134,10 @@ check_spec_links(
   "requirement table without separator",
   spec.sub("| --- | --- | --- |\n", ""),
   tests,
-  "missing separator after requirement table header"
+  [
+    "missing separator after requirement table header",
+    "no requirement table with ID, Behavior and Verification columns"
+  ]
 )
 check_spec_links(
   "escaped backticks around verification link",
@@ -188,6 +199,24 @@ check_spec_links(
 )
 check_spec_links("commented table beside live table", spec + commented_table, tests)
 check_spec_links(
+  "verification link outside tests",
+  spec.sub("../../tests/test_example.py)", "../../test/test_example.py)"),
+  tests,
+  "verification link ../../test/test_example.py is not a Python test under tests/"
+)
+check_spec_links(
+  "verification link without a test name",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[see](../../tests/test_example.py)" },
+  tests,
+  "tests/test_example.py link 'see' names no test"
+)
+check_spec_links(
+  "multiline code span",
+  "# Notes\n\nUse `code\nspan` here.\n\n" + spec,
+  tests,
+  "multiline code spans are not supported"
+)
+check_spec_links(
   "renamed test",
   spec,
   tests.sub("def test_two", "def test_renamed"),
@@ -243,6 +272,9 @@ Dir.mktmpdir do |root|
     [nested](../../tests/test_missing.py)
     ```
     ````
+    > ```markdown
+    > [quoted](../../tests/test_missing.py)
+    > ```
   MD
   write_spec_tree(root, spec + ignored, tests)
   errors = SpecLinks.validate(root)

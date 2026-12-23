@@ -4,14 +4,16 @@ require "pathname"
 
 module MarkdownLinks
   LINK = /\[([^\]]*)\]\(([^)\s]+)\)/.freeze
+  FENCE_OPEN = /\A(?:[ \t]*>[ \t]*)*[ \t]*(`{3,}|~{3,})/.freeze
+  FENCE_CLOSE = /\A(?:[ \t]*>[ \t]*)*[ \t]*(`{3,}|~{3,})\s*\z/.freeze
 
-  def self.local_links(line, masked = nil)
+  def self.live_links(line, code_masked)
     links = []
     offset = 0
     while (match = LINK.match(line, offset))
       offset = match.end(0)
       next if escaped?(line, match.begin(0))
-      next if masked && masked[match.begin(0)] == " "
+      next if code_masked[match.begin(0)] == " "
 
       label = match[1]
       url = match[2]
@@ -119,14 +121,14 @@ module MarkdownLinks
     in_comment = false
     text.to_s.each_line.with_index(1) do |line, number|
       if fence_char
-        closing = line[/\A\s*(`{3,}|~{3,})\s*\z/, 1]
+        closing = line[FENCE_CLOSE, 1]
         if closing && closing[0] == fence_char && closing.length >= fence_len
           fence_char = nil
           fence_len = 0
         end
         next
       end
-      opening = line[/\A\s*(`{3,}|~{3,})/, 1]
+      opening = line[FENCE_OPEN, 1]
       if opening && !in_comment
         fence_char = opening[0]
         fence_len = opening.length
@@ -136,6 +138,39 @@ module MarkdownLinks
       lines << [line, comment_masked, code_masked, number]
     end
     lines
+  end
+
+  def self.backtick_runs(line)
+    runs = []
+    i = 0
+    while i < line.length
+      if line[i] == "`" && !escaped?(line, i)
+        finish = i
+        finish += 1 while finish < line.length && line[finish] == "`"
+        runs << finish - i
+        i = finish
+      else
+        i += 1
+      end
+    end
+    runs
+  end
+
+  def self.unmatched_backtick_runs(line)
+    runs = backtick_runs(line)
+    unmatched = []
+    index = 0
+    while index < runs.length
+      closing = index + 1
+      closing += 1 while closing < runs.length && runs[closing] != runs[index]
+      if closing < runs.length
+        index = closing + 1
+      else
+        unmatched << runs[index]
+        index += 1
+      end
+    end
+    unmatched
   end
 
   def self.mask_line(line, in_comment)

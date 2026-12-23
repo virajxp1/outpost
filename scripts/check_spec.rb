@@ -54,16 +54,22 @@ module SpecLinks
     Dir.glob(root.join("docs/spec/*.md").to_s).sort.flat_map do |file|
       doc = Pathname.new(file)
       doc_name = doc.relative_path_from(root).to_s
+      next [] if doc_name == "docs/spec/README.md"
+
       validate_document(doc, doc_name, root, contents, definitions)
     end
   end
 
   def self.validate_document(doc, doc_name, root, contents, definitions)
+    lines = MarkdownLinks.live_lines(File.read(doc.to_s))
+    multiline = multiline_code_span_error(doc_name, lines)
+    return [multiline] if multiline
+
     errors = []
     requirement_table = false
     header_pending = false
     found_table = false
-    MarkdownLinks.live_lines(File.read(doc.to_s)).each do |line, comment_masked, code_masked, number|
+    lines.each do |line, comment_masked, code_masked, number|
       location = "#{doc_name}:#{number}"
       if comment_masked.strip.empty?
         if header_pending
@@ -98,8 +104,11 @@ module SpecLinks
       if requirement_table
         validate_requirement_row(cells, comment_cells, doc, root, location, errors, contents, definitions)
       else
-        MarkdownLinks.local_links(line, code_masked).each do |label, _url, path|
-          validate_link(label, path, doc, root, location, errors, contents, definitions)
+        MarkdownLinks.live_links(line, code_masked).each do |label, _url, path|
+          validate_link(
+            label, path, doc, root, location, errors, contents, definitions,
+            require_test_name: false
+          )
         end
       end
     end
@@ -108,12 +117,43 @@ module SpecLinks
     errors
   end
 
+  def self.multiline_code_span_error(doc_name, lines)
+    lines.each_with_index do |(_line, comment_masked, _code_masked, number), index|
+      next if comment_masked.strip.empty?
+
+      unmatched = MarkdownLinks.unmatched_backtick_runs(comment_masked)
+      next if unmatched.empty?
+
+      closing_line = nil
+      lines[(index + 1)..-1].to_a.each do |_next_line, next_comment, _next_code, next_number|
+        break if next_comment.strip.empty?
+
+        runs = MarkdownLinks.backtick_runs(next_comment)
+        if runs.any? { |run| unmatched.include?(run) }
+          closing_line = next_number
+          break
+        end
+      end
+      next unless closing_line
+
+      return "#{doc_name}:#{number}: multiline code spans are not supported " \
+             "(closes on line #{closing_line})"
+    end
+    nil
+  end
+
   def self.validate_requirement_row(
     cells, comment_cells, doc, root, location, errors, contents, definitions
   )
-    resolved = cells.map do |raw, _comment, code_mask|
-      MarkdownLinks.local_links(raw, code_mask).map do |label, _url, path|
-        validate_link(label, path, doc, root, location, errors, contents, definitions)
+    verification_paths = []
+    resolved = cells.each_with_index.map do |(raw, _comment, code_mask), index|
+      links = MarkdownLinks.live_links(raw, code_mask)
+      verification_paths = links.map { |_label, _url, path| path } if index == 2
+      links.map do |label, _url, path|
+        validate_link(
+          label, path, doc, root, location, errors, contents, definitions,
+          require_test_name: index == 2
+        )
       end.compact
     end
     if cells.length != 3
@@ -129,7 +169,12 @@ module SpecLinks
 
     verification_links = resolved[2]
     if verification_links.empty?
-      errors << "#{location}: requirement #{requirement} has no test link in verification"
+      if verification_paths.empty?
+        errors << "#{location}: requirement #{requirement} has no test link in verification"
+      else
+        errors << "#{location}: requirement #{requirement} verification link " \
+                  "#{verification_paths.first} is not a Python test under tests/"
+      end
     else
       existing = verification_links.map { |relative| root.join(relative) }.select(&:file?)
       if !existing.empty? && existing.none? { |f| mentions?(f, requirement, contents) }
@@ -138,7 +183,10 @@ module SpecLinks
     end
   end
 
-  def self.validate_link(label, path, doc, root, location, errors, contents, definitions)
+  def self.validate_link(
+    label, path, doc, root, location, errors, contents, definitions,
+    require_test_name:
+  )
     relative = test_relative(doc, path, root)
     return nil unless relative
 
@@ -148,8 +196,14 @@ module SpecLinks
       return relative
     end
 
+    names = label.scan(/\btest_\w+\b/).uniq
+    if require_test_name && names.empty?
+      errors << "#{location}: #{relative} link '#{label}' names no test"
+      return relative
+    end
+
     definitions_list = test_definitions(test_file, contents, definitions)
-    label.scan(/\btest_\w+\b/).uniq.each do |name|
+    names.each do |name|
       next if definitions_list.include?(name)
 
       errors << "#{location}: #{relative} has no test #{name}"
