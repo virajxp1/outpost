@@ -48,20 +48,51 @@ class Backend(Compute, Protocol):
         ...
 
 
+class Reconciler(Protocol):
+    """Reconcile owned cloud machines at boot before dispatching new work."""
+
+    def reconcile(self) -> bool:
+        """Return True once cleanup is complete, False to retry next tick."""
+        ...
+
+
 class Runner:
-    def __init__(self, engine: TaskEngine, backend: Backend) -> None:
+    def __init__(
+        self,
+        engine: TaskEngine,
+        backend: Backend,
+        *,
+        reconciler: Reconciler | None = None,
+    ) -> None:
         self.engine = engine
         self.backend = backend
         self._lock = Lock()
+        self._reconciler = reconciler
+        self._reconciled = reconciler is None
         engine.restart()
+        if not self._reconciled:
+            self._reconciled = self._try_reconcile()
 
     def run(self, stop: Event) -> None:
         while not stop.is_set():
             self.tick()
             stop.wait(1)
 
+    def _try_reconcile(self) -> bool:
+        if self._reconciler is None:
+            return True
+        try:
+            return self._reconciler.reconcile()
+        except OSError:
+            _log.warning("Reconciliation pending")
+            return False
+
     def tick(self) -> None:
         with self._lock:
+            if not self._reconciled:
+                self._reconciled = self._try_reconcile()
+                if not self._reconciled:
+                    return
             self.engine.sweep()
             self._failed_starts()
             self._exits()

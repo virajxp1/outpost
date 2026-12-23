@@ -233,6 +233,10 @@ class Gce:
         self._policy = GcePolicy.model_validate(policy)
         self._transport = transport
 
+    @property
+    def installation_id(self) -> str:
+        return self._policy.installation_id
+
     def _session_id(self, value: str) -> str:
         return checked_session_id(value, GceError)
 
@@ -317,13 +321,19 @@ class Gce:
     def _recover_create(self, session: str) -> Machine:
         policy = self._policy
         rows = self._rows()
-        found = existing_machine(
-            self._owned_from_rows(rows, session, check_addresses=False),
-            policy.installation_id,
-            session,
-            GceError,
-        )
-        if found is None:
+        for attempt in range(len(CLEANUP_DELAYS) + 1):
+            found = existing_machine(
+                self._owned_from_rows(rows, session, check_addresses=False),
+                policy.installation_id,
+                session,
+                GceError,
+            )
+            if found is not None:
+                break
+            if attempt < len(CLEANUP_DELAYS):
+                sleep(CLEANUP_DELAYS[attempt])
+                rows = self._rows()
+        else:
             raise GceError("instance creation failed") from None
         try:
             checked = existing_machine(
@@ -408,6 +418,11 @@ class Gce:
                     f"{error}; instance cleanup failed ({failure})"
                 ) from None
             raise
+
+    def list_owned(self, session_id: str | None = None) -> list[Machine]:
+        """List owned machines for cleanup, including a bad public address."""
+        session = self._session_id(session_id) if session_id is not None else None
+        return self._owned(session, check_addresses=False)
 
     def list(self, session_id: str | None = None) -> list[Machine]:
         session = self._session_id(session_id) if session_id is not None else None

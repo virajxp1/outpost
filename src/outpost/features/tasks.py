@@ -1,6 +1,7 @@
 """Trusted core operations on the local task queue."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from io import BytesIO, FileIO
 from math import floor
@@ -12,7 +13,15 @@ from pydantic import SecretStr
 from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, func, select, update
 
-from outpost.db.queue import Artifact, Event, Queue, Reservation, Task
+from outpost.db.queue import (
+    Artifact,
+    CoreLiveness,
+    Event,
+    LaunchIntent,
+    Queue,
+    Reservation,
+    Task,
+)
 from outpost.features import handoff, sessions
 from outpost.features.retries import Retries
 from outpost.features.sessions import SessionDenied
@@ -28,7 +37,7 @@ from outpost.kernel.tasks import (
     timeout,
     within,
 )
-from outpost.kernel.validation import SHA1_ID
+from outpost.kernel.validation import INSTALLATION, SHA1_ID
 
 
 class TaskNotFound(Exception):
@@ -90,6 +99,7 @@ def _due(task: Task, now: float) -> State | None:
         task.request.time_limit_seconds,
         task.last_contact,
         task.restarted_at,
+        task.startup_grace,
     )
 
 
@@ -215,6 +225,20 @@ class TaskEngine:
         self._admit = admit
         self.retries = Retries(clock)
 
+    @contextmanager
+    def _write(self) -> Generator[Session, None, None]:
+        with self._queue.write() as db:
+            self._touch(db, self._clock())
+            yield db
+
+    @staticmethod
+    def _touch(db: Session, now: float) -> None:
+        status = db.get(CoreLiveness, 1)
+        if status is None:
+            db.add(CoreLiveness(id=1, alive_at=now))
+        elif now > status.alive_at:
+            status.alive_at = now
+
     def submit_probe(self, request: TaskRequest) -> Task:
         """A disposable fixture is never eligible for ordinary dispatch."""
         return self._submit(request, probe=True)
@@ -227,7 +251,7 @@ class TaskEngine:
 
     def _submit(self, request: TaskRequest, *, probe: bool) -> Task:
         request = TaskRequest.model_validate(request)
-        with self._queue.write() as db:
+        with self._write() as db:
             task = Task(
                 request_json=request.model_dump_json(), state=State.QUEUED, probe=probe
             )
@@ -272,7 +296,7 @@ class TaskEngine:
 
     def claim(self, *, probe: bool = False, managed: bool = False) -> Task | None:
         """Resolve a fresh base outside the lock. Never transfer it to another job."""
-        with self._queue.write() as db:
+        with self._write() as db:
             candidate = self._candidate(db, self._clock())
             if candidate is None or candidate.probe != probe:
                 return None
@@ -291,7 +315,7 @@ class TaskEngine:
         self.retries.clear(candidate.number)
         if type(base) is not str or not SHA1_ID.fullmatch(base):
             return None
-        with self._queue.write() as db:
+        with self._write() as db:
             now = self._clock()
             task = self._candidate(db, now)
             if (
@@ -306,7 +330,7 @@ class TaskEngine:
             return _transition(db, task, State.STARTING, now)
 
     def cancel(self, number: int) -> Task:
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _get(db, number)
             if task.state == State.CANCELLED:
                 return task
@@ -321,7 +345,7 @@ class TaskEngine:
         observed_at: float | None = None,
     ) -> Task:
         """Apply a trusted report. A due timeout wins over a late report."""
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _active_session(db, number, session_id)
             if signal == Signal.WORK_ACCEPTED and (
                 not task.probe or task.base is not None
@@ -334,7 +358,7 @@ class TaskEngine:
 
     def launch_failed(self, number: int, session_id: str) -> None:
         """Close an ambiguous launch even if the clock regressed during I/O."""
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _get(db, number)
             if task.session_id != session_id or task.state not in _ACTIVE:
                 return
@@ -343,7 +367,7 @@ class TaskEngine:
 
     def issue_token(self, number: int, session_id: str) -> SecretStr:
         """Trusted bootstrap. Each successful issue replaces the previous token."""
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _active_session(db, number, session_id)
             now = self._clock()
             due = _due(task, now)
@@ -355,7 +379,7 @@ class TaskEngine:
 
     def revoke_token(self, number: int, session_id: str) -> None:
         """Withdraw access without cancelling the task."""
-        with self._queue.write() as db:
+        with self._write() as db:
             _active_session(db, number, session_id)
             sessions.revoke(db, number)
 
@@ -365,7 +389,7 @@ class TaskEngine:
         """Only the worker's own heartbeat and readiness may enter here."""
         if type(signal) is not Signal or signal not in _CONTACT:
             raise SessionDenied
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _worker_session(db, number, session_id, token)
             try:
                 state = _apply_signal(db, task, signal, self._clock(), None).state
@@ -385,14 +409,14 @@ class TaskEngine:
         """
         if not within(cents, 1, MAX_INT32):
             raise ValueError("invalid cents")
-        with self._queue.write() as db:
+        with self._write() as db:
             budget = _reservation_budget(db)
             task = _active_session(db, number, session_id)
             return _reserve(db, task, cents, budget, self._clock())
 
     def check_worker(self, number: int, session_id: str, token: str) -> None:
         """Check access at this instant. Mutations must verify it again."""
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _worker_session(db, number, session_id, token)
             now = self._clock()
             due = _due(task, now)
@@ -407,7 +431,7 @@ class TaskEngine:
         """The core supplies the estimate. Recheck authority at the write."""
         if not within(cents, 1, MAX_INT32):
             raise ValueError("invalid cents")
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _worker_session(db, number, session_id, token)
             budget = _reservation_budget(db)
             return _reserve(db, task, cents, budget, self._clock())
@@ -418,7 +442,7 @@ class TaskEngine:
         """Record reported cost, even after the task closes."""
         if not within(cents, 0, MAX_INT32):
             raise ValueError("invalid cents")
-        with self._queue.write() as db:
+        with self._write() as db:
             reservation = (
                 db.get(Reservation, reservation_id)
                 if _valid_rowid(reservation_id)
@@ -459,14 +483,14 @@ class TaskEngine:
 
     def daily_usage(self) -> tuple[int | None, int]:
         """Read the limit and today's charges in one consistent snapshot."""
-        with self._queue.write() as db:
+        with self._write() as db:
             return _daily_budget(db), _total_cents(db, _on_day(self._clock()))
 
     def set_daily_budget(self, cents: int) -> None:
         """Owner operation. The new limit applies to the current UTC day."""
         if not within(cents, 1, MAX_INT32):
             raise ValueError("invalid daily budget")
-        with self._queue.write() as db:
+        with self._write() as db:
             connection = db.connection()
             connection.exec_driver_sql("DELETE FROM budget")
             connection.exec_driver_sql("INSERT INTO budget VALUES (?)", (cents,))
@@ -478,16 +502,110 @@ class TaskEngine:
     def restart(self) -> None:
         """Call once on core restart, before processing signals or sweeping."""
         with self._queue.write() as db:
+            now = self._clock()
+            status = db.get(CoreLiveness, 1)
+            outage = 0.0 if status is None else max(0.0, now - status.alive_at)
             handoff.recover(db, self._queue.work)
+            if outage > 0:
+                starting = db.exec(
+                    select(Task).where(
+                        col(Task.managed), col(Task.state) == State.STARTING
+                    )
+                ).all()
+                for task in starting:
+                    assert task.claimed_at is not None
+                    since = max(
+                        status.alive_at if status is not None else now,
+                        task.claimed_at,
+                    )
+                    task.startup_grace = float(task.startup_grace or 0.0) + max(
+                        0.0, now - since
+                    )
             db.exec(
                 update(Task)
                 .where(col(Task.state).in_(_ACTIVE))
-                .values(restarted_at=self._clock())
+                .values(restarted_at=now)
             )
+            if status is None:
+                db.add(CoreLiveness(id=1, alive_at=now))
+            else:
+                status.alive_at = now
+
+    def record_launch_intent(
+        self, number: int, session_id: str, installation_id: str
+    ) -> None:
+        """Persist creation intent before issuing any provider request."""
+        if (
+            type(installation_id) is not str
+            or INSTALLATION.fullmatch(installation_id) is None
+        ):
+            raise ValueError("invalid installation ID")
+        with self._write() as db:
+            task = _get(db, number)
+            if (
+                not task.managed
+                or task.session_id != session_id
+                or task.state not in _ACTIVE
+            ):
+                raise TaskConflict("no active managed session")
+            existing = db.get(LaunchIntent, session_id)
+            if existing is not None:
+                if (
+                    existing.number != number
+                    or existing.installation_id != installation_id
+                ):
+                    raise TaskConflict("creation intent differs")
+                return
+            used = db.exec(
+                select(LaunchIntent).where(col(LaunchIntent.number) == number)
+            ).first()
+            if used is not None:
+                raise TaskConflict("task already has another creation intent")
+            db.add(
+                LaunchIntent(
+                    session_id=session_id,
+                    number=number,
+                    installation_id=installation_id,
+                )
+            )
+
+    def acknowledge_launch(self, session_id: str, machine_name: str) -> None:
+        with self._write() as db:
+            intent = db.get(LaunchIntent, session_id)
+            if intent is None:
+                raise TaskConflict("no creation intent")
+            if intent.machine_name not in (None, machine_name):
+                raise TaskConflict("creation intent differs")
+            intent.machine_name = machine_name
+            intent.acknowledged = True
+
+    def launch_intents(self) -> Sequence[LaunchIntent]:
+        with Session(self._queue.engine) as db:
+            return db.exec(
+                select(LaunchIntent).order_by(col(LaunchIntent.number))
+            ).all()
+
+    def forget_launch_intent(self, session_id: str) -> None:
+        with self._write() as db:
+            intent = db.get(LaunchIntent, session_id)
+            if intent is not None:
+                db.delete(intent)
+
+    def active_sessions(self) -> frozenset[str]:
+        """Managed sessions whose machines this installation may still own."""
+        with Session(self._queue.engine) as db:
+            rows = db.exec(
+                select(Task.session_id).where(
+                    col(Task.managed),
+                    col(Task.session_id).is_not(None),
+                    col(Task.state).in_(_ACTIVE),
+                )
+            ).all()
+            return frozenset(session for session in rows if session is not None)
 
     def sweep(self) -> list[Task]:
         """Return only sessions closed by this check."""
-        with self._queue.write() as db:
+        with self._write() as db:
             now = self._clock()
             active = db.exec(select(Task).where(col(Task.state).in_(_ACTIVE))).all()
             return [
@@ -554,7 +672,7 @@ class TaskEngine:
             max_bytes=max_bytes,
             max_commits=max_commits,
         )
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _worker_session(db, number, session_id, token)
             if task.state != State.RUNNING or handoff.assignment(task) != assigned:
                 raise SessionDenied
@@ -593,7 +711,7 @@ class TaskEngine:
     def checkpoint(self, number: int) -> handoff.Work | None:
         """Core-only access. Never promote a checkpoint to a publication."""
         # Serialize selection and read with replacement of the previous file.
-        with self._queue.write() as db:
+        with self._write() as db:
             return self._work(db, _get(db, number), final=False)
 
     def accepted_work(self, number: int) -> handoff.Work | None:
@@ -638,7 +756,7 @@ class TaskEngine:
 
     def finish_publication(self, number: int, draft_url: str | None) -> Task:
         """Record a verified draft or a definitive failure. Leave retries pending."""
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _get(db, number)
             if task.state == State.SUCCEEDED and draft_url == task.draft_url:
                 return task
@@ -694,7 +812,7 @@ class TaskEngine:
 
     def select_recovery(self, number: int) -> str | None:
         """Select verified work within 60s. Retry delivery only for that digest."""
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _get(db, number)
             if task.state not in (State.LOST, State.EXPIRED) or task.recovered:
                 return None
@@ -716,14 +834,14 @@ class TaskEngine:
             return work.digest
 
     def mark_recovered(self, number: int) -> None:
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _get(db, number)
             if task.state not in (State.LOST, State.EXPIRED):
                 raise TaskConflict("no recovery due")
             task.recovered = True
 
     def mark_cleaned(self, number: int) -> None:
-        with self._queue.write() as db:
+        with self._write() as db:
             task = _get(db, number)
             if not task.managed or task.state in _ACTIVE:
                 raise TaskConflict("no cleanup due")

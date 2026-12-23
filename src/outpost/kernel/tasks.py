@@ -137,12 +137,16 @@ def timeout(
     limit: int,
     last_contact: float | None,
     restarted_at: float | None,
+    startup_grace: float = 0.0,
 ) -> State | None:
     elapsed = now - claimed_at
     if elapsed >= limit:
         return State.EXPIRED
     if state == State.STARTING:
-        if elapsed >= 1800 or (last_contact is None and elapsed >= 360):
+        # Only a verified core outage extends startup deadlines, never the
+        # task's actual expiry above.
+        online = elapsed - max(0.0, startup_grace)
+        if online >= 1800 or (last_contact is None and online >= 360):
             return State.LOST
     elif state == State.RUNNING:
         assert last_contact is not None

@@ -91,11 +91,12 @@ authentication.
 ### Queue driver
 
 Construct one [runner](../../src/outpost/features/runner.py) before serving.
-Its constructor runs restart recovery. Each tick sweeps, retries exits and
-pending publication, then attempts one launch. The loop waits one second
-between ticks. In the CLI only `serve` starts it. While a core serves the queue, an
-operating system lock beside the database refuses local commands and a second
-core. Adapters must bound their calls
+Its constructor runs restart recovery, then any supplied cloud boot
+reconciler before queued dispatch. Each tick completes a pending reconciliation,
+sweeps, retries exits and pending publication, then attempts one launch. The
+loop waits one second between ticks. In the CLI only `serve` starts it. While a
+core serves the queue, an operating system lock beside the database refuses
+local commands and a second core. Adapters must bound their calls
 because slow operations delay subsequent ticks.
 
 A managed claim records ownership before compute can start. The session ID
@@ -105,6 +106,9 @@ Use idempotent effects keyed by session, including deletion of absent compute
 and scheduling recovery. An effect can repeat after a crash before its
 acknowledgement. Cleanup retains a physical slot until acknowledged.
 The backend reports confirmed costs only. Unknown charges remain reserved.
+Persisted core liveness measures verified outage time so restart grace applies
+only to managed STARTING deadlines, never to actual task expiry or normal
+running silence.
 [LocalCompute](../../src/outpost/features/local.py) runs each worker as a
 host process that owns one devcontainer. Stopping the core leaves it running,
 but only heartbeats survive lost contact. A model call or upload during a
@@ -134,6 +138,8 @@ See the [handoff rules](../spec/tasks.md) for access and recovery.
 
 Schema 6 leaves existing sessions under their original owner's control.
 Schema 7 pins the verified checkpoint digest before scheduling recovery.
+Schema 8 adds durable creation intent for cloud sessions, core liveness and
+startup outage grace without altering existing work, sessions or charges.
 Retries can deliver that same work after the collection deadline.
 Stop writers before upgrading. Use SQLite backup to save the database,
 restore it to a separate path and check integrity and balances there before
@@ -176,9 +182,11 @@ fake-cloud tests; no live GCP client, credentials or provisioning path exists
 yet. Bootstrap delivers the L11 job, including its one-session token and
 pinned core identity, only through the private transport channel. A failed
 bootstrap revokes access and removes the instance, even after an ambiguous
-create or a public-address violation. Reconciliation, dedicated networking
-setup and live cloud proof remain later cloud work; see the
-[compute spec](../spec/compute.md).
+create or a public-address violation. The
+[reconciliation path](../../src/outpost/features/reconciliation.py) persists
+creation intent before a provider request, removes owned machines for terminal
+or unknown sessions on boot, and leaves active sessions to liveness checks. Dedicated networking setup and live cloud proof remain later cloud
+work; see the [compute spec](../spec/compute.md).
 
 ## Worker contact
 
