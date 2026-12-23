@@ -1,13 +1,7 @@
 import os
 from collections.abc import Generator
-from typing import Protocol, cast
 
 import pytest
-
-
-class _TerminalReporter(Protocol):
-    def write_sep(self, sep: str, title: str, **markup: bool) -> None: ...
-
 
 # Map a pytest node id, such as tests/test_file.py::test_name, to a one-line
 # reason. Parametrized runs match their base node id. The suite has no
@@ -70,16 +64,9 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if not unexpected:
         return
 
-    reporter = cast(
-        _TerminalReporter | None,
-        session.config.pluginmanager.get_plugin("terminalreporter"),
+    session.shouldfail = (
+        f"{len(unexpected)} unexpected skipped or xfail/xpass test(s) in CI; "
+        "failing run: " + ", ".join(unexpected)
     )
-    if reporter is not None:
-        reporter.write_sep(
-            "=",
-            f"{len(unexpected)} unexpected skipped or xfail/xpass test(s) in CI; "
-            "failing run: " + ", ".join(unexpected),
-            red=True,
-        )
     if session.exitstatus == pytest.ExitCode.OK:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED

@@ -248,6 +248,40 @@ check_spec_links(
   tests + "\n\ndoc = \"\"\"\ndef test_ghost():\n    pass\n\"\"\"\n",
   "tests/test_example.py has no test test_ghost"
 )
+check_spec_links(
+  "test name inside a non-Test class",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_ghost](../../tests/test_example.py)" },
+  tests + "\n\nclass Helper:\n    def test_ghost(self):\n        pass\n",
+  "tests/test_example.py has no test test_ghost"
+)
+check_spec_links(
+  "nested test function",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_ghost](../../tests/test_example.py)" },
+  tests + "\n\ndef test_real():\n    def test_ghost():\n        pass\n",
+  "tests/test_example.py has no test test_ghost"
+)
+check_spec_links(
+  "empty requirement table",
+  "| ID | Behavior | Verification |\n| --- | --- | --- |\n",
+  tests,
+  "requirement table has no rows"
+)
+check_spec_links(
+  "angle-bracket link destination",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_four](<../../tests/test_example.py>)" },
+  tests
+)
+check_spec_links(
+  "escaped bracket before link",
+  spec + "\nUse \\[ to start, see [broken](../../tests/test_missing.py)\n",
+  tests,
+  "missing test file tests/test_missing.py"
+)
+check_spec_links(
+  "indented code block",
+  spec + "\n    [broken](../../tests/test_missing.py)\n",
+  tests
+)
 
 Dir.mktmpdir do |root|
   nested = File.join(root, "docs/spec/nested/example.md")
@@ -263,6 +297,14 @@ Dir.mktmpdir do |root|
                          .sub("../../../tests/test_example.py#checks", "../../../tests/test_missing.py"))
   nested_errors = SpecLinks.validate(root)
   abort "Accepted broken nested spec link" unless nested_errors.any? { |error| error.include?("missing test file tests/test_missing.py") }
+
+  paren_test = File.join(root, "tests/test_(x).py")
+  File.write(paren_test, "# EX-1\ndef test_paren() -> None:\n    pass\n")
+  File.write(nested, spec.gsub("../../tests/", "../../../tests/")
+                         .sub("../../../tests/test_example.py#checks", "../../../tests/test_(x).py")
+                         .sub("test_one, test_two, test_three and test_async", "test_paren"))
+  paren_errors = SpecLinks.validate(root)
+  abort "Rejected parenthesized test path: #{paren_errors.join("; ")}" unless paren_errors.empty?
 end
 check_spec_links(
   "renamed test",
@@ -323,6 +365,15 @@ Dir.mktmpdir do |root|
     > ```markdown
     > [quoted](../../tests/test_missing.py)
     > ```
+    ```
+    > ```
+    [in-fence](../../tests/test_missing.py)
+    ```
+    > ```markdown
+    > [quoted](../../tests/test_missing.py)
+    ```
+    [after-quote-fence](../../tests/test_missing.py)
+    ```
   MD
   write_spec_tree(root, spec + ignored, tests)
   errors = SpecLinks.validate(root)

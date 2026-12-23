@@ -3,26 +3,80 @@
 require "pathname"
 
 module MarkdownLinks
-  LINK = /\[([^\]]*)\]\(([^)\s]+)\)/.freeze
-
   def self.live_links(line, code_masked)
     links = []
-    offset = 0
-    while (match = LINK.match(line, offset))
-      offset = match.end(0)
-      next if escaped?(line, match.begin(0))
-      next if code_masked[match.begin(0)] == " "
-
-      label = match[1]
-      url = match[2]
-      next if url.match?(%r{\A(?:[a-zA-Z][\w+.-]*:|//|[?#])})
-
-      path = url.split(/[?#]/, 2).first
-      next if path.nil? || path.empty?
-
-      links << [label, url, path]
+    i = 0
+    while i < line.length
+      if line[i] == "[" && !escaped?(line, i) && code_masked[i] != " "
+        label_end = label_end_index(line, i + 1)
+        if label_end && line[label_end + 1] == "(" &&
+           code_masked[label_end + 1] != " "
+          parsed = parse_destination(line, label_end + 2)
+          if parsed
+            url, close = parsed
+            path = url.split(/[?#]/, 2).first
+            unless url.match?(%r{\A(?:[a-zA-Z][\w+.-]*:|//|[?#])}) ||
+                   path.nil? || path.empty?
+              links << [line[(i + 1)...label_end], url, path]
+            end
+            i = close + 1
+            next
+          end
+        end
+      end
+      i += 1
     end
     links
+  end
+
+  def self.label_end_index(line, start)
+    i = start
+    while i < line.length
+      return i if line[i] == "]" && !escaped?(line, i)
+      return nil if line[i] == "["
+
+      i += 1
+    end
+    nil
+  end
+
+  def self.parse_destination(line, start)
+    return nil if start >= line.length
+
+    if line[start] == "<"
+      closing = line.index(">", start + 1)
+      return nil unless closing && line[closing + 1] == ")"
+
+      return [line[(start + 1)...closing], closing + 1]
+    end
+
+    j = start
+    depth = 0
+    while j < line.length
+      char = line[j]
+      break if char == "\n" || char == "\r"
+
+      if char == "\\"
+        j += 2
+        next
+      elsif char == "("
+        depth += 1
+        j += 1
+      elsif char == ")"
+        if depth.zero?
+          return nil if j == start
+
+          return [line[start...j], j]
+        end
+        depth -= 1
+        j += 1
+      elsif char =~ /\s/
+        break
+      else
+        j += 1
+      end
+    end
+    nil
   end
 
   def self.escaped?(text, index)
@@ -116,20 +170,30 @@ module MarkdownLinks
     lines = []
     fence_char = nil
     fence_len = 0
+    fence_depth = 0
     in_comment = false
     text.to_s.each_line.with_index(1) do |line, number|
       marker = fence_marker(line)
       if fence_char
         if marker && marker[0] == fence_char && marker[1] >= fence_len &&
-           marker[2].empty?
+           marker[2].empty? && marker[3] == fence_depth
           fence_char = nil
           fence_len = 0
+          fence_depth = 0
+        elsif marker && marker[3] < fence_depth
+          fence_char = marker[0]
+          fence_len = marker[1]
+          fence_depth = marker[3]
         end
+        next
+      end
+      if !in_comment && (line.start_with?("    ") || line.start_with?("\t"))
         next
       end
       if marker && !in_comment
         fence_char = marker[0]
         fence_len = marker[1]
+        fence_depth = marker[3]
         next
       end
       comment_masked, code_masked, in_comment = mask_line(line, in_comment)
@@ -139,7 +203,7 @@ module MarkdownLinks
   end
 
   def self.fence_marker(line)
-    text = strip_blockquotes(line)
+    text, depth = strip_blockquotes(line)
     spaces = 0
     spaces += 1 while spaces < text.length && text[spaces] == " "
     return nil if spaces > 3
@@ -157,20 +221,22 @@ module MarkdownLinks
     rest = text[count..-1].to_s
     return nil if char == "`" && rest.include?("`")
 
-    [char, count, rest.strip]
+    [char, count, rest.strip, depth]
   end
 
   def self.strip_blockquotes(line)
     text = line
+    depth = 0
     loop do
       spaces = 0
       spaces += 1 while spaces < text.length && text[spaces] == " "
       break unless spaces <= 3 && text[spaces] == ">"
 
+      depth += 1
       text = text[(spaces + 1)..-1].to_s
       text = text[1..-1].to_s if text.start_with?(" ", "\t")
     end
-    text
+    [text, depth]
   end
 
   def self.unmatched_backtick_runs(line)

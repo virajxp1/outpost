@@ -11,25 +11,11 @@ import ci_skip_policy as tests_conftest
 import pytest
 
 
-class _Reporter:
-    def __init__(self) -> None:
-        self.messages: list[str] = []
-
-    def write_sep(self, sep: str, title: str, **markup: bool) -> None:
-        self.messages.append(title)
-
-
 def _session(
-    exitstatus: pytest.ExitCode = pytest.ExitCode.OK, *, reporter: bool = True
-) -> tuple[pytest.Session, _Reporter]:
-    terminal = _Reporter()
-
-    def get_plugin(name: str) -> _Reporter | None:
-        return terminal if reporter and name == "terminalreporter" else None
-
-    config = SimpleNamespace(pluginmanager=SimpleNamespace(get_plugin=get_plugin))
-    session = SimpleNamespace(config=config, exitstatus=exitstatus, testsfailed=0)
-    return cast(pytest.Session, session), terminal
+    exitstatus: pytest.ExitCode = pytest.ExitCode.OK,
+) -> pytest.Session:
+    session = SimpleNamespace(exitstatus=exitstatus, testsfailed=0, shouldfail=None)
+    return cast(pytest.Session, session)
 
 
 def _test_report(
@@ -61,15 +47,15 @@ def test_ci_fails_on_unexpected_skip(
 ) -> None:
     monkeypatch.setenv("CI", value)
     _report_skip("tests/test_example.py::test_skipped")
-    session, reporter = _session()
+    session = _session()
 
     tests_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
 
     assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
-    assert reporter.messages == [
+    assert session.shouldfail == (
         "1 unexpected skipped or xfail/xpass test(s) in CI; failing run: "
         "tests/test_example.py::test_skipped"
-    ]
+    )
 
 
 def test_ci_collects_skips_xfails_xpasses_and_module_skips(
@@ -86,16 +72,16 @@ def test_ci_collects_skips_xfails_xpasses_and_module_skips(
         _test_report("tests/test_example.py::test_xpass", wasxfail=True)
     )
     tests_conftest.pytest_collectreport(_collect_report("tests/test_example.py"))
-    session, reporter = _session()
+    session = _session()
 
     tests_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
 
     assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
-    assert reporter.messages == [
+    assert session.shouldfail == (
         "4 unexpected skipped or xfail/xpass test(s) in CI; failing run: "
         "tests/test_example.py::test_skipped, tests/test_example.py::test_xfail, "
         "tests/test_example.py::test_xpass, tests/test_example.py"
-    ]
+    )
 
 
 def test_ci_fails_without_terminal_reporter(
@@ -103,12 +89,12 @@ def test_ci_fails_without_terminal_reporter(
 ) -> None:
     monkeypatch.setenv("CI", "true")
     _report_skip("tests/test_example.py::test_skipped")
-    session, reporter = _session(reporter=False)
+    session = _session()
 
     tests_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
 
     assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
-    assert reporter.messages == []
+    assert session.shouldfail is not None
 
 
 def test_ci_allows_allowlisted_skip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -119,12 +105,12 @@ def test_ci_allows_allowlisted_skip(monkeypatch: pytest.MonkeyPatch) -> None:
         "Requires a local Docker daemon",
     )
     _report_skip("tests/test_example.py::test_docker[case]")
-    session, reporter = _session()
+    session = _session()
 
     tests_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
 
     assert session.exitstatus == pytest.ExitCode.OK
-    assert reporter.messages == []
+    assert session.shouldfail is None
 
 
 def test_allowlist_trims_key_whitespace(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -135,12 +121,12 @@ def test_allowlist_trims_key_whitespace(monkeypatch: pytest.MonkeyPatch) -> None
         "Requires a local Docker daemon",
     )
     _report_skip("tests/test_example.py::test_docker[case]")
-    session, reporter = _session()
+    session = _session()
 
     tests_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
 
     assert session.exitstatus == pytest.ExitCode.OK
-    assert reporter.messages == []
+    assert session.shouldfail is None
 
 
 def test_allowlist_requires_a_reason(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -149,7 +135,7 @@ def test_allowlist_requires_a_reason(monkeypatch: pytest.MonkeyPatch) -> None:
         tests_conftest.SKIP_ALLOWLIST, "tests/test_example.py::test_x", " "
     )
     _report_skip("tests/test_example.py::test_x")
-    session, _ = _session()
+    session = _session()
 
     tests_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
 
@@ -161,7 +147,7 @@ def test_runtestloop_marks_session_failed_before_summary(
 ) -> None:
     monkeypatch.setenv("CI", "true")
     _report_skip("tests/test_example.py::test_skipped")
-    session, _ = _session()
+    session = _session()
     loop = tests_conftest.pytest_runtestloop(session)
     next(loop)
     with pytest.raises(StopIteration):
@@ -176,7 +162,7 @@ def test_runtestloop_ignores_allowlisted_skip(monkeypatch: pytest.MonkeyPatch) -
         tests_conftest.SKIP_ALLOWLIST, "tests/test_example.py::test_allowed", "Reason"
     )
     _report_skip("tests/test_example.py::test_allowed")
-    session, _ = _session()
+    session = _session()
     loop = tests_conftest.pytest_runtestloop(session)
     next(loop)
     with pytest.raises(StopIteration):
@@ -188,7 +174,7 @@ def test_runtestloop_ignores_allowlisted_skip(monkeypatch: pytest.MonkeyPatch) -
 def test_existing_failure_status_is_preserved(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CI", "true")
     _report_skip("tests/test_example.py::test_skipped")
-    session, _ = _session(pytest.ExitCode.INTERRUPTED)
+    session = _session(pytest.ExitCode.INTERRUPTED)
 
     tests_conftest.pytest_sessionfinish(session, int(pytest.ExitCode.INTERRUPTED))
 
@@ -204,22 +190,22 @@ def test_non_ci_permits_skips(
     else:
         monkeypatch.setenv("CI", value)
     _report_skip("tests/test_example.py::test_skipped")
-    session, reporter = _session()
+    session = _session()
 
     tests_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
 
     assert session.exitstatus == pytest.ExitCode.OK
-    assert reporter.messages == []
+    assert session.shouldfail is None
 
 
 def test_ci_zero_skips_passes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CI", "true")
-    session, reporter = _session()
+    session = _session()
 
     tests_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
 
     assert session.exitstatus == pytest.ExitCode.OK
-    assert reporter.messages == []
+    assert session.shouldfail is None
 
 
 def _run_probe_skip(

@@ -68,7 +68,8 @@ module SpecLinks
     errors = []
     requirement_table = false
     header_pending = false
-    found_table = false
+    table_declared = false
+    table_rows = false
     lines.each do |line, comment_masked, code_masked, number|
       location = "#{doc_name}:#{number}"
       if comment_masked.strip.empty?
@@ -86,7 +87,7 @@ module SpecLinks
         header_pending = false
         if MarkdownLinks.separator_row?(comment_cells) && cells.length == 3
           requirement_table = true
-          found_table = true
+          table_declared = true
           next
         else
           errors << "#{location}: missing separator after requirement table header"
@@ -102,6 +103,7 @@ module SpecLinks
       end
 
       if requirement_table
+        table_rows = true
         validate_requirement_row(cells, comment_cells, doc, root, location, errors, contents, definitions)
       else
         MarkdownLinks.live_links(line, code_masked).each do |label, _url, path|
@@ -113,7 +115,13 @@ module SpecLinks
       end
     end
     errors << "#{doc_name}: missing separator after requirement table header" if header_pending
-    errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns" unless found_table
+    if !table_rows
+      if table_declared
+        errors << "#{doc_name}: requirement table has no rows"
+      else
+        errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns"
+      end
+    end
     errors
   end
 
@@ -237,80 +245,40 @@ module SpecLinks
     contents[file.to_s] ||= File.read(file.to_s)
   end
 
-  def self.test_definitions(test_file, contents, definitions)
-    definitions[test_file.to_s] ||= strip_python_literals(content(test_file, contents))
-                                    .scan(/^[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w+)[ \t]*\(/).flatten
-  end
+  PYTHON_TEST_DEFINITIONS = <<~'PY'.freeze
+    import ast
+    import sys
 
-  def self.strip_python_literals(source)
-    state = :normal
-    output = String.new
-    i = 0
-    while i < source.length
-      char = source[i]
-      case state
-      when :comment
-        if char == "\n"
-          output << char
-          state = :normal
-        else
-          output << " "
-        end
-        i += 1
-      when :normal
-        if char == "#"
-          state = :comment
-          output << " "
-          i += 1
-        elsif char == '"' || char == "'"
-          if source[i, 3] == char * 3
-            state = char == '"' ? :triple_double : :triple_single
-            output << "   "
-            i += 3
-          else
-            state = char == '"' ? :double : :single
-            output << " "
-            i += 1
-          end
-        else
-          output << char
-          i += 1
-        end
-      when :double, :single
-        quote = state == :double ? '"' : "'"
-        if char == "\\"
-          output << " "
-          if i + 1 < source.length
-            output << (source[i + 1] == "\n" ? "\n" : " ")
-          end
-          i += 2
-        elsif char == quote
-          state = :normal
-          output << " "
-          i += 1
-        else
-          output << (char == "\n" ? "\n" : " ")
-          i += 1
-        end
-      else
-        terminator = state == :triple_double ? '"""' : "'''"
-        if source[i, 3] == terminator
-          state = :normal
-          output << "   "
-          i += 3
-        elsif char == "\\"
-          output << " "
-          if i + 1 < source.length
-            output << (source[i + 1] == "\n" ? "\n" : " ")
-          end
-          i += 2
-        else
-          output << (char == "\n" ? "\n" : " ")
-          i += 1
-        end
+    tree = ast.parse(sys.stdin.read())
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                print(node.name)
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            methods = {
+                child.name: child
+                for child in node.body
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            if "__init__" in methods:
+                continue
+            for name in methods:
+                if name.startswith("test_"):
+                    print(name)
+  PY
+
+  def self.test_definitions(test_file, contents, definitions)
+    key = test_file.to_s
+    definitions[key] ||= begin
+      stdout = IO.popen(["python3", "-c", PYTHON_TEST_DEFINITIONS], "r+") do |io|
+        io.write(content(test_file, contents))
+        io.close_write
+        io.read
       end
+      abort "Cannot list tests in #{key}" unless $?.success?
+
+      stdout.lines.map(&:strip).reject(&:empty?)
     end
-    output
   end
 
   def self.mentions?(file, requirement, contents)
