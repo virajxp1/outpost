@@ -21,9 +21,11 @@ MAX_ROWID = 2**63 - 1
 
 
 def _repository_slug(value: str) -> str:
+    if any(part in {".", ".."} for part in value.split("/")):
+        raise ValueError("repository names cannot be dot segments")
     parsed = slug_text(value, segments=2)
     if parsed is None:
-        raise ValueError("repository names cannot be dot segments")
+        raise ValueError("invalid repository name")
     return parsed
 
 

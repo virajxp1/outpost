@@ -331,10 +331,20 @@ def _gateway_present(root: Path) -> bool:
         return True
 
 
+def _database_error(state: _StorageState, *, require_database: bool) -> str | None:
+    if not state.database:
+        if require_database or _has_durable_facts(state):
+            return "Core database is missing from existing core storage"
+        return None
+    if state.database_empty and (state.work or state.mirrors):
+        return "Core database is empty beside existing core data"
+    return None
+
+
 def _check_database(root: Path) -> None:
-    state = _storage_state(root)
-    if not state.database and _has_durable_facts(state):
-        raise CloudDenied("Core database is missing from existing core storage")
+    error = _database_error(_storage_state(root), require_database=False)
+    if error is not None:
+        raise CloudDenied(error)
 
 
 def _private_directory(path: Path, error: str, *, create: bool) -> None:
@@ -342,36 +352,48 @@ def _private_directory(path: Path, error: str, *, create: bool) -> None:
         raise CloudDenied(error)
 
 
-def _ensure_database(database: Path) -> None:
+def _ensure_private_file(
+    path: Path,
+    *,
+    validate: Callable[[Path], None],
+    create_error: str,
+    persist_error: str,
+    invalid_error: str,
+) -> None:
     try:
-        created = create_private_file(database)
+        created = create_private_file(path)
     except OSError:
-        raise CloudDenied("Cannot create core database") from None
+        raise CloudDenied(create_error) from None
     if not created:
         try:
-            private_regular(database, writable=True)
+            validate(path)
         except OSError:
-            raise CloudDenied("Core database must be a private regular file") from None
+            raise CloudDenied(invalid_error) from None
         return
     try:
-        sync_directory(database.parent)
+        sync_directory(path.parent)
     except OSError:
-        raise CloudDenied("Cannot persist core database") from None
+        raise CloudDenied(persist_error) from None
+
+
+def _ensure_database(database: Path) -> None:
+    _ensure_private_file(
+        database,
+        validate=lambda path: private_regular(path, writable=True),
+        create_error="Cannot create core database",
+        persist_error="Cannot persist core database",
+        invalid_error="Core database must be a private regular file",
+    )
 
 
 def _ensure_marker(root: Path) -> None:
-    marker = root / INITIALIZED
-    try:
-        created = create_private_file(marker)
-    except OSError:
-        raise CloudDenied("Cannot create core bootstrap marker") from None
-    if not created:
-        _marker_present(root)
-        return
-    try:
-        sync_directory(root)
-    except OSError:
-        raise CloudDenied("Cannot persist core bootstrap marker") from None
+    _ensure_private_file(
+        root / INITIALIZED,
+        validate=private_regular,
+        create_error="Cannot create core bootstrap marker",
+        persist_error="Cannot persist core bootstrap marker",
+        invalid_error="Core bootstrap marker must be a private regular file",
+    )
 
 
 def _cloud_identity(operation: Callable[[], GatewayIdentity]) -> GatewayIdentity:
@@ -405,8 +427,9 @@ class CoreStorage:
         )
         resolved = root.resolve()
         if recovery:
-            if not _storage_state(resolved).database:
-                raise CloudDenied("Core database is missing from existing core storage")
+            error = _database_error(_storage_state(resolved), require_database=True)
+            if error is not None:
+                raise CloudDenied(error)
         else:
             _check_database(resolved)
         mirrors = resolved / MIRRORS
@@ -609,14 +632,21 @@ class CloudPolicy:
         query = f"?{parts.query}" if parts.query else ""
         return f"https://{hostname}{parts.path}{query}"
 
-    def download(self, url: str, fetch: Callable[[str, int], Reply]) -> Download:
-        """Follow allowlisted redirects; fetch gets remaining + 1 as its read cap."""
-        current = self.registry_request("GET", url)
+    def request(
+        self,
+        method: str,
+        url: str,
+        fetch: Callable[[str, str, int], Reply],
+    ) -> Download:
+        """Follow allowlisted redirects for GET or HEAD; fetch gets the read cap."""
+        if type(method) is not str or method not in ("GET", "HEAD"):
+            raise CloudDenied("Only registry downloads are allowed")
+        current = self.registry_request(method, url)
         seen = {current}
         redirects = 0
         remaining = self.max_download_bytes
         while True:
-            reply = _valid_reply(fetch(current, remaining + 1), remaining)
+            reply = _valid_reply(fetch(method, current, remaining + 1), remaining)
             remaining -= len(reply.body)
             if reply.status == 200:
                 return Download(current, reply.body)
@@ -629,7 +659,7 @@ class CloudPolicy:
                     target = urljoin(current, reply.location)
                 except ValueError:
                     raise CloudDenied("Invalid registry redirect") from None
-                following = self.registry_request("GET", target)
+                following = self.registry_request(method, target)
                 if following in seen:
                     raise CloudDenied("Registry redirect loop")
                 seen.add(following)
@@ -637,3 +667,7 @@ class CloudPolicy:
                 current = following
                 continue
             raise CloudDenied("Registry request failed")
+
+    def download(self, url: str, fetch: Callable[[str, str, int], Reply]) -> Download:
+        """GET one allowlisted registry download, following safe redirects."""
+        return self.request("GET", url, fetch)

@@ -48,8 +48,10 @@ class Fetch:
         self.replies = replies
         self.urls: list[str] = []
         self.limits: list[int] = []
+        self.methods: list[str] = []
 
-    def __call__(self, url: str, limit: int) -> Reply:
+    def __call__(self, method: str, url: str, limit: int) -> Reply:
+        self.methods.append(method)
         self.urls.append(url)
         self.limits.append(limit)
         return self.replies[url]
@@ -58,7 +60,8 @@ class Fetch:
 class BoundedFetch(Fetch):
     """Read at most limit bytes, as a compliant registry adapter would."""
 
-    def __call__(self, url: str, limit: int) -> Reply:
+    def __call__(self, method: str, url: str, limit: int) -> Reply:
+        self.methods.append(method)
         self.urls.append(url)
         self.limits.append(limit)
         reply = self.replies[url]
@@ -164,6 +167,18 @@ def test_permitted_download_follows_allowlisted_redirect(tmp_path: Path) -> None
     assert download.data == b"manifest"
     assert fetch.urls == [start, blob]
     assert cloud.registry_request("HEAD", start) == start
+
+
+# CLOUD-3
+def test_head_follows_allowlisted_redirect(tmp_path: Path) -> None:
+    cloud, _ = policy(tmp_path / "core")
+    start = "https://ghcr.io/v2/tester/sample/manifests/latest"
+    target = "https://pkg-containers.githubusercontent.com/blobs/1?sig=abc"
+    fetch = Fetch({start: Reply(302, location=target), target: Reply(200)})
+    result = cloud.request("HEAD", start, fetch)
+    assert result.url == target and result.data == b""
+    assert fetch.urls == [start, target]
+    assert fetch.methods == ["HEAD", "HEAD"]
 
 
 # CLOUD-3
@@ -573,6 +588,15 @@ def test_storage_refuses_missing_durable_state(tmp_path: Path) -> None:
     rmtree(storage.mirrors)
     rotated = CoreStorage.rotate(no_mirrors, days=1)
     assert rotated.mirrors.is_dir()
+
+    corrupt = tmp_path / "empty-corrupt"
+    storage = CoreStorage.open(corrupt)
+    (storage.mirrors / "sample.git").mkdir(mode=0o700)
+    storage.database.write_bytes(b"")
+    with pytest.raises(CloudDenied):
+        CoreStorage.open(corrupt)
+    with pytest.raises(CloudDenied):
+        CoreStorage.rotate(corrupt)
 
 
 # CLOUD-5
