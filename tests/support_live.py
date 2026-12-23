@@ -20,8 +20,9 @@ from test_repositories import GRANTS, OWNER, REPO, Fixture
 
 from outpost.adapters import github_live, openrouter_live
 from outpost.adapters.git import git
-from outpost.worker.repository import ANSWER, MODEL as SYNTHETIC_MODEL
 from outpost.adapters.github import InstallationStop
+from outpost.worker.repository import ANSWER
+from outpost.worker.repository import MODEL as SYNTHETIC_MODEL
 
 BASE = "a" * 40
 TIP = "b" * 40

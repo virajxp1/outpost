@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from support_chat import request
 from support_live import repository_turn
-from support_worker import FILES, FIXED, commit, replies
+from support_worker import AUTHOR, FILES, FIXED, commit, replies
 
 from outpost.adapters.git import BundleError, git
 from outpost.kernel.chat import parse_chat
