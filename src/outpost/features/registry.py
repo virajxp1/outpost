@@ -9,7 +9,6 @@ for owner-approved models.
 import os
 import re
 import socket
-import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv4Network, ip_address
@@ -18,6 +17,7 @@ from typing import cast
 from urllib.parse import SplitResult, urljoin, urlsplit
 
 from outpost.features.identity import (
+    DEFAULT_IDENTITY_DAYS,
     GatewayIdentity,
     IdentityDenied,
     has_identity_backup,
@@ -28,6 +28,7 @@ from outpost.kernel.compute import PRIVATE_NETWORKS
 from outpost.kernel.layout import (
     DATABASE,
     GATEWAY,
+    INITIALIZED,
     MIRRORS,
     work_glob,
 )
@@ -46,10 +47,10 @@ from outpost.kernel.validation import (
     pins_match,
 )
 from outpost.private import (
+    create_private_file,
     private_directory_for_write,
     private_regular,
     sync_directory,
-    sync_file,
 )
 
 _HOST = re.compile(rf"{GCP_NAME_ID}(?:\.{GCP_NAME_ID})+")
@@ -234,31 +235,68 @@ def _mirrors_have_content(root: Path) -> bool:
         ) from None
 
 
-def _has_durable_state(root: Path) -> bool:
-    database = root / DATABASE
+@dataclass(frozen=True)
+class _StorageState:
+    database: bool
+    database_empty: bool
+    work: tuple[Path, ...]
+    mirrors: bool
+    gateway: bool
+    marker: bool
+
+
+def _marker_present(root: Path) -> bool:
+    marker = root / INITIALIZED
     try:
-        info = database.lstat()
+        private_regular(marker)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise CloudDenied(
+            "Core bootstrap marker must be a private regular file"
+        ) from None
+    return True
+
+
+def _storage_state(root: Path) -> _StorageState:
+    database = root / DATABASE
+    present = False
+    empty = False
+    try:
+        private_regular(database, writable=True)
     except FileNotFoundError:
         pass
     except OSError:
-        return True
+        raise CloudDenied("Core database must be a private regular file") from None
     else:
-        if info.st_size > 0 or not stat.S_ISREG(info.st_mode):
-            return True
-    try:
-        if _work_directories(root):
-            return True
-    except CloudDenied:
-        return True
-    try:
-        if has_identity_backup(root / GATEWAY):
-            return True
-    except IdentityDenied:
-        return True
-    try:
-        return _mirrors_have_content(root)
-    except CloudDenied:
-        return True
+        present = True
+        try:
+            empty = database.stat().st_size == 0
+        except OSError:
+            raise CloudDenied("Core database must be a private regular file") from None
+    work = tuple(_work_directories(root))
+    for path in work:
+        if not private_directory_for_write(path):
+            raise CloudDenied("Core artifact storage must be an owner-only directory")
+    return _StorageState(
+        database=present,
+        database_empty=empty,
+        work=work,
+        mirrors=_mirrors_have_content(root),
+        gateway=_gateway_present(root),
+        marker=_marker_present(root),
+    )
+
+
+def _has_durable_state(root: Path) -> bool:
+    state = _storage_state(root)
+    return bool(
+        state.work
+        or state.mirrors
+        or state.gateway
+        or state.marker
+        or (state.database and not state.database_empty)
+    )
 
 
 def _open_identity(root: Path) -> GatewayIdentity:
@@ -284,41 +322,55 @@ def _gateway_present(root: Path) -> bool:
 
 
 def _check_database(root: Path) -> None:
-    database = root / DATABASE
-    missing = False
-    try:
-        private_regular(database, writable=True)
-    except FileNotFoundError:
-        missing = True
-    except OSError:
-        raise CloudDenied("Core database must be a private regular file") from None
-    work_directories = _work_directories(root)
-    for path in work_directories:
-        if not private_directory_for_write(path):
-            raise CloudDenied("Core artifact storage must be an owner-only directory")
-    if missing and (
-        work_directories or _mirrors_have_content(root) or _gateway_present(root)
+    state = _storage_state(root)
+    if not state.database and (
+        state.work or state.mirrors or state.gateway or state.marker
     ):
         raise CloudDenied("Core database is missing from existing core storage")
 
 
+def _private_directory(path: Path, error: str, *, create: bool) -> None:
+    if create:
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            raise CloudDenied(error) from None
+    if not private_directory_for_write(path):
+        raise CloudDenied(error)
+
+
 def _ensure_database(database: Path) -> None:
     try:
-        fd = os.open(database, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
+        created = create_private_file(database)
+    except OSError:
+        raise CloudDenied("Cannot create core database") from None
+    if not created:
         try:
             private_regular(database, writable=True)
         except OSError:
             raise CloudDenied("Core database must be a private regular file") from None
         return
-    except OSError:
-        raise CloudDenied("Cannot create core database") from None
-    os.close(fd)
     try:
-        sync_file(database)
         sync_directory(database.parent)
     except OSError:
         raise CloudDenied("Cannot persist core database") from None
+
+
+def _ensure_marker(root: Path) -> None:
+    marker = root / INITIALIZED
+    try:
+        created = create_private_file(marker)
+    except OSError:
+        raise CloudDenied("Cannot create core bootstrap marker") from None
+    if not created:
+        _marker_present(root)
+        return
+    try:
+        sync_directory(root)
+    except OSError:
+        raise CloudDenied("Cannot persist core bootstrap marker") from None
 
 
 def _cloud_identity(operation: Callable[[], GatewayIdentity]) -> GatewayIdentity:
@@ -341,34 +393,21 @@ class CoreStorage:
 
     @classmethod
     def _layout(
-        cls, root: Path, *, require_mount: bool
+        cls, root: Path, *, require_mount: bool, create: bool = True
     ) -> tuple[Path, Path, Path, Path]:
         if require_mount and not os.path.ismount(root):
             raise CloudDenied("Core storage must be a mounted persistent disk")
-        try:
-            root.lstat()
-        except FileNotFoundError:
-            try:
-                root.mkdir(mode=0o700)
-            except FileExistsError:
-                pass
-            except OSError:
-                raise CloudDenied("Cannot create core storage") from None
-        except OSError:
-            raise CloudDenied("Core storage must be an owner-only directory") from None
-        if not private_directory_for_write(root):
-            raise CloudDenied("Core storage must be an owner-only directory")
+        _private_directory(
+            root, "Core storage must be an owner-only directory", create=create
+        )
         resolved = root.resolve()
         _check_database(resolved)
         mirrors = resolved / MIRRORS
-        try:
-            mirrors.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-        except OSError:
-            raise CloudDenied("Cannot create core mirror storage") from None
-        if not private_directory_for_write(mirrors):
-            raise CloudDenied("Core mirror storage must be an owner-only directory")
+        _private_directory(
+            mirrors,
+            "Core mirror storage must be an owner-only directory",
+            create=create,
+        )
         return resolved, resolved / DATABASE, mirrors, resolved / GATEWAY
 
     @classmethod
@@ -378,6 +417,7 @@ class CoreStorage:
         )
         _ensure_database(database)
         identity = _open_identity(resolved)
+        _ensure_marker(resolved)
         return cls(
             resolved,
             database,
@@ -389,13 +429,18 @@ class CoreStorage:
 
     @classmethod
     def rotate(
-        cls, root: Path, *, days: int = 365, require_mount: bool = False
+        cls,
+        root: Path,
+        *,
+        days: int = DEFAULT_IDENTITY_DAYS,
+        require_mount: bool = False,
     ) -> "CoreStorage":
         """Explicitly replace the gateway identity even when the old one is unusable."""
         resolved, database, mirrors, gateway = cls._layout(
-            root, require_mount=require_mount
+            root, require_mount=require_mount, create=False
         )
         identity = _cloud_identity(lambda: rotate_gateway_identity(gateway, days=days))
+        _ensure_marker(resolved)
         return cls(
             resolved,
             database,
@@ -405,7 +450,7 @@ class CoreStorage:
             require_mount=require_mount,
         )
 
-    def rotate_identity(self, *, days: int = 365) -> "CoreStorage":
+    def rotate_identity(self, *, days: int = DEFAULT_IDENTITY_DAYS) -> "CoreStorage":
         """Explicitly replace the gateway identity and return updated storage."""
         return type(self).rotate(self.root, days=days, require_mount=self.require_mount)
 

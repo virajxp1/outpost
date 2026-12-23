@@ -49,6 +49,24 @@ def _sync(path: Path, flags: int) -> None:
         os.close(fd)
 
 
+def create_private_file(
+    path: Path, data: bytes = b"", *, exclusive: bool = True
+) -> bool:
+    """Create a mode-0600 file and flush its bytes; False if it already exists."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError:
+        if exclusive:
+            return False
+        raise
+    with os.fdopen(fd, "wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+    return True
+
+
 def sync_file(path: Path) -> None:
     _sync(path, os.O_RDONLY)
 

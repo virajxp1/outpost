@@ -21,6 +21,7 @@ from outpost.features.identity import (
     IdentityDenied,
     create_gateway_identity,
     load_gateway_identity,
+    open_gateway_identity,
 )
 from outpost.features.registry import (
     MAX_DOWNLOAD_BYTES,
@@ -545,11 +546,18 @@ def test_storage_refuses_missing_durable_state(tmp_path: Path) -> None:
 
     backup_root = tmp_path / "backup"
     storage = CoreStorage.open(backup_root)
-    backup = backup_root / ".gateway-backup-old"
+    backup = backup_root / ".gateway-backup-deadbeef"
     storage.gateway.rename(backup)
     with pytest.raises(CloudDenied):
         CoreStorage.open(backup_root)
     assert backup.is_dir()
+
+    marker_root = tmp_path / "marker-only"
+    storage = CoreStorage.open(marker_root)
+    assert (marker_root / ".initialized").is_file()
+    rmtree(storage.gateway)
+    with pytest.raises(CloudDenied):
+        CoreStorage.open(marker_root)
 
 
 # CLOUD-5
@@ -566,13 +574,26 @@ def test_identity_cleanup_uses_literal_names_and_checks_parent(
     private = tmp_path / "private-parent"
     private.mkdir(mode=0o700)
     identity = create_gateway_identity(private / "id", days=1)
-    sibling = private / ".id-tmp-sibling"
+    sibling = private / ".id-tmp-sibling1"
     sibling.mkdir(mode=0o700)
     private.chmod(0o755)
     with pytest.raises(IdentityDenied):
         load_gateway_identity(private / "id")
     assert sibling.exists() and identity.cert.is_file()
     private.chmod(0o700)
+
+    manual = parent / ".manual-backup-notes"
+    manual.write_text("keep")
+    manual_identity = create_gateway_identity(parent / "manual", days=1)
+    load_gateway_identity(parent / "manual")
+    assert manual.exists() and manual_identity.cert.is_file()
+
+    orphan = parent / "orphan"
+    orphan_backup = parent / ".orphan-backup-deadbeef"
+    orphan_backup.mkdir(mode=0o700)
+    with pytest.raises(IdentityDenied):
+        open_gateway_identity(orphan, required=lambda: False)
+    assert orphan_backup.is_dir() and not orphan.exists()
 
     original = identity_module.sync_directory
 
@@ -609,7 +630,7 @@ def test_identity_creation_is_atomic(tmp_path: Path) -> None:
     with pytest.raises(IdentityDenied):
         create_gateway_identity(existing, days=1)
     assert list(existing.iterdir()) == []
-    stale = parent / ".fresh-tmp-stale"
+    stale = parent / ".fresh-tmp-stale123"
     stale.mkdir(mode=0o700)
     (stale / "key").write_text("stale")
     fresh = create_gateway_identity(parent / "fresh", days=1)
@@ -668,9 +689,9 @@ def test_identity_validity_and_rotation(
 def test_rotation_recovers_interrupted_swap(tmp_path: Path) -> None:
     root = tmp_path / "interrupted"
     storage = CoreStorage.open(root)
-    backup = root / ".gateway-backup-old"
+    backup = root / ".gateway-backup-deadbeef"
     storage.gateway.rename(backup)
-    stale = root / ".gateway-tmp-old"
+    stale = root / ".gateway-tmp-old12345"
     stale.mkdir(mode=0o700)
     recovered = CoreStorage.rotate(root, days=1)
     assert recovered.identity.pin != storage.identity.pin
@@ -698,6 +719,12 @@ def test_rotate_keeps_mount_requirement(
     with pytest.raises(CloudDenied):
         storage.rotate_identity(days=1)
 
+    missing = tmp_path / "typo"
+    with pytest.raises(CloudDenied):
+        CoreStorage.rotate(missing)
+    assert not missing.exists()
+    assert CoreStorage.open(missing).identity.pin
+
 
 # CLOUD-5
 def test_open_cleans_stale_identity_leftovers(
@@ -705,10 +732,10 @@ def test_open_cleans_stale_identity_leftovers(
 ) -> None:
     root = tmp_path / "core"
     storage = CoreStorage.open(root)
-    stale_tmp = root / ".gateway-tmp-old"
+    stale_tmp = root / ".gateway-tmp-old12345"
     stale_tmp.mkdir(mode=0o700)
     (stale_tmp / "key").write_text("new-key")
-    stale_backup = root / ".gateway-backup-old"
+    stale_backup = root / ".gateway-backup-deadbeef"
     stale_backup.mkdir(mode=0o700)
     (stale_backup / "key").write_text("old-key")
     reopened = CoreStorage.open(root)

@@ -3,6 +3,7 @@
 import fcntl
 import logging
 import os
+import re
 import secrets
 import stat
 from collections.abc import Callable, Generator
@@ -24,6 +25,9 @@ from outpost.private import (
 )
 
 _MAX_IDENTITY_BYTES = 1 << 20
+DEFAULT_IDENTITY_DAYS = 365
+_BACKUP_SUFFIX = re.compile(r"[0-9a-f]{8}")
+_TMP_SUFFIX = re.compile(r"[A-Za-z0-9_]{8}")
 _log = logging.getLogger(__name__)
 
 
@@ -44,8 +48,13 @@ class GatewayIdentity:
     pin: str
 
 
+def _pair(folder: Path) -> tuple[Path, Path]:
+    return folder / "cert", folder / "key"
+
+
 def _identity_paths(folder: Path, pin: str) -> GatewayIdentity:
-    return GatewayIdentity(folder / "cert", folder / "key", pin)
+    cert, key = _pair(folder)
+    return GatewayIdentity(cert, key, pin)
 
 
 def _openssl(args: list[str], *, data: bytes | None, error: str) -> bytes:
@@ -83,7 +92,7 @@ def _certificate_time(cert_bytes: bytes, field: str) -> float:
 def _load_identity(folder: Path) -> GatewayIdentity:
     if not private_directory_for_write(folder):
         raise IdentityDenied("Gateway identity directory must be owner-only")
-    cert, key = folder / "cert", folder / "key"
+    cert, key = _pair(folder)
     cert_bytes = _identity_file(cert)
     key_bytes = _identity_file(key)
     try:
@@ -112,7 +121,7 @@ def _load_identity(folder: Path) -> GatewayIdentity:
 
 
 def _generate_identity(folder: Path, *, days: int) -> None:
-    cert, key = folder / "cert", folder / "key"
+    cert, key = _pair(folder)
     _openssl(
         [
             "req",
@@ -176,9 +185,13 @@ def _sibling_prefix(folder: Path, kind: str) -> str:
 
 def _matching(folder: Path, kind: str) -> list[Path]:
     prefix = _sibling_prefix(folder, kind)
+    shape = _BACKUP_SUFFIX if kind == "backup" else _TMP_SUFFIX
     try:
         return [
-            path for path in folder.parent.iterdir() if path.name.startswith(prefix)
+            path
+            for path in folder.parent.iterdir()
+            if path.name.startswith(prefix)
+            and shape.fullmatch(path.name[len(prefix) :])
         ]
     except OSError:
         raise IdentityDenied("Could not inspect gateway identity") from None
@@ -234,19 +247,25 @@ def _restore_backup(backup: Path, folder: Path) -> None:
         ) from None
 
 
-def _sync_parent(parent: Path) -> None:
+def _persist_parent(parent: Path) -> bool:
     try:
         sync_directory(parent)
     except OSError:
-        raise IdentityDenied("Could not persist gateway identity") from None
+        _log.warning("Could not persist gateway identity directory")
+        return False
+    return True
+
+
+def _load_and_clean_locked(folder: Path) -> GatewayIdentity:
+    identity = _load_identity(folder)
+    _clean_stale(folder, "tmp")
+    _clean_stale(folder, "backup")
+    return identity
 
 
 def load_gateway_identity(folder: Path) -> GatewayIdentity:
     with _locked_parent(folder.parent):
-        identity = _load_identity(folder)
-        _clean_stale(folder, "tmp")
-        _clean_stale(folder, "backup")
-        return identity
+        return _load_and_clean_locked(folder)
 
 
 @contextmanager
@@ -289,12 +308,7 @@ def _install_staged(
         if on_failure is not None:
             on_failure()
         raise IdentityDenied(error) from None
-    try:
-        _sync_parent(folder.parent)
-    except IdentityDenied:
-        _log.warning("Could not persist gateway identity directory")
-        return _identity_paths(folder, pin), False
-    return _identity_paths(folder, pin), True
+    return _identity_paths(folder, pin), _persist_parent(folder.parent)
 
 
 def open_gateway_identity(
@@ -303,22 +317,24 @@ def open_gateway_identity(
     """Load or create the identity atomically under one parent lock."""
     with _locked_parent(folder.parent):
         if _missing(folder):
-            if required():
+            if _backups(folder) or required():
                 raise IdentityDenied(
                     "Gateway identity is missing from existing core storage"
                 )
-            with _staged_locked(folder, days=365) as (temporary, pin):
+            with _staged_locked(folder, days=DEFAULT_IDENTITY_DAYS) as (
+                temporary,
+                pin,
+            ):
                 identity, _ = _install_staged(
                     temporary, folder, pin, "Could not create gateway identity"
                 )
                 return identity
-        identity = _load_identity(folder)
-        _clean_stale(folder, "tmp")
-        _clean_stale(folder, "backup")
-        return identity
+        return _load_and_clean_locked(folder)
 
 
-def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
+def create_gateway_identity(
+    folder: Path, *, days: int = DEFAULT_IDENTITY_DAYS
+) -> GatewayIdentity:
     """Create one new TLS identity at a fresh owner-only directory."""
     with _staged_identity(folder, days=days) as (temporary, pin):
         if not _missing(folder):
@@ -329,7 +345,9 @@ def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
         return identity
 
 
-def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
+def rotate_gateway_identity(
+    folder: Path, *, days: int = DEFAULT_IDENTITY_DAYS
+) -> GatewayIdentity:
     """Explicitly replace an existing identity and return its new pin."""
     with _staged_identity(folder, days=days) as (temporary, pin):
         if _missing(folder):
@@ -340,7 +358,7 @@ def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
             )
             if synced:
                 _remove_backups(folder)
-                _sync_parent(folder.parent)
+                _persist_parent(folder.parent)
             return identity
         backup = (
             folder.parent / f"{_sibling_prefix(folder, 'backup')}{secrets.token_hex(4)}"
@@ -358,5 +376,5 @@ def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
         )
         if synced:
             _remove_backups(folder)
-            _sync_parent(folder.parent)
+            _persist_parent(folder.parent)
         return identity

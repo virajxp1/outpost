@@ -1,7 +1,6 @@
 """Private, immutable bundle files. Only a committed artifact row grants use."""
 
 import logging
-import os
 import stat
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -14,7 +13,12 @@ from sqlmodel import Session, select
 from outpost.db.queue import Artifact, Task
 from outpost.features.bundles import validate_result
 from outpost.kernel.validation import SESSION_ID
-from outpost.private import private_directory, private_read, sync_directory
+from outpost.private import (
+    create_private_file,
+    private_directory,
+    private_read,
+    sync_directory,
+)
 
 
 @dataclass(frozen=True)
@@ -87,11 +91,7 @@ def stage(
     if not private_directory(directory):
         raise PermissionError("Expected a private artifact directory")
     path = directory / f"{record.key}.bundle"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as file:
-        file.write(clean.bundle)
-        file.flush()
-        os.fsync(file.fileno())
+    create_private_file(path, clean.bundle)
     sync_directory(directory)
     sync_directory(directory.parent)
     return record

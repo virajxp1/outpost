@@ -3,6 +3,7 @@
 DATABASE = "tasks.db"
 MIRRORS = "mirrors"
 GATEWAY = "gateway"
+INITIALIZED = ".initialized"
 
 
 def work_name(database_name: str, store_id: str) -> str:

@@ -40,7 +40,11 @@ from outpost.kernel.chat import unique_fields
 from outpost.kernel.layout import DATABASE
 from outpost.kernel.tasks import MAX_INT32, Repository
 from outpost.kernel.validation import SLUG_ANCHORED
-from outpost.private import private_directory, private_regular
+from outpost.private import (
+    create_private_file,
+    private_directory,
+    private_regular,
+)
 from outpost.service import run_core
 from outpost.surfaces.cli.client import read_token
 from outpost.worker.tools import TOOLS
@@ -170,12 +174,8 @@ def _owner(root: Path) -> SecretStr:
                 raise
             path.unlink()
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(fd, "w") as file:
-            file.write(secrets.token_hex(32) + "\n")
-            file.flush()
-            os.fsync(file.fileno())
+        create_private_file(temporary, (secrets.token_hex(32) + "\n").encode())
         os.replace(temporary, path)
     except BaseException:
         with suppress(OSError):
