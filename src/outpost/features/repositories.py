@@ -27,7 +27,7 @@ from outpost.adapters.github import (
 )
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
-from outpost.kernel.validation import SHA1_PATTERN, SLUG_SEGMENT_PATTERN
+from outpost.kernel.validation import SHA1_PATTERN, SLUG_SEGMENT_PATTERN, TASK_REF
 
 _NONE: Mapping[str, str] = MappingProxyType({})
 _NAME = re.compile(SLUG_SEGMENT_PATTERN)
@@ -286,7 +286,7 @@ class RepositoryPolicy:
         published: Mapping[str, str],
     ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """The publisher must prove the returned task head against its bundle."""
-        if not re.fullmatch(r"refs/heads/outpost/[1-9][0-9]*", ref):
+        if not TASK_REF.fullmatch(ref):
             raise RepositoryDenied("Invalid publication ref")
         return self._review(app, self.owner, repository, ref, final, published)
 

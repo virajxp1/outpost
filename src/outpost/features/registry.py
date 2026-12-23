@@ -43,6 +43,7 @@ from outpost.kernel.validation import (
     SESSION_ID,
     SESSION_PATTERN,
     SLUG,
+    TASK_NUMBER_PATTERN,
     pin_text,
     pins_match,
 )
@@ -51,13 +52,14 @@ from outpost.private import (
     ensure_private_directory,
     private_directory_for_write,
     private_regular,
+    private_regular_info,
     sync_directory,
 )
 
 _HOST = re.compile(rf"{GCP_NAME_ID}(?:\.{GCP_NAME_ID})+")
 _MODEL_ROUTE = re.compile(
     task_path(
-        r"(?P<number>[1-9][0-9]*)",
+        rf"(?P<number>{TASK_NUMBER_PATTERN})",
         rf"(?P<session>{SESSION_PATTERN})",
         "model",
     )
@@ -265,17 +267,14 @@ def _storage_state(root: Path) -> _StorageState:
     present = False
     empty = False
     try:
-        private_regular(database, writable=True)
+        info = private_regular_info(database, writable=True)
     except FileNotFoundError:
         pass
     except OSError:
         raise CloudDenied("Core database must be a private regular file") from None
     else:
         present = True
-        try:
-            empty = database.stat().st_size == 0
-        except OSError:
-            raise CloudDenied("Core database must be a private regular file") from None
+        empty = info.st_size == 0
     work = tuple(_work_directories(root))
     for path in work:
         if not private_directory_for_write(path):

@@ -79,6 +79,14 @@ Identity-Aware Proxy tunnel from an account you authorize for the project:
 operator rule allows SSH only from Google's IAP range on the core tag; remove
 it when you use startup scripts instead and do not widen it to the internet.
 
+worker's guest image must point `/etc/resolv.conf` at `core_ip`, not GCP's
+default metadata resolver at `169.254.169.254`. VPC firewall rules do not filter
+that link-local traffic, so the guest image must also block metadata and
+link-local traffic (for example a blackhole route/reject rule for
+`169.254.169.254` or metadata concealment) before the worker runs. Worker
+bootstrap owns this guest configuration and the phase 2 cloud canary verifies
+that metadata access and default-resolver lookups fail.
+
 The policy's `DEFAULT_REGISTRIES` lists the initial approved download hosts.
 The worker must send DNS lookups only to the core resolver at `core_ip` and
 registry/model traffic only through the core. A cloud core deployment must call
@@ -247,3 +255,9 @@ teardown. Until then, verify the inventory by hand after teardown.
   must repeat the live refusal and restart checks after every manual change;
   this repository's offline tests do not prove real VM isolation or live
   wiring.
+- **Guest metadata and DNS path.** GCP firewall rules do not filter the
+  link-local metadata/DNS address `169.254.169.254`, which is also the default
+  resolver on the guest image. Unless the guest configuration points DNS only
+  at the core and blocks metadata/link-local traffic, a worker can resolve
+  names or read metadata outside the core policy; the phase 2 canary must
+  prove this is closed on a real VM.

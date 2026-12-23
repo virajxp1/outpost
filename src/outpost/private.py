@@ -2,6 +2,7 @@
 
 import os
 import stat
+from contextlib import suppress
 from pathlib import Path
 
 
@@ -49,16 +50,39 @@ def _sync(path: Path, flags: int) -> None:
         os.close(fd)
 
 
+def private_regular_info(path: Path, *, writable: bool = False) -> os.stat_result:
+    """Open an owner-only regular file without following links and return fstat."""
+    info = path.lstat()
+    if not is_private_regular(info, writable=writable):
+        raise PermissionError("Expected a private regular file")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        opened = os.fstat(fd)
+        if not is_private_regular(opened, writable=writable) or (
+            opened.st_dev,
+            opened.st_ino,
+        ) != (info.st_dev, info.st_ino):
+            raise PermissionError("Private file changed while opening")
+        return opened
+    finally:
+        os.close(fd)
+
+
 def create_private_file(path: Path, data: bytes = b"") -> bool:
     """Create a mode-0600 file and flush its bytes; False if it already exists."""
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         return False
-    with os.fdopen(fd, "wb") as file:
-        file.write(data)
-        file.flush()
-        os.fsync(file.fileno())
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+    except OSError:
+        with suppress(OSError):
+            path.unlink()
+        raise
     return True
 
 

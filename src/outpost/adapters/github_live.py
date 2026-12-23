@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import re
 import subprocess
 import time
 from base64 import b64encode, urlsafe_b64encode
@@ -28,6 +27,7 @@ from outpost.adapters.github import (
     Target,
 )
 from outpost.adapters.openssl import OpenSslError, run_openssl
+from outpost.kernel.validation import TASK_REF
 from outpost.private import private_regular
 
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
@@ -500,7 +500,7 @@ class _Transport:
     def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
         previous = self.previous
         if (
-            not re.fullmatch(r"refs/heads/outpost/[1-9][0-9]*", target.ref)
+            not TASK_REF.fullmatch(target.ref)
             or target.ref == "refs/heads/" + target.default
             or not previous
             or self.previous_key != (target.repository, target.ref)
