@@ -1,4 +1,5 @@
 import os
+import unicodedata
 from collections.abc import Generator
 
 import pytest
@@ -15,10 +16,20 @@ def _ci_enabled() -> bool:
     return os.getenv("CI", "").strip().lower() in {"1", "true"}
 
 
+def _valid_reason(reason: str) -> bool:
+    stripped = reason.strip()
+    if not stripped or "\n" in reason or "\r" in reason:
+        return False
+    return any(
+        not character.isspace() and unicodedata.category(character) != "Cf"
+        for character in stripped
+    )
+
+
 def _is_allowlisted(nodeid: str) -> bool:
     base = nodeid.split("[", 1)[0]
     for key, reason in SKIP_ALLOWLIST.items():
-        if reason.strip() and key.strip() in (nodeid, base):
+        if _valid_reason(reason) and key.strip() in (nodeid, base):
             return True
     return False
 

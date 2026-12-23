@@ -83,12 +83,25 @@ extra_table = valid.sub(
 )
 
 comment_in_table = valid.sub("| --- | --- |", "<!-- x -->\n| --- | --- |")
+unclosed_backtick = <<~MD
+  ## What
+  Change.
+  ## Why
+  Y `unclosed
+  ## Acceptance criteria and verification
+  | Criterion | Evidence |
+  | --- | --- |
+  | A | B |
+  ## Out of scope
+  <!-- secret -->
+MD
 
 {
   "indented evidence table" => indented_evidence,
   "raw HTML sections" => raw_html_sections,
   "malformed table after blank line" => extra_table,
   "comment between table header and divider" => comment_in_table,
+  "unclosed backtick does not hide comments" => unclosed_backtick,
   "missing body" => nil,
   "untouched template" => template,
   "quoted example" => "~~~\n#{valid}~~~",
@@ -223,6 +236,21 @@ check_spec_links(
   ),
   tests,
   "requirement row has 4 cells; expected 3"
+)
+check_spec_links(
+  "duplicate requirement ID",
+  spec + "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |\n",
+  tests,
+  "docs/spec/example.md:5: duplicate requirement EX-2"
+)
+check_spec_links(
+  "deleted non-underscore test name",
+  spec.sub(
+    "[test_four](../../tests/test_example.py)",
+    "[test_one, testfoo](../../tests/test_example.py)"
+  ),
+  tests,
+  "tests/test_example.py has no test testfoo"
 )
 check_spec_links(
   "legacy test-name header rejected",
@@ -838,6 +866,30 @@ Dir.mktmpdir do |root|
   unless errors.length == 1 && errors[0].include?(expected)
     abort "Wrong reference-link line attribution: #{errors.inspect}"
   end
+end
+
+Dir.mktmpdir do |root|
+  prose = "\nUse `unclosed\n\nSee [x](../../tests/test_missing.py) and\n" \
+          "[test_missing](../../tests/test_missing.py)\nand `bar`\n"
+  document = spec + prose
+  write_spec_tree(root, document, tests)
+  errors = SpecLinks.validate(root)
+  first_line = document.lines.index { |line| line.include?("See [x]") } + 1
+  second_line = document.lines.index { |line| line.include?("[test_missing]") && !line.include?("See [x]") } + 1
+  expected = [
+    "docs/spec/example.md:#{first_line}: missing test file tests/test_missing.py",
+    "docs/spec/example.md:#{second_line}: missing test file tests/test_missing.py"
+  ]
+  abort "Wrong block-scoped attribution: #{errors.inspect}" unless errors.length == 2
+  expected.each_with_index do |message, index|
+    abort "Wrong block-scoped attribution: #{errors.inspect}" unless errors[index].include?(message)
+  end
+end
+
+Dir.mktmpdir("repo[1]") do |root|
+  write_spec_tree(root, spec, tests)
+  errors = SpecLinks.validate(root)
+  abort "Rejected glob-metachar root: #{errors.inspect}" unless errors.empty?
 end
 
 Dir.mktmpdir do |root|

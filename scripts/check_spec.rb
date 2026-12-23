@@ -95,6 +95,10 @@ module SpecLinks
                     }
                 )
 
+    paths = [os.path.realpath(path) for path in sys.argv[1:]]
+    base = os.path.commonpath([os.path.dirname(path) for path in paths])
+    os.chdir(base)
+    relative_paths = [os.path.relpath(path, base) for path in paths]
     collector = Collector()
     buffer = io.StringIO()
     with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
@@ -105,7 +109,7 @@ module SpecLinks
                 "--noconftest",
                 "-p",
                 "no:cacheprovider",
-                *sys.argv[1:],
+                *relative_paths,
             ],
             plugins=[collector],
         )
@@ -118,7 +122,9 @@ module SpecLinks
   def self.validate(root)
     root = Pathname.new(root)
     contents = {}
-    files = Dir.glob(root.join("docs/spec/**/*.md").to_s).sort.reject do |file|
+    files = Dir.glob("docs/spec/**/*.md", base: root.to_s).sort.map do |relative|
+      root.join(relative).to_s
+    end.reject do |file|
       Pathname.new(file).relative_path_from(root).to_s == "docs/spec/README.md"
     end
     return ["No spec documents found under docs/spec"] if files.empty?
@@ -180,6 +186,7 @@ module SpecLinks
       return errors
     end
 
+    seen_requirements = {}
     requirement_tables.each do |table|
       if table.fetch("rows").empty?
         errors << "#{doc_name}:#{table.fetch("line")}: requirement table has no rows"
@@ -188,6 +195,12 @@ module SpecLinks
       table.fetch("rows").each do |row|
         location = "#{doc_name}:#{row.fetch("line")}"
         cells = row.fetch("cells")
+        requirement = cells.empty? ? "" : MarkdownLinks.plain_id(cells[0])
+        if !requirement.empty? && seen_requirements[requirement]
+          errors << "#{location}: duplicate requirement #{requirement}"
+          next
+        end
+        seen_requirements[requirement] = true unless requirement.empty?
         validate_requirement_row(
           cells, doc, root, location, errors, contents,
           links_by_line[row.fetch("line")],
@@ -261,10 +274,15 @@ module SpecLinks
     end
   end
 
+  ENGLISH_TEST_WORDS = %w[
+    test tests testing tested tester testers testify testimony testament
+    testaments
+  ].freeze
+
   def self.test_names(label, definitions = nil)
     definitions = Array(definitions)
     label.scan(/(?<![\p{L}\p{N}_])test[\p{L}\p{N}_]*/).uniq.select do |name|
-      definitions.include?(name) || name.match?(/\Atest(?:_|[A-Z0-9])/)
+      definitions.include?(name) || !ENGLISH_TEST_WORDS.include?(name)
     end
   end
 
@@ -308,17 +326,15 @@ module SpecLinks
     resolution
   end
 
-  def self.requirement_header?(cells)
-    return false unless cells.length == 3
+  REQUIREMENT_COLUMNS = %w[id behavior verification].freeze
 
-    cells[0].strip.downcase == "id" &&
-      cells[1].strip.downcase == "behavior" &&
-      cells[2].strip.downcase == "verification"
+  def self.requirement_header?(cells)
+    cells.map { |cell| cell.strip.downcase } == REQUIREMENT_COLUMNS
   end
 
   def self.requirement_like_header?(cells)
     labels = cells.map { |cell| cell.strip.downcase }
-    (labels & ["id", "behavior", "verification", "test name"]).length >= 2
+    (labels & (REQUIREMENT_COLUMNS + ["test name"])).length >= 2
   end
 
   def self.resolve_link(doc, href, root)

@@ -63,11 +63,36 @@ module MarkdownLinks
                 starts.append(index + 1)
         return starts
 
-    def mask_comments(source, ignored_lines):
+    def block_masks(tokens, source, starts):
+        blocks = set()
+        block_starts = set()
+        for token in tokens:
+            if token.type == "inline" and token.map:
+                start_line, end_line = token.map
+                start = starts[start_line]
+                end = starts[end_line] if end_line < len(starts) else len(source)
+                if start < end:
+                    blocks.add((start, end))
+                block_starts.add(start_line + 1)
+            elif token.type == "html_block" and token.map:
+                block_starts.add(token.map[0] + 1)
+        return sorted(blocks), block_starts
+
+    def block_code_spans(source, blocks):
+        spans = []
+        for start_offset, end_offset in blocks:
+            for start, end in code_spans(source[start_offset:end_offset]):
+                spans.append((start_offset + start, start_offset + end))
+        return spans
+
+    def mask_comments(source, ignored_lines, block_starts):
         masked = []
         in_comment = False
         code_run = 0
         for line_number, line in enumerate(source.split("\n"), 1):
+            if line_number in block_starts:
+                code_run = 0
+                in_comment = False
             if line_number in ignored_lines:
                 masked.append(line)
                 if not in_comment:
@@ -112,10 +137,9 @@ module MarkdownLinks
             masked.append("".join(output))
         return masked
 
-    def mask_code_spans(source):
-        starts = line_starts(source)
+    def mask_code_spans(source, blocks, starts):
         masked = [list(line) for line in source.split("\n")]
-        for index, closing in code_spans(source):
+        for index, closing in block_code_spans(source, blocks):
             for position in range(index, closing):
                 if source[position] == "\n":
                     continue
@@ -124,7 +148,10 @@ module MarkdownLinks
         return ["".join(characters) for characters in masked]
 
     table_parser = MarkdownIt("commonmark").enable("table")
-    search_lines = mask_code_spans(text)
+    tokens = table_parser.parse(text)
+    starts = line_starts(text)
+    blocks, block_starts = block_masks(tokens, text, starts)
+    search_lines = mask_code_spans(text, blocks, starts)
 
     def table_cell_count(line):
         text = line.lstrip()
@@ -233,7 +260,7 @@ module MarkdownLinks
     row_links = []
     cell_index = -1
     heading_tag = None
-    for token in table_parser.parse(text):
+    for token in tokens:
         if token.map and token.type in (
             "fence",
             "code_block",
@@ -316,7 +343,7 @@ module MarkdownLinks
             row_links = []
             cell_index = -1
 
-    visible_lines = mask_comments(text, code_lines | html_block_lines)
+    visible_lines = mask_comments(text, code_lines | html_block_lines, block_starts)
 
     print(
         json.dumps(

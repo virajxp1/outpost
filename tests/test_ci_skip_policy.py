@@ -117,10 +117,13 @@ def test_allowlist_trims_key_whitespace(monkeypatch: pytest.MonkeyPatch) -> None
     assert session.shouldfail is None
 
 
-def test_allowlist_requires_a_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("reason", [" ", "\u200b", "reason\nmore"])
+def test_allowlist_requires_a_reason(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
     monkeypatch.setenv("CI", "true")
     monkeypatch.setitem(
-        skip_policy.SKIP_ALLOWLIST, "tests/test_example.py::test_x", " "
+        skip_policy.SKIP_ALLOWLIST, "tests/test_example.py::test_x", reason
     )
     _report_skip("tests/test_example.py::test_x")
     session = _session()
