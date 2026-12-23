@@ -39,17 +39,21 @@ module MarkdownLinks
     Pathname.new(doc.to_s).dirname.join(path).cleanpath
   end
 
-  def self.row_cells(row, masked = nil)
-    split_row(row, masked).map { |raw, _mask| raw }
+  def self.row_cells(row, comment_masked = nil, code_masked = nil)
+    split_row(row, comment_masked, code_masked).map { |raw, _comment, _code| raw }
   end
 
-  def self.split_row(row, masked = nil)
-    mask = masked || row
+  def self.split_row(row, comment_masked = nil, code_masked = nil)
+    delimiter_mask = comment_masked || row
+    code_mask = code_masked || delimiter_mask
     lead, trail = trim_bounds(row)
     start_idx = lead
     end_idx = trail
-    start_idx += 1 if start_idx < end_idx && row[start_idx] == "|"
-    if end_idx > start_idx && row[end_idx - 1] == "|" &&
+    if start_idx < end_idx && delimiter_mask[start_idx] == "|" &&
+       !escaped?(row, start_idx)
+      start_idx += 1
+    end
+    if end_idx > start_idx && delimiter_mask[end_idx - 1] == "|" &&
        !escaped?(row, end_idx - 1)
       end_idx -= 1
     end
@@ -58,7 +62,7 @@ module MarkdownLinks
     cell_start = start_idx
     i = start_idx
     while i < end_idx
-      if row[i] == "|" && !escaped?(row, i)
+      if delimiter_mask[i] == "|" && !escaped?(row, i)
         segments << [cell_start, i]
         cell_start = i + 1
       end
@@ -66,7 +70,11 @@ module MarkdownLinks
     end
     segments << [cell_start, end_idx]
     segments.map do |from, to|
-      trim_pair(row[from...to].to_s, mask[from...to].to_s)
+      trim_cells(
+        row[from...to].to_s,
+        delimiter_mask[from...to].to_s,
+        code_mask[from...to].to_s
+      )
     end
   end
 
@@ -78,9 +86,13 @@ module MarkdownLinks
     [lead, trail]
   end
 
-  def self.trim_pair(raw, mask)
+  def self.trim_cells(raw, comment_mask, code_mask)
     lead, trail = trim_bounds(raw)
-    [raw[lead...trail].to_s, mask[lead...trail].to_s]
+    [raw[lead...trail].to_s, comment_mask[lead...trail].to_s, code_mask[lead...trail].to_s]
+  end
+
+  def self.separator_row?(cells)
+    !cells.empty? && cells.all? { |cell| cell.match?(/\A:?-+:?\z/) }
   end
 
   def self.plain_id(raw)
@@ -100,7 +112,7 @@ module MarkdownLinks
     value
   end
 
-  def self.live_lines(text, mask_code: true)
+  def self.live_lines(text)
     lines = []
     fence_char = nil
     fence_len = 0
@@ -120,23 +132,28 @@ module MarkdownLinks
         fence_len = opening.length
         next
       end
-      masked, in_comment = mask_line(line, in_comment, mask_code)
-      lines << [line, masked, number]
+      comment_masked, code_masked, in_comment = mask_line(line, in_comment)
+      lines << [line, comment_masked, code_masked, number]
     end
     lines
   end
 
-  def self.mask_line(line, in_comment, mask_code)
-    masked = line.dup
+  def self.mask_line(line, in_comment)
+    comment_masked = line.dup
+    code_masked = line.dup
     i = 0
     while i < line.length
       if in_comment
         if line[i, 3] == "-->"
-          masked[i, 3] = mask_text(line[i, 3])
+          text = mask_text(line[i, 3])
+          comment_masked[i, 3] = text
+          code_masked[i, 3] = text
           in_comment = false
           i += 3
         else
-          masked[i] = mask_char(line[i])
+          masked_char = mask_char(line[i])
+          comment_masked[i] = masked_char
+          code_masked[i] = masked_char
           i += 1
         end
         next
@@ -147,21 +164,26 @@ module MarkdownLinks
         closing = closing_backticks(line, i + run, run)
         if closing
           finish = closing + run
-          masked[i, finish - i] = mask_text(line[i...finish]) if mask_code
+          code_masked[i, finish - i] = mask_text(line[i...finish])
           i = finish
+          next
+        else
+          i += run
           next
         end
       end
 
       if line[i, 4] == "<!--" && !escaped?(line, i)
-        masked[i, 4] = mask_text(line[i, 4])
+        text = mask_text(line[i, 4])
+        comment_masked[i, 4] = text
+        code_masked[i, 4] = text
         in_comment = true
         i += 4
         next
       end
       i += 1
     end
-    [masked, in_comment]
+    [comment_masked, code_masked, in_comment]
   end
 
   def self.backtick_run(line, start)

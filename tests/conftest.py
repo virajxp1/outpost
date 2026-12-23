@@ -26,10 +26,10 @@ def _ci_enabled() -> bool:
 
 def _is_allowlisted(nodeid: str) -> bool:
     base = nodeid.split("[", 1)[0]
-    return any(
-        reason.strip() and key.strip() and key in (nodeid, base)
-        for key, reason in SKIP_ALLOWLIST.items()
-    )
+    for key, reason in SKIP_ALLOWLIST.items():
+        if reason.strip() and key.strip() in (nodeid, base):
+            return True
+    return False
 
 
 def _record(nodeid: str) -> None:

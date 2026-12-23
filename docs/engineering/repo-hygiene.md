@@ -21,7 +21,7 @@ covers the following cases.
   The same script checks that every requirement's verification cell links a
   test file that mentions its ID, and that each test named in a `docs/spec/`
   verification link exists in the linked test file. It ignores Markdown code
-  fences, inline code, comments and the guide's examples.
+  fences, inline code and comments.
   [Tests](../../scripts/test_check_spec.rb) cover valid and drifted spec links.
 - In CI, `pytest` fails when any test is skipped, xfailed, xpassed or a module
   is skipped at collection, unless its pytest node id is listed with a one-line

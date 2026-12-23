@@ -127,6 +127,22 @@ def test_ci_allows_allowlisted_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     assert reporter.messages == []
 
 
+def test_allowlist_trims_key_whitespace(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setitem(
+        tests_conftest.SKIP_ALLOWLIST,
+        " tests/test_example.py::test_docker ",
+        "Requires a local Docker daemon",
+    )
+    _report_skip("tests/test_example.py::test_docker[case]")
+    session, reporter = _session()
+
+    tests_conftest.pytest_sessionfinish(session, pytest.ExitCode.OK)
+
+    assert session.exitstatus == pytest.ExitCode.OK
+    assert reporter.messages == []
+
+
 def test_allowlist_requires_a_reason(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CI", "true")
     monkeypatch.setitem(

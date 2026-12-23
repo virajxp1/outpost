@@ -12,7 +12,7 @@ module ChangeSpec
   def self.validate(body)
     sections = {}
     section = nil
-    MarkdownLinks.live_lines(body.to_s, mask_code: false).each do |_raw, line, _number|
+    MarkdownLinks.live_lines(body.to_s).each do |_raw, line, _code, _number|
       heading = line.match(/^##\s+(.+)/)
       if heading
         section = heading[1].strip
@@ -28,9 +28,13 @@ module ChangeSpec
     # A Markdown row can omit the outer pipes. A blank line ends the table.
     table = sections.fetch(ACCEPTANCE, []).drop_while { |line| !line.start_with?("|") }
     header, divider, *rows = table.take_while { |line| !line.empty? }
-    if !header&.match?(/^\|\s*Criterion\s*\|\s*Evidence\s*\|?$/i) ||
-       !divider&.match?(/^\|\s*:?-+:?\s*\|\s*:?-+:?\s*\|?$/) ||
-       rows.empty? || rows.any? { |row| !complete_row?(row) }
+    header_cells = header ? MarkdownLinks.row_cells(header) : []
+    divider_cells = divider ? MarkdownLinks.row_cells(divider) : []
+    valid_header = header_cells.size == 2 &&
+                   header_cells[0].match?(/\ACriterion\z/i) &&
+                   header_cells[1].match?(/\AEvidence\z/i)
+    valid_divider = divider_cells.size == 2 && MarkdownLinks.separator_row?(divider_cells)
+    if !valid_header || !valid_divider || rows.empty? || rows.any? { |row| !complete_row?(row) }
       errors << "Use the template table with a criterion and evidence in every row"
     end
     errors
@@ -50,8 +54,6 @@ module SpecLinks
     Dir.glob(root.join("docs/spec/*.md").to_s).sort.flat_map do |file|
       doc = Pathname.new(file)
       doc_name = doc.relative_path_from(root).to_s
-      next [] if doc_name == "docs/spec/README.md"
-
       validate_document(doc, doc_name, root, contents, definitions)
     end
   end
@@ -61,13 +63,22 @@ module SpecLinks
     requirement_table = false
     header_pending = false
     found_table = false
-    MarkdownLinks.live_lines(File.read(doc.to_s)).each do |line, masked, number|
+    MarkdownLinks.live_lines(File.read(doc.to_s)).each do |line, comment_masked, code_masked, number|
       location = "#{doc_name}:#{number}"
-      cells = MarkdownLinks.split_row(line, masked)
-      raw_cells = cells.map { |raw, _mask| raw }
+      if comment_masked.strip.empty?
+        if header_pending
+          errors << "#{location}: missing separator after requirement table header"
+          header_pending = false
+        end
+        requirement_table = false
+        next
+      end
+
+      cells = MarkdownLinks.split_row(line, comment_masked, code_masked)
+      comment_cells = cells.map { |_raw, comment, _code| comment.strip }
       if header_pending
         header_pending = false
-        if separator_row?(raw_cells) && cells.length == 3
+        if MarkdownLinks.separator_row?(comment_cells) && cells.length == 3
           requirement_table = true
           found_table = true
           next
@@ -75,19 +86,19 @@ module SpecLinks
           errors << "#{location}: missing separator after requirement table header"
         end
       end
-      if requirement_header?(raw_cells)
+      if requirement_header?(comment_cells)
         header_pending = true
         requirement_table = false
         next
       end
-      if requirement_table && (line.strip.empty? || !line.include?("|"))
+      if requirement_table && !comment_masked.include?("|")
         requirement_table = false
       end
 
       if requirement_table
-        validate_requirement_row(cells, doc, root, location, errors, contents, definitions)
+        validate_requirement_row(cells, comment_cells, doc, root, location, errors, contents, definitions)
       else
-        MarkdownLinks.local_links(line, masked).each do |label, _url, path|
+        MarkdownLinks.local_links(line, code_masked).each do |label, _url, path|
           validate_link(label, path, doc, root, location, errors, contents, definitions)
         end
       end
@@ -97,9 +108,11 @@ module SpecLinks
     errors
   end
 
-  def self.validate_requirement_row(cells, doc, root, location, errors, contents, definitions)
-    resolved = cells.map do |raw, mask|
-      MarkdownLinks.local_links(raw, mask).map do |label, _url, path|
+  def self.validate_requirement_row(
+    cells, comment_cells, doc, root, location, errors, contents, definitions
+  )
+    resolved = cells.map do |raw, _comment, code_mask|
+      MarkdownLinks.local_links(raw, code_mask).map do |label, _url, path|
         validate_link(label, path, doc, root, location, errors, contents, definitions)
       end.compact
     end
@@ -108,7 +121,7 @@ module SpecLinks
       return
     end
 
-    requirement = MarkdownLinks.plain_id(cells[0][0])
+    requirement = MarkdownLinks.plain_id(comment_cells[0])
     if requirement.empty?
       errors << "#{location}: requirement row has an empty ID"
       return
@@ -150,10 +163,6 @@ module SpecLinks
     cells[0].strip.downcase == "id" &&
       cells[1].strip.downcase == "behavior" &&
       ["verification", "test name"].include?(cells[2].strip.downcase)
-  end
-
-  def self.separator_row?(cells)
-    !cells.empty? && cells.all? { |cell| cell.match?(/\A:?-+:?\z/) }
   end
 
   def self.test_relative(doc, path, root)

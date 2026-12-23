@@ -164,6 +164,30 @@ check_spec_links(
   "requirement row has an empty ID"
 )
 check_spec_links(
+  "unmatched backtick run",
+  spec.sub(
+    "| EX-1 | Works. | [test_one, test_two, test_three and test_async](../../tests/test_example.py#checks) |"
+  ) do
+    "| EX-1 | Works. | `` [test_missing](../../tests/test_example.py) ` |"
+  end,
+  tests,
+  "tests/test_example.py has no test test_missing"
+)
+commented_table = <<~MD
+  <!--
+  | ID | Behavior | Verification |
+  | --- | --- | --- |
+  | OLD-1 | Old | None |
+  -->
+MD
+check_spec_links(
+  "commented-out requirement table",
+  commented_table,
+  tests,
+  "no requirement table"
+)
+check_spec_links("commented table beside live table", spec + commented_table, tests)
+check_spec_links(
   "renamed test",
   spec,
   tests.sub("def test_two", "def test_renamed"),
@@ -221,10 +245,6 @@ Dir.mktmpdir do |root|
     ````
   MD
   write_spec_tree(root, spec + ignored, tests)
-  File.write(
-    File.join(root, "docs/spec/README.md"),
-    "| SEARCH-1 | Example | [demo](../../tests/test_missing.py) |\n"
-  )
   errors = SpecLinks.validate(root)
   abort "Accepted markdown examples: #{errors.join("; ")}" unless errors.empty?
 end
