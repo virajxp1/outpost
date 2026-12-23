@@ -74,12 +74,18 @@ def _submit(root, repository, url, core):
         return command.stdout.read()
 
 
-def _serve(root, repository, number):
+def _warn(limits):
+    print(limits, file=sys.stderr, flush=True)
+
+
+def _serve(root, repository, number, accept_limits):
     """Run the core for one task and return the command's output."""
     stop, url = Event(), Future()
     with ThreadPoolExecutor(1) as pool:
         core = pool.submit(
-            lambda: live.run(root, stop, url.set_result, locked=True)
+            lambda: live.run(
+                root, stop, url.set_result, accept_limits=accept_limits, locked=True
+            )
         )
         try:
             wait((core, url), return_when=FIRST_COMPLETED)
@@ -177,7 +183,7 @@ def _finish(app, root, repository, refs, number, output):
     return proof
 
 
-def _check_locked(root, config, repository, path):
+def _check_locked(root, config, repository, path, accept_limits):
     global _STOPPING
     if unfinished := _unfinished(path):
         raise live.SetupError(
@@ -196,7 +202,7 @@ def _check_locked(root, config, repository, path):
     failure = None
     cleanup_error = abandon_error = None
     try:
-        output = _serve(root, repository, number)
+        output = _serve(root, repository, number, accept_limits)
     except BaseException as error:
         failure = error
     finally:
@@ -233,11 +239,11 @@ def _check_locked(root, config, repository, path):
     print(f"PASS live task: {proof}. It is closed and its branch is deleted")
 
 
-def check(root):
+def check(root, accept_limits=None):
     config = live.load(root)
     repository, path = config.repository, root / live.QUEUE
     with core_lock(path):
-        _check_locked(root, config, repository, path)
+        _check_locked(root, config, repository, path, accept_limits)
 
 
 def _causes(error):
@@ -257,12 +263,17 @@ def main(argv=None):
     parser.add_argument(
         "--live", action="store_true", required=True, help="approve paid, real calls"
     )
+    parser.add_argument(
+        "--accept-key-limits",
+        action="store_true",
+        help="allow a key above $1, with a reset or a later expiry",
+    )
     args = parser.parse_args(argv)
     _STOPPING = False
     for number in (signal.SIGINT, signal.SIGTERM):
         signal.signal(number, _interrupt)
     try:
-        check(args.directory.resolve())
+        check(args.directory.resolve(), _warn if args.accept_key_limits else None)
     except (Exception, KeyboardInterrupt) as error:
         sys.exit(f"FAIL {_causes(error)}")
 

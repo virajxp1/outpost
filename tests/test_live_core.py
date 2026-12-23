@@ -295,7 +295,7 @@ def test_one_core(folder: Path, remote: GitHub) -> None:
 
 # LIVE-2
 def test_lock_before_services(folder: Path, remote: GitHub) -> None:
-    def route(root: Path, config: live.Settings) -> Any:
+    def route(root: Path, config: live.Settings, accept_limits: object) -> Any:
         with pytest.raises(CoreRunning), core_lock(folder / live.QUEUE):
             pass
         raise live.SetupError("stop route")
@@ -315,6 +315,38 @@ def test_uncapped_key(folder: Path, remote: GitHub) -> None:
     ):
         CHECK.main([str(folder), "--live"])
     assert not remote.calls and not (folder / live.QUEUE).exists()
+
+
+# LIVE-2
+def test_accepted_key_limits(
+    folder: Path, remote: GitHub, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wide = {"limit": 50, "limit_reset": "monthly", "expires_at": None}
+    warning = "credit limit 50 USD, reset monthly, expiry none"
+    with rehearsal(remote, **wide) as model:
+        CHECK.main([str(folder), "--live", "--accept-key-limits"])
+        assert not model.replies
+    printed = capsys.readouterr()
+    assert warning in printed.err and "PASS live task" in printed.out
+    # The settings still bound the spend.
+    engine = TaskEngine(folder / live.QUEUE, create=False)
+    assert engine.daily_budget() == 20
+    with (
+        rehearsal(remote, **wide),
+        patch("signal.signal"),
+        patch.object(live, "_RUN_SECONDS", 0),
+    ):
+        options = ["serve", str(folder), "--live"]
+        refused = CliRunner().invoke(app, options)
+        assert refused.exit_code == 1 and "credit limit to $1" in refused.stderr
+    with (
+        rehearsal(remote, **wide),
+        patch("signal.signal"),
+        patch.object(live, "_RUN_SECONDS", 0),
+    ):
+        served = CliRunner().invoke(app, [*options, "--accept-key-limits"])
+    assert warning in served.stderr and "--core http" in served.stdout
+    assert KEY not in served.output + printed.err + printed.out
 
 
 # LIVE-4
@@ -563,7 +595,10 @@ def test_images_need_arm64_and_a_pull() -> None:
 
 # LIVE-3
 def test_serve_command(folder: Path) -> None:
-    def run(root: Path, stop: Event, ready: Callable[[str], None]) -> None:
+    def run(
+        root: Path, stop: Event, ready: Callable[[str], None], *, accept_limits: object
+    ) -> None:
+        assert accept_limits is None
         ready("http://127.0.0.1:1")
         assert not stop.is_set()
 

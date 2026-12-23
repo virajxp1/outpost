@@ -40,6 +40,11 @@ mkdir -m 700 ~/outpost-live
      --key-file ~/outpost-live/router-key --out ~/outpost-live/reply.sse
    ```
 
+   The script refuses a key with wider limits. A $1 key for one day is the
+   safe choice, because a leaked key can spend its whole limit. To use a wider
+   key anyway, add `--accept-key-limits` here, to the live task check and to
+   `outpost serve`. It prints the key's limits and relaxes nothing else.
+
 6. Read `reply.sse` before sharing it. It should hold only the test edit.
 
 The script uses `anthropic/claude-haiku-5.5` on `amazon-bedrock` with reasoning off. On
@@ -62,11 +67,12 @@ request refuses a higher price.
    - Enter any name and your repository's address as the homepage.
    - Under Webhook, clear **Active**.
    - Under Repository permissions set **Contents** and **Pull requests** to
-     **Read and write**. Metadata becomes read-only by itself. Set no others.
+     **Read & write**. Metadata becomes read-only by itself. Set no others.
    - Choose **Only on this account**, then **Create GitHub App**.
-4. Note the **App ID** on the App's page. Under its
-   [private keys](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps)
-   create a key. Move the download and protect it:
+4. Note the **App ID** on the App's page. Then open **Credentials**, **Key
+   pairs** and click
+   [**New key**](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps).
+   Move the download and protect it:
 
    ```sh
    mv ~/Downloads/YOUR-APP*.pem ~/outpost-live/app.pem

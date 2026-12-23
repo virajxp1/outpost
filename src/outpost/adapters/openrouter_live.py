@@ -1,7 +1,7 @@
 """HTTPS access to OpenRouter. Errors never quote a reply or the key."""
 
 import json
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -19,6 +19,7 @@ _REPLY_SECONDS = 300
 MAX_KEY_USD = 1
 # One day of remaining life, matching the documented key setup.
 _MAX_KEY_AGE = timedelta(days=1)
+_RESETS = (None, "daily", "weekly", "monthly")
 
 
 @contextmanager
@@ -62,25 +63,49 @@ def _reply(
         client.close()
 
 
-def check_key(key: SecretStr) -> None:
-    """Free check that the key itself caps any loss. Raise ValueError if not."""
+def _expiry(value: object) -> datetime:
+    """Raise ValueError unless this is a time in the future with a zone."""
+    try:
+        when = datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        when = None
+    if when is None or when.tzinfo is None:
+        raise ValueError("Set the key to expire in one day")
+    if when <= datetime.now(UTC):
+        raise ValueError("The key has expired. Set the key to expire in one day")
+    return when
+
+
+def check_key(
+    key: SecretStr, accept_limits: Callable[[str], None] | None = None
+) -> None:
+    """Free check that the key itself caps any loss. Raise ValueError if not.
+
+    With accept_limits, the owner takes on a larger loss: pass it the key's
+    actual limits instead. A key that does not work or has expired still fails.
+    """
     with _reply(key, "GET", "key", None, Event()) as reply:
         info: Any = json.loads(reply.read(_REPLY_BYTES))["data"]
-    limit, expires = info["limit"], info["expires_at"]
-    if type(limit) not in (int, float) or not 0 < limit <= MAX_KEY_USD:
+    limit, reset, expires = info["limit"], info["limit_reset"], info["expires_at"]
+    capped = type(limit) in (int, float) and limit > 0
+    if accept_limits is not None:
+        if limit == 0 and type(limit) in (int, float):
+            raise ValueError("The key's credit limit is 0, so it cannot pay")
+        # Name only known values, so a reply is never quoted.
+        if not (capped or limit is None) or reset not in _RESETS:
+            raise ValueError("OpenRouter reported unknown limits for the key")
+        accept_limits(
+            f"WARNING: accepted key limits: "
+            f"credit limit {'none' if limit is None else f'{limit} USD'}, "
+            f"reset {reset or 'none'}, "
+            f"expiry {'none' if expires is None else _expiry(expires).isoformat()}"
+        )
+        return
+    if not capped or limit > MAX_KEY_USD:
         raise ValueError("Set the key's credit limit to $1")
-    if info["limit_reset"] is not None:
+    if reset is not None:
         raise ValueError("Set the key's credit limit to never reset")
-    if expires is None:
-        raise ValueError("Set the key to expire in one day")
-    try:
-        when = datetime.fromisoformat(expires)
-    except (TypeError, ValueError):
-        raise ValueError("Set the key to expire in one day") from None
-    if (
-        when.tzinfo is None
-        or not timedelta(0) < when - datetime.now(UTC) <= _MAX_KEY_AGE
-    ):
+    if _expiry(expires) - datetime.now(UTC) > _MAX_KEY_AGE:
         raise ValueError("Set the key to expire in one day")
 
 

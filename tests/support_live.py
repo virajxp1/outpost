@@ -330,10 +330,10 @@ def live_folder(root: Path, remote: GitHub) -> Path:
 
 
 @contextmanager
-def rehearsal(remote: GitHub) -> Generator[Socket]:
+def rehearsal(remote: GitHub, **key: object) -> Generator[Socket]:
     """Both services in memory. The model replays one correct repair."""
     turns = [Reply("".join(repository_turn(i, MODEL)).encode()) for i in range(3)]
-    checks = [Reply(key_info()), Reply(zero_retention(MODEL, "vendor"))]
+    checks = [Reply(key_info(**key)), Reply(zero_retention(MODEL, "vendor"))]
     server = Socket(checks + turns)
     with offline(remote), patch.object(openrouter_live, "HTTPSConnection", server):
         yield server
