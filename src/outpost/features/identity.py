@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import secrets
 import stat
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -14,7 +15,7 @@ from tempfile import mkdtemp
 from time import time
 
 from outpost.features.openssl import OpenSslError, run_openssl
-from outpost.features.private import (
+from outpost.private import (
     private_directory_for_write,
     private_read,
 )
@@ -193,6 +194,50 @@ def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
                 temporary.rename(folder)
             except OSError:
                 raise IdentityDenied("Could not create gateway identity") from None
+            return GatewayIdentity(folder / "cert", folder / "key", validated.pin)
+        finally:
+            if temporary.exists():
+                rmtree(temporary, ignore_errors=True)
+
+
+def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
+    """Explicitly replace an existing identity and return its new pin."""
+    if type(days) is not int or not 1 <= days <= 3650:
+        raise IdentityDenied("Invalid identity lifetime")
+    parent = folder.parent
+    if not private_directory_for_write(parent):
+        raise IdentityDenied("Gateway identity parent must be owner-only")
+    prefix = f".{folder.name}-"
+    with _locked_parent(parent):
+        if _missing(folder):
+            raise IdentityDenied("Gateway identity is missing")
+        _clean_stale(parent, prefix)
+        try:
+            temporary = Path(mkdtemp(dir=parent, prefix=prefix))
+        except OSError:
+            raise IdentityDenied("Could not create gateway identity") from None
+        backup = parent / f".{folder.name}-old-{secrets.token_hex(4)}"
+        try:
+            _generate_identity(temporary, days=days)
+            validated = load_gateway_identity(temporary)
+            try:
+                folder.rename(backup)
+            except OSError:
+                raise IdentityDenied("Could not rotate gateway identity") from None
+            try:
+                temporary.rename(folder)
+            except OSError:
+                try:
+                    backup.rename(folder)
+                except OSError:
+                    raise IdentityDenied("Could not restore gateway identity") from None
+                raise IdentityDenied("Could not rotate gateway identity") from None
+            try:
+                rmtree(backup)
+            except OSError:
+                raise IdentityDenied(
+                    "Could not clean previous gateway identity"
+                ) from None
             return GatewayIdentity(folder / "cert", folder / "key", validated.pin)
         finally:
             if temporary.exists():

@@ -163,6 +163,24 @@ def test_quarantine(
     assert reopened.get(1).state == State.SHIPPING
 
 
+# TASK-12
+@pytest.mark.parametrize("mode", [0, 0o644])
+def test_recover_discards_unreferenced_bundle(
+    tmp_path: Path, clock: Clock, proposal: tuple[str, str, bytes], mode: int
+) -> None:
+    path = tmp_path / "tasks"
+    base, _, data = proposal
+    engine, session, token = running(path, clock, base)
+    engine.accept_work(1, session, token, BytesIO(data), **LIMITS)
+    (file,) = tmp_path.rglob("*.bundle")
+    extra = file.with_name("f" * 32 + ".bundle")
+    extra.write_bytes(b"unused")
+    extra.chmod(mode)
+    reopened = TaskEngine(path)
+    reopened.restart()
+    assert not extra.exists() and file.exists()
+
+
 # TASK-12, TASK-14
 @pytest.mark.parametrize(
     ("action", "state"),

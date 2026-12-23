@@ -2,6 +2,7 @@
 
 import logging
 import os
+import stat
 from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO, FileIO
@@ -12,12 +13,8 @@ from sqlmodel import Session, select
 
 from outpost.db.queue import Artifact, Task
 from outpost.features.bundles import validate_result
-from outpost.features.private import (
-    is_private_regular,
-    private_directory,
-    private_read,
-)
 from outpost.kernel.validation import SESSION_ID
+from outpost.private import private_directory, private_read
 
 
 @dataclass(frozen=True)
@@ -131,7 +128,7 @@ def discard(directory: Path, key: str) -> None:
         return
     path = directory / f"{key}.bundle"
     try:
-        if private_directory(directory) and is_private_regular(path.lstat()):
+        if private_directory(directory) and stat.S_ISREG(path.lstat().st_mode):
             path.unlink()
     except FileNotFoundError:
         pass

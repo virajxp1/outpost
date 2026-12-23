@@ -28,7 +28,7 @@ from outpost.adapters.github import (
     Target,
 )
 from outpost.features.openssl import OpenSslError, run_openssl
-from outpost.features.private import private_regular
+from outpost.private import private_regular
 
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
 _LIMITS = "GATE-2: expected one reviewed branch and exact write grants"

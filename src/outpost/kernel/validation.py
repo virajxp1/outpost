@@ -1,21 +1,23 @@
-"""Shared bounded vocabulary for network, identity, slug and session checks."""
+"""Shared bounded vocabulary for network names, slugs, sessions and pins."""
 
 import re
 from hmac import compare_digest
-from ipaddress import IPv4Network
 
-RFC1918_NETWORKS = (
-    IPv4Network("10.0.0.0/8"),
-    IPv4Network("172.16.0.0/12"),
-    IPv4Network("192.168.0.0/16"),
-)
-PRIVATE_NETWORKS = (IPv4Network("127.0.0.0/8"), *RFC1918_NETWORKS)
+GCP_NAME_ID = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
+GCP_NAME = re.compile(GCP_NAME_ID)
+GCP_PROJECT_ID = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
+GCP_PROJECT = re.compile(GCP_PROJECT_ID)
+GCP_REGION_ID = r"[a-z]+-[a-z]+[0-9]+"
+GCP_REGION = re.compile(GCP_REGION_ID)
+GCP_ZONE_ID = r"[a-z]+-[a-z]+[0-9]+-[a-z]"
+GCP_ZONE = re.compile(GCP_ZONE_ID)
 SLUG_PATTERN = r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
 SLUG_ANCHORED = f"^{SLUG_PATTERN}$"
 SLUG = re.compile(SLUG_ANCHORED)
 SESSION_PATTERN = r"[0-9a-f]{32}"
 SESSION_ID = re.compile(f"^{SESSION_PATTERN}$")
-PIN_PATTERN = re.compile(r"[0-9a-f]{64}")
+PIN_ANCHORED = r"^[0-9a-f]{64}$"
+PIN_PATTERN = re.compile(PIN_ANCHORED)
 
 
 def pins_match(left: object, right: object) -> bool:

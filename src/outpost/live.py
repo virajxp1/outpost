@@ -34,13 +34,13 @@ from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.identity import IdentityDenied, create_gateway_identity
 from outpost.features.installation import stop_marker
 from outpost.features.local import LocalCompute
-from outpost.features.private import private_directory, private_regular
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import unique_fields
 from outpost.kernel.layout import DATABASE
 from outpost.kernel.tasks import MAX_INT32, Repository
 from outpost.kernel.validation import SLUG_ANCHORED
+from outpost.private import private_directory, private_regular
 from outpost.service import run_core
 from outpost.surfaces.cli.client import read_token
 from outpost.worker.tools import TOOLS

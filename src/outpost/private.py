@@ -1,4 +1,4 @@
-"""Pure stat-result and bounded private-file helpers."""
+"""Stdlib-only owner-only filesystem checks shared by CLI and core features."""
 
 import os
 import stat
@@ -22,6 +22,23 @@ def is_private_regular(info: os.stat_result, *, writable: bool = False) -> bool:
         and bool(info.st_mode & stat.S_IRUSR)
         and (not writable or bool(info.st_mode & stat.S_IWUSR))
     )
+
+
+def private_directory(directory: Path, *, owner_write: bool = False) -> bool:
+    return is_private_directory(directory.lstat(), owner_write=owner_write)
+
+
+def private_directory_for_write(directory: Path) -> bool:
+    try:
+        return private_directory(directory, owner_write=True)
+    except OSError:
+        return False
+
+
+def private_regular(path: Path, *, writable: bool = False) -> None:
+    """Refuse a missing, linked or foreign regular file."""
+    if not is_private_regular(path.lstat(), writable=writable):
+        raise PermissionError("Expected a private regular file")
 
 
 def private_read(path: Path, limit: int) -> bytes:

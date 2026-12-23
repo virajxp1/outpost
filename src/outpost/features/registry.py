@@ -21,11 +21,9 @@ from outpost.features.identity import (
     IdentityDenied,
     create_gateway_identity,
     load_gateway_identity,
+    rotate_gateway_identity,
 )
-from outpost.features.private import (
-    private_directory_for_write,
-    private_regular,
-)
+from outpost.kernel.compute import PRIVATE_NETWORKS
 from outpost.kernel.layout import (
     DATABASE,
     GATEWAY,
@@ -35,18 +33,21 @@ from outpost.kernel.layout import (
 from outpost.kernel.routes import task_path
 from outpost.kernel.tasks import MAX_INT32, within
 from outpost.kernel.validation import (
+    GCP_NAME,
+    GCP_PROJECT,
+    GCP_REGION,
+    GCP_ZONE,
     PIN_PATTERN,
-    RFC1918_NETWORKS,
     SESSION_ID,
     SESSION_PATTERN,
     SLUG,
     pins_match,
 )
+from outpost.private import (
+    private_directory_for_write,
+    private_regular,
+)
 
-_GCP_NAME = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
-_REGION = re.compile(r"[a-z]+-[a-z]+[0-9]+")
-_ZONE = re.compile(r"[a-z]+-[a-z]+[0-9]+-[a-z]")
 _HOST = re.compile(
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
     r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
@@ -102,13 +103,13 @@ class NetworkPlan:
         self._validate_addresses()
 
     def _validate_names(self) -> None:
-        if type(self.project) is not str or not _PROJECT.fullmatch(self.project):
+        if type(self.project) is not str or not GCP_PROJECT.fullmatch(self.project):
             raise CloudDenied("Invalid project name")
         if (
             type(self.region) is not str
             or type(self.zone) is not str
-            or not _REGION.fullmatch(self.region)
-            or not _ZONE.fullmatch(self.zone)
+            or not GCP_REGION.fullmatch(self.region)
+            or not GCP_ZONE.fullmatch(self.zone)
             or not self.zone.startswith(self.region + "-")
         ):
             raise CloudDenied("Invalid region or zone")
@@ -119,7 +120,7 @@ class NetworkPlan:
         ):
             if (
                 type(name) is not str
-                or not _GCP_NAME.fullmatch(name)
+                or not GCP_NAME.fullmatch(name)
                 or name == "default"
             ):
                 raise CloudDenied(f"Invalid {label}")
@@ -135,7 +136,7 @@ class NetworkPlan:
         ):
             raise CloudDenied("Invalid network address type")
         for cidr in (self.core_cidr, self.worker_cidr):
-            if not any(cidr.subnet_of(private) for private in RFC1918_NETWORKS):
+            if not any(cidr.subnet_of(private) for private in PRIVATE_NETWORKS):
                 raise CloudDenied("Subnets must use RFC 1918 addresses")
         if self.core_cidr.overlaps(self.worker_cidr):
             raise CloudDenied("Core and worker subnets must not overlap")
@@ -151,7 +152,7 @@ class NetworkPlan:
             raise CloudDenied("Resolver must run on the core address")
         for address in (self.core_address, self.resolver):
             if (
-                not any(address in private for private in RFC1918_NETWORKS)
+                not any(address in private for private in PRIVATE_NETWORKS)
                 or address not in self.core_cidr
                 or address in reserved
             ):
@@ -264,15 +265,28 @@ def _open_identity(root: Path) -> GatewayIdentity:
 
 def _check_database(root: Path) -> None:
     database = root / DATABASE
+    missing = False
     try:
         private_regular(database, writable=True)
     except FileNotFoundError:
-        pass
+        missing = True
     except OSError:
         raise CloudDenied("Core database must be a private regular file") from None
-    for path in _work_directories(root):
+    work_directories = _work_directories(root)
+    for path in work_directories:
         if not private_directory_for_write(path):
             raise CloudDenied("Core artifact storage must be an owner-only directory")
+    if missing:
+        try:
+            mirrored = next((root / MIRRORS).iterdir(), None) is not None
+        except FileNotFoundError:
+            mirrored = False
+        except OSError:
+            raise CloudDenied(
+                "Core mirror storage must be an owner-only directory"
+            ) from None
+        if work_directories or mirrored:
+            raise CloudDenied("Core database is missing from existing core storage")
 
 
 @dataclass(frozen=True)
@@ -320,6 +334,16 @@ class CoreStorage:
             mirrors,
             resolved / GATEWAY,
             identity,
+        )
+
+    def rotate_identity(self, *, days: int = 365) -> "CoreStorage":
+        """Explicitly replace the gateway identity and return updated storage."""
+        try:
+            identity = rotate_gateway_identity(self.gateway, days=days)
+        except IdentityDenied as error:
+            raise CloudDenied(str(error)) from None
+        return type(self)(
+            self.root, self.database, self.mirrors, self.gateway, identity
         )
 
 

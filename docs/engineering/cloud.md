@@ -135,8 +135,8 @@ be owned by the process user. Start a cloud core with
 path that is not a mount point, so a missing disk cannot silently create a new
 database and gateway identity on the boot disk. It also refuses symlinked or
 shared directories, a non-private or linked `tasks.db` and artifact work
-directories, and incomplete or damaged identity files. It retains these files
-across restart:
+directories, a missing database beside existing mirror or artifact data, and
+incomplete or damaged identity files. It retains these files across restart:
 
 | Path | Contents |
 | --- | --- |
@@ -152,7 +152,11 @@ directly and carry no core private key. Restarting the core reuses the same
 files and pin. If the identity is incomplete, damaged, missing beside existing
 task data, or its key does not match the certificate, startup refuses instead
 of silently rotating the pin. Rotating it later requires updating every
-worker's pinned value. Do not copy `gateway/key` off the core.
+worker's pinned value: while the core is stopped, call
+`storage.rotate_identity()` explicitly, record the new pin from the returned
+`CoreStorage`, and distribute that pin before workers reconnect. Startup never
+rotates an expired or invalid identity automatically. Do not copy
+`gateway/key` off the core.
 
 Print the pin from an Outpost checkout the core user can read, using the
 absolute `uv` path and a writable home, cache and virtual environment on the

@@ -8,8 +8,8 @@ from time import monotonic, sleep
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from outpost.kernel.owner import owner_key
-from outpost.kernel.private import private_read
 from outpost.kernel.tasks import FINAL, MAX_ROWID, State, TaskRequest, TaskView
+from outpost.private import private_read
 
 _URL = re.compile(r"http://127\.0\.0\.1:([0-9]{1,5})/?")
 _MAX_REPLY = 65536
