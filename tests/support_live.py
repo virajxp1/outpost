@@ -125,23 +125,38 @@ class GitHub:
             case "":
                 return {"full_name": REPO, "default_branch": self.default}
             case "/pulls":
-                return [
-                    pull
-                    for pull in self.pulls
-                    if query["head"] == [f"{OWNER}:{pull['head']['ref']}"]
-                    and query["state"][0] in ("all", pull["state"])
-                ]
+                return self.pulls_for(query)
+            case _ if route.startswith("/git/ref/heads/"):
+                return self.ref(route.removeprefix("/git/ref/heads/"))
             case _ if route.startswith("/git/matching-refs/heads/"):
-                name = route.removeprefix("/git/matching-refs/heads/")
-                return [
-                    {"ref": f"refs/heads/{ref}", "object": {"sha": sha}}
-                    for ref, sha in self.refs.items()
-                    if ref.startswith(name)
-                ]
+                return self.matching(route.removeprefix("/git/matching-refs/heads/"))
             case _ if route.startswith("/branches/"):
                 return self.branch(unquote(route.removeprefix("/branches/")))
             case _:
                 raise InstallationStop(f"Unexpected GET {route}")
+
+    def pulls_for(self, query: dict[str, list[str]]) -> list[dict[str, Any]]:
+        return [
+            pull
+            for pull in self.pulls
+            if query["head"] == [f"{OWNER}:{pull['head']['ref']}"]
+            and query["state"][0] in ("all", pull["state"])
+        ]
+
+    def ref(self, name: str) -> dict[str, Any]:
+        if name not in self.refs:
+            raise InstallationStop("GitHub answered HTTP 404 to GET")
+        return {
+            "ref": f"refs/heads/{name}",
+            "object": {"sha": self.refs[name]},
+        }
+
+    def matching(self, name: str) -> list[dict[str, Any]]:
+        return [
+            {"ref": f"refs/heads/{ref}", "object": {"sha": sha}}
+            for ref, sha in self.refs.items()
+            if ref.startswith(name)
+        ]
 
     def write(self, method: str, route: str, body: Any) -> Any:
         match method, route.rsplit("/", 1)[0]:

@@ -504,6 +504,39 @@ def test_retire_tip_survives_stale_listing(remote: GitHub) -> None:
 
 
 # SMOKE-5
+def test_retire_tip_rejects_stale_branch(remote: GitHub) -> None:
+    remote.refs["outpost/1"] = "b" * 40
+    remote.stale = 20
+    with (
+        patch.object(github_live, "request", remote),
+        patch.object(github_live.time, "sleep"),
+        pytest.raises(OSError, match="did not confirm"),
+    ):
+        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
+    assert "outpost/1" in remote.refs
+
+
+# SMOKE-5
+def test_retire_tip_fails_on_listing_error(remote: GitHub) -> None:
+    remote.refs["outpost/1"] = "b" * 40
+    original = remote.answer
+
+    def answer(method: str, path: str, body: Any) -> Any:
+        if method == "GET" and "/git/matching-refs/" in path:
+            raise OSError("GitHub sent an incomplete reply")
+        return original(method, path, body)
+
+    with (
+        patch.object(remote, "answer", answer),
+        patch.object(github_live, "request", remote),
+        patch.object(github_live.time, "sleep"),
+        pytest.raises(OSError, match="did not confirm"),
+    ):
+        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
+    assert "outpost/1" in remote.refs
+
+
+# SMOKE-5
 def test_close_refused_still_deletes_branch(remote: GitHub) -> None:
     remote.deny = "PATCH /repos/tester/sample/pulls"
     with pytest.raises(SystemExit, match="Delete branch outpost/.*yourself"):

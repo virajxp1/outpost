@@ -214,6 +214,8 @@ def _confirm_cleanup(
 ) -> None:
     verified = tip is None
     empty = 0
+    clean = 0
+    had_error = False
     for delay in _DELAYS:
         time.sleep(delay)
         try:
@@ -223,11 +225,12 @@ def _confirm_cleanup(
             if tip is not None and not seen <= {tip}:
                 raise InstallationStop("Another change is on Outpost's branch")
             if not opened and not refs:
-                empty = empty + 1 if deleted else 0
-                if deleted and empty == _EMPTY_LISTINGS:
+                empty, clean, done = _empty_step(deleted, tip, verified, empty, clean)
+                if done:
                     return
                 continue
             empty = 0
+            clean = 0
             verified = True
             close_error = _close_pulls(token, root, opened)
             if refs or not deleted:
@@ -236,9 +239,42 @@ def _confirm_cleanup(
                 raise close_error
         except OSError:
             empty = 0
-    if tip is not None and not verified:
+            clean = 0
+            had_error = True
+    if (
+        tip is not None
+        and not verified
+        and clean > 0
+        and not had_error
+        and _ref_absent(token, root, branch)
+    ):
         return
     raise OSError("GitHub did not confirm the cleanup")
+
+
+def _empty_step(
+    deleted: bool,
+    tip: str | None,
+    verified: bool,
+    empty: int,
+    clean: int,
+) -> tuple[int, int, bool]:
+    if deleted:
+        empty += 1
+        return empty, clean, empty == _EMPTY_LISTINGS
+    if tip is not None and not verified:
+        return 0, clean + 1, False
+    return 0, 0, False
+
+
+def _ref_absent(token: SecretStr, root: str, branch: str) -> bool:
+    try:
+        request(token, f"{root}/git/ref/heads/{quote(branch)}")
+        return False
+    except InstallationStop as error:
+        if "HTTP 404" in str(error):
+            return True
+        raise
 
 
 def _close_pulls(
