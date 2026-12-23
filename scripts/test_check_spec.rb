@@ -154,7 +154,7 @@ check_spec_links(
   "requirement ID inside a longer token",
   spec,
   tests.sub("# EX-1\n", "# MY_EX-1\n"),
-  "requirement EX-1 is not mentioned in any linked test file"
+  "requirement EX-1 is not mentioned in tests/test_example.py"
 )
 check_spec_links(
   "raw pipe inside a code span",
@@ -318,10 +318,10 @@ check_spec_links(
   tests
 )
 check_spec_links(
-  "reference definition rejected",
-  spec + "\n[ref]: missing.md\n",
+  "reference link resolved",
+  spec + "\n[ref]: ../../tests/test_missing.py\n\nUse [ref].\n",
   tests,
-  "reference link definitions are not supported"
+  "missing test file tests/test_missing.py"
 )
 check_spec_links(
   "prose link naming a test-like helper",
@@ -333,8 +333,8 @@ check_spec_links(
   spec + "\n[![alt](../../tests/test_missing_inner.py)](../../tests/test_missing_outer.py)\n",
   tests,
   [
-    "missing test file tests/test_missing_inner.py",
-    "missing test file tests/test_missing_outer.py"
+    "missing test file tests/test_missing_outer.py",
+    "missing test file tests/test_missing_inner.py"
   ]
 )
 check_spec_links(
@@ -459,7 +459,7 @@ check_spec_links(
   "requirement missing from linked test",
   spec,
   tests.sub("# EX-2\n", ""),
-  "requirement EX-2 is not mentioned in any linked test file"
+  "requirement EX-2 is not mentioned in tests/test_example.py"
 )
 
 Dir.mktmpdir do |root|

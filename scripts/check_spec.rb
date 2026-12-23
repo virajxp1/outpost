@@ -13,7 +13,15 @@ module ChangeSpec
   def self.validate(body)
     sections = {}
     section = nil
-    MarkdownLinks.live_lines(body.to_s).each do |_raw, line, _code, _number|
+    fence = nil
+    body.to_s.gsub(/<!--.*?(?:-->|\z)/m, "").each_line do |line|
+      if fence
+        fence = nil if line.strip.start_with?(fence)
+        next
+      end
+      fence = line[/^ {0,3}(`{3,}|~{3,})/, 1]
+      next if fence
+
       heading = line.match(/^##\s+(.+)/)
       if heading
         section = heading[1].strip
@@ -90,6 +98,12 @@ module SpecLinks
   end
 
   def self.validate_document(doc, doc_name, root, contents)
+    source = File.read(doc.to_s)
+    scan = MarkdownLinks.scan_document(source)
+    ignored = scan.fetch(:ignored_lines).each_with_object({}) { |line, map| map[line] = true }
+    links_by_line = Hash.new { |hash, key| hash[key] = [] }
+    scan.fetch(:links).each { |link| links_by_line[link.fetch("line")] << link }
+
     errors = []
     requirement_table = false
     header_pending = false
@@ -105,12 +119,12 @@ module SpecLinks
       current_table_rows = false
     end
 
-    MarkdownLinks.scan_document(File.read(doc.to_s)).each do |line, comment_masked, code_masked, number, syntax_errors, links|
+    source.lines.each_with_index do |line, index|
+      number = index + 1
+      next if ignored[number]
+
       location = "#{doc_name}:#{number}"
-      syntax_errors.each do |message|
-        errors << "#{location}: #{message}"
-      end
-      if comment_masked.strip.empty?
+      if line.strip.empty?
         if header_pending
           errors << "#{location}: #{MISSING_SEPARATOR}"
           header_pending = false
@@ -119,11 +133,10 @@ module SpecLinks
         next
       end
 
-      cells = MarkdownLinks.split_row(line, comment_masked, code_masked)
-      comment_cells = cells.map { |_raw, comment, _code| comment.strip }
+      cells = MarkdownLinks.split_row(line)
       if header_pending
         header_pending = false
-        if MarkdownLinks.separator_row?(comment_cells) && cells.length == 3
+        if MarkdownLinks.separator_row?(cells) && cells.length == 3
           requirement_table = true
           current_table_rows = false
           any_table = true
@@ -133,22 +146,24 @@ module SpecLinks
           errors << "#{location}: #{MISSING_SEPARATOR}"
         end
       end
-      if requirement_header?(comment_cells)
+      if requirement_header?(cells)
         close_table.call
         header_pending = true
         header_location = location
         next
       end
-      close_table.call if requirement_table && !comment_masked.include?("|")
+      close_table.call if requirement_table && !line.include?("|")
 
       if requirement_table
         current_table_rows = true
-        validate_requirement_row(cells, comment_cells, doc, root, location, errors, contents)
+        validate_requirement_row(
+          cells, doc, root, location, errors, contents, links_by_line[number]
+        )
       else
-        links.each do |label, _url, path|
+        links_by_line[number].each do |link|
           validate_link(
-            label, path, doc, root, location, errors, contents,
-            require_test_name: false
+            link.fetch("label"), link.fetch("href"), doc, root, location,
+            errors, contents, require_test_name: false
           )
         end
       end
@@ -161,35 +176,36 @@ module SpecLinks
     errors
   end
 
-  def self.validate_requirement_row(cells, comment_cells, doc, root, location, errors, contents)
+  def self.validate_requirement_row(cells, doc, root, location, errors, contents, links)
     if cells.length != 3
       errors << "#{location}: requirement row has #{cells.length} cells; expected 3"
       return
     end
 
     verification_paths = []
-    resolved = cells.each_with_index.map do |(raw, _comment, code_mask), index|
-      links = MarkdownLinks.live_links(raw, code_mask)
-      verification_paths = links.map { |_label, _url, path| path } if index == 2
-      links.map do |label, _url, path|
-        validate_link(
-          label, path, doc, root, location, errors, contents,
-          require_test_name: index == 2
-        )
-      end.compact
+    resolved = []
+    links.each do |link|
+      cell = link["cell"]
+      path = MarkdownLinks.href_path(link.fetch("href"))
+      verification_paths << path if cell == 2 && path
+      relative = validate_link(
+        link.fetch("label"), link.fetch("href"), doc, root, location,
+        errors, contents, require_test_name: cell == 2
+      )
+      resolved << [cell, relative] if relative
     end
 
-    requirement = MarkdownLinks.plain_id(comment_cells[0])
+    requirement = MarkdownLinks.plain_id(cells[0])
     if requirement.empty?
       errors << "#{location}: requirement row has an empty ID"
       return
     end
-    if comment_cells[1].strip.empty?
+    if cells[1].strip.empty?
       errors << "#{location}: requirement #{requirement} has an empty Behavior"
       return
     end
 
-    verification_links = resolved[2]
+    verification_links = resolved.select { |cell, _relative| cell == 2 }.map(&:last)
     if verification_links.empty?
       if verification_paths.empty?
         errors << "#{location}: requirement #{requirement} has no test link in verification"
@@ -198,14 +214,22 @@ module SpecLinks
                   "#{verification_paths.first} is not a pytest test file under tests/"
       end
     else
-      existing = verification_links.map { |relative| root.join(relative) }.select(&:file?)
-      if !existing.empty? && existing.none? { |f| mentions?(f, requirement, contents) }
-        errors << "#{location}: requirement #{requirement} is not mentioned in any linked test file"
+      verification_links.uniq.each do |relative|
+        test_file = root.join(relative)
+        next unless test_file.file?
+        next if mentions?(test_file, requirement, contents)
+
+        errors << "#{location}: requirement #{requirement} is not mentioned in #{relative}"
       end
     end
   end
 
-  def self.validate_link(label, path, doc, root, location, errors, contents, require_test_name:)
+  def self.validate_link(
+    label, href, doc, root, location, errors, contents, require_test_name:
+  )
+    path = MarkdownLinks.href_path(href)
+    return nil unless path
+
     relative = test_relative(doc, path, root)
     return nil unless relative
 
@@ -254,24 +278,14 @@ module SpecLinks
     contents[file.to_s] ||= File.read(file.to_s)
   end
 
-  def self.python_command
-    @python_command ||= begin
-      venv = File.expand_path("../.venv/bin/python", __dir__)
-      if File.executable?(venv)
-        [venv]
-      else
-        ["uv", "run", "--locked", "--extra", "core", "python"]
-      end
-    end
-  end
-
   def self.test_definitions(test_file, contents)
     source = content(test_file, contents)
     digest = Digest::SHA256.hexdigest(source)
     @definition_cache ||= {}
     @definition_cache[digest] ||= begin
       stdout = IO.popen(
-        python_command + ["-c", PYTHON_TEST_DEFINITIONS, test_file.to_s], "r", &:read
+        MarkdownLinks.python_command + ["-c", PYTHON_TEST_DEFINITIONS, test_file.to_s],
+        "r", &:read
       )
       abort "Cannot list tests in #{test_file}" unless $?.success?
 

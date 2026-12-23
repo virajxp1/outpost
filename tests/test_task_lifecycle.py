@@ -65,7 +65,7 @@ def test_silence(engine: TaskEngine, clock: Clock, tmp_path: Path) -> None:
     assert len(engine.history(1)) == 4
 
 
-# TASK-8
+# TASK-8, CANARY-3
 def test_restart_grace(engine: TaskEngine, clock: Clock, tmp_path: Path) -> None:
     session = claim(engine)
     engine.signal(1, session, Signal.READY)

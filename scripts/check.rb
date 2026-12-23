@@ -17,18 +17,18 @@ errors = []
 paths.grep(/\.md\z/).each do |file|
   next unless File.file?(file)
 
-  MarkdownLinks.scan_document(File.read(file)).each do |_line, _comment, _code, number, syntax_errors, links|
-    syntax_errors.each do |message|
-      errors << "#{file}:#{number}: #{message}"
-    end
-    links.each do |_label, url, path|
-      target = MarkdownLinks.resolve(file, path).to_s
-      next if paths.include?(target) && File.file?(target)
-      next if target == "."
-      next if File.directory?(target) && paths.any? { |path| path.start_with?("#{target}/") }
+  scan = MarkdownLinks.scan_document(File.read(file))
+  scan.fetch(:links).each do |link|
+    url = link.fetch("href")
+    path = MarkdownLinks.href_path(url)
+    next unless path
 
-      errors << "#{file}:#{number}: missing tracked link target #{url}"
-    end
+    target = MarkdownLinks.resolve(file, path).to_s
+    next if paths.include?(target) && File.file?(target)
+    next if target == "."
+    next if File.directory?(target) && paths.any? { |path| path.start_with?("#{target}/") }
+
+    errors << "#{file}:#{link.fetch("line")}: missing tracked link target #{url}"
   end
 end
 
