@@ -43,8 +43,8 @@ HOST = "unix:///fake"
 PORT = 443
 
 
-def make_policy(**changes: object) -> GcePolicy:
-    data: dict[str, object] = {
+def policy_data() -> dict[str, object]:
+    return {
         "installation_id": INSTALLATION,
         "project": "outpost-test-123",
         "zone": "us-central1-a",
@@ -53,8 +53,10 @@ def make_policy(**changes: object) -> GcePolicy:
         "subnet": "projects/outpost-test-123/regions/us-central1/subnetworks/private",
         "deadline_seconds": 28800,
     }
-    data.update(changes)
-    return GcePolicy.model_validate(data)
+
+
+def make_policy(**changes: object) -> GcePolicy:
+    return GcePolicy.model_validate(policy_data() | changes)
 
 
 def make_job(
@@ -180,6 +182,7 @@ class FakeGceCloud:
         self.inserts: list[tuple[str, str, str, dict[str, object]]] = []
         self.deletes: list[tuple[str, str, str]] = []
         self.bootstrap_calls: list[tuple[Machine, str, bytes]] = []
+        self.pending: list[tuple[int, str, str, str, dict[str, object]]] = []
         self.list_calls = 0
         self.ambiguous_next = False
         self.fail_bootstrap: BaseException | None = None
@@ -209,6 +212,17 @@ class FakeGceCloud:
                 interface["accessConfigs"] = [{"natIP": "34.1.2.3"}]
             row["networkInterfaces"] = [interface]
         self.instances[(project, zone, name)] = row
+
+    def seed_later(
+        self,
+        project: str,
+        zone: str,
+        name: str,
+        labels: dict[str, object],
+        *,
+        after_lists: int,
+    ) -> None:
+        self.pending.append((after_lists, project, zone, name, labels))
 
     def names(self) -> set[str]:
         return {name for _, _, name in self.instances}
@@ -247,6 +261,10 @@ class FakeGceCloud:
 
     def list_instances(self, project: str, zone: str) -> list[dict[str, object]]:
         self.list_calls += 1
+        ready = [item for item in self.pending if self.list_calls >= item[0]]
+        self.pending = [item for item in self.pending if self.list_calls < item[0]]
+        for _, item_project, item_zone, item_name, item_labels in ready:
+            self.seed(item_project, item_zone, item_name, item_labels)
         return [
             row
             for (row_project, row_zone, _), row in self.instances.items()
@@ -410,6 +428,16 @@ def test_contract_delete_twice_and_unrelated_labels(
 
 
 # COMPUTE-1
+def test_contract_create_rejects_noncanonical_existing(
+    harness: ContractHarness,
+) -> None:
+    harness.seed("wrong-name", labels_for(INSTALLATION, SESSION))
+    with pytest.raises(ComputeError):
+        harness.adapter.create(SESSION)
+    assert harness.raw_names() == {"wrong-name"}
+
+
+# COMPUTE-1
 @pytest.mark.parametrize(
     "session_id", ["", "*", "A" * 32, "a" * 31, "../session", "a" * 33]
 )
@@ -524,15 +552,7 @@ def test_docker_refuses_invalid_policy_before_connecting(
     ],
 )
 def test_gce_refuses_incomplete_policy(field: str) -> None:
-    data: dict[str, object] = {
-        "installation_id": INSTALLATION,
-        "project": "outpost-test-123",
-        "zone": "us-central1-a",
-        "image": "projects/outpost-test-123/global/images/outpost-worker",
-        "network": "projects/outpost-test-123/global/networks/private",
-        "subnet": "projects/outpost-test-123/regions/us-central1/subnetworks/private",
-        "deadline_seconds": 28800,
-    }
+    data = policy_data()
     del data[field]
     with pytest.raises(ValidationError):
         GcePolicy.model_validate(data)
@@ -562,17 +582,8 @@ def test_gce_refuses_incomplete_policy(field: str) -> None:
     ],
 )
 def test_gce_refuses_invalid_policy(changes: dict[str, object]) -> None:
-    data: dict[str, object] = {
-        "installation_id": INSTALLATION,
-        "project": "outpost-test-123",
-        "zone": "us-central1-a",
-        "image": "projects/outpost-test-123/global/images/outpost-worker",
-        "network": "projects/outpost-test-123/global/networks/private",
-        "subnet": "projects/outpost-test-123/regions/us-central1/subnetworks/private",
-        "deadline_seconds": 28800,
-    } | changes
     with pytest.raises(ValidationError):
-        GcePolicy.model_validate(data)
+        GcePolicy.model_validate(policy_data() | changes)
 
 
 # COMPUTE-3
@@ -733,6 +744,24 @@ def test_gce_rejects_create_reply_without_contract_labels() -> None:
     assert cloud.deletes == [(policy.project, policy.zone, name)]
     assert adapter.list() == []
     assert len(cloud.inserts) == 1
+
+
+# COMPUTE-3
+def test_gce_delete_waits_for_ambiguous_create_to_materialize() -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    name = machine_name(INSTALLATION, SESSION)
+    cloud.seed_later(
+        policy.project,
+        policy.zone,
+        name,
+        {INSTALLATION_LABEL: INSTALLATION, SESSION_LABEL: SESSION},
+        after_lists=3,
+    )
+    adapter.delete(SESSION)
+    assert cloud.deletes == [(policy.project, policy.zone, name)]
+    assert adapter.list() == []
 
 
 # COMPUTE-3
@@ -1029,6 +1058,42 @@ def test_bootstrap_forged_name_has_no_side_effects() -> None:
     assert revoked == []
     assert cloud.bootstrap_calls == []
     assert machine.name in cloud.names()
+
+
+# COMPUTE-4
+def test_bootstrap_cleanup_continues_after_cancellation() -> None:
+    cloud = FakeGceCloud()
+    adapter = Gce(make_policy(), cloud)
+    machine = adapter.create(SESSION)
+    cloud.fail_bootstrap = RuntimeError("bootstrap failed")
+
+    def revoke(number: int, session: str) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        adapter.bootstrap(machine, make_job(), revoke)
+    assert cloud.deletes == [(make_policy().project, make_policy().zone, machine.name)]
+    assert adapter.list() == []
+
+
+# COMPUTE-4
+def test_bootstrap_cancellation_keeps_cleanup_failure_note() -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    machine = adapter.create(SESSION)
+    cloud.fail_bootstrap = KeyboardInterrupt()
+
+    def revoke(number: int, session: str) -> None:
+        raise RuntimeError("private " + TOKEN)
+
+    with pytest.raises(KeyboardInterrupt) as error:
+        adapter.bootstrap(machine, make_job(), revoke)
+    notes = getattr(error.value, "__notes__", [])
+    assert any("revocation failed (RuntimeError)" in note for note in notes)
+    assert all(TOKEN not in note for note in notes)
+    assert cloud.deletes == [(policy.project, policy.zone, machine.name)]
+    assert adapter.list() == []
 
 
 # COMPUTE-4

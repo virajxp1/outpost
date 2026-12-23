@@ -12,17 +12,18 @@ from typing import cast
 from uuid import uuid4
 
 from outpost.kernel.compute import (
+    CLEANUP_DELAYS,
     INSTALLATION_LABEL,
     ComputeError,
     Machine,
     checked_session_id,
+    existing_machine,
     labels_for,
     machine_name,
     parse_machine_labels,
     require_deadline_seconds,
     require_installation_id,
     sort_machines,
-    unique_machine,
 )
 
 HARDENED_FLAGS = (
@@ -237,7 +238,9 @@ class Docker:
     def create(self, session_id: str) -> Machine:
         """Create or return the session's isolated container idempotently."""
         session = _session_id(session_id)
-        existing = unique_machine(self._machines(session), DockerError)
+        existing = existing_machine(
+            self._machines(session), self._installation_id, session, DockerError
+        )
         if existing is not None:
             return existing
         labels = labels_for(self._installation_id, session)
@@ -259,7 +262,9 @@ class Docker:
                 str(self._deadline_seconds),
             )
         except DockerError:
-            found = unique_machine(self._machines(session), DockerError)
+            found = existing_machine(
+                self._machines(session), self._installation_id, session, DockerError
+            )
             if found is not None:
                 return found
             raise
@@ -279,7 +284,7 @@ class Docker:
         containers = self._list(labels)
         if uncertain:
             # A daemon may finish creating the worker after the client exits.
-            for delay in (0.2, 0.5, 1.0):
+            for delay in CLEANUP_DELAYS:
                 if containers:
                     break
                 sleep(delay)

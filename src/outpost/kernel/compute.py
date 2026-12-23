@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 INSTALLATION_LABEL = "outpost-installation"
 SESSION_LABEL = "outpost-session"
 MAX_DEADLINE_SECONDS = 8 * 60 * 60
+CLEANUP_DELAYS = (0.2, 0.5, 1.0)
 WORKER_RUNTIME = "outpost.worker.main"
 _SESSION = re.compile(r"[0-9a-f]{32}")
 _INSTALLATION = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -118,6 +119,21 @@ def unique_machine(
     if len(found) > 1:
         raise error("duplicate compute resources")
     return found[0] if found else None
+
+
+def existing_machine(
+    machines: Iterable[Machine],
+    installation_id: str,
+    session_id: str,
+    error: type[ComputeError],
+) -> Machine | None:
+    """Return the canonical existing machine for a session, if any."""
+    machine = unique_machine(machines, error)
+    if machine is not None and machine.name != machine_name(
+        installation_id, session_id
+    ):
+        raise error("unexpected instance name")
+    return machine
 
 
 def sort_machines(machines: Iterable[Machine]) -> list[Machine]:

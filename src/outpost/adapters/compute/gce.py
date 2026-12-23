@@ -7,16 +7,19 @@ not make live GCP calls or hold credentials.
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Protocol, cast
+from time import sleep
+from typing import NoReturn, Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
 
 from outpost.kernel.compute import (
+    CLEANUP_DELAYS,
     WORKER_RUNTIME,
     ComputeError,
     Machine,
     WorkerBootstrap,
     checked_session_id,
+    existing_machine,
     is_private_address,
     labels_for,
     machine_name,
@@ -24,7 +27,6 @@ from outpost.kernel.compute import (
     require_deadline_seconds,
     require_installation_id,
     sort_machines,
-    unique_machine,
 )
 
 _PROJECT_ID = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
@@ -298,7 +300,12 @@ class Gce:
         }
 
     def _recover_create(self, session: str) -> Machine:
-        found = unique_machine(self._owned(session), GceError)
+        found = existing_machine(
+            self._owned(session),
+            self._policy.installation_id,
+            session,
+            GceError,
+        )
         if found is not None:
             return found
         raise GceError("instance creation failed") from None
@@ -335,7 +342,12 @@ class Gce:
 
     def create(self, session_id: str) -> Machine:
         session = self._session_id(session_id)
-        existing = unique_machine(self._owned(session), GceError)
+        existing = existing_machine(
+            self._owned(session),
+            self._policy.installation_id,
+            session,
+            GceError,
+        )
         if existing is not None:
             return existing
         policy = self._policy
@@ -371,7 +383,13 @@ class Gce:
     def delete(self, session_id: str) -> None:
         session = self._session_id(session_id)
         policy = self._policy
-        for machine in self._owned(session, check_addresses=False):
+        machines = self._owned(session, check_addresses=False)
+        for delay in CLEANUP_DELAYS:
+            if machines:
+                break
+            sleep(delay)
+            machines = self._owned(session, check_addresses=False)
+        for machine in machines:
             try:
                 self._transport.delete_instance(
                     policy.project, policy.zone, machine.name
@@ -380,26 +398,66 @@ class Gce:
                 remaining = self._owned(session, check_addresses=False)
                 if any(item.name == machine.name for item in remaining):
                     raise GceError("instance deletion failed") from None
-        if self._owned(session, check_addresses=False):
+        remaining = self._owned(session, check_addresses=False)
+        for delay in CLEANUP_DELAYS:
+            if not remaining:
+                break
+            sleep(delay)
+            remaining = self._owned(session, check_addresses=False)
+        if remaining:
             raise GceError("instance removal could not be confirmed")
 
     def _failed_bootstrap(
         self,
         job: WorkerBootstrap,
         revoke: Callable[[int, str], None],
-    ) -> GceError | None:
+    ) -> tuple[GceError | None, BaseException | None]:
         failures: list[str] = []
+        interrupted: BaseException | None = None
         try:
             revoke(job.number, job.session_id)
-        except Exception as error:
+        except BaseException as error:
             failures.append(f"revocation failed ({type(error).__name__})")
+            if not isinstance(error, Exception):
+                interrupted = error
         try:
             self.delete(job.session_id)
-        except Exception as error:
+        except BaseException as error:
             failures.append(f"instance removal failed ({type(error).__name__})")
-        if failures:
-            return GceError("bootstrap cleanup incomplete: " + "; ".join(failures))
-        return None
+            if not isinstance(error, Exception) and interrupted is None:
+                interrupted = error
+        failure = (
+            GceError("bootstrap cleanup incomplete: " + "; ".join(failures))
+            if failures
+            else None
+        )
+        return failure, interrupted
+
+    def _check_bootstrap(self, machine: Machine, job: WorkerBootstrap) -> None:
+        if machine.installation_id != self._policy.installation_id:
+            raise GceError("instance is not owned by this installation")
+        if machine.session_id != job.session_id:
+            raise GceError("bootstrap session mismatch")
+        if machine.name != machine_name(self._policy.installation_id, job.session_id):
+            raise GceError("unexpected instance name")
+
+    @staticmethod
+    def _raise_bootstrap_failure(
+        error: BaseException,
+        failure: GceError | None,
+        interrupted: BaseException | None,
+    ) -> NoReturn:
+        if not isinstance(error, Exception):
+            if failure is not None:
+                error.add_note(str(failure))
+            raise error
+        if interrupted is not None:
+            if failure is not None:
+                interrupted.add_note(str(failure))
+            raise interrupted from None
+        if failure is not None:
+            raise failure from None
+        raise GceError("worker bootstrap failed") from None
 
     def bootstrap(
         self,
@@ -407,21 +465,17 @@ class Gce:
         job: WorkerBootstrap,
         revoke: Callable[[int, str], None],
     ) -> None:
-        if machine.installation_id != self._policy.installation_id:
-            raise GceError("instance is not owned by this installation")
-        if machine.session_id != job.session_id:
-            raise GceError("bootstrap session mismatch")
-        if machine.name != machine_name(self._policy.installation_id, job.session_id):
-            raise GceError("unexpected instance name")
+        self._check_bootstrap(machine, job)
         try:
-            current = unique_machine(self._owned(job.session_id), GceError)
+            current = existing_machine(
+                self._owned(job.session_id),
+                self._policy.installation_id,
+                job.session_id,
+                GceError,
+            )
             if current is None or current.name != machine.name:
                 raise GceError("instance is not available")
             self._transport.bootstrap(current, WORKER_RUNTIME, job.encode())
         except BaseException as error:
-            failure = self._failed_bootstrap(job, revoke)
-            if not isinstance(error, Exception):
-                raise
-            if failure is not None:
-                raise failure from None
-            raise GceError("worker bootstrap failed") from None
+            failure, interrupted = self._failed_bootstrap(job, revoke)
+            self._raise_bootstrap_failure(error, failure, interrupted)
