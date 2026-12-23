@@ -162,6 +162,11 @@ module SpecLinks
   end
 
   def self.validate_requirement_row(cells, comment_cells, doc, root, location, errors, contents)
+    if cells.length != 3
+      errors << "#{location}: requirement row has #{cells.length} cells; expected 3"
+      return
+    end
+
     verification_paths = []
     resolved = cells.each_with_index.map do |(raw, _comment, code_mask), index|
       links = MarkdownLinks.live_links(raw, code_mask)
@@ -172,10 +177,6 @@ module SpecLinks
           require_test_name: index == 2
         )
       end.compact
-    end
-    if cells.length != 3
-      errors << "#{location}: requirement row has #{cells.length} cells; expected 3"
-      return
     end
 
     requirement = MarkdownLinks.plain_id(comment_cells[0])
@@ -194,7 +195,7 @@ module SpecLinks
         errors << "#{location}: requirement #{requirement} has no test link in verification"
       else
         errors << "#{location}: requirement #{requirement} verification link " \
-                  "#{verification_paths.first} is not a Python test under tests/"
+                  "#{verification_paths.first} is not a pytest test file under tests/"
       end
     else
       existing = verification_links.map { |relative| root.join(relative) }.select(&:file?)
@@ -242,6 +243,7 @@ module SpecLinks
     target = MarkdownLinks.resolve(doc, path)
     relative = target.relative_path_from(root).to_s
     return nil unless relative.start_with?("tests/") && relative.end_with?(".py")
+    return nil unless File.basename(relative).match?(/\A(?:test_.*|.*_test)\.py\z/)
 
     relative
   rescue ArgumentError

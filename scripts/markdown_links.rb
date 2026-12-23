@@ -416,13 +416,30 @@ module MarkdownLinks
     j = index + 1
     while j < raw_lines.length
       line = raw_lines[j]
-      break if line.strip.empty?
-      break if fence_marker(line)
+      break if block_interrupt?(line)
       return j if find_backtick_run(line, 0, run)
 
       j += 1
     end
     nil
+  end
+
+  def self.block_interrupt?(line)
+    return true if line.strip.empty? || fence_marker(line)
+    return true if line.match?(/\A {0,3}>/)
+    return true if line.match?(/\A {0,3}</)
+
+    text, _depth = strip_blockquotes(line)
+    stripped = text.lstrip
+    hashes = 0
+    hashes += 1 while stripped[hashes] == "#"
+    if hashes.between?(1, 6) && (stripped[hashes].nil? || stripped[hashes] =~ /\s/)
+      return true
+    end
+    return true if stripped.match?(/\A(?:[-+*]|\d+[.)])(?:\s+|\z)/)
+
+    stripped.match?(/\A([-*_])(?:\s*\1){2,}\s*\z/) ||
+      stripped.match?(/\A(?:=+|-+)\s*\z/)
   end
 
   def self.find_backtick_run(line, start, run)

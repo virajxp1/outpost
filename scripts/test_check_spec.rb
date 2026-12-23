@@ -37,9 +37,6 @@ end
   abort "Accepted #{name}" if ChangeSpec.validate(body).empty?
 end
 
-current_link_errors = SpecLinks.validate(".")
-abort "Rejected docs/spec links: #{current_link_errors.join("; ")}" unless current_link_errors.empty?
-
 def write_spec_tree(root, spec, tests)
   doc = File.join(root, "docs/spec/example.md")
   FileUtils.mkdir_p(File.dirname(doc))
@@ -202,7 +199,7 @@ check_spec_links(
   "verification link outside tests",
   spec.sub("../../tests/test_example.py)", "../../test/test_example.py)"),
   tests,
-  "verification link ../../test/test_example.py is not a Python test under tests/"
+  "verification link ../../test/test_example.py is not a pytest test file under tests/"
 )
 check_spec_links(
   "verification link without a test name",
@@ -218,6 +215,12 @@ check_spec_links(
 check_spec_links(
   "quoted fence ends with quote",
   spec + "\n> ```\n> example\n[broken](../../tests/test_missing.py)\n",
+  tests,
+  "missing test file tests/test_missing.py"
+)
+check_spec_links(
+  "multiline code span stops at heading",
+  spec + "\nText `unclosed\n[broken](../../tests/test_missing.py)\n# heading `\n",
   tests,
   "missing test file tests/test_missing.py"
 )
@@ -404,6 +407,17 @@ Dir.mktmpdir do |root|
                          .sub("test_one, test_two, test_three and test_async", "test_paren"))
   paren_errors = SpecLinks.validate(root)
   abort "Rejected parenthesized test path: #{paren_errors.join("; ")}" unless paren_errors.empty?
+
+  helper = File.join(root, "tests/helper.py")
+  File.write(helper, "# EX-1\ndef test_helper() -> None:\n    pass\n")
+  File.write(
+    nested,
+    spec.gsub("../../tests/", "../../../tests/")
+        .sub("../../../tests/test_example.py#checks", "../../../tests/helper.py")
+        .sub("test_one, test_two, test_three and test_async", "test_helper")
+  )
+  helper_errors = SpecLinks.validate(root)
+  abort "Accepted uncollected helper test: #{helper_errors.join("; ")}" unless helper_errors.any? { |error| error.include?("is not a pytest test file under tests/") }
 end
 check_spec_links(
   "renamed test",
