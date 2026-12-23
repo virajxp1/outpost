@@ -164,6 +164,16 @@ class GceTransport(Protocol):
         ...
 
 
+def _poll[T](probe: Callable[[], T | None]) -> T | None:
+    for attempt in range(len(CLEANUP_DELAYS) + 1):
+        value = probe()
+        if value is not None:
+            return value
+        if attempt < len(CLEANUP_DELAYS):
+            sleep(CLEANUP_DELAYS[attempt])
+    return None
+
+
 def _private_address(row: Mapping[str, object]) -> str:
     interfaces = row.get("networkInterfaces")
     if not isinstance(interfaces, list):
@@ -320,21 +330,21 @@ class Gce:
 
     def _recover_create(self, session: str) -> Machine:
         policy = self._policy
-        rows = self._rows()
-        for attempt in range(len(CLEANUP_DELAYS) + 1):
+
+        def visible() -> tuple[list[Mapping[str, object]], Machine] | None:
+            rows = self._rows()
             found = existing_machine(
                 self._owned_from_rows(rows, session, check_addresses=False),
                 policy.installation_id,
                 session,
                 GceError,
             )
-            if found is not None:
-                break
-            if attempt < len(CLEANUP_DELAYS):
-                sleep(CLEANUP_DELAYS[attempt])
-                rows = self._rows()
-        else:
+            return None if found is None else (rows, found)
+
+        seen = _poll(visible)
+        if seen is None:
             raise GceError("instance creation failed") from None
+        rows, found = seen
         try:
             checked = existing_machine(
                 self._owned_from_rows(rows, session),
@@ -431,12 +441,15 @@ class Gce:
     def delete(self, session_id: str) -> None:
         session = self._session_id(session_id)
         policy = self._policy
-        machines = self._owned(session, check_addresses=False)
-        for delay in CLEANUP_DELAYS:
-            if machines:
-                break
-            sleep(delay)
+
+        def present() -> list[Machine] | None:
             machines = self._owned(session, check_addresses=False)
+            return machines or None
+
+        def absent() -> bool | None:
+            return True if not self._owned(session, check_addresses=False) else None
+
+        machines = _poll(present) or []
         for machine in machines:
             try:
                 self._transport.delete_instance(
@@ -446,13 +459,7 @@ class Gce:
                 remaining = self._owned(session, check_addresses=False)
                 if any(item.name == machine.name for item in remaining):
                     raise GceError("instance deletion failed") from None
-        remaining = self._owned(session, check_addresses=False)
-        for delay in CLEANUP_DELAYS:
-            if not remaining:
-                break
-            sleep(delay)
-            remaining = self._owned(session, check_addresses=False)
-        if remaining:
+        if _poll(absent) is None:
             raise GceError("instance removal could not be confirmed")
 
     def _failed_bootstrap(

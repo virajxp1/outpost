@@ -68,10 +68,9 @@ class Runner:
         self.backend = backend
         self._lock = Lock()
         self._reconciler = reconciler
-        self._reconciled = reconciler is None
         engine.restart()
-        if not self._reconciled:
-            self._reconciled = self._try_reconcile()
+        if reconciler is not None:
+            self._try_reconcile()
 
     def run(self, stop: Event) -> None:
         while not stop.is_set():
@@ -89,14 +88,13 @@ class Runner:
 
     def tick(self) -> None:
         with self._lock:
-            if not self._reconciled:
-                self._reconciled = self._try_reconcile()
-                if not self._reconciled:
-                    return
             self.engine.sweep()
             self._failed_starts()
             self._exits()
             self._publish()
+            if self._reconciler is not None and not self._try_reconcile():
+                _log.warning("Reconciliation pending, dispatch deferred")
+                return
             try:
                 task = self.engine.claim(managed=True)
             except OSError:
@@ -115,6 +113,9 @@ class Runner:
             return  # Cancelled or timed out after claim.
         try:
             self.backend.launch(job, task.request, token)
+        except TaskConflict:
+            _log.warning("Launch interrupted for task %d", task.number)
+            self.engine.launch_failed(task.number, job.session_id)
         except OSError:
             _log.warning("Launch failed for task %d", task.number)
             self.engine.launch_failed(task.number, job.session_id)

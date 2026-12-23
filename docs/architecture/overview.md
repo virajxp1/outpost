@@ -92,8 +92,9 @@ authentication.
 
 Construct one [runner](../../src/outpost/features/runner.py) before serving.
 Its constructor runs restart recovery, then any supplied cloud boot
-reconciler before queued dispatch. Each tick completes a pending reconciliation,
-sweeps, retries exits and pending publication, then attempts one launch. The
+reconciler before queued dispatch. Each tick sweeps, retries exits and pending
+publication, then reconciles owned cloud machines before attempting one launch;
+an incomplete reconciliation or provider outage defers only new dispatch. The
 loop waits one second between ticks. In the CLI only `serve` starts it. While a
 core serves the queue, an operating system lock beside the database refuses
 local commands and a second core. Adapters must bound their calls
@@ -185,8 +186,10 @@ bootstrap revokes access and removes the instance, even after an ambiguous
 create or a public-address violation. The
 [reconciliation path](../../src/outpost/features/reconciliation.py) persists
 creation intent before a provider request, removes owned machines for terminal
-or unknown sessions on boot, and leaves active sessions to liveness checks. Dedicated networking setup and live cloud proof remain later cloud
-work; see the [compute spec](../spec/compute.md).
+or unknown sessions on every reconcile pass, and leaves active sessions to
+liveness checks. The local core does not yet compose cloud compute or its
+reconciler; dedicated networking setup, service wiring and live cloud proof
+remain later cloud work; see the [compute spec](../spec/compute.md).
 
 ## Worker contact
 

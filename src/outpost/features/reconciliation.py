@@ -12,6 +12,7 @@ from outpost.kernel.compute import (
     ComputeError,
     Machine,
     WorkerBootstrap,
+    no_confirmed_costs,
     require_installation_id,
 )
 from outpost.kernel.tasks import TaskConflict, TaskRequest
@@ -57,6 +58,15 @@ class RawInventory(Protocol):
     def list_owned(self, session_id: str | None = None) -> list[Machine]: ...
 
 
+def _remove_owned(
+    adapter: CloudAdapter | ReconciledAdapter,
+    engine: TaskEngine,
+    session_id: str,
+) -> None:
+    adapter.delete(session_id)
+    engine.forget_launch_intent(session_id)
+
+
 def _idempotent_revoke(engine: TaskEngine) -> Callable[[int, str], None]:
     def revoke(number: int, session_id: str) -> None:
         try:
@@ -89,21 +99,22 @@ class CloudCompute:
         self._pin = pin
         self._live_model = live_model
         self._revoke = _idempotent_revoke(engine)
+        # Validate the shared job target before any provider resource can exist.
+        WorkerBootstrap(
+            address=address,
+            port=port,
+            pin=pin,
+            number=1,
+            session_id="0" * 32,
+            token=SecretStr("x"),
+            base="0" * 40,
+            prompt="x",
+            live_model=live_model,
+        )
 
     def launch(
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
     ) -> None:
-        try:
-            self._engine.record_launch_intent(
-                assignment.number, assignment.session_id, self._installation_id
-            )
-        except TaskConflict:
-            return  # Cancelled or closed before any provider request.
-        try:
-            machine = self._adapter.create(assignment.session_id)
-        except ComputeError:
-            raise OSError("machine creation failed") from None
-        self._engine.acknowledge_launch(assignment.session_id, machine.name)
         job = WorkerBootstrap(
             address=self._address,
             port=self._port,
@@ -116,6 +127,20 @@ class CloudCompute:
             live_model=self._live_model,
         )
         try:
+            self._engine.record_launch_intent(
+                assignment.number, assignment.session_id, self._installation_id
+            )
+        except TaskConflict:
+            return  # Cancelled or closed before any provider request.
+        try:
+            machine = self._adapter.create(assignment.session_id)
+        except ComputeError:
+            raise OSError("machine creation failed") from None
+        try:
+            self._engine.acknowledge_launch(assignment.session_id, machine.name)
+        except TaskConflict:
+            return  # Task closed while creating; cleanup removes the machine.
+        try:
             self._adapter.bootstrap(machine, job, self._revoke)
         except ComputeError:
             raise OSError("worker bootstrap failed") from None
@@ -125,15 +150,13 @@ class CloudCompute:
         return False
 
     def stop_calls(self, session_id: str) -> dict[int, int]:
-        """The gateway aborts calls on revocation and settles known costs."""
-        return {}
+        return no_confirmed_costs(session_id)
 
     def delete(self, session_id: str) -> None:
         try:
-            self._adapter.delete(session_id)
+            _remove_owned(self._adapter, self._engine, session_id)
         except ComputeError:
             raise OSError("machine deletion failed") from None
-        self._engine.forget_launch_intent(session_id)
 
 
 class Reconciler:
@@ -160,7 +183,7 @@ class Reconciler:
 
     def _delete(self, session_id: str) -> bool:
         try:
-            self._adapter.delete(session_id)
+            _remove_owned(self._adapter, self._engine, session_id)
         except (ComputeError, OSError):
             _log.warning("Machine cleanup pending for session %s", session_id)
             return False
@@ -174,24 +197,20 @@ class Reconciler:
             _log.warning("Compute inventory unavailable, reconciliation pending")
             return False
         active = self._engine.active_sessions()
-        deleted: set[str] = set()
+        owned = {
+            machine.session_id
+            for machine in machines
+            if machine.installation_id == self._installation_id
+            and machine.session_id not in active
+        }
+        intents = {
+            intent.session_id
+            for intent in self._engine.launch_intents()
+            if intent.installation_id == self._installation_id
+            and intent.session_id not in active
+        }
         complete = True
-        for machine in machines:
-            if machine.installation_id != self._installation_id:
-                continue
-            if machine.session_id in active:
-                continue
-            if not self._delete(machine.session_id):
+        for session_id in sorted(owned | intents):
+            if not self._delete(session_id):
                 complete = False
-                continue
-            deleted.add(machine.session_id)
-        for intent in self._engine.launch_intents():
-            if intent.installation_id != self._installation_id:
-                continue
-            if intent.session_id in active:
-                continue
-            if intent.session_id not in deleted and not self._delete(intent.session_id):
-                complete = False
-                continue
-            self._engine.forget_launch_intent(intent.session_id)
         return complete

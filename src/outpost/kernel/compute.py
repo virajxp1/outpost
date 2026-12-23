@@ -146,6 +146,11 @@ def sort_machines(machines: Iterable[Machine]) -> list[Machine]:
     return sorted(machines, key=lambda item: (item.name, item.session_id))
 
 
+def no_confirmed_costs(session_id: str) -> dict[int, int]:
+    """The gateway aborts calls on revocation and settles known costs itself."""
+    return {}
+
+
 @runtime_checkable
 class ComputeAdapter(Protocol):
     """Create, list and delete one machine per session idempotently."""

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 import pytest
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from support import Clock, accept, core
 from test_compute_contract import FakeGceCloud, make_policy
 
@@ -32,9 +32,29 @@ FOREIGN_SESSION = "e" * 32
 
 
 @pytest.fixture(autouse=True)
-def _no_cleanup_delays(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Reconciler tests repeat reconciliation instead of sleeping between lists.
-    monkeypatch.setattr(gce_module, "CLEANUP_DELAYS", ())
+def _instant_poll_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep GCE's real poll counts while avoiding wall-clock sleeps in tests.
+
+    def no_sleep(_: float) -> None:
+        return
+
+    monkeypatch.setattr(gce_module, "sleep", no_sleep)
+
+
+class CancelDuringCreateCloud(FakeGceCloud):
+    """Fake cloud that lets the owner cancel while the provider call blocks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_insert: Callable[[], None] | None = None
+
+    def insert_instance(
+        self, project: str, zone: str, name: str, body: Mapping[str, object]
+    ) -> dict[str, object]:
+        row = super().insert_instance(project, zone, name, body)
+        if self.on_insert is not None:
+            self.on_insert()
+        return row
 
 
 class CrashCloud(FakeGceCloud):
@@ -319,14 +339,13 @@ def test_reconcile_repeats_with_late_list_visibility(
         make_policy().zone,
         name,
         labels,
-        after_lists=cloud.list_calls + 3,
+        after_lists=cloud.list_calls + 8,
     )
-    # The first attempts observe no machine yet. Repeating reconciliation must
-    # still remove the late machine and never create a replacement.
-    for _ in range(6):
-        harness.reconciler.reconcile()
-        if name not in cloud.names():
-            break
+    # The first cleanup sees no machine and forgets the intent. Repeated runner
+    # ticks still reconcile and remove the late machine as an unknown session
+    # without creating a replacement.
+    for _ in range(5):
+        harness.runner.tick()
         clock.now += 1
     assert harness.reconciler.reconcile() is True
     assert name not in cloud.names()
@@ -349,10 +368,10 @@ def test_reconcile_keeps_late_machine_for_active_session(
         make_policy().zone,
         name,
         cast(dict[str, object], labels_for(INSTALLATION, session)),
-        after_lists=cloud.list_calls + 3,
+        after_lists=cloud.list_calls + 4,
     )
-    for _ in range(5):
-        assert harness.reconciler.reconcile() is True
+    for _ in range(6):
+        harness.runner.tick()
         clock.now += 1
     assert name in cloud.names()
     assert cloud.deletes == []
@@ -555,12 +574,6 @@ def test_gce_create_waits_for_delayed_list_visibility(
         cast(dict[str, object], labels_for(INSTALLATION, session)),
         after_lists=initial_lists + 4,
     )
-    monkeypatch.setattr(gce_module, "CLEANUP_DELAYS", (0.0, 0.0, 0.0))
-
-    def no_sleep(_: float) -> None:
-        return
-
-    monkeypatch.setattr(gce_module, "sleep", no_sleep)
     machine = adapter.create(session)
     assert machine.name == name
     assert len(cloud.inserts) == 1
@@ -621,3 +634,152 @@ def test_reconciliation_retries_after_inventory_outage(
     monkeypatch.setattr(cloud, "list_instances", original)
     assert harness.reconciler.reconcile() is True
     assert unknown not in cloud.names()
+
+
+# COMPUTE-5
+def test_cancelled_task_during_create_is_not_bootstrapped(
+    tmp_path: Path, clock: Clock
+) -> None:
+    cloud = CancelDuringCreateCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit()
+
+    def cancel_task() -> None:
+        harness.engine.cancel(1)
+
+    cloud.on_insert = cancel_task
+    harness.runner.tick()
+    session = harness.engine.get(1).session_id
+    assert session and harness.engine.get(1).state is State.CANCELLED
+    assert cloud.bootstrap_calls == []
+    assert machine_name(INSTALLATION, session) not in cloud.names()
+    assert not harness.engine.launch_intents()
+    assert len(cloud.inserts) == 1
+
+
+# COMPUTE-5
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"address": "8.8.8.8"},
+        {"port": 0},
+        {"pin": "not-hex"},
+    ],
+)
+def test_invalid_cloud_target_refused_before_resources(
+    tmp_path: Path, clock: Clock, changes: dict[str, object]
+) -> None:
+    path = tmp_path / "q"
+    engine = core(path, 16, clock=clock)
+    cloud = FakeGceCloud()
+    gce = Gce(make_policy(), cloud)
+    options: dict[str, object] = {
+        "address": "127.0.0.1",
+        "port": 443,
+        "pin": PIN,
+    } | changes
+    with pytest.raises(ValidationError):
+        CloudCompute(
+            engine,
+            gce,
+            address=cast(str, options["address"]),
+            port=cast(int, options["port"]),
+            pin=cast(str, options["pin"]),
+        )
+    assert cloud.inserts == [] and cloud.instances == {}
+    assert not engine.launch_intents()
+
+
+# COMPUTE-5
+def test_pending_reconciliation_keeps_maintenance_and_liveness(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit(limit=7200)
+    harness.launch()
+    original = cloud.list_instances
+
+    def unavailable(project: str, zone: str) -> list[dict[str, object]]:
+        raise OSError("provider unavailable")
+
+    monkeypatch.setattr(cloud, "list_instances", unavailable)
+    clock.now = 300
+    harness.runner.tick()
+    assert harness.engine.get(1).state is State.STARTING
+    clock.now = 420
+    rebooted = harness.reboot()
+    assert rebooted.engine.get(1).state is State.STARTING
+    assert rebooted.engine.get(1).startup_grace == 120
+    monkeypatch.setattr(cloud, "list_instances", original)
+    rebooted.runner.tick()
+    assert rebooted.engine.get(1).state is State.STARTING
+
+
+# COMPUTE-5
+def test_pending_reconciliation_does_not_block_publication(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = FakeGceCloud()
+    publisher = Publisher()
+    harness = Harness(tmp_path / "q", clock, cloud, publisher)
+    harness.submit()
+    session, token = harness.launch()
+    harness.engine.worker_contact(1, session, token, Signal.READY)
+    accept(harness.engine, 1, session, token)
+    original = cloud.list_instances
+
+    def unavailable(project: str, zone: str) -> list[dict[str, object]]:
+        raise OSError("provider unavailable")
+
+    monkeypatch.setattr(cloud, "list_instances", unavailable)
+    harness.runner.tick()
+    assert harness.engine.get(1).state is State.SUCCEEDED
+    assert len(publisher.published) == 1
+    monkeypatch.setattr(cloud, "list_instances", original)
+    harness.runner.tick()
+    assert machine_name(INSTALLATION, session) not in cloud.names()
+
+
+# TASK-18
+def test_owner_command_does_not_advance_core_liveness(
+    tmp_path: Path, clock: Clock
+) -> None:
+    path = tmp_path / "q"
+    cloud = FakeGceCloud()
+    harness = Harness(path, clock, cloud)
+    harness.submit(limit=7200)
+    harness.launch()
+    clock.now = 300
+    harness.runner.tick()
+    owner = core(path, 16, clock=clock)
+    clock.now = 400
+    owner.submit(
+        TaskRequest(
+            repository="org/repo",
+            prompt="local command",
+            budget_cents=100,
+            time_limit_seconds=3600,
+        )
+    )
+    clock.now = 420
+    rebooted = harness.reboot()
+    assert rebooted.engine.get(1).startup_grace == 120
+
+
+# TASK-18
+def test_restart_liveness_does_not_rewind_on_clock_rollback(
+    tmp_path: Path, clock: Clock
+) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit(limit=7200)
+    harness.launch()
+    clock.now = 300
+    harness.runner.tick()
+    clock.now = 200
+    rolled_back = harness.reboot()
+    assert rolled_back.engine.get(1).startup_grace == 0
+    clock.now = 500
+    later = rolled_back.reboot()
+    assert later.engine.get(1).startup_grace == 200
