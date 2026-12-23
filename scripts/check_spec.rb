@@ -11,7 +11,7 @@ module ChangeSpec
   HEADINGS = ["What", "Why", ACCEPTANCE, "Out of scope"].freeze
 
   def self.validate(body)
-    text = body.to_s.gsub("\r\n", "\n").gsub("\r", "\n")
+    text = MarkdownLinks.normalize(body)
     scan = MarkdownLinks.scan_document(text)
     hidden = scan.fetch(:hidden_lines)
     code_lines = scan.fetch(:code_lines)
@@ -22,27 +22,18 @@ module ChangeSpec
       headings_by_line[heading.fetch("line")] = heading.fetch("text")
     end
 
-    raw_lines = text.split("\n", -1)
-    visible = []
-    in_comment = false
-    raw_lines.each_with_index do |line, index|
-      if code_lines.include?(index + 1)
-        visible << ""
-      else
-        stripped, in_comment = strip_comments(line, in_comment)
-        visible << stripped
-      end
-    end
-
+    visible = scan.fetch(:visible_lines)
     sections = {}
     section_lines = {}
     section = nil
-    raw_lines.each_index do |index|
+    visible.each_index do |index|
       number = index + 1
       if headings_by_line.key?(number)
         section = headings_by_line[number]
-        sections[section] = []
-        section_lines[section] = []
+        unless sections.key?(section)
+          sections[section] = []
+          section_lines[section] = []
+        end
         next
       end
       next unless section
@@ -61,37 +52,15 @@ module ChangeSpec
       rows << line unless hidden.include?(number)
     end
     table = table.drop_while { |line| !line.start_with?("|") }
-    header, divider, *rows = table.take_while { |line| !line.empty? }
+    block = table.take_while { |line| !line.empty? }
+    header, divider, *rows = block
+    extra_table = table.drop(block.length).any? { |line| line.start_with?("|") }
     if !header&.match?(/^\|\s*Criterion\s*\|\s*Evidence\s*\|?$/i) ||
        !divider&.match?(/^\|\s*:?-+:?\s*\|\s*:?-+:?\s*\|?$/) ||
-       rows.empty? || rows.any? { |row| !complete_row?(row) }
+       rows.empty? || rows.any? { |row| !complete_row?(row) } || extra_table
       errors << "Use the template table with a criterion and evidence in every row"
     end
     errors
-  end
-
-  def self.strip_comments(line, in_comment)
-    output = +""
-    rest = line
-    loop do
-      if in_comment
-        closing = rest.index("-->")
-        break unless closing
-
-        rest = rest[(closing + 3)..] || ""
-        in_comment = false
-      else
-        opening = rest.index("<!--")
-        unless opening
-          output << rest
-          break
-        end
-        output << rest[0...opening]
-        rest = rest[(opening + 4)..] || ""
-        in_comment = true
-      end
-    end
-    [output, in_comment]
   end
 
   def self.complete_row?(row)
@@ -101,7 +70,7 @@ module ChangeSpec
 end
 
 module SpecLinks
-  Resolution = Struct.new(:path, :relative, :test_file, keyword_init: true)
+  Resolution = Struct.new(:path, :relative, :test_file, :test_names, keyword_init: true)
   DEFINITIONS_MARKER = "__DEFINITIONS__"
 
   PYTHON_TEST_DEFINITIONS = <<~'PY'.sub("__MARKER__", DEFINITIONS_MARKER).freeze
@@ -230,7 +199,13 @@ module SpecLinks
         link.fetch("label"), link.fetch("href"), doc, root, location,
         errors, contents, require_test_name: cell == 2
       )
-      { cell: cell, path: resolution.path, relative: resolution.relative }
+      {
+        cell: cell,
+        label: link.fetch("label"),
+        path: resolution.path,
+        relative: resolution.relative,
+        test_names: resolution.test_names || []
+      }
     end
 
     requirement = MarkdownLinks.plain_id(cells[0])
@@ -254,7 +229,16 @@ module SpecLinks
                   "#{verification_paths.first} is not a pytest test file under tests/"
       end
     else
-      verification_links.uniq.each do |relative|
+      named = verification.select do |item|
+        item.fetch(:relative) && !item.fetch(:test_names).empty?
+      end
+      if named.empty?
+        first = verification.find { |item| item.fetch(:relative) }
+        errors << "#{location}: #{first.fetch(:relative)} link " \
+                  "'#{first.fetch(:label)}' names no test"
+      end
+      named.each do |item|
+        relative = item.fetch(:relative)
         test_file = root.join(relative)
         next unless test_file.file?
         next if mentions?(test_file, requirement, contents)
@@ -264,15 +248,21 @@ module SpecLinks
     end
   end
 
+  def self.test_names(label)
+    label.scan(/(?<![\p{L}\p{N}_])test(?:_[\p{L}\p{N}_]+|[A-Z0-9][\p{L}\p{N}_]*)/).uniq
+  end
+
   def self.validate_link(
     label, href, doc, root, location, errors, contents, require_test_name:
   )
     resolution = resolve_link(doc, href, root)
+    names = require_test_name ? test_names(label) : []
+    resolution.test_names = names
     relative = resolution.relative
     if relative.nil?
-      if !require_test_name && resolution.path
+      if resolution.path
         target = MarkdownLinks.resolve(doc, resolution.path)
-        unless target.exist?
+        unless target&.exist?
           errors << "#{location}: missing link target #{resolution.path} for '#{label}'"
         end
       end
@@ -285,12 +275,7 @@ module SpecLinks
       return resolution
     end
     return resolution unless require_test_name
-
-    names = label.scan(/(?<![\p{L}\p{N}_])test[\p{L}\p{N}_]*/).uniq
-    if names.empty?
-      errors << "#{location}: #{relative} link '#{label}' names no test"
-      return resolution
-    end
+    return resolution if names.empty?
 
     definitions_list = test_definitions(test_file, contents)
     names.each do |name|
@@ -321,6 +306,8 @@ module SpecLinks
 
   def self.test_relative(doc, path, root)
     target = MarkdownLinks.resolve(doc, path)
+    return nil unless target
+
     relative = target.relative_path_from(root).to_s
     return nil unless relative.start_with?("tests/") && relative.end_with?(".py")
     return nil unless File.basename(relative).match?(/\A(?:test_.*|.*_test)\.py\z/)

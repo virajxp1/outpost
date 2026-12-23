@@ -23,10 +23,10 @@ paths.grep(/\.md\z/).each do |file|
     path = MarkdownLinks.href_path(url)
     next unless path
 
-    target = MarkdownLinks.resolve(file, path).to_s
-    next if paths.include?(target) && File.file?(target)
+    target = MarkdownLinks.resolve(file, path)&.to_s
+    next if target && paths.include?(target) && File.file?(target)
     next if target == "."
-    next if File.directory?(target) && paths.any? { |path| path.start_with?("#{target}/") }
+    next if target && File.directory?(target) && paths.any? { |path| path.start_with?("#{target}/") }
 
     errors << "#{file}:#{link.fetch("line")}: missing tracked link target #{url}"
   end

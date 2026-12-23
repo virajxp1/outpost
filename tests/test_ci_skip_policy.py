@@ -244,26 +244,41 @@ def _run_pytest_probe(
     )
 
 
-def _run_probe_skip(
-    env_value: str, *extra_args: str
+def _run_temp_probe(
+    env_value: str,
+    *extra_args: str,
+    parent: Path | None = None,
+    cwd: Path | None = None,
+    isolated: bool = False,
+    prefix: str = "skip_policy_",
 ) -> subprocess.CompletedProcess[str]:
-    with tempfile.TemporaryDirectory(prefix="skip_policy_") as tmp:
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=parent) as tmp:
         directory = Path(tmp)
         probe = _write_skip_probe(directory)
         return _run_pytest_probe(
             probe,
-            directory,
+            cwd or directory,
             env_value,
             *extra_args,
-            isolated=True,
+            isolated=isolated,
         )
+
+
+def _run_probe_skip(
+    env_value: str, *extra_args: str
+) -> subprocess.CompletedProcess[str]:
+    return _run_temp_probe(env_value, *extra_args, isolated=True)
 
 
 def _run_root_probe_skip(env_value: str) -> subprocess.CompletedProcess[str]:
     repo_root = Path(__file__).resolve().parent.parent
-    with tempfile.TemporaryDirectory(prefix="skip_policy_repo_", dir=repo_root) as tmp:
-        probe = _write_skip_probe(Path(tmp))
-        return _run_pytest_probe(probe, repo_root, env_value, "-q")
+    return _run_temp_probe(
+        env_value,
+        "-q",
+        parent=repo_root,
+        cwd=repo_root,
+        prefix="skip_policy_repo_",
+    )
 
 
 def test_ci_real_session_fails_skip_without_terminal_reporter() -> None:

@@ -21,7 +21,11 @@ valid = template.sub("## What\n", "## What\nCheck the proposed change.\n")
   "escaped pipe" => valid.sub("Reject blanks") { 'Reject a \\| b' },
   "indented headings" => valid.gsub(/^## /, "  ## "),
   "heading with trailing comment" => valid.sub("## What\n", "## What <!-- note -->\n"),
-  "comment with visible text" => valid.sub("External links.", "<!-- note --> None.")
+  "comment with visible text" => valid.sub("External links.", "<!-- note --> None."),
+  "inline code comment marker" => valid.sub("Check the proposed change.", "Keep `<!--` literal."),
+  "escaped comment marker" => valid.sub("External links.", "Literal \\<!-- marker."),
+  "duplicate heading keeps content" => valid.sub("## Out of scope\n", "## Why\n\n## Out of scope\n"),
+  "comment marker in criterion" => valid.sub("Reject blanks", "`<!--` ok")
 }.each do |name, body|
   abort "Rejected #{name}" unless ChangeSpec.validate(body).empty?
 end
@@ -61,9 +65,15 @@ raw_html_sections = <<~MD
   </details>
 MD
 
+extra_table = valid.sub(
+  "| Reject blanks | Tested with an empty body |",
+  "| A | B |\n\n| C | |"
+)
+
 {
   "indented evidence table" => indented_evidence,
   "raw HTML sections" => raw_html_sections,
+  "malformed table after blank line" => extra_table,
   "missing body" => nil,
   "untouched template" => template,
   "quoted example" => "~~~\n#{valid}~~~",
@@ -235,6 +245,24 @@ check_spec_links(
   "missing link target ../../tests/fixtures/example/missing for 'fixture'"
 )
 check_spec_links(
+  "missing non-test verification link target",
+  spec.sub(
+    "[test_four](../../tests/test_example.py)",
+    "[test_four](../../tests/test_example.py), [helper](../../scripts/missing.py)"
+  ),
+  tests,
+  "missing link target ../../scripts/missing.py for 'helper'"
+)
+check_spec_links(
+  "percent-encoded NUL link target",
+  spec.sub(
+    "../../tests/fixtures/example/Dockerfile",
+    "missing%00.md"
+  ),
+  tests,
+  "missing link target missing\u0000.md for 'fixture'"
+)
+check_spec_links(
   "raw pipe inside a code span",
   spec.sub(
     "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |",
@@ -277,7 +305,18 @@ check_spec_links(
   "verification link outside tests",
   spec.sub("../../tests/test_example.py)", "../../test/test_example.py)"),
   tests,
-  "verification link ../../test/test_example.py is not a pytest test file under tests/"
+  [
+    "missing link target ../../test/test_example.py for 'test_four'",
+    "verification link ../../test/test_example.py is not a pytest test file under tests/"
+  ]
+)
+check_spec_links(
+  "file-level verification link beside named test",
+  spec.sub(
+    "[test_four](../../tests/test_example.py)",
+    "[test_four](../../tests/test_example.py), [docker tests](../../tests/test_example.py)"
+  ),
+  tests
 )
 check_spec_links(
   "verification link without a test name",
@@ -693,6 +732,20 @@ Dir.mktmpdir do |root|
   abort "Wrong formatted-link errors: #{errors.inspect}" unless errors.length == 2
   expected.each_with_index do |message, index|
     abort "Wrong formatted-link errors: #{errors.inspect}" unless errors[index].include?(message)
+  end
+end
+
+Dir.mktmpdir do |root|
+  prose = "\nSee `[test_missing]` in prose.\n" \
+          "Use [test_missing][ref].\n\n" \
+          "[ref]: ../../tests/test_missing.py\n"
+  document = spec + prose
+  write_spec_tree(root, document, tests)
+  errors = SpecLinks.validate(root)
+  link_line = document.lines.index { |line| line.include?("Use [test_missing][ref]") } + 1
+  expected = "docs/spec/example.md:#{link_line}: missing test file tests/test_missing.py"
+  unless errors.length == 1 && errors[0].include?(expected)
+    abort "Wrong reference-link line attribution: #{errors.inspect}"
   end
 end
 

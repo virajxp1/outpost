@@ -72,8 +72,101 @@ module MarkdownLinks
             index = closing
         return spans
 
+    def mask_comments(source):
+        masked = []
+        in_comment = False
+        code_run = 0
+        for line in source.split("\n"):
+            if not line.strip() and not in_comment:
+                code_run = 0
+            output = []
+            index = 0
+            length = len(line)
+            while index < length:
+                if in_comment:
+                    closing = line.find("-->", index)
+                    if closing < 0:
+                        break
+                    index = closing + 3
+                    in_comment = False
+                    continue
+                character = line[index]
+                if character == "\\" and code_run == 0:
+                    output.append(line[index:index + 2])
+                    index += 2
+                    continue
+                if character == "`":
+                    end = index
+                    while end < length and line[end] == "`":
+                        end += 1
+                    run = end - index
+                    if code_run == 0:
+                        code_run = run
+                    elif code_run == run:
+                        code_run = 0
+                    output.append(line[index:end])
+                    index = end
+                    continue
+                if code_run == 0 and line.startswith("<!--", index):
+                    in_comment = True
+                    index += 4
+                    continue
+                output.append(character)
+                index += 1
+            masked.append("".join(output))
+        return masked
+
+    def mask_code_spans(source):
+        starts = [0]
+        for index, character in enumerate(source):
+            if character == "\n":
+                starts.append(index + 1)
+        masked = [list(line) for line in source.split("\n")]
+        length = len(source)
+        index = 0
+        while index < length:
+            character = source[index]
+            if character == "\\":
+                if index + 1 < length and source[index + 1] != "\n":
+                    index += 2
+                else:
+                    index += 1
+                continue
+            if character != "`":
+                index += 1
+                continue
+            run_end = index
+            while run_end < length and source[run_end] == "`":
+                run_end += 1
+            run = run_end - index
+            search = run_end
+            closing = None
+            while search < length:
+                if source[search] != "`":
+                    search += 1
+                    continue
+                candidate_end = search
+                while candidate_end < length and source[candidate_end] == "`":
+                    candidate_end += 1
+                if candidate_end - search == run:
+                    closing = candidate_end
+                    break
+                search = candidate_end
+            if closing is None:
+                index = run_end
+                continue
+            for position in range(index, closing):
+                if source[position] == "\n":
+                    continue
+                line_number = bisect.bisect_right(starts, position) - 1
+                masked[line_number][position - starts[line_number]] = " "
+            index = closing
+        return ["".join(characters) for characters in masked]
+
     commonmark = MarkdownIt("commonmark")
     table_parser = MarkdownIt("commonmark").enable("table")
+    visible_lines = mask_comments(text)
+    search_lines = mask_code_spans(text)
 
     protected_source_lines = set()
     for token in commonmark.parse(text):
@@ -121,7 +214,7 @@ module MarkdownLinks
         for needle in needles:
             for index in range(first, last):
                 seen = used.get((index, needle), 0)
-                if lines[index].count(needle) > seen:
+                if search_lines[index].count(needle) > seen:
                     for candidate in needles:
                         used[(index, candidate)] = used.get((index, candidate), 0) + 1
                     return index + 1
@@ -268,6 +361,7 @@ module MarkdownLinks
                 "hidden_lines": sorted(hidden_lines),
                 "code_lines": sorted(code_lines),
                 "headings": headings,
+                "visible_lines": visible_lines,
             }
         )
     )
@@ -295,8 +389,12 @@ module MarkdownLinks
     stdout
   end
 
+  def self.normalize(text)
+    text.to_s.gsub("\r\n", "\n").gsub("\r", "\n")
+  end
+
   def self.scan_document(text)
-    source = text.to_s.gsub("\r\n", "\n").gsub("\r", "\n")
+    source = normalize(text)
     digest = Digest::SHA256.hexdigest(source)
     @scan_cache ||= {}
     @scan_cache[digest] ||= begin
@@ -307,7 +405,8 @@ module MarkdownLinks
         links: data.fetch("links"),
         hidden_lines: data.fetch("hidden_lines"),
         code_lines: data.fetch("code_lines"),
-        headings: data.fetch("headings")
+        headings: data.fetch("headings"),
+        visible_lines: data.fetch("visible_lines")
       }
     end
   end
@@ -326,6 +425,8 @@ module MarkdownLinks
 
   def self.resolve(doc, path)
     Pathname.new(doc.to_s).dirname.join(path).cleanpath
+  rescue ArgumentError
+    nil
   end
 
   def self.plain_id(raw)
