@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from hmac import compare_digest
 from http.client import HTTPSConnection
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address
 from pathlib import Path
 from socket import socket
 from threading import Event
@@ -16,10 +16,7 @@ from typing import Protocol
 from fastapi import FastAPI
 from uvicorn import Config, Server
 
-_PRIVATE = tuple(
-    IPv4Network(net)
-    for net in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
-)
+from outpost.kernel.compute import is_private_address
 
 
 class QueueLoop(Protocol):
@@ -27,10 +24,9 @@ class QueueLoop(Protocol):
 
 
 def _private(address: str) -> str:
-    ip = IPv4Address(address)
-    if not any(ip in network for network in _PRIVATE):
+    if not is_private_address(address):
         raise ValueError("Worker address must be loopback or RFC 1918")
-    return str(ip)
+    return str(IPv4Address(address))
 
 
 def pinned_request(

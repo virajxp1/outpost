@@ -1,5 +1,6 @@
 """Local Docker lifecycle for offline workers."""
 
+import json
 import os
 import re
 import subprocess
@@ -7,8 +8,32 @@ from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
 from tempfile import TemporaryDirectory
 from time import sleep
+from typing import cast
 from uuid import uuid4
 
+from outpost.kernel.compute import (
+    CLEANUP_DELAYS,
+    INSTALLATION_LABEL,
+    ComputeError,
+    Machine,
+    checked_session_id,
+    existing_machine,
+    labels_for,
+    machine_name,
+    parse_machine_labels,
+    require_deadline_seconds,
+    require_installation_id,
+    sort_machines,
+)
+
+HARDENED_FLAGS = (
+    "--network=none",
+    "--read-only",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--user=65534:65534",
+    "--log-driver=none",
+)
 ALPINE = (
     "alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 )
@@ -57,7 +82,7 @@ printf '%s' "$token"
 """
 
 
-class DockerError(Exception):
+class DockerError(ComputeError):
     """Docker could not start, verify or remove the local worker."""
 
 
@@ -100,10 +125,12 @@ def local_host(*, timeout: float = 15) -> str:
     return host
 
 
+def _session_id(session_id: str) -> str:
+    return checked_session_id(session_id, DockerError)
+
+
 def _session_label(session_id: str) -> str:
-    if not re.fullmatch("[0-9a-f]{32}", session_id):
-        raise DockerError("invalid session ID")
-    return f"outpost.session={session_id}"
+    return f"outpost.session={_session_id(session_id)}"
 
 
 def require_images() -> None:
@@ -119,14 +146,24 @@ def require_images() -> None:
 
 
 class Docker:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        installation_id: str = "local",
+        *,
+        deadline_seconds: int = 1800,
+    ) -> None:
+        try:
+            self._installation_id = require_installation_id(installation_id)
+            self._deadline_seconds = require_deadline_seconds(deadline_seconds)
+        except ComputeError:
+            raise DockerError("invalid compute policy") from None
         self._host = local_host()
         self._active: dict[str, str] = {}
 
     def _run(self, *args: str, data: str = "") -> str:
         return _call("--host", self._host, *args, data=data)
 
-    def _list(self, labels: tuple[str, str]) -> list[str]:
+    def _list(self, labels: tuple[str, ...]) -> list[str]:
         ids = self._run(
             "ps",
             "--all",
@@ -138,11 +175,116 @@ class Docker:
             raise DockerError("invalid Docker container list")
         return ids
 
-    def _cleanup(self, labels: tuple[str, str], *, uncertain: bool) -> None:
+    def _inspect(self, container_id: str) -> tuple[str, dict[str, object]]:
+        result = self._run(
+            "inspect",
+            "--format",
+            "{{.Name}}\t{{json .Config.Labels}}",
+            container_id,
+        )
+        name, separator, raw_labels = result.partition("\t")
+        if not separator or not name.startswith("/") or len(name) == 1:
+            raise DockerError("invalid Docker container details")
+        try:
+            labels: object = json.loads(raw_labels)
+        except ValueError:
+            raise DockerError("invalid Docker container labels") from None
+        if not isinstance(labels, dict):
+            raise DockerError("invalid Docker container labels")
+        return name[1:], cast(dict[str, object], labels)
+
+    def _labels(self, session_id: str) -> tuple[str, ...]:
+        return tuple(
+            f"{key}={value}"
+            for key, value in labels_for(self._installation_id, session_id).items()
+        )
+
+    def _machine(
+        self,
+        name: str,
+        container_id: str,
+        session: str,
+        labels: dict[str, str],
+    ) -> Machine:
+        return Machine(
+            name=name,
+            id=container_id,
+            installation_id=self._installation_id,
+            session_id=session,
+            labels=labels,
+        )
+
+    def _machines(self, session_id: str | None = None) -> list[Machine]:
+        filter_value = f"{INSTALLATION_LABEL}={self._installation_id}"
+        ids = self._list((filter_value,))
+        machines: list[Machine] = []
+        for container_id in ids:
+            try:
+                name, raw_labels = self._inspect(container_id)
+            except DockerError:
+                # An --rm container can reach its deadline between ps and inspect.
+                if container_id in self._list((filter_value,)):
+                    raise
+                continue
+            owned = parse_machine_labels(raw_labels, self._installation_id)
+            if owned is None:
+                continue
+            session, labels = owned
+            if session_id is not None and session != session_id:
+                continue
+            machines.append(self._machine(name, container_id, session, labels))
+        return sort_machines(machines)
+
+    def create(self, session_id: str) -> Machine:
+        """Create or return the session's isolated container idempotently."""
+        session = _session_id(session_id)
+        existing = existing_machine(
+            self._machines(session), self._installation_id, session, DockerError
+        )
+        if existing is not None:
+            return existing
+        labels = labels_for(self._installation_id, session)
+        name = machine_name(self._installation_id, session)
+        try:
+            container_id = self._run(
+                "run",
+                "--detach",
+                "--rm",
+                "--pull=never",
+                f"--name={name}",
+                *(f"--label={label}" for label in self._labels(session)),
+                *HARDENED_FLAGS,
+                "--pids-limit=16",
+                "--memory=32m",
+                "--cpus=0.25",
+                "--entrypoint=/bin/sleep",
+                ALPINE,
+                str(self._deadline_seconds),
+            )
+        except DockerError:
+            found = existing_machine(
+                self._machines(session), self._installation_id, session, DockerError
+            )
+            if found is not None:
+                return found
+            raise
+        if not re.fullmatch("[0-9a-f]{64}", container_id):
+            raise DockerError("invalid Docker container ID")
+        return self._machine(name, container_id, session, labels)
+
+    def list(self, session_id: str | None = None) -> list[Machine]:
+        session = _session_id(session_id) if session_id is not None else None
+        return self._machines(session)
+
+    def delete(self, session_id: str) -> None:
+        session = _session_id(session_id)
+        self._cleanup(self._labels(session), uncertain=True)
+
+    def _cleanup(self, labels: tuple[str, ...], *, uncertain: bool) -> None:
         containers = self._list(labels)
         if uncertain:
             # A daemon may finish creating the worker after the client exits.
-            for delay in (0.2, 0.5, 1.0):
+            for delay in CLEANUP_DELAYS:
                 if containers:
                     break
                 sleep(delay)
@@ -187,7 +329,7 @@ class Docker:
 
     @contextmanager
     def _disposable(
-        self, labels: tuple[str, str], *options: str
+        self, labels: tuple[str, ...], *options: str
     ) -> Generator[tuple[str, str]]:
         uncertain = True
         try:
@@ -197,12 +339,7 @@ class Docker:
                 "--rm",
                 "--pull=never",
                 *(f"--label={label}" for label in labels),
-                "--network=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--user=65534:65534",
-                "--log-driver=none",
+                *HARDENED_FLAGS,
                 *options,
             )
             if not re.fullmatch("[0-9a-f]{64}", cid):

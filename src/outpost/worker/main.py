@@ -16,9 +16,8 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
-
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
+from outpost.kernel.compute import WorkerBootstrap
 from outpost.listeners import pinned_request
 from outpost.worker.opencode import Agent, repair, server
 from outpost.worker.repository import (
@@ -46,25 +45,8 @@ def read_file(name: str) -> str:
     return f"[ -f {quoted} ] && [ ! -L {quoted} ] && head -c {MAX_ANSWER + 1} {quoted}"
 
 
-class Job(BaseModel):
-    """Private launch input. It arrives on standard input, never in arguments."""
-
-    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
-
-    address: str
-    port: int
-    pin: str
-    number: int
-    session_id: str
-    token: SecretStr
-    base: str
-    prompt: str = Field(repr=False)
-    live_model: str | None = Field(default=None, min_length=1)
-
-    def encode(self) -> bytes:
-        """Reveal the token for the launcher's private pipe only."""
-        secret = {"token": self.token.get_secret_value()}
-        return json.dumps(self.model_dump(exclude_none=True) | secret).encode()
+class Job(WorkerBootstrap):
+    """Worker-side request binding for the shared private launch input."""
 
     def request(self, action: str, body: bytes) -> bytes:
         try:
