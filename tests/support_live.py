@@ -126,15 +126,29 @@ class GitHub:
             return self.read(route, parse_qs(url.query))
         return self.write(method, route, body)
 
+    def installation_info(self) -> dict[str, Any]:
+        return {
+            "account": {"login": OWNER},
+            "repository_selection": "selected",
+            "permissions": self.permissions,
+            "suspended_at": self.suspended,
+        }
+
     def read(self, route: str, query: dict[str, list[str]]) -> Any:
+        if route.startswith("/git/ref/heads/"):
+            return self.ref(route.removeprefix("/git/ref/heads/"))
+        if route.startswith("/git/matching-refs/heads/"):
+            return self.matching(route.removeprefix("/git/matching-refs/heads/"))
+        if re.fullmatch("/pulls/[0-9]+", route):
+            return self.pulls[int(route[7:]) - 1]
+        if route.startswith("/branches/"):
+            return self.branch(unquote(route.removeprefix("/branches/")))
+        return self.read_exact(route, query)
+
+    def read_exact(self, route: str, query: dict[str, list[str]]) -> Any:
         match route:
             case "/app/installations/17":
-                return {
-                    "account": {"login": OWNER},
-                    "repository_selection": "selected",
-                    "permissions": self.permissions,
-                    "suspended_at": self.suspended,
-                }
+                return self.installation_info()
             case "/installation/repositories":
                 rows = [{"full_name": name} for name in self.repositories]
                 return {"total_count": len(rows), "repositories": rows}
@@ -146,14 +160,6 @@ class GitHub:
                 return [self.branch(name) for name in self.refs]
             case "/pulls":
                 return self.pulls_for(query)
-            case _ if route.startswith("/git/ref/heads/"):
-                return self.ref(route.removeprefix("/git/ref/heads/"))
-            case _ if route.startswith("/git/matching-refs/heads/"):
-                return self.matching(route.removeprefix("/git/matching-refs/heads/"))
-            case _ if re.fullmatch("/pulls/[0-9]+", route):
-                return self.pulls[int(route[7:]) - 1]
-            case _ if route.startswith("/branches/"):
-                return self.branch(unquote(route.removeprefix("/branches/")))
             case _:
                 raise InstallationStop(f"Unexpected GET {route}")
 
