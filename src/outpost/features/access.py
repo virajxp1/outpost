@@ -231,6 +231,19 @@ def _check_header_names(pairs: list[tuple[str, str]]) -> None:
             raise AccessDenied("Untrusted identity header")
 
 
+def claims_identity(headers: object) -> bool:
+    """Return True when a request carries Tailscale or proxy identity headers."""
+    try:
+        pairs = _header_pairs(headers)
+    except AccessDenied:
+        return True
+    return any(
+        (normalized := _normalized(name)).startswith(("tailscale-", "x-auth-request-"))
+        or normalized in _UNTRUSTED_IDENTITY_HEADERS
+        for name, _ in pairs
+    )
+
+
 def _one_header(pairs: list[tuple[str, str]], header: str) -> str:
     values = [value for name, value in pairs if _normalized(name) == header]
     if len(values) != 1:
@@ -454,13 +467,24 @@ class PrivateAccess:
             self._engine = engine
 
     def enable_serve(self, owner_port: int, transport: ServeTransport) -> ServeSpec:
+        spec = self.serve.spec(owner_port)
         with self._lock:
             if self._closed:
                 raise AccessDenied("Access is closed")
             if self._serve_transport is not None:
                 raise AccessDenied("Serve route is already configured")
             self._serve_transport = transport
-            return self.serve.enable(owner_port, transport)
+            try:
+                return self.serve.enable(spec.owner_port, transport)
+            except BaseException:
+                try:
+                    self.serve.disable(transport)
+                except Exception:
+                    _log.warning("Tailscale Serve rollback failed; close will retry")
+                    raise
+                if self._serve_transport is transport:
+                    self._serve_transport = None
+                raise
 
     def _wait_for(self, predicate: Callable[[], bool]) -> bool:
         deadline = monotonic() + CLOSE_WAIT_SECONDS
@@ -472,53 +496,55 @@ class PrivateAccess:
                 self._cond.wait(remaining)
             return True
 
-    def _drain_channels(self) -> None:
+    def _retry(self, action: Callable[[], bool], label: str) -> bool:
         for attempt in range(CLEANUP_ATTEMPTS):
-            with self._cond:
-                pending = list(self._pending)
-            for connection in pending:
-                self._attempt_close(connection)
-            self._wait_for(lambda: bool(self._closing))
-            with self._cond:
-                if not self._pending and not self._closing:
-                    return
+            if action():
+                return True
             if attempt < CLEANUP_ATTEMPTS - 1:
                 sleep(CLEANUP_BACKOFF_SECONDS * (attempt + 1))
+        _log.warning("%s failed after retries", label)
+        return False
 
-    def _disable_serve(self) -> None:
-        for attempt in range(CLEANUP_ATTEMPTS):
-            with self._lock:
-                transport = self._serve_transport
-            if transport is None:
-                return
-            try:
-                self.serve.disable(transport)
-            except Exception:
-                _log.warning("Tailscale Serve disable failed; will retry")
-                if attempt < CLEANUP_ATTEMPTS - 1:
-                    sleep(CLEANUP_BACKOFF_SECONDS * (attempt + 1))
-            else:
-                with self._lock:
-                    if self._serve_transport is transport:
-                        self._serve_transport = None
-                return
+    def _drain_once(self) -> bool:
+        with self._cond:
+            pending = list(self._pending)
+        for connection in pending:
+            self._attempt_close(connection)
+        self._wait_for(lambda: bool(self._closing))
+        with self._cond:
+            return not self._pending and not self._closing
+
+    def _disable_once(self) -> bool:
+        with self._lock:
+            transport = self._serve_transport
+        if transport is None:
+            return True
+        try:
+            self.serve.disable(transport)
+        except Exception:
+            return False
+        with self._lock:
+            if self._serve_transport is transport:
+                self._serve_transport = None
+        return True
 
     def close(self) -> None:
         """Tear down every channel and remove the private Serve route.
 
-        Opens and closes are drained within a bounded wait, transient transport
-        failures are retried and leftovers raise AccessCleanupError. New opens,
-        checks and Serve routes are refused once closed.
+        Active channels close before waiting briefly for in-flight opens.
+        Transient transport failures are retried and leftovers raise
+        AccessCleanupError. New opens, checks and Serve routes are refused once
+        closed.
         """
         with self._close_lock:
             with self._cond:
                 self._closed = True
-            drained_opens = self._wait_for(lambda: self._opening > 0)
             try:
                 self.revoke_all()
             finally:
-                self._drain_channels()
-                self._disable_serve()
+                drained_opens = self._wait_for(lambda: self._opening > 0)
+                self._retry(self._drain_once, "Jump-host cleanup")
+                self._retry(self._disable_once, "Tailscale Serve disable")
             with self._cond:
                 incomplete = (
                     not drained_opens

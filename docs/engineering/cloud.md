@@ -205,7 +205,9 @@ login, rejects Funnel and untrusted identity headers, and keeps the owner
 bearer secret as a second check. Existing task routes keep working for the
 local loopback CLI with its bearer secret when no identity headers are sent;
 all private access routes and any request claiming identity headers require
-the Serve-injected owner identity. Live agent, shell and single-port forwarding
+the Serve-injected owner identity. The owner can discover an active session
+with `GET /tasks/<number>/access/session` before opening a channel; a session
+ID alone grants no access. Live agent, shell and single-port forwarding
 requests go through the core jump host to the session's private RFC 1918
 worker address and are torn down when the session closes. The local
 `outpost serve --live` path does not enable `PrivateAccess`. This repository

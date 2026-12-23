@@ -70,21 +70,23 @@ class Runner:
 
     def tick(self) -> None:
         with self._lock:
-            self.engine.sweep()
-        if self._after_sweep is not None:
+            swept = bool(self.engine.sweep())
+        if swept and self._after_sweep is not None:
             self._after_sweep()
         with self._lock:
             self._failed_starts()
             self._exits()
             self._publish()
+            task: Task | None = None
             try:
                 task = self.engine.claim(managed=True)
             except OSError:
                 _log.warning("Admission unavailable, retrying next tick")
-                return
             if task is not None:
                 self._launch(task)
                 self._exits()
+        if self._after_sweep is not None:
+            self._after_sweep()
 
     def _launch(self, task: Task) -> None:
         job = assignment(task)

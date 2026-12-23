@@ -12,7 +12,7 @@ from outpost.adapters.github import GitHubApp
 from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
 from outpost.db.lock import core_lock
-from outpost.features.access import PrivateAccess
+from outpost.features.access import AccessCleanupError, PrivateAccess
 from outpost.features.gateway import Route
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute
@@ -64,6 +64,13 @@ def run_core(
                 worker_port,
                 started,
             )
-    finally:
+    except BaseException as error:
+        if access is not None:
+            try:
+                access.close()
+            except AccessCleanupError as cleanup:
+                error.add_note(f"Access cleanup incomplete: {cleanup}")
+        raise
+    else:
         if access is not None:
             access.close()

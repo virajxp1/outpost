@@ -36,6 +36,7 @@ from outpost.features.access import (
     ServeSpec,
     TailscaleServe,
 )
+from outpost.features.runner import Runner
 from outpost.kernel.tasks import Signal, State, TaskRequest
 from outpost.service import run_core
 from outpost.surfaces.cli.client import Client, ServiceError
@@ -476,14 +477,16 @@ def test_owner_can_disconnect_one_forward_and_worker_privileges_stay_separate(
     worker_headers = {
         "Authorization": "Bearer " + backend.launches[0][1].get_secret_value()
     }
+    heartbeat = f"/tasks/1/{session}/heartbeat"
     assert worker.post(path, json={"kind": "agent"}).status_code == 404
     assert (
         worker.post(
-            f"/tasks/1/{session}/heartbeat",
-            headers=TAILSCALE | {"Authorization": "Bearer " + OWNER_SECRET},
+            heartbeat, headers=TAILSCALE | {"Authorization": "Bearer " + OWNER_SECRET}
         ).status_code
-        == 401
+        == 403
     )
+    assert worker.post(heartbeat, headers=TAILSCALE | worker_headers).status_code == 403
+    assert worker.post(heartbeat, headers=worker_headers).json() == {"state": "RUNNING"}
     assert (
         owner.post(
             path,
@@ -493,6 +496,50 @@ def test_owner_can_disconnect_one_forward_and_worker_privileges_stay_separate(
         == 401
     )
     assert len(transport.opened) == 2
+
+
+# ACCESS-4 ACCESS-6
+@pytest.mark.usefixtures("validation_cli")
+def test_owner_discovers_active_session_and_runner_reaps_starting_failure(
+    tmp_path: Path,
+) -> None:
+    core, owner, _, transport, access, session, _ = live_core(tmp_path / "discover")
+    assert owner.get("/tasks/1/access/session").json() == {"session": session}
+    local = TestClient(core.owner, client=(PEER, 50000))
+    local.headers["Authorization"] = "Bearer " + OWNER_SECRET
+    assert local.get("/tasks/1/access/session").status_code == 403
+    core.runner.engine.cancel(1)
+    assert owner.get("/tasks/1/access/session").status_code == 409
+
+    engine = support_core(tmp_path / "starting", 1)
+    engine.submit(
+        TaskRequest(
+            repository=REPO,
+            prompt="starting failure",
+            budget_cents=10,
+            time_limit_seconds=120,
+        )
+    )
+    backend = Fake()
+    access2, transport2 = private_access(engine)
+    runner = Runner(engine, backend, after_sweep=access2.reap)
+    runner.tick()
+    job, _ = backend.launches[0]
+    grant = access2.open(
+        TAILSCALE,
+        peer=PEER,
+        number=1,
+        session=job.session_id,
+        request=AccessRequest(kind=AccessKind.AGENT),
+    )
+    assert len(access2.active_connections()) == 1
+    backend.gone.add(job.session_id)
+    runner.tick()
+    assert engine.get(1).state == State.FAILED
+    assert access2.active_connections() == ()
+    assert transport2.closed == [grant.connection]
+    assert transport.closed == [] and access.active_connections() == ()
+    assert len(transport.opened) == 0
 
 
 # ACCESS-4
@@ -755,9 +802,20 @@ def test_close_retries_pending_cleanup_and_serve_disable(tmp_path: Path) -> None
     partial.fail_enable = True
     with pytest.raises(OSError):
         access3.enable_serve(18500, partial)
-    partial.fail_enable = False
-    access3.close()
     assert partial.disabled == 1
+    partial.fail_enable = False
+    assert access3.enable_serve(18500, partial).owner_port == 18500
+    access3.close()
+    assert partial.disabled == 2
+
+    _, _owner4, _, _, access4, _, _ = live_core(tmp_path / "invalid-port")
+    retry = ServeFake()
+    with pytest.raises(AccessDenied):
+        access4.enable_serve(0, retry)
+    assert retry.enabled == [] and retry.disabled == 0
+    assert access4.enable_serve(18500, retry).owner_port == 18500
+    access4.close()
+    assert retry.disabled == 1
 
 
 # ACCESS-5
@@ -767,6 +825,7 @@ def test_close_wait_for_inflight_open_is_bounded(
 ) -> None:
     _, owner, _, transport, access, session, _ = live_core(tmp_path)
     path = f"/tasks/1/sessions/{session}/access"
+    active = cast(str, owner.post(path, json={"kind": "shell"}).json()["connection"])
     entered, release = Event(), Event()
 
     def hold() -> None:
@@ -781,12 +840,13 @@ def test_close_wait_for_inflight_open_is_bounded(
             assert entered.wait(5)
             with pytest.raises(AccessCleanupError):
                 access.close()
+            assert active in transport.closed
         finally:
             release.set()
         assert request.result(timeout=5).status_code == 403
     assert access.active_connections() == ()
     assert access.pending_closures() == ()
-    assert transport.closed == ["forward-1"]
+    assert transport.closed == [active, "forward-2"]
 
 
 # ACCESS-1 ACCESS-5
@@ -812,6 +872,31 @@ def test_run_core_closes_access_when_queue_lock_is_held(tmp_path: Path) -> None:
             access=access,
         )
     assert serve_transport.disabled == 1
+
+    failing_serve = ServeFake()
+    failing_serve.fail_disable = True
+    failing_access, _ = private_access()
+    assert failing_access.enable_serve(18500, failing_serve).owner_port == 18500
+    with core_lock(tmp_path / "queue2"), pytest.raises(CoreRunning) as raised:
+        run_core(
+            tmp_path / "queue2",
+            SecretStr(OWNER_SECRET),
+            POLICY,
+            Fixture().app(),
+            Fake(),
+            {},
+            address=PEER,
+            cert=tmp_path / "cert",
+            key=tmp_path / "key",
+            stop=Event(),
+            owner_port=0,
+            worker_port=0,
+            access=failing_access,
+        )
+    assert any(
+        "Access cleanup incomplete" in note
+        for note in getattr(raised.value, "__notes__", [])
+    )
 
 
 # ACCESS-1 ACCESS-5

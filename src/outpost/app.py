@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from io import BytesIO, FileIO
@@ -25,6 +24,7 @@ from outpost.features.access import (
     AccessDenied,
     AccessRequest,
     PrivateAccess,
+    claims_identity,
 )
 from outpost.features.bundles import (
     MAX_BASE_BYTES,
@@ -41,7 +41,13 @@ from outpost.features.runner import Compute, Runner
 from outpost.features.tasks import SessionDenied, TaskEngine, TaskNotFound
 from outpost.kernel.owner import owner_key
 from outpost.kernel.routes import TASK_PREFIX
-from outpost.kernel.tasks import Signal, TaskConflict, TaskRequest, TaskView
+from outpost.kernel.tasks import (
+    ACTIVE_STATES,
+    Signal,
+    TaskConflict,
+    TaskRequest,
+    TaskView,
+)
 
 RECEIVE_SECONDS = 30
 _JSON_LIMIT = 65536
@@ -167,6 +173,16 @@ def _peer(request: Request) -> str:
     return request.client.host if request.client is not None else ""
 
 
+def _worker_identity_guard(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def reject_worker_identity(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if claims_identity(request.headers):
+            return Response(status_code=403)
+        return await call_next(request)
+
+
 class Core:
     def __init__(
         self,
@@ -184,6 +200,7 @@ class Core:
         path = path.resolve()
         self.owner = _surface()
         self.worker = _surface()
+        _worker_identity_guard(self.worker)
 
         installation = Installation(path, github)
 
@@ -250,30 +267,12 @@ def _owner_only(request: Request, key: str) -> None:
         raise HTTPException(401)
 
 
-_ACCESS_PATH = re.compile(r"/tasks/[0-9]+/sessions/[^/]+/access(?:/|$)")
-
-
-def _claims_identity(request: Request) -> bool:
-    names = (name.lower().replace("_", "-") for name in request.headers.keys())
-    prefixes = (
-        "tailscale-",
-        "x-auth-request-",
-        "x-forwarded-email",
-        "x-forwarded-user",
-    )
-    return any(
-        name.startswith(prefixes)
-        or name in ("remote-user", "x-remote-user", "x-webauth-user")
-        for name in names
-    )
-
-
 def _trusted_boundary(app: FastAPI, access: PrivateAccess) -> None:
     @app.middleware("http")
     async def trusted_owner_boundary(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        if _ACCESS_PATH.match(request.url.path) or _claims_identity(request):
+        if claims_identity(request.headers):
             try:
                 request.state.owner = access.verify(
                     request.headers, peer=_peer(request), surface="owner"
@@ -283,18 +282,32 @@ def _trusted_boundary(app: FastAPI, access: PrivateAccess) -> None:
         return await call_next(request)
 
 
-def _request_owner(request: Request) -> object:
+def _boundary_owner(request: Request, access: PrivateAccess) -> str:
     owner: object = getattr(request.state, "owner", None)
-    if type(owner) is not str:
-        raise AccessDenied("Missing owner identity")
-    return owner
+    if type(owner) is str:
+        return owner
+    verified = access.verify(request.headers, peer=_peer(request), surface="owner")
+    request.state.owner = verified
+    return verified
 
 
-def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
+def _access_routes(
+    app: FastAPI, key: str, access: PrivateAccess, engine: TaskEngine
+) -> None:
+    @app.get("/tasks/{number:int}/access/session")
+    def active_session(number: int, request: Request) -> dict[str, str]:
+        _boundary_owner(request, access)
+        _owner_only(request, key)
+        task = engine.get(number)
+        if task.state not in ACTIVE_STATES or task.session_id is None:
+            raise TaskConflict("no active session")
+        return {"session": task.session_id}
+
     @app.post("/tasks/{number:int}/sessions/{session}/access", status_code=201)
     async def open_access(
         number: int, session: str, request: Request
     ) -> dict[str, object]:
+        owner = _boundary_owner(request, access)
         _owner_only(request, key)
         try:
             payload = AccessRequest.model_validate_json(
@@ -304,7 +317,7 @@ def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
             raise HTTPException(422) from None
         grant = await run_in_threadpool(
             access.open_verified,
-            _request_owner(request),
+            owner,
             number=number,
             session=session,
             request=payload,
@@ -319,9 +332,10 @@ def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
     def check_access(
         number: int, session: str, connection: str, request: Request
     ) -> dict[str, bool]:
+        owner = _boundary_owner(request, access)
         _owner_only(request, key)
         access.check_verified(
-            _request_owner(request),
+            owner,
             number=number,
             session=session,
             connection=connection,
@@ -335,9 +349,10 @@ def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
     def close_access(
         number: int, session: str, connection: str, request: Request
     ) -> Response:
+        owner = _boundary_owner(request, access)
         _owner_only(request, key)
         access.disconnect_verified(
-            _request_owner(request),
+            owner,
             number=number,
             session=session,
             connection=connection,
@@ -369,7 +384,7 @@ def _owner_routes(
         return view
 
     if access is not None:
-        _access_routes(app, key, access)
+        _access_routes(app, key, access, engine)
 
     @app.post("/tasks", status_code=201)
     async def submit(request: Request) -> dict[str, int]:
