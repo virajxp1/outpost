@@ -218,12 +218,11 @@ def _run_pytest_probe(
     cwd: Path,
     env_value: str,
     *extra_args: str,
-    plugin: bool = False,
-    tests_on_pythonpath: bool = False,
+    isolated: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["CI"] = env_value
-    if tests_on_pythonpath:
+    if isolated:
         tests_dir = Path(__file__).resolve().parent
         pythonpath = env.get("PYTHONPATH")
         env["PYTHONPATH"] = (
@@ -232,7 +231,7 @@ def _run_pytest_probe(
     else:
         env.pop("PYTHONPATH", None)
     command = [sys.executable, "-m", "pytest"]
-    if plugin:
+    if isolated:
         command.extend(["-p", "ci_skip_policy"])
     command.extend([*extra_args, str(probe)])
     return subprocess.run(
@@ -256,8 +255,7 @@ def _run_probe_skip(
             directory,
             env_value,
             *extra_args,
-            plugin=True,
-            tests_on_pythonpath=True,
+            isolated=True,
         )
 
 
@@ -278,9 +276,9 @@ def test_ci_real_session_reports_failure_before_summary() -> None:
     result = _run_probe_skip("true")
 
     assert result.returncode == 1
-    assert (
-        "unexpected skipped or xfail/xpass test(s) in CI; failing run:" in result.stdout
-    )
+    banner = "unexpected skipped or xfail/xpass test(s) in CI; failing run:"
+    assert banner in result.stdout
+    assert result.stdout.index(banner) < result.stdout.index("1 passed")
     assert "test_xfail_probe" in result.stdout
     assert "test_xpass_probe" in result.stdout
     assert "test_skip_probe" in result.stdout
@@ -303,8 +301,7 @@ def test_ci_real_session_fails_module_skip() -> None:
             probe,
             directory,
             "true",
-            plugin=True,
-            tests_on_pythonpath=True,
+            isolated=True,
         )
 
     assert result.returncode == 1

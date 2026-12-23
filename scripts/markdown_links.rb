@@ -14,7 +14,7 @@ module MarkdownLinks
     from markdown_it import MarkdownIt
 
     text = sys.stdin.read()
-    lines = text.splitlines()
+    lines = text.split("\n")
 
     def multiline_code_span_spans(content):
         starts = [0]
@@ -62,15 +62,15 @@ module MarkdownLinks
             first_line = line_of(index)
             last_line = line_of(closing - 1)
             if last_line > first_line:
-                spans.append((first_line, last_line))
+                line_start = starts[last_line]
+                line_end = content.find("\n", line_start)
+                if line_end < 0:
+                    line_end = length
+                before = content[line_start:closing - 1]
+                line_text = content[line_start:line_end]
+                spans.append((first_line, last_line, before, line_text))
             index = closing
         return spans
-
-    def looks_like_table_row(line):
-        stripped = line.lstrip()
-        while stripped.startswith(">"):
-            stripped = stripped[1:].lstrip()
-        return stripped.count("|") >= 2
 
     commonmark = MarkdownIt("commonmark")
     table_parser = MarkdownIt("commonmark").enable("table")
@@ -79,12 +79,14 @@ module MarkdownLinks
     for token in commonmark.parse(text):
         if token.type == "inline" and token.map and token.content:
             base = token.map[0]
-            for first_line, last_line in multiline_code_span_spans(token.content):
-                closing_line = base + last_line
-                # A pipe-delimited closing line belongs to a real table row,
-                # not to a code span that wraps the table.
-                if closing_line < len(lines) and looks_like_table_row(lines[closing_line]):
+            for first_line, last_line, before, line_text in multiline_code_span_spans(
+                token.content
+            ):
+                # A closing backtick inside pipe-separated cells belongs to a
+                # real table row, not to a code span that wraps the table.
+                if "|" in before and line_text.count("|") >= 2:
                     continue
+                closing_line = base + last_line
                 protected_source_lines.update(range(base + first_line, closing_line + 1))
 
     def token_text(tokens):
@@ -115,13 +117,13 @@ module MarkdownLinks
             markers.append("](" + href)
         if label:
             markers.append("[" + label + "]")
-        for needle in (*markers, href, label):
-            if not needle:
-                continue
+        needles = list(dict.fromkeys(needle for needle in (*markers, href, label) if needle))
+        for needle in needles:
             for index in range(first, last):
                 seen = used.get((index, needle), 0)
                 if lines[index].count(needle) > seen:
-                    used[(index, needle)] = seen + 1
+                    for candidate in needles:
+                        used[(index, candidate)] = used.get((index, candidate), 0) + 1
                     return index + 1
         return start_line
 
@@ -162,6 +164,8 @@ module MarkdownLinks
     tables = []
     links = []
     hidden_lines = set()
+    code_lines = set()
+    headings = []
 
     current = None
     section = None
@@ -169,13 +173,17 @@ module MarkdownLinks
     row_links = []
     cell_index = -1
     suppressed_table = False
+    heading_tag = None
     for token in table_parser.parse(text):
         if token.map and not suppressed_table and token.type in (
             "fence",
             "code_block",
             "html_block",
         ):
-            hidden_lines.update(range(token.map[0] + 1, token.map[1] + 1))
+            line_range = range(token.map[0] + 1, token.map[1] + 1)
+            hidden_lines.update(line_range)
+            if token.type in ("fence", "code_block"):
+                code_lines.update(line_range)
 
         if token.type == "table_close":
             if not suppressed_table and current is not None:
@@ -200,6 +208,10 @@ module MarkdownLinks
                 "header": [],
                 "rows": [],
             }
+        elif token.type == "heading_open":
+            heading_tag = token.tag if token.level == 0 else None
+        elif token.type == "heading_close":
+            heading_tag = None
         elif token.type == "thead_open":
             section = "head"
         elif token.type == "tbody_open":
@@ -216,6 +228,16 @@ module MarkdownLinks
                 cell_index += 1
                 row["cells"].append("")
         elif token.type == "inline":
+            if heading_tag:
+                if token.map:
+                    headings.append(
+                        {
+                            "line": token.map[0] + 1,
+                            "tag": heading_tag,
+                            "text": token_text(token.children or []).strip(),
+                        }
+                    )
+                heading_tag = None
             if row is not None and current is not None:
                 row["cells"][cell_index] = token.content.strip()
                 row_links.extend(
@@ -244,6 +266,8 @@ module MarkdownLinks
                 "tables": tables,
                 "links": links,
                 "hidden_lines": sorted(hidden_lines),
+                "code_lines": sorted(code_lines),
+                "headings": headings,
             }
         )
     )
@@ -272,7 +296,7 @@ module MarkdownLinks
   end
 
   def self.scan_document(text)
-    source = text.to_s
+    source = text.to_s.gsub("\r\n", "\n").gsub("\r", "\n")
     digest = Digest::SHA256.hexdigest(source)
     @scan_cache ||= {}
     @scan_cache[digest] ||= begin
@@ -281,7 +305,9 @@ module MarkdownLinks
       {
         tables: data.fetch("tables"),
         links: data.fetch("links"),
-        hidden_lines: data.fetch("hidden_lines")
+        hidden_lines: data.fetch("hidden_lines"),
+        code_lines: data.fetch("code_lines"),
+        headings: data.fetch("headings")
       }
     end
   end

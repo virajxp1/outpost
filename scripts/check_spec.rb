@@ -11,27 +11,56 @@ module ChangeSpec
   HEADINGS = ["What", "Why", ACCEPTANCE, "Out of scope"].freeze
 
   def self.validate(body)
-    text = body.to_s
-    hidden = MarkdownLinks.hidden_lines(text)
-    sections = {}
-    section = nil
-    text.each_line.with_index(1) do |line, number|
-      next if hidden.include?(number)
+    text = body.to_s.gsub("\r\n", "\n").gsub("\r", "\n")
+    scan = MarkdownLinks.scan_document(text)
+    hidden = scan.fetch(:hidden_lines)
+    code_lines = scan.fetch(:code_lines)
+    headings_by_line = {}
+    scan.fetch(:headings).each do |heading|
+      next unless heading.fetch("tag") == "h2"
 
-      heading = line.match(/^ {0,3}##\s+(.+)/)
-      if heading
-        section = heading[1].strip
-        sections[section] = []
-      elsif section
-        sections[section] << line.strip
+      headings_by_line[heading.fetch("line")] = heading.fetch("text")
+    end
+
+    raw_lines = text.split("\n", -1)
+    visible = []
+    in_comment = false
+    raw_lines.each_with_index do |line, index|
+      if code_lines.include?(index + 1)
+        visible << ""
+      else
+        stripped, in_comment = strip_comments(line, in_comment)
+        visible << stripped
       end
+    end
+
+    sections = {}
+    section_lines = {}
+    section = nil
+    raw_lines.each_index do |index|
+      number = index + 1
+      if headings_by_line.key?(number)
+        section = headings_by_line[number]
+        sections[section] = []
+        section_lines[section] = []
+        next
+      end
+      next unless section
+      next if code_lines.include?(number)
+
+      visible_line = visible[index].strip
+      sections[section] << visible_line
+      section_lines[section] << [number, visible_line]
     end
 
     missing = HEADINGS.reject { |key| sections.fetch(key, []).any? { |line| !line.empty? } }
     errors = missing.map { |key| "Fill in '## #{key}'" }
 
     # A Markdown row can omit the outer pipes. A blank line ends the table.
-    table = sections.fetch(ACCEPTANCE, []).drop_while { |line| !line.start_with?("|") }
+    table = section_lines.fetch(ACCEPTANCE, []).each_with_object([]) do |(number, line), rows|
+      rows << line unless hidden.include?(number)
+    end
+    table = table.drop_while { |line| !line.start_with?("|") }
     header, divider, *rows = table.take_while { |line| !line.empty? }
     if !header&.match?(/^\|\s*Criterion\s*\|\s*Evidence\s*\|?$/i) ||
        !divider&.match?(/^\|\s*:?-+:?\s*\|\s*:?-+:?\s*\|?$/) ||
@@ -39,6 +68,30 @@ module ChangeSpec
       errors << "Use the template table with a criterion and evidence in every row"
     end
     errors
+  end
+
+  def self.strip_comments(line, in_comment)
+    output = +""
+    rest = line
+    loop do
+      if in_comment
+        closing = rest.index("-->")
+        break unless closing
+
+        rest = rest[(closing + 3)..] || ""
+        in_comment = false
+      else
+        opening = rest.index("<!--")
+        unless opening
+          output << rest
+          break
+        end
+        output << rest[0...opening]
+        rest = rest[(opening + 4)..] || ""
+        in_comment = true
+      end
+    end
+    [output, in_comment]
   end
 
   def self.complete_row?(row)
@@ -49,8 +102,9 @@ end
 
 module SpecLinks
   Resolution = Struct.new(:path, :relative, :test_file, keyword_init: true)
+  DEFINITIONS_MARKER = "__DEFINITIONS__"
 
-  PYTHON_TEST_DEFINITIONS = <<~'PY'.freeze
+  PYTHON_TEST_DEFINITIONS = <<~'PY'.sub("__MARKER__", DEFINITIONS_MARKER).freeze
     import contextlib
     import io
     import json
@@ -89,7 +143,7 @@ module SpecLinks
     if result not in (0, 5):
         sys.stderr.write(buffer.getvalue())
         raise SystemExit(result)
-    print("__DEFINITIONS__" + json.dumps(collector.items))
+    print("__MARKER__" + json.dumps(collector.items))
   PY
 
   def self.validate(root)
@@ -215,7 +269,15 @@ module SpecLinks
   )
     resolution = resolve_link(doc, href, root)
     relative = resolution.relative
-    return resolution unless relative
+    if relative.nil?
+      if !require_test_name && resolution.path
+        target = MarkdownLinks.resolve(doc, resolution.path)
+        unless target.exist?
+          errors << "#{location}: missing link target #{resolution.path} for '#{label}'"
+        end
+      end
+      return resolution
+    end
 
     test_file = resolution.test_file
     unless test_file.file?
@@ -295,10 +357,10 @@ module SpecLinks
       PYTHON_TEST_DEFINITIONS, *paths,
       error: "Cannot list tests in #{paths.join(", ")}"
     )
-    payload = stdout.lines.reverse.find { |line| line.start_with?("__DEFINITIONS__") }
+    payload = stdout.lines.reverse.find { |line| line.start_with?(DEFINITIONS_MARKER) }
     abort "Cannot read test definitions" unless payload
 
-    JSON.parse(payload.delete_prefix("__DEFINITIONS__"))
+    JSON.parse(payload.delete_prefix(DEFINITIONS_MARKER))
   end
 
   def self.test_definitions(test_file, contents)
@@ -314,7 +376,7 @@ module SpecLinks
   end
 
   def self.mentions?(file, requirement, contents)
-    content(file, contents).match?(/(?<![A-Za-z0-9_-])#{Regexp.escape(requirement)}(?![A-Za-z0-9_-])/)
+    content(file, contents).match?(/(?<![\p{L}\p{N}_-])#{Regexp.escape(requirement)}(?![\p{L}\p{N}_-])/)
   end
 end
 

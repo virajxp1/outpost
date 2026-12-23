@@ -16,9 +16,12 @@ valid = template.sub("## What\n", "## What\nCheck the proposed change.\n")
 {
   "filled template" => valid,
   "Windows line endings" => valid.gsub("\n", "\r\n"),
+  "carriage return line endings" => valid.gsub("\n", "\r"),
   "Unicode and optional outer pipes" => valid.sub("| Reject blanks | Tested with an empty body |", "拒绝空白 | 通过"),
   "escaped pipe" => valid.sub("Reject blanks") { 'Reject a \\| b' },
-  "indented headings" => valid.gsub(/^## /, "  ## ")
+  "indented headings" => valid.gsub(/^## /, "  ## "),
+  "heading with trailing comment" => valid.sub("## What\n", "## What <!-- note -->\n"),
+  "comment with visible text" => valid.sub("External links.", "<!-- note --> None.")
 }.each do |name, body|
   abort "Rejected #{name}" unless ChangeSpec.validate(body).empty?
 end
@@ -86,6 +89,9 @@ def write_spec_tree(root, spec, tests)
   test_file = File.join(root, "tests/test_example.py")
   FileUtils.mkdir_p(File.dirname(test_file))
   File.write(test_file, tests)
+  fixture = File.join(root, "tests/fixtures/example/Dockerfile")
+  FileUtils.mkdir_p(File.dirname(fixture))
+  File.write(fixture, "FROM scratch\n")
 end
 
 def check_spec_links(label, spec, tests, expected = nil)
@@ -212,6 +218,21 @@ check_spec_links(
   spec,
   tests.sub("# EX-1\n", "# MY_EX-1\n"),
   "requirement EX-1 is not mentioned in tests/test_example.py"
+)
+check_spec_links(
+  "requirement ID inside a longer Unicode token",
+  spec,
+  tests.sub("# EX-2\n", "# EX-2é\n"),
+  "requirement EX-2 is not mentioned in tests/test_example.py"
+)
+check_spec_links(
+  "missing non-test link target",
+  spec.sub(
+    "../../tests/fixtures/example/Dockerfile",
+    "../../tests/fixtures/example/missing"
+  ),
+  tests,
+  "missing link target ../../tests/fixtures/example/missing for 'fixture'"
 )
 check_spec_links(
   "raw pipe inside a code span",
@@ -482,6 +503,12 @@ check_spec_links(
   "Use `example\nend`\n" + spec,
   tests
 )
+check_spec_links(
+  "pipe-heavy closing prose for multiline code span",
+  spec + "\nUse `example\n| ID | Behavior | Verification |\n| --- | --- | --- |\n" \
+         "| OLD-1 | Old | None |\nend` in prose with a | b | c\n",
+  tests
+)
 blockquoted_code_span = <<~MD
   > Use `example
   > | ID | Behavior | Verification |
@@ -503,6 +530,9 @@ Dir.mktmpdir do |root|
   nested_test = File.join(root, "tests/test_example.py")
   FileUtils.mkdir_p(File.dirname(nested_test))
   File.write(nested_test, tests)
+  nested_fixture = File.join(root, "tests/fixtures/example/Dockerfile")
+  FileUtils.mkdir_p(File.dirname(nested_fixture))
+  File.write(nested_fixture, "FROM scratch\n")
   nested_errors = SpecLinks.validate(root)
   abort "Rejected nested spec docs: #{nested_errors.join("; ")}" unless nested_errors.empty?
 
@@ -645,6 +675,24 @@ Dir.mktmpdir do |root|
   expected = "docs/spec/example.md:#{link_line}: missing test file tests/test_missing.py"
   unless errors.length == 1 && errors[0].include?(expected)
     abort "Wrong link line attribution: #{errors.inspect}"
+  end
+end
+
+Dir.mktmpdir do |root|
+  prose = "\nSee [first](../../tests/test_missing.py) and\n" \
+          "[**second**](../../tests/test_missing.py).\n"
+  document = spec + prose
+  write_spec_tree(root, document, tests)
+  errors = SpecLinks.validate(root)
+  first_line = document.lines.index { |line| line.include?("[first]") } + 1
+  second_line = document.lines.index { |line| line.include?("[**second**]") } + 1
+  expected = [
+    "docs/spec/example.md:#{first_line}: missing test file tests/test_missing.py",
+    "docs/spec/example.md:#{second_line}: missing test file tests/test_missing.py"
+  ]
+  abort "Wrong formatted-link errors: #{errors.inspect}" unless errors.length == 2
+  expected.each_with_index do |message, index|
+    abort "Wrong formatted-link errors: #{errors.inspect}" unless errors[index].include?(message)
   end
 end
 
