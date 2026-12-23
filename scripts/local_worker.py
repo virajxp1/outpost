@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from outpost.adapters.compute.devcontainer import launch
 from outpost.adapters.git import git
+from outpost.kernel.routes import task_path
 from outpost.listeners import pinned_request
 from outpost.worker.main import Job
 from outpost.worker.repository import checkout, proposal
@@ -53,7 +54,7 @@ def run(job: Job, report: Path, mode: str) -> None:
             job.port,
             job.pin,
             "POST",
-            f"/tasks/{number}/{session}/{action}",
+            task_path(number, session, action),
             job.token.get_secret_value(),
             data,
             timeout=120,

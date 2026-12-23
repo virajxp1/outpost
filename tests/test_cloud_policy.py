@@ -33,6 +33,7 @@ from outpost.features.registry import (
     Reply,
 )
 from outpost.features.tasks import TaskEngine
+from outpost.kernel.layout import DATABASE, INITIALIZED, work_glob
 from outpost.kernel.tasks import Signal, TaskRequest
 from outpost.private import private_read
 
@@ -452,7 +453,7 @@ def test_restart_retains_core_state(tmp_path: Path) -> None:
     assert reopened.identity.cert.stat().st_mode & 0o777 == 0o600
     assert reopened.identity.key.stat().st_mode & 0o777 == 0o600
     assert reopened.gateway.stat().st_mode & 0o777 == 0o700
-    (artifact,) = root.glob("*.work-*/*.bundle")
+    (artifact,) = root.glob(f"{work_glob(DATABASE)}/*.bundle")
     assert artifact.stat().st_mode & 0o077 == 0
 
 
@@ -522,7 +523,7 @@ def test_storage_refuses_damaged_identity_and_linked_state(tmp_path: Path) -> No
     CoreStorage.open(linked_work)
     outside_work = tmp_path / "outside-work"
     outside_work.mkdir(mode=0o700)
-    (linked_work / "tasks.db.work-test").symlink_to(outside_work)
+    (linked_work / f"{DATABASE}.work-test").symlink_to(outside_work)
     with pytest.raises(CloudDenied):
         CoreStorage.open(linked_work)
 
@@ -560,7 +561,7 @@ def test_storage_refuses_missing_durable_state(tmp_path: Path) -> None:
 
     marker_root = tmp_path / "marker-only"
     storage = CoreStorage.open(marker_root)
-    assert (marker_root / ".initialized").is_file()
+    assert (marker_root / INITIALIZED).is_file()
     rmtree(storage.gateway)
     with pytest.raises(CloudDenied):
         CoreStorage.open(marker_root)
@@ -620,15 +621,28 @@ def test_identity_cleanup_uses_literal_names_and_checks_parent(
         original(path)
 
     monkeypatch.setattr(identity_module, "sync_directory", fail_parent)
-    created = create_gateway_identity(parent / "synced", days=1)
-    assert created.cert.is_file()
+    with pytest.raises(IdentityDenied):
+        create_gateway_identity(parent / "synced", days=1)
+    monkeypatch.setattr(identity_module, "sync_directory", original)
+    assert load_gateway_identity(parent / "synced").cert.is_file()
+
+
+# CLOUD-5
+def test_identity_requires_openssl_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir(mode=0o700)
+    monkeypatch.delenv("PATH")
+    with pytest.raises(IdentityDenied):
+        create_gateway_identity(parent / "id", days=1)
 
 
 # CLOUD-5
 def test_open_finishes_fresh_bootstrap(tmp_path: Path) -> None:
     root = tmp_path / "bootstrap"
     root.mkdir(mode=0o700)
-    (root / "tasks.db").touch(mode=0o600)
+    (root / DATABASE).touch(mode=0o600)
     storage = CoreStorage.open(root)
     assert storage.identity.pin and storage.database.exists()
 

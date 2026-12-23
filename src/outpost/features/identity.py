@@ -276,13 +276,18 @@ def _restore_backup(backup: Path, folder: Path) -> None:
         ) from None
 
 
-def _persist_parent(parent: Path) -> bool:
+def _sync_parent(parent: Path) -> None:
+    try:
+        sync_directory(parent)
+    except OSError:
+        raise IdentityDenied("Could not persist gateway identity") from None
+
+
+def _persist_after_cleanup(parent: Path) -> None:
     try:
         sync_directory(parent)
     except OSError:
         _log.warning("Could not persist gateway identity directory")
-        return False
-    return True
 
 
 def _load_and_clean_locked(folder: Path) -> GatewayIdentity:
@@ -332,14 +337,15 @@ def _install_staged(
     error: str,
     *,
     on_failure: Callable[[], None] | None = None,
-) -> tuple[GatewayIdentity, bool]:
+) -> GatewayIdentity:
     try:
         temporary.rename(folder)
     except OSError:
         if on_failure is not None:
             on_failure()
         raise IdentityDenied(error) from None
-    return _identity_paths(folder, pin), _persist_parent(folder.parent)
+    _sync_parent(folder.parent)
+    return _identity_paths(folder, pin)
 
 
 def open_gateway_identity(
@@ -357,10 +363,9 @@ def open_gateway_identity(
                 temporary,
                 pin,
             ):
-                identity, _ = _install_staged(
+                return _install_staged(
                     temporary, folder, pin, "Could not create gateway identity"
                 )
-                return identity
         return _load_and_clean_locked(folder)
 
 
@@ -371,10 +376,9 @@ def create_gateway_identity(
     with _staged_identity(folder, days=days) as (temporary, pin):
         if not _missing(folder):
             raise IdentityExists("Gateway identity already exists")
-        identity, _ = _install_staged(
+        return _install_staged(
             temporary, folder, pin, "Could not create gateway identity"
         )
-        return identity
 
 
 def rotate_gateway_identity(
@@ -383,12 +387,11 @@ def rotate_gateway_identity(
     """Explicitly replace an existing identity and return its new pin."""
     with _staged_identity(folder, days=days) as (temporary, pin):
         if _missing(folder):
-            identity, synced = _install_staged(
+            identity = _install_staged(
                 temporary, folder, pin, "Could not rotate gateway identity"
             )
-            if synced:
-                _remove_backups(folder)
-                _persist_parent(folder.parent)
+            _remove_backups(folder)
+            _persist_after_cleanup(folder.parent)
             return identity
         backup = (
             folder.parent / f"{_sibling_prefix(folder, 'backup')}{secrets.token_hex(4)}"
@@ -397,14 +400,13 @@ def rotate_gateway_identity(
             folder.rename(backup)
         except OSError:
             raise IdentityDenied("Could not rotate gateway identity") from None
-        identity, synced = _install_staged(
+        identity = _install_staged(
             temporary,
             folder,
             pin,
             "Could not rotate gateway identity",
             on_failure=lambda: _restore_backup(backup, folder),
         )
-        if synced:
-            _remove_backups(folder)
-            _persist_parent(folder.parent)
+        _remove_backups(folder)
+        _persist_after_cleanup(folder.parent)
         return identity

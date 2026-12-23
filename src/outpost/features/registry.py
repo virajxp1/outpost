@@ -194,7 +194,7 @@ def _is_numeric_host(value: str) -> bool:
     except ValueError:
         try:
             socket.inet_aton(value)
-        except OSError:
+        except (OSError, ValueError):
             return False
     return True
 

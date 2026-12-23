@@ -17,6 +17,8 @@ from outpost.adapters.git import git
 from outpost.app import Core
 from outpost.db.lock import core_lock
 from outpost.features.local import LocalCompute, _scratch
+from outpost.kernel.layout import DATABASE
+from outpost.kernel.routes import task_path
 from outpost.kernel.tasks import State
 from outpost.listeners import pinned_request, serve
 from outpost.surfaces.cli.client import read_token
@@ -31,7 +33,7 @@ class Manual:
 
 @contextmanager
 def harness(root, compute, routes, daily, *, chat_routes=None, close=True, remote=None):
-    path = root / "tasks.db"
+    path = root / DATABASE
     if remote is None:
         owner, token, cert, key, pin = prepare(root)
         remote = repository(root / "source", Remote)
@@ -104,7 +106,7 @@ def denied(core, token):
         *backend._endpoint(),
         backend._pin,
         "POST",
-        f"/tasks/1/{session}/heartbeat",
+        task_path(1, session, "heartbeat"),
         token.get_secret_value(),
     )
     assert status == 401, status

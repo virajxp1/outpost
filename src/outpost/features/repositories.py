@@ -1,6 +1,5 @@
 """Check the disposable repository before task admission or base transfer."""
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,14 +26,13 @@ from outpost.adapters.github import (
 )
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
-from outpost.kernel.validation import SHA1_PATTERN, SLUG_SEGMENT_PATTERN, TASK_REF
+from outpost.kernel.validation import SHA1_PATTERN, TASK_REF, slug_text
 
 _NONE: Mapping[str, str] = MappingProxyType({})
-_NAME = re.compile(SLUG_SEGMENT_PATTERN)
 
 
 def _name(value: str) -> bool:
-    return bool(_NAME.fullmatch(value)) and value not in {".", ".."}
+    return slug_text(value, segments=1) is not None
 
 
 class _Evidence(BaseModel):

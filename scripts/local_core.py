@@ -21,6 +21,7 @@ from test_repositories import POLICY, REPO
 from outpost.adapters.openrouter import OpenRouter
 from outpost.features.local import LocalCompute
 from outpost.features.tasks import TaskEngine
+from outpost.kernel.layout import DATABASE
 from outpost.service import run_core
 
 
@@ -42,7 +43,7 @@ def prepare(root):
     path = root / "owner-token"
     path.touch(mode=0o600)
     path.write_text(token.get_secret_value() + "\n")
-    TaskEngine(root / "tasks.db").set_daily_budget(500)
+    TaskEngine(root / DATABASE).set_daily_budget(500)
     cert, key, pin = identity(root)
     return token, path, cert, key, pin
 
@@ -62,7 +63,7 @@ def main(root):
     with closing(compute), ThreadPoolExecutor(1) as pool:
         core = pool.submit(
             run_core,
-            root / "tasks.db",
+            root / DATABASE,
             token,
             POLICY,
             remote.app(),

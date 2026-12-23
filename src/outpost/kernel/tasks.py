@@ -12,7 +12,7 @@ from pydantic import (
     model_validator,
 )
 
-from outpost.kernel.validation import SLUG_ANCHORED, TASK_NUMBER_PATTERN
+from outpost.kernel.validation import TASK_NUMBER_PATTERN, slug_text
 
 # Limits stored in SQLite stay within a signed 32-bit integer.
 MAX_INT32 = 2**31 - 1
@@ -20,16 +20,16 @@ MAX_INT32 = 2**31 - 1
 MAX_ROWID = 2**63 - 1
 
 
-def _reject_dot_segments(value: str) -> str:
-    if any(part in {".", ".."} for part in value.split("/")):
+def _repository_slug(value: str) -> str:
+    parsed = slug_text(value, segments=2)
+    if parsed is None:
         raise ValueError("repository names cannot be dot segments")
-    return value
+    return parsed
 
 
 Repository = Annotated[
     str,
-    Field(pattern=SLUG_ANCHORED),
-    AfterValidator(_reject_dot_segments),
+    AfterValidator(_repository_slug),
 ]
 
 

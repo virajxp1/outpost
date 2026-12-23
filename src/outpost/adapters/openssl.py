@@ -15,6 +15,9 @@ def run_openssl(
     timeout: float,
     error: str,
 ) -> bytes:
+    path = os.environ.get("PATH")
+    if not path:
+        raise OpenSslError(error)
     try:
         return subprocess.run(
             ["openssl", *args],
@@ -22,7 +25,7 @@ def run_openssl(
             check=True,
             capture_output=True,
             timeout=timeout,
-            env={"PATH": os.environ.get("PATH", os.defpath)},
+            env={"PATH": path},
         ).stdout
     except (OSError, subprocess.SubprocessError):
         raise OpenSslError(error) from None
