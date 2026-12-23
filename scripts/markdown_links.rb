@@ -13,13 +13,14 @@ module MarkdownLinks
 
     text = sys.stdin.read()
     lines = text.splitlines()
-    tokens = MarkdownIt("commonmark").enable("table").parse(text)
-    ignored = set()
-    for token in tokens:
-        if token.type in ("fence", "code_block", "html_block") and token.map:
-            start, end = token.map
-            for index in range(start, min(end, len(lines))):
-                ignored.add(index + 1)
+    common_tokens = MarkdownIt("commonmark").parse(text)
+    paragraphs = []
+    for token in common_tokens:
+        if token.type == "paragraph_open" and token.map:
+            paragraphs.append((token.map[0], token.map[1]))
+
+    def table_allowed(header_index):
+        return not any(start < header_index < end for start, end in paragraphs)
 
     def token_text(tokens):
         parts = []
@@ -80,29 +81,75 @@ module MarkdownLinks
                 index += 1
         return found
 
-    links = []
-    row_line = None
-    cell_index = None
-    for token in tokens:
-        if token.type == "tr_open":
-            row_line = (token.map[0] + 1) if token.map else 1
+    tables = []
+    table_links = []
+    accepted_ranges = []
+    current = None
+    section = None
+    row = None
+    row_links = []
+    cell_index = -1
+    for token in MarkdownIt("commonmark").enable("table").parse(text):
+        if token.type == "table_open":
+            current = {
+                "line": (token.map[0] + 1) if token.map else 1,
+                "header": [],
+                "rows": [],
+            }
+            allowed = table_allowed(token.map[0]) if token.map else True
+            if allowed and token.map:
+                accepted_ranges.append((token.map[0], token.map[1]))
+            if not allowed:
+                current = False
+        elif token.type == "thead_open":
+            section = "head"
+        elif token.type == "tbody_open":
+            section = "body"
+        elif token.type == "tr_open":
+            row = {
+                "line": (token.map[0] + 1) if token.map else 1,
+                "cells": [],
+            }
+            row_links = []
             cell_index = -1
         elif token.type in ("th_open", "td_open"):
-            cell_index += 1
-        elif token.type == "tr_close":
-            row_line = None
-            cell_index = None
-        elif token.type == "inline":
-            children = token.children or []
-            if row_line is not None:
-                links.extend(
-                    collect_links(children, row_line, row_line + 1, cell_index)
+            if row is not None:
+                cell_index += 1
+                row["cells"].append("")
+        elif token.type == "inline" and row is not None:
+            if current is not False:
+                row["cells"][cell_index] = token.content.strip()
+                row_links.extend(
+                    collect_links(token.children or [], row["line"], row["line"], cell_index)
                 )
-            elif token.map:
-                start = token.map[0] + 1
-                links.extend(collect_links(children, start, token.map[1], None))
+        elif token.type == "tr_close":
+            if current is not False and row is not None:
+                if section == "head":
+                    current["header"] = row["cells"]
+                else:
+                    current["rows"].append(row)
+                    table_links.extend(row_links)
+            row = None
+            row_links = []
+            cell_index = -1
+        elif token.type == "table_close":
+            if current is not False and current is not None:
+                tables.append(current)
+            current = None
+            section = None
 
-    print(json.dumps({"ignored_lines": sorted(ignored), "links": links}))
+    links = []
+    for token in common_tokens:
+        if token.type != "inline" or not token.map:
+            continue
+        start, end = token.map
+        if any(start < range_end and end > range_start for range_start, range_end in accepted_ranges):
+            continue
+        links.extend(
+            collect_links(token.children or [], start + 1, end, None)
+        )
+    links.extend(table_links)
+    print(json.dumps({"tables": tables, "links": links}))
   PY
 
   def self.python_command
@@ -116,23 +163,25 @@ module MarkdownLinks
     end
   end
 
+  def self.run_python(script, *args, stdin: nil, error: "Cannot run Python helper")
+    stdout = IO.popen(python_command + ["-c", script, *args], "r+") do |io|
+      io.write(stdin) if stdin
+      io.close_write
+      io.read
+    end
+    abort error unless $?.success?
+
+    stdout
+  end
+
   def self.scan_document(text)
     source = text.to_s
     digest = Digest::SHA256.hexdigest(source)
     @scan_cache ||= {}
     @scan_cache[digest] ||= begin
-      stdout = IO.popen(python_command + ["-c", PYTHON_SCAN], "r+") do |io|
-        io.write(source)
-        io.close_write
-        io.read
-      end
-      abort "Cannot parse Markdown" unless $?.success?
-
+      stdout = run_python(PYTHON_SCAN, stdin: source, error: "Cannot parse Markdown")
       data = JSON.parse(stdout)
-      {
-        ignored_lines: data.fetch("ignored_lines"),
-        links: data.fetch("links")
-      }
+      { tables: data.fetch("tables"), links: data.fetch("links") }
     end
   end
 
@@ -145,54 +194,6 @@ module MarkdownLinks
 
   def self.resolve(doc, path)
     Pathname.new(doc.to_s).dirname.join(path).cleanpath
-  end
-
-  def self.escaped?(text, index)
-    count = 0
-    i = index - 1
-    while i >= 0 && text[i] == "\\"
-      count += 1
-      i -= 1
-    end
-    count.odd?
-  end
-
-  def self.row_cells(row)
-    split_row(row)
-  end
-
-  def self.split_row(row)
-    lead, trail = trim_bounds(row)
-    start_idx = lead
-    end_idx = trail
-    start_idx += 1 if start_idx < end_idx && row[start_idx] == "|"
-    end_idx -= 1 if end_idx > start_idx && row[end_idx - 1] == "|" &&
-                    !escaped?(row, end_idx - 1)
-
-    cells = []
-    cell_start = start_idx
-    i = start_idx
-    while i < end_idx
-      if row[i] == "|" && !escaped?(row, i)
-        cells << row[cell_start...i].to_s.strip
-        cell_start = i + 1
-      end
-      i += 1
-    end
-    cells << row[cell_start...end_idx].to_s.strip
-    cells
-  end
-
-  def self.trim_bounds(text)
-    lead = 0
-    lead += 1 while lead < text.length && text[lead] =~ /\s/
-    trail = text.length
-    trail -= 1 while trail > lead && text[trail - 1] =~ /\s/
-    [lead, trail]
-  end
-
-  def self.separator_row?(cells)
-    !cells.empty? && cells.all? { |cell| cell.match?(/\A:?-+:?\z/) }
   end
 
   def self.plain_id(raw)

@@ -131,11 +131,28 @@ check_spec_links(
   "requirement table without separator",
   spec.sub("| --- | --- | --- |\n", ""),
   tests,
-  [
-    "missing separator after requirement table header",
-    "no requirement table with ID, Behavior and Verification columns"
-  ]
+  "no requirement table with ID, Behavior and Verification columns"
 )
+check_spec_links(
+  "multiline code span with table lines",
+  spec + "\nUse `example\n| ID | Behavior | Verification |\n| --- | --- | --- |\nend` in prose.\n",
+  tests
+)
+check_spec_links(
+  "legacy test-name header rejected",
+  spec.sub("| ID | Behavior | Verification |", "| ID | Behavior | Test name |"),
+  tests,
+  "no requirement table with ID, Behavior and Verification columns"
+)
+check_spec_links(
+  "parametrized test with colons",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_parametrized](../../tests/test_example.py)" },
+  tests + "\n\nimport pytest\n\n@pytest.mark.parametrize('value', ['a::b'])\ndef test_parametrized(value):\n    pass\n"
+)
+Dir.mktmpdir do |root|
+  errors = SpecLinks.validate(root)
+  abort "Accepted missing spec docs" unless errors.any? { |error| error.include?("No spec documents found under docs/spec") }
+end
 check_spec_links(
   "escaped backticks around verification link",
   spec.sub(
@@ -163,7 +180,7 @@ check_spec_links(
     "| EX-2 | Uses `a | b`. | [test_four](../../tests/test_example.py) |"
   ),
   tests,
-  "requirement row has 4 cells; expected 3"
+  "requirement EX-2 has no test link in verification"
 )
 check_spec_links(
   "blank requirement ID",

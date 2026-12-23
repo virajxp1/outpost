@@ -37,20 +37,16 @@ module ChangeSpec
     # A Markdown row can omit the outer pipes. A blank line ends the table.
     table = sections.fetch(ACCEPTANCE, []).drop_while { |line| !line.start_with?("|") }
     header, divider, *rows = table.take_while { |line| !line.empty? }
-    header_cells = header ? MarkdownLinks.row_cells(header) : []
-    divider_cells = divider ? MarkdownLinks.row_cells(divider) : []
-    valid_header = header_cells.size == 2 &&
-                   header_cells[0].match?(/\ACriterion\z/i) &&
-                   header_cells[1].match?(/\AEvidence\z/i)
-    valid_divider = divider_cells.size == 2 && MarkdownLinks.separator_row?(divider_cells)
-    if !valid_header || !valid_divider || rows.empty? || rows.any? { |row| !complete_row?(row) }
+    if !header&.match?(/^\|\s*Criterion\s*\|\s*Evidence\s*\|?$/i) ||
+       !divider&.match?(/^\|\s*:?-+:?\s*\|\s*:?-+:?\s*\|?$/) ||
+       rows.empty? || rows.any? { |row| !complete_row?(row) }
       errors << "Use the template table with a criterion and evidence in every row"
     end
     errors
   end
 
   def self.complete_row?(row)
-    cells = MarkdownLinks.row_cells(row)
+    cells = row.delete_prefix("|").delete_suffix("|").split(/(?<!\\)\|/, -1)
     cells.size == 2 && cells.all? { |cell| cell.match?(/[[:alnum:]]/) }
   end
 end
@@ -58,120 +54,118 @@ end
 module SpecLinks
   MISSING_SEPARATOR = "missing separator after requirement table header"
   PYTHON_TEST_DEFINITIONS = <<~'PY'.freeze
-    import subprocess
+    import contextlib
+    import io
+    import json
+    import os
     import sys
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "--collect-only",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            sys.argv[1],
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode not in (0, 5):
-        sys.stderr.write(result.stdout + result.stderr)
-        raise SystemExit(result.returncode)
-    for line in result.stdout.splitlines():
-        if "::" not in line:
-            continue
-        name = line.rsplit("::", 1)[-1].split("[", 1)[0]
-        print(name)
+    import pytest
+
+    class Collector:
+        def __init__(self):
+            self.items = []
+
+        def pytest_collection_modifyitems(self, items):
+            for item in items:
+                self.items.append(
+                    {
+                        "path": os.path.realpath(str(item.path)),
+                        "name": item.name.split("[", 1)[0],
+                    }
+                )
+
+    collector = Collector()
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
+        result = pytest.main(
+            [
+                "--collect-only",
+                "-q",
+                "--noconftest",
+                "-p",
+                "no:cacheprovider",
+                *sys.argv[1:],
+            ],
+            plugins=[collector],
+        )
+    if result not in (0, 5):
+        sys.stderr.write(buffer.getvalue())
+        raise SystemExit(result)
+    print("__DEFINITIONS__" + json.dumps(collector.items))
   PY
 
   def self.validate(root)
     root = Pathname.new(root)
     contents = {}
-    Dir.glob(root.join("docs/spec/**/*.md").to_s).sort.flat_map do |file|
+    files = Dir.glob(root.join("docs/spec/**/*.md").to_s).sort.reject do |file|
+      Pathname.new(file).relative_path_from(root).to_s == "docs/spec/README.md"
+    end
+    return ["No spec documents found under docs/spec"] if files.empty?
+
+    documents = files.map do |file|
       doc = Pathname.new(file)
       doc_name = doc.relative_path_from(root).to_s
-      next [] if doc_name == "docs/spec/README.md"
+      source = File.read(file)
+      [doc, doc_name, source, MarkdownLinks.scan_document(source)]
+    end
+    test_files = {}
+    documents.each do |doc, _doc_name, _source, scan|
+      scan.fetch(:links).each do |link|
+        path = MarkdownLinks.href_path(link.fetch("href"))
+        next unless path
 
-      validate_document(doc, doc_name, root, contents)
+        relative = test_relative(doc, path, root)
+        next unless relative
+
+        file = root.join(relative)
+        test_files[file.to_s] = file if file.file?
+      end
+    end
+    preload_definitions(test_files.values.sort, contents)
+    documents.flat_map do |doc, doc_name, _source, scan|
+      validate_document(doc, doc_name, root, contents, scan)
     end
   end
 
-  def self.validate_document(doc, doc_name, root, contents)
-    source = File.read(doc.to_s)
-    scan = MarkdownLinks.scan_document(source)
-    ignored = scan.fetch(:ignored_lines).each_with_object({}) { |line, map| map[line] = true }
+  def self.validate_document(doc, doc_name, root, contents, scan)
+    links = scan.fetch(:links)
     links_by_line = Hash.new { |hash, key| hash[key] = [] }
-    scan.fetch(:links).each { |link| links_by_line[link.fetch("line")] << link }
+    links.each { |link| links_by_line[link.fetch("line")] << link }
+    requirement_tables = scan.fetch(:tables).select { |table| requirement_header?(table.fetch("header")) }
+    requirement_lines = {}
+    requirement_tables.each do |table|
+      table.fetch("rows").each { |row| requirement_lines[row.fetch("line")] = true }
+    end
 
     errors = []
-    requirement_table = false
-    header_pending = false
-    header_location = nil
-    table_location = nil
-    current_table_rows = false
-    any_table = false
-    close_table = lambda do
-      if requirement_table && !current_table_rows
-        errors << "#{table_location}: requirement table has no rows"
-      end
-      requirement_table = false
-      current_table_rows = false
+    links.each do |link|
+      next if requirement_lines[link.fetch("line")]
+
+      location = "#{doc_name}:#{link.fetch("line")}"
+      validate_link(
+        link.fetch("label"), link.fetch("href"), doc, root, location,
+        errors, contents, require_test_name: false
+      )
     end
 
-    source.lines.each_with_index do |line, index|
-      number = index + 1
-      next if ignored[number]
-
-      location = "#{doc_name}:#{number}"
-      if line.strip.empty?
-        if header_pending
-          errors << "#{location}: #{MISSING_SEPARATOR}"
-          header_pending = false
-        end
-        close_table.call
-        next
-      end
-
-      cells = MarkdownLinks.split_row(line)
-      if header_pending
-        header_pending = false
-        if MarkdownLinks.separator_row?(cells) && cells.length == 3
-          requirement_table = true
-          current_table_rows = false
-          any_table = true
-          table_location = header_location
-          next
-        else
-          errors << "#{location}: #{MISSING_SEPARATOR}"
-        end
-      end
-      if requirement_header?(cells)
-        close_table.call
-        header_pending = true
-        header_location = location
-        next
-      end
-      close_table.call if requirement_table && !line.include?("|")
-
-      if requirement_table
-        current_table_rows = true
-        validate_requirement_row(
-          cells, doc, root, location, errors, contents, links_by_line[number]
-        )
-      else
-        links_by_line[number].each do |link|
-          validate_link(
-            link.fetch("label"), link.fetch("href"), doc, root, location,
-            errors, contents, require_test_name: false
-          )
-        end
-      end
-    end
-    errors << "#{header_location}: #{MISSING_SEPARATOR}" if header_pending
-    close_table.call
-    unless any_table
+    if requirement_tables.empty?
       errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns"
+      return errors
+    end
+
+    requirement_tables.each do |table|
+      if table.fetch("rows").empty?
+        errors << "#{doc_name}:#{table.fetch("line")}: requirement table has no rows"
+        next
+      end
+      table.fetch("rows").each do |row|
+        location = "#{doc_name}:#{row.fetch("line")}"
+        validate_requirement_row(
+          row.fetch("cells"), doc, root, location, errors, contents,
+          links_by_line[row.fetch("line")]
+        )
+      end
     end
     errors
   end
@@ -260,7 +254,7 @@ module SpecLinks
 
     cells[0].strip.downcase == "id" &&
       cells[1].strip.downcase == "behavior" &&
-      ["verification", "test name"].include?(cells[2].strip.downcase)
+      cells[2].strip.downcase == "verification"
   end
 
   def self.test_relative(doc, path, root)
@@ -278,18 +272,43 @@ module SpecLinks
     contents[file.to_s] ||= File.read(file.to_s)
   end
 
+  def self.preload_definitions(files, contents)
+    return if files.empty?
+
+    @definition_cache ||= {}
+    by_path = Hash.new { |hash, key| hash[key] = [] }
+    collect_definitions(files.map(&:to_s)).each do |entry|
+      by_path[entry.fetch("path")] << entry.fetch("name")
+    end
+    files.each do |file|
+      source = content(file, contents)
+      digest = Digest::SHA256.hexdigest(source)
+      real = File.realpath(file.to_s)
+      @definition_cache["#{real}:#{digest}"] = by_path[real].uniq
+    end
+  end
+
+  def self.collect_definitions(paths)
+    stdout = MarkdownLinks.run_python(
+      PYTHON_TEST_DEFINITIONS, *paths,
+      error: "Cannot list tests in #{paths.join(", ")}"
+    )
+    payload = stdout.lines.reverse.find { |line| line.start_with?("__DEFINITIONS__") }
+    abort "Cannot read test definitions" unless payload
+
+    JSON.parse(payload.delete_prefix("__DEFINITIONS__"))
+  end
+
   def self.test_definitions(test_file, contents)
     source = content(test_file, contents)
     digest = Digest::SHA256.hexdigest(source)
+    real = File.realpath(test_file.to_s)
     @definition_cache ||= {}
-    @definition_cache[digest] ||= begin
-      stdout = IO.popen(
-        MarkdownLinks.python_command + ["-c", PYTHON_TEST_DEFINITIONS, test_file.to_s],
-        "r", &:read
-      )
-      abort "Cannot list tests in #{test_file}" unless $?.success?
-
-      stdout.lines.map(&:strip).reject(&:empty?).uniq
+    @definition_cache["#{real}:#{digest}"] ||= begin
+      collect_definitions([test_file.to_s])
+        .select { |entry| entry.fetch("path") == real }
+        .map { |entry| entry.fetch("name") }
+        .uniq
     end
   end
 
@@ -313,7 +332,8 @@ if $PROGRAM_NAME == __FILE__
     check_body = true
   end
 
-  errors = SpecLinks.validate(".")
+  repo_root = File.expand_path("..", __dir__)
+  errors = SpecLinks.validate(repo_root)
   errors += ChangeSpec.validate(body) if check_body
   abort errors.join("\n") unless errors.empty?
 end

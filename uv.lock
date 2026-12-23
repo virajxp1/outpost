@@ -267,6 +267,7 @@ core = [
 dev = [
     { name = "basedpyright" },
     { name = "httpx2" },
+    { name = "markdown-it-py" },
     { name = "pytest" },
     { name = "ruff" },
 ]
@@ -287,6 +288,7 @@ provides-extras = ["core"]
 dev = [
     { name = "basedpyright", specifier = ">=1.31,<2" },
     { name = "httpx2", specifier = ">=2.18.1" },
+    { name = "markdown-it-py", specifier = ">=4.3,<5" },
     { name = "pytest", specifier = ">=9,<10" },
     { name = "ruff", specifier = ">=0.14,<1" },
 ]
