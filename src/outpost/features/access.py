@@ -7,6 +7,8 @@ session and torn down when the session closes. Worker credentials never cross
 the owner boundary.
 """
 
+from __future__ import annotations
+
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -14,7 +16,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import ip_address
 from secrets import compare_digest
-from threading import RLock
+from threading import Condition, RLock
 from typing import Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
@@ -28,6 +30,7 @@ SERVE_HEADERS_INFO = "https://tailscale.com/s/serve-headers"
 LOOPBACK = "127.0.0.1"
 MAX_ACTIVE_FORWARDS = 16
 _OWNER_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+@-]{0,253}")
+_CONNECTION_ID = re.compile(r"[A-Za-z0-9._~-]{1,256}")
 _PROTECTED_HEADERS = frozenset(
     {
         "tailscale-funnel-request",
@@ -75,6 +78,14 @@ def _valid_session(number: object, session: object) -> bool:
         within(number, 1, MAX_INT32)
         and type(session) is str
         and SESSION_ID.fullmatch(session) is not None
+    )
+
+
+def _valid_connection(number: object, session: object, connection: object) -> bool:
+    return (
+        _valid_session(number, session)
+        and type(connection) is str
+        and _CONNECTION_ID.fullmatch(connection) is not None
     )
 
 
@@ -175,8 +186,14 @@ class ServeTransport(Protocol):
 class TailscaleServe:
     """Build private owner-only Serve routes; never enables Tailscale Funnel."""
 
-    def __init__(self, owner_login: str, *, https_port: int = 443) -> None:
-        self.owner_login = _owner_login(owner_login)
+    def __init__(
+        self, owner_login: str | OwnerBoundary, *, https_port: int = 443
+    ) -> None:
+        self.owner_login = (
+            owner_login.owner_login
+            if isinstance(owner_login, OwnerBoundary)
+            else _owner_login(owner_login)
+        )
         self.https_port = _port(https_port, "HTTPS port")
 
     def spec(self, owner_port: int) -> ServeSpec:
@@ -215,6 +232,16 @@ class OwnerBoundary:
     def __init__(self, owner_login: str) -> None:
         self.owner_login = _owner_login(owner_login)
 
+    def matches(self, presented: object) -> bool:
+        if type(presented) is not str:
+            return False
+        try:
+            return compare_digest(
+                presented.encode("ascii"), self.owner_login.encode("ascii")
+            )
+        except UnicodeError:
+            return False
+
     def verify(self, headers: object, *, peer: str, surface: str) -> str:
         if surface != "owner":
             raise AccessDenied("Identity is only accepted by the owner service")
@@ -232,13 +259,7 @@ class OwnerBoundary:
         if not info_matches:
             raise AccessDenied("Untrusted identity header")
         presented = _one_header(pairs, "tailscale-user-login")
-        try:
-            matches = compare_digest(
-                presented.encode("ascii"), self.owner_login.encode("ascii")
-            )
-        except UnicodeError:
-            matches = False
-        if not matches:
+        if not self.matches(presented):
             raise AccessDenied("Wrong owner identity")
         return self.owner_login
 
@@ -279,7 +300,7 @@ class AccessRequest(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def scoped_port(self) -> "AccessRequest":
+    def scoped_port(self) -> AccessRequest:
         error = _channel_error(self.kind, self.port)
         if error is not None:
             raise ValueError(error)
@@ -314,10 +335,14 @@ class JumpTransport(Protocol):
     """Open and close one jump-host connection. Tests inject a fake."""
 
     def open(self, target: JumpTarget) -> str:
-        """Open one channel and return a new unique connection identifier."""
+        """Open one channel and return a new unique URL-safe connection id."""
         ...
 
     def close(self, connection: str) -> None: ...
+
+    def reclaim(self) -> None:
+        """Close any channels left by an earlier core process, if supported."""
+        ...
 
 
 class JumpHost:
@@ -348,12 +373,7 @@ class JumpHost:
             port=request.port,
         )
         connection = self._transport.open(target)
-        if type(connection) is not str or not 1 <= len(connection) <= 256:
-            if type(connection) is str:
-                try:
-                    self._transport.close(connection)
-                except Exception:
-                    _log.warning("Invalid jump-host connection cleanup failed")
+        if type(connection) is not str:
             raise AccessDenied("Invalid jump-host connection")
         return connection
 
@@ -361,6 +381,11 @@ class JumpHost:
         if type(connection) is not str or not connection:
             raise AccessDenied("Invalid jump-host connection")
         self._transport.close(connection)
+
+    def reclaim(self) -> None:
+        reclaim = getattr(self._transport, "reclaim", None)
+        if callable(reclaim):
+            reclaim()
 
 
 @dataclass(frozen=True)
@@ -392,10 +417,11 @@ class PrivateAccess:
         https_port: int = 443,
     ) -> None:
         self.boundary = OwnerBoundary(owner_login)
-        self.serve = TailscaleServe(owner_login, https_port=https_port)
+        self.serve = TailscaleServe(self.boundary, https_port=https_port)
         self._jump = jump
         self._engine = engine
         self._lock = RLock()
+        self._cond = Condition(self._lock)
         self._active: dict[str, _Active] = {}
         self._pending: set[str] = set()
         self._closing: set[str] = set()
@@ -410,6 +436,7 @@ class PrivateAccess:
             if self._engine is not None and self._engine is not engine:
                 raise ValueError("Access is already bound to another core")
             self._engine = engine
+        self._jump.reclaim()
 
     def enable_serve(self, owner_port: int, transport: ServeTransport) -> ServeSpec:
         with self._lock:
@@ -417,9 +444,8 @@ class PrivateAccess:
                 raise AccessDenied("Access is closed")
             if self._serve_transport is not None:
                 raise AccessDenied("Serve route is already configured")
-            spec = self.serve.enable(owner_port, transport)
             self._serve_transport = transport
-            return spec
+            return self.serve.enable(owner_port, transport)
 
     def close(self) -> None:
         """Tear down every channel and remove the private Serve route.
@@ -427,15 +453,23 @@ class PrivateAccess:
         Retrying close after a transport failure retries the remaining closes
         and Serve disable. New opens and Serve routes are refused once closed.
         """
-        with self._lock:
+        with self._cond:
             self._closed = True
+            while self._opening:
+                self._cond.wait()
         try:
             self.revoke_all()
         finally:
-            with self._lock:
-                pending = list(self._pending)
-            for connection in pending:
-                self._attempt_close(connection)
+            for _ in range(2):
+                with self._cond:
+                    pending = list(self._pending)
+                for connection in pending:
+                    self._attempt_close(connection)
+                with self._cond:
+                    while self._closing:
+                        self._cond.wait()
+                    if not self._pending:
+                        break
             with self._lock:
                 transport = self._serve_transport
             if transport is not None:
@@ -452,15 +486,7 @@ class PrivateAccess:
         return self.boundary.verify(headers, peer=peer, surface=surface)
 
     def _verified_owner(self, owner: object) -> str:
-        if type(owner) is not str:
-            raise AccessDenied("Missing owner identity")
-        try:
-            matches = compare_digest(
-                owner.encode("ascii"), self.boundary.owner_login.encode("ascii")
-            )
-        except UnicodeError:
-            matches = False
-        if not matches:
+        if not self.boundary.matches(owner):
             raise AccessDenied("Wrong owner identity")
         return self.boundary.owner_login
 
@@ -475,21 +501,23 @@ class PrivateAccess:
         return task.state in ACTIVE_STATES and task.session_id == session
 
     def _attempt_close(self, connection: str) -> None:
-        with self._lock:
-            if connection in self._closing:
+        with self._cond:
+            if connection not in self._pending or connection in self._closing:
                 return
             self._closing.add(connection)
         try:
             self._jump.close(connection)
         except Exception:
             _log.warning("Jump-host cleanup failed; will retry")
-            with self._lock:
+            with self._cond:
                 self._closing.discard(connection)
                 self._pending.add(connection)
+                self._cond.notify_all()
             return
-        with self._lock:
+        with self._cond:
             self._closing.discard(connection)
             self._pending.discard(connection)
+            self._cond.notify_all()
 
     def _retire(self, predicate: Callable[[_Active], bool]) -> None:
         with self._lock:
@@ -530,29 +558,21 @@ class PrivateAccess:
             request=request,
         )
 
-    def _open(
-        self, owner: str, *, number: int, session: str, request: AccessRequest
-    ) -> AccessGrant:
-        if type(request) is not AccessRequest or not _valid_session(number, session):
-            raise AccessDenied("Invalid session access request")
+    def _register(
+        self,
+        owner: str,
+        connection: str,
+        number: int,
+        session: str,
+        request: AccessRequest,
+    ) -> str | None:
         with self._lock:
-            if self._closed:
-                raise AccessDenied("Access is closed")
-            if not self._live(number, session):
-                raise AccessDenied("Session is not active")
-            if len(self._active) + self._opening >= MAX_ACTIVE_FORWARDS:
-                raise AccessDenied("Too many active forwards")
-            self._opening += 1
-        try:
-            connection = self._jump.open(number, session, request)
-        except BaseException:
-            with self._lock:
-                self._opening -= 1
-            raise
-        reason: str | None = None
-        with self._lock:
-            self._opening -= 1
-            if self._closed:
+            if (
+                type(connection) is not str
+                or _CONNECTION_ID.fullmatch(connection) is None
+            ):
+                reason = "Invalid jump-host connection"
+            elif self._closed:
                 reason = "Access is closed"
             elif not self._live(number, session):
                 reason = "Session is not active"
@@ -568,19 +588,53 @@ class PrivateAccess:
                     kind=request.kind,
                     port=request.port,
                 )
-                return AccessGrant(connection, request.kind, request.port)
+                return None
             self._pending.add(connection)
+            return reason
+
+    def _open(
+        self, owner: str, *, number: int, session: str, request: AccessRequest
+    ) -> AccessGrant:
+        if type(request) is not AccessRequest or not _valid_session(number, session):
+            raise AccessDenied("Invalid session access request")
+        with self._lock:
+            if self._closed:
+                raise AccessDenied("Access is closed")
+            if not self._live(number, session):
+                raise AccessDenied("Session is not active")
+            if self._active_or_pending() + self._opening >= MAX_ACTIVE_FORWARDS:
+                raise AccessDenied("Too many active forwards")
+            self._opening += 1
+        connection: str | None = None
+        reason: str | None = None
+        try:
+            connection = self._jump.open(number, session, request)
+            reason = self._register(owner, connection, number, session, request)
+            if reason is None:
+                return AccessGrant(connection, request.kind, request.port)
+        except BaseException:
+            if connection is not None:
+                with self._lock:
+                    self._active.pop(connection, None)
+                    self._pending.add(connection)
+                self._attempt_close(connection)
+            raise
+        finally:
+            with self._cond:
+                self._opening -= 1
+                self._cond.notify_all()
         self._attempt_close(connection)
-        raise AccessDenied(reason or "Access denied")
+        raise AccessDenied(reason)
+
+    def _active_or_pending(self) -> int:
+        return len(self._active) + len(self._pending)
 
     def _check(self, owner: str, *, number: int, session: str, connection: str) -> None:
-        if (
-            type(connection) is not str
-            or not connection
-            or not _valid_session(number, session)
-        ):
+        if not _valid_connection(number, session, connection):
             raise AccessDenied("Connection is not active")
         with self._lock:
+            if self._closed:
+                raise AccessDenied("Access is closed")
             active = self._active.get(connection)
             if (
                 active is None
@@ -645,13 +699,11 @@ class PrivateAccess:
     def _disconnect(
         self, owner: str, *, number: int, session: str, connection: str
     ) -> None:
-        if (
-            type(connection) is not str
-            or not connection
-            or not _valid_session(number, session)
-        ):
+        if not _valid_connection(number, session, connection):
             raise AccessDenied("Connection is not active")
         with self._lock:
+            if self._closed:
+                return
             active = self._active.get(connection)
             if active is None:
                 return

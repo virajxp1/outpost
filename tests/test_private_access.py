@@ -60,9 +60,12 @@ class ServeFake:
         self.disable_attempts = 0
         self.disabled = 0
         self.fail_disable = False
+        self.fail_enable = False
 
     def enable(self, spec: ServeSpec) -> None:
         self.enabled.append(spec)
+        if self.fail_enable:
+            raise OSError("serve enable failed")
 
     def disable(self) -> None:
         self.disable_attempts += 1
@@ -80,6 +83,7 @@ class JumpFake:
         self.fail_close = False
         self.reuse = False
         self.bad_id: str | None = None
+        self.reclaimed = 0
         self.before_return: Callable[[], object] | None = None
 
     def open(self, target: JumpTarget) -> str:
@@ -99,6 +103,9 @@ class JumpFake:
         if self.fail_close:
             raise OSError("jump close failed")
         self.closed.append(connection)
+
+    def reclaim(self) -> None:
+        self.reclaimed += 1
 
 
 def private_access(
@@ -288,7 +295,7 @@ def test_owner_boundary_rejects_non_loopback_peer_and_worker_surface(peer: str) 
         boundary.verify(TAILSCALE, peer=PEER, surface="worker")
 
 
-# ACCESS-4
+# ACCESS-4 ACCESS-5
 @pytest.mark.usefixtures("validation_cli")
 def test_owner_accesses_live_session_through_jump_host(tmp_path: Path) -> None:
     core, owner, _, transport, _, session, _ = live_core(tmp_path)
@@ -313,6 +320,7 @@ def test_owner_accesses_live_session_through_jump_host(tmp_path: Path) -> None:
     )
     assert OWNER_SECRET not in repr(transport.opened)
     assert "owner" not in repr(transport.opened).lower()
+    assert transport.reclaimed == 1
     for grant in grants:
         check = owner.get(f"{path}/{grant['connection']}")
         assert check.status_code == 200 and check.json() == {"connected": True}
@@ -502,6 +510,23 @@ def test_access_request_validates_kind_and_scoped_port() -> None:
             AccessRequest.model_validate(value)
 
 
+# ACCESS-4 ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_pending_closures_count_toward_forward_limit(tmp_path: Path) -> None:
+    _, owner, _, transport, access, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    transport.fail_close = True
+    for _ in range(MAX_ACTIVE_FORWARDS):
+        connection = cast(
+            str, owner.post(path, json={"kind": "agent"}).json()["connection"]
+        )
+        assert owner.delete(f"{path}/{connection}").status_code == 204
+    assert len(access.pending_closures()) == MAX_ACTIVE_FORWARDS
+    assert access.active_connections() == ()
+    assert owner.post(path, json={"kind": "shell"}).status_code == 403
+    assert len(transport.opened) == MAX_ACTIVE_FORWARDS
+
+
 # ACCESS-4
 @pytest.mark.usefixtures("validation_cli")
 def test_loopback_target_and_forward_limit_are_refused(tmp_path: Path) -> None:
@@ -617,6 +642,9 @@ def test_forward_limit_reserves_slots_during_connect(tmp_path: Path) -> None:
         def close(self, connection: str) -> None:
             return None
 
+        def reclaim(self) -> None:
+            return None
+
     access = PrivateAccess(
         OWNER,
         JumpHost(lambda _: "10.42.1.5", BlockingJump()),
@@ -662,8 +690,20 @@ def test_open_racing_close_and_invalid_connection_are_cleaned_up(
 ) -> None:
     _, owner, _, transport, access, session, _ = live_core(tmp_path / "close-race")
     path = f"/tasks/1/sessions/{session}/access"
-    transport.before_return = access.close
-    assert owner.post(path, json={"kind": "agent"}).status_code == 403
+    entered, release = Event(), Event()
+
+    def hold() -> None:
+        entered.set()
+        assert release.wait(5)
+
+    transport.before_return = hold
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        request = pool.submit(owner.post, path, json={"kind": "agent"})
+        assert entered.wait(5)
+        closing = pool.submit(access.close)
+        release.set()
+        assert request.result(timeout=5).status_code == 403
+        closing.result(timeout=5)
     assert access.active_connections() == ()
     assert transport.closed == ["forward-1"]
     assert access.pending_closures() == ()
@@ -672,9 +712,10 @@ def test_open_racing_close_and_invalid_connection_are_cleaned_up(
 
     _, owner2, _, transport2, access2, session2, _ = live_core(tmp_path / "bad-id")
     path2 = f"/tasks/1/sessions/{session2}/access"
-    transport2.bad_id = "x" * 257
-    assert owner2.post(path2, json={"kind": "shell"}).status_code == 403
-    assert transport2.closed == ["x" * 257]
+    for bad in ("x" * 257, "bad/id", "abc?x=1"):
+        transport2.bad_id = bad
+        assert owner2.post(path2, json={"kind": "shell"}).status_code == 403
+        assert transport2.closed[-1] == bad
     assert access2.active_connections() == ()
 
 
@@ -704,6 +745,15 @@ def test_close_retries_pending_cleanup_and_serve_disable(tmp_path: Path) -> None
     assert transport.closed == [connection]
     assert access.pending_closures() == ()
     assert serve_transport.disabled == 1
+
+    _, _owner3, _, _, access3, _, _ = live_core(tmp_path / "enable-failure")
+    partial = ServeFake()
+    partial.fail_enable = True
+    with pytest.raises(OSError):
+        access3.enable_serve(18500, partial)
+    partial.fail_enable = False
+    access3.close()
+    assert partial.disabled == 1
 
 
 # ACCESS-1 ACCESS-5

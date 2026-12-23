@@ -171,16 +171,11 @@ class _AccessRunner(Runner):
     def __init__(
         self, engine: TaskEngine, backend: _Backend, access: PrivateAccess
     ) -> None:
-        super().__init__(engine, backend)
+        super().__init__(engine, backend, after_sweep=access.reap)
         self._access = access
 
     def tick(self) -> None:
-        self._access.reap()
         try:
-            with self._lock:
-                if self._access.active_connections():
-                    self.engine.sweep()
-                    self._access.reap()
             super().tick()
         finally:
             self._access.reap()
@@ -234,29 +229,36 @@ class Core:
 
         @self.worker.get(prefix + "base")
         def base(number: int, session: str, request: Request) -> Response:
-            token = _bearer(request)
-            engine.check_worker(number, session, token)
-            assigned = engine.assignment(number)
-            if assigned is None or assigned.repository != policy.repository:
-                raise SessionDenied
-            with TemporaryDirectory(dir=path.parent) as root:
-                with installation.access() as app:
-                    mirror = policy.prepare(
-                        app,
-                        policy.owner,
-                        assigned.repository,
-                        Path(root),
-                        engine.published(assigned.repository),
+            try:
+                token = _bearer(request)
+                engine.check_worker(number, session, token)
+                assigned = engine.assignment(number)
+                if assigned is None or assigned.repository != policy.repository:
+                    raise SessionDenied
+                with TemporaryDirectory(dir=path.parent) as root:
+                    with installation.access() as app:
+                        mirror = policy.prepare(
+                            app,
+                            policy.owner,
+                            assigned.repository,
+                            Path(root),
+                            engine.published(assigned.repository),
+                        )
+                    if mirror.base.sha != assigned.base:
+                        raise RepositoryDenied
+                    data = export_base(
+                        mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES
                     )
-                if mirror.base.sha != assigned.base:
-                    raise RepositoryDenied
-                data = export_base(mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES)
-            engine.check_worker(number, session, token)
-            return Response(
-                data,
-                media_type="application/octet-stream",
-                headers={"Cache-Control": "no-store"},
-            )
+                engine.check_worker(number, session, token)
+                return Response(
+                    data,
+                    media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store"},
+                )
+            except SessionDenied:
+                if access is not None:
+                    access.reap()
+                raise
 
         _worker_posts(self.worker, engine, gateway, prefix, access)
 
