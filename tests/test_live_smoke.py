@@ -1,4 +1,5 @@
 import json
+import signal
 import subprocess
 from base64 import urlsafe_b64decode
 from datetime import UTC, datetime, timedelta
@@ -403,6 +404,31 @@ def test_cleanup_survives_stale_listing(remote: GitHub, stale: int, fail: str) -
     else:
         run_github(remote)
     assert set(remote.refs) == {"main"}
+
+
+# SMOKE-5
+@pytest.mark.parametrize("during", ["create", "cleanup"])
+def test_ctrl_c_finishes_cleanup(remote: GitHub, during: str) -> None:
+    original = remote.answer
+    moment = "PUT" if during == "create" else "PATCH"
+
+    def answer(method: str, path: str, body: Any) -> Any:
+        result = original(method, path, body)
+        if method in (moment, "DELETE"):  # A second one must not stop the removal.
+            signal.raise_signal(signal.SIGINT)
+        return result
+
+    previous = signal.getsignal(signal.SIGINT)
+    with patch.object(remote, "answer", answer):
+        if during == "create":
+            with pytest.raises(SystemExit, match="FAIL KeyboardInterrupt"):
+                run_github(remote)
+        else:
+            run_github(remote)
+    assert set(remote.refs) == {"main"}
+    assert all(pull["state"] == "closed" for pull in remote.pulls)
+    assert remote.calls[-1] == "DELETE /installation/token"
+    assert signal.getsignal(signal.SIGINT) is previous
 
 
 # SMOKE-5

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import sys
 from base64 import b64encode
 from pathlib import Path
@@ -165,24 +166,30 @@ def github(args):
     # Real tasks use small numbers. No one else can hold a random name.
     branch = f"outpost/{2**64 + secrets.randbits(96)}"
     app = (args.installation_id, args.app_id, args.private_key_file)
-    with installation_token(*app, repository) as token:
-        base = _base(token, repository)
-        print(f"Using branch {branch} on {repository}", flush=True)
-        number, failure = None, None
-        try:
-            number = _create(token, repository, branch, *base)
-        except Exception as error:
-            failure = error
-        finally:
+    previous = signal.getsignal(signal.SIGINT)
+    try:
+        with installation_token(*app, repository) as token:
+            base = _base(token, repository)
+            print(f"Using branch {branch} on {repository}", flush=True)
+            number, failure = None, None
             try:
-                retire(token, repository, branch, number=number)
+                number = _create(token, repository, branch, *base)
             except Exception as error:
-                raise ValueError(
-                    f"Delete branch {branch} on {repository} yourself. "
-                    f"Cleanup failed: {error}. First error: {failure}"
-                ) from None
-        if failure is not None:
-            raise failure
+                failure = error
+            finally:
+                # Ctrl-C must not stop the removal or the revocation.
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+                try:
+                    retire(token, repository, branch, number=number)
+                except Exception as error:
+                    raise ValueError(
+                        f"Delete branch {branch} on {repository} yourself. "
+                        f"Cleanup failed: {error}. First error: {failure}"
+                    ) from None
+            if failure is not None:
+                raise failure
+    finally:
+        signal.signal(signal.SIGINT, previous)
     url = f"https://github.com/{repository}/pull/{number}"
     print(f"PASS github: {url} opened as a draft, closed, branch deleted")
 
@@ -207,7 +214,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         args.run(args)
-    except Exception as error:
+    except (Exception, KeyboardInterrupt) as error:
         sys.exit(f"FAIL {type(error).__name__}: {error}")
 
 
