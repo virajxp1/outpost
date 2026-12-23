@@ -12,6 +12,7 @@ from outpost.kernel.compute import (
     ComputeAdapter,
     ComputeError,
     Machine,
+    MachineAddressError,
     WorkerBootstrap,
     WorkerTarget,
     machine_name,
@@ -39,20 +40,26 @@ class CloudAdapter(ComputeAdapter, Protocol):
     ) -> None: ...
 
 
+def _blocking_delete(
+    engine: TaskEngine,
+    action: Callable[[], None],
+) -> None:
+    try:
+        with engine.blocking():
+            action()
+    except ComputeError:
+        raise OSError("machine deletion failed") from None
+
+
 def _delete_owned(
     adapter: CloudAdapter,
     engine: TaskEngine,
     session_id: str,
 ) -> None:
-    created = engine.has_launch_intent(session_id, adapter.installation_id)
-    try:
-        with engine.blocking():
-            if created:
-                adapter.delete_created(session_id)
-            else:
-                adapter.delete(session_id)
-    except ComputeError:
-        raise OSError("machine deletion failed") from None
+    if engine.has_launch_intent(session_id, adapter.installation_id):
+        _blocking_delete(engine, lambda: adapter.delete_created(session_id))
+    else:
+        _blocking_delete(engine, lambda: adapter.delete(session_id))
     engine.forget_launch_intent(session_id, adapter.installation_id)
 
 
@@ -61,11 +68,7 @@ def _delete_machine(
     engine: TaskEngine,
     machine: Machine,
 ) -> None:
-    try:
-        with engine.blocking():
-            adapter.delete_machine(machine)
-    except ComputeError:
-        raise OSError("machine deletion failed") from None
+    _blocking_delete(engine, lambda: adapter.delete_machine(machine))
 
 
 def _idempotent_revoke(engine: TaskEngine) -> Callable[[int, str], None]:
@@ -148,6 +151,13 @@ class CloudCompute:
         try:
             self._engine.acknowledge_launch(assignment.session_id, machine.name)
         except TaskConflict:
+            current = self._engine.get(assignment.number)
+            if (
+                current.managed
+                and current.session_id == assignment.session_id
+                and current.state in (State.STARTING, State.RUNNING)
+            ):
+                raise  # Unexpected machine name or intent is a launch failure.
             return  # Closed or timed out while creating; cleanup removes machine.
         try:
             self._engine.check_session_active(assignment.number, assignment.session_id)
@@ -220,11 +230,28 @@ class Reconciler:
                 continue
             intent = known.get(machine.session_id)
             canonical = machine_name(self._installation_id, machine.session_id)
-            if (
-                intent is None
-                or not intent.acknowledged
-                or intent.machine_name != canonical
-                or machine.name != canonical
-            ):
+            trusted = (
+                intent is not None
+                and intent.acknowledged
+                and intent.machine_name == canonical
+                and machine.name == canonical
+            )
+            verified = self._active_trusted(machine, trusted)
+            if verified is None:
+                return False
+            if not verified:
                 self._cleanup(machine.session_id, machine)
+        return True
+
+    def _active_trusted(self, machine: Machine, trusted: bool) -> bool | None:
+        if not trusted:
+            return False
+        try:
+            self._adapter.list(machine.session_id)
+        except MachineAddressError:
+            return False
+        except (ComputeError, OSError):
+            _log.warning("Machine verification unavailable, reconciliation pending")
+            return None
+        # A lagging listing that omits the machine leaves it for the next pass.
         return True

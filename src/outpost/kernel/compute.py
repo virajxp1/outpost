@@ -35,6 +35,10 @@ class ComputeError(Exception):
     """A compute resource could not be created, listed, deleted or booted."""
 
 
+class MachineAddressError(ComputeError):
+    """An owned machine violates the private-address policy."""
+
+
 def require_installation_id(value: object) -> str:
     if not isinstance(value, str) or _INSTALLATION.fullmatch(value) is None:
         raise ComputeError("invalid installation ID")

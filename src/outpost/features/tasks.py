@@ -6,6 +6,8 @@ from datetime import UTC, datetime
 from io import BytesIO, FileIO
 from math import floor
 from pathlib import Path
+from threading import Event as ThreadEvent
+from threading import Thread
 from time import time
 from uuid import uuid4
 
@@ -79,17 +81,18 @@ _TARGET = {
 }
 
 
-def _active_session(db: Session, number: int, session_id: str) -> Task:
+def _active_session(
+    db: Session, number: int, session_id: str, *, managed: bool = False
+) -> Task:
     task = _get(db, number)
-    if task.state not in _ACTIVE or task.session_id != session_id:
-        raise TaskConflict("inactive or mismatched session")
-    return task
-
-
-def _active_managed(db: Session, number: int, session_id: str) -> Task:
-    task = _get(db, number)
-    if not task.managed or task.session_id != session_id or task.state not in _ACTIVE:
-        raise TaskConflict("no active managed session")
+    if (
+        task.state not in _ACTIVE
+        or task.session_id != session_id
+        or (managed and not task.managed)
+    ):
+        raise TaskConflict(
+            "no active managed session" if managed else "inactive or mismatched session"
+        )
     return task
 
 
@@ -538,29 +541,40 @@ class TaskEngine:
         with self._queue.write() as db:
             self._advance_with_rollback(db, self._clock())
 
-    def begin_blocking(self) -> None:
-        """Mark a provider call in flight so a hard kill cannot credit its time."""
+    def _set_blocked(self, begin: bool) -> None:
         with self._queue.write() as db:
             now = self._clock()
             self._advance_with_rollback(db, now)
             status = db.get(CoreLiveness, 1)
             assert status is not None
-            status.blocked_at = now
+            status.blocked_at = now if begin else None
+
+    def begin_blocking(self) -> None:
+        """Mark a provider call in flight so a kill bounds its unverified time."""
+        self._set_blocked(True)
 
     def end_blocking(self) -> None:
-        with self._queue.write() as db:
-            now = self._clock()
-            self._advance_with_rollback(db, now)
-            status = db.get(CoreLiveness, 1)
-            assert status is not None
-            status.blocked_at = None
+        self._set_blocked(False)
 
     @contextmanager
     def blocking(self) -> Generator[None]:
         self.begin_blocking()
+        stop = ThreadEvent()
+
+        def beat() -> None:
+            while not stop.wait(0.5):
+                try:
+                    self.heartbeat()
+                except Exception:
+                    return
+
+        thread = Thread(target=beat, daemon=True, name="outpost-liveness")
+        thread.start()
         try:
             yield
         finally:
+            stop.set()
+            thread.join(timeout=1)
             self.end_blocking()
 
     def mark_serving(self) -> None:
@@ -584,11 +598,7 @@ class TaskEngine:
         """Call once on core restart, before processing signals or sweeping."""
         with self._queue.write() as db:
             now = self._clock()
-            status = db.get(CoreLiveness, 1)
-            interrupted = status is not None and status.blocked_at is not None
             previous, rolled_back = self._advance_liveness(db, now)
-            if interrupted:
-                previous = None  # Time in an uncompleted provider call is unverified.
             if rolled_back:
                 self._reset_rollback(db, now)
             outage = 0.0 if previous is None else max(0.0, now - previous)
@@ -623,7 +633,7 @@ class TaskEngine:
         except ComputeError:
             raise ValueError("invalid installation ID") from None
         with self._queue.write() as db:
-            _active_managed(db, number, session_id)
+            _active_session(db, number, session_id, managed=True)
             existing = db.get(LaunchIntent, session_id)
             if existing is not None:
                 if (
@@ -649,7 +659,7 @@ class TaskEngine:
         """Recheck authority and deadlines immediately before worker delivery."""
         timed_out = False
         with self._queue.write() as db:
-            task = _active_managed(db, number, session_id)
+            task = _active_session(db, number, session_id, managed=True)
             now = self._clock()
             due = _due(task, now)
             if due is not None:
@@ -664,7 +674,7 @@ class TaskEngine:
             intent = db.get(LaunchIntent, session_id)
             if intent is None:
                 raise TaskConflict("no creation intent")
-            task = _active_managed(db, intent.number, session_id)
+            task = _active_session(db, intent.number, session_id, managed=True)
             expected = machine_name(intent.installation_id, session_id)
             if machine != expected:
                 raise TaskConflict("unexpected machine name")

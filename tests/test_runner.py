@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
-from support import Clock, accept, core, example_bundle
+from support import Clock, Publisher, accept, core, example_bundle
 
 from outpost.features.handoff import Assignment, Work
 from outpost.features.runner import Runner
@@ -19,12 +19,26 @@ class Fake:
     def __init__(self) -> None:
         self.launches: list[tuple[Assignment, SecretStr]] = []
         self.deleted: list[str] = []
-        self.recovered: list[Work] = []
-        self.published: list[Work] = []
+        self.publisher = Publisher()
         self.costs: dict[int, int] = {}
         self.gone: set[str] = set()
         self.crash = False
-        self.retry = False
+
+    @property
+    def recovered(self) -> list[Work]:
+        return self.publisher.recovered
+
+    @property
+    def published(self) -> list[Work]:
+        return self.publisher.published
+
+    @property
+    def retry(self) -> bool:
+        return self.publisher.retry
+
+    @retry.setter
+    def retry(self, value: bool) -> None:
+        self.publisher.retry = value
 
     def launch(
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
@@ -43,13 +57,10 @@ class Fake:
             raise SystemExit
 
     def recover(self, work: Work) -> None:
-        self.recovered.append(work)
+        self.publisher.recover(work)
 
     def publish(self, work: Work) -> str | None:
-        self.published.append(work)
-        if self.retry:
-            raise OSError
-        return "https://github.com/org/repo/pull/1"
+        return self.publisher.publish(work)
 
     def ready(self, engine: TaskEngine) -> tuple[str, str]:
         job, secret = self.launches[0]

@@ -902,8 +902,12 @@ def test_slow_boot_reconciliation_preserves_running_silence_window(
     harness.runner.tick()
     original = cloud.list_instances
 
+    slowed = {"done": False}
+
     def slow_list(project: str, zone: str) -> list[dict[str, object]]:
-        clock.now += 70
+        if not slowed["done"]:
+            slowed["done"] = True
+            clock.now += 70
         return original(project, zone)
 
     monkeypatch.setattr(cloud, "list_instances", slow_list)
@@ -1061,8 +1065,12 @@ def test_slow_boot_reconciliation_preserves_starting_deadline(
     harness.runner.tick()
     original = cloud.list_instances
 
+    slowed = {"done": False}
+
     def slow_list(project: str, zone: str) -> list[dict[str, object]]:
-        clock.now += 70
+        if not slowed["done"]:
+            slowed["done"] = True
+            clock.now += 70
         return original(project, zone)
 
     monkeypatch.setattr(cloud, "list_instances", slow_list)
@@ -1083,7 +1091,23 @@ def test_slow_boot_reconciliation_preserves_starting_deadline(
 
 
 # TASK-18, COMPUTE-5
-def test_hard_kill_during_provider_call_grants_no_blocked_outage(
+def test_hard_kill_during_blocked_call_preserves_verified_outage(
+    tmp_path: Path, clock: Clock
+) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit(limit=7200)
+    harness.launch()
+    clock.now = 100
+    harness.runner.tick()
+    harness.engine.begin_blocking()
+    clock.now = 220
+    rebooted = harness.reboot()
+    assert rebooted.engine.get(1).startup_grace == 120
+
+
+# TASK-18, COMPUTE-5
+def test_hard_kill_during_long_blocked_call_uses_last_heartbeat(
     tmp_path: Path, clock: Clock
 ) -> None:
     cloud = FakeGceCloud()
@@ -1091,9 +1115,11 @@ def test_hard_kill_during_provider_call_grants_no_blocked_outage(
     harness.submit(limit=7200)
     harness.launch()
     harness.engine.begin_blocking()
+    clock.now = 600
+    harness.engine.heartbeat()
     clock.now = 610
     rebooted = harness.reboot()
-    assert rebooted.engine.get(1).startup_grace == 0
+    assert rebooted.engine.get(1).startup_grace == 10
 
 
 # TASK-18
@@ -1195,8 +1221,7 @@ def test_gce_delete_created_refuses_unlabeled_canonical_machine() -> None:
     session = "a" * 32
     name = machine_name(INSTALLATION, session)
     cloud.seed(policy.project, policy.zone, name, {"team": "foreign"})
-    with pytest.raises(ComputeError):
-        adapter.delete_created(session)
+    adapter.delete_created(session)
     assert cloud.deletes == []
     assert name in cloud.names()
 
@@ -1271,8 +1296,8 @@ def test_reconcile_does_not_delete_foreign_canonical_with_intent(
     harness.runner.tick()
     assert name in cloud.names()
     assert cloud.deletes == []
-    assert [item.session_id for item in harness.engine.launch_intents()] == [session]
-    assert not harness.engine.get(1).cleaned
+    assert not harness.engine.launch_intents()
+    assert harness.engine.get(1).cleaned
 
 
 # TASK-18, COMPUTE-5
@@ -1357,3 +1382,89 @@ def test_delivery_runs_inside_blocking_marker(
     harness.runner.tick()
     assert seen == [True]
     assert not harness.engine.blocking_active()
+
+
+# COMPUTE-5
+def test_reconcile_deletes_active_public_address_machine(
+    tmp_path: Path, clock: Clock
+) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit()
+    session, _ = harness.launch()
+    name = machine_name(INSTALLATION, session)
+    cloud.instances.clear()
+    policy = make_policy()
+    cloud.seed(
+        policy.project,
+        policy.zone,
+        name,
+        cast(dict[str, object], labels_for(INSTALLATION, session)),
+        public=True,
+    )
+    assert harness.reconciler.reconcile() is True
+    assert name not in cloud.names()
+    assert cloud.deletes == [(policy.project, policy.zone, name)]
+    assert [item.session_id for item in harness.engine.launch_intents()] == [session]
+    assert harness.engine.get(1).state is State.STARTING
+
+
+# COMPUTE-5
+def test_acknowledge_contract_conflict_fails_active_launch(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit()
+
+    def conflict(session_id: str, machine: str) -> None:
+        raise TaskConflict("unexpected machine name")
+
+    monkeypatch.setattr(harness.engine, "acknowledge_launch", conflict)
+    harness.runner.tick()
+    session = harness.engine.get(1).session_id
+    assert session and harness.engine.get(1).state is State.FAILED
+    assert cloud.bootstrap_calls == []
+    assert machine_name(INSTALLATION, session) not in cloud.names()
+    assert not harness.engine.launch_intents()
+
+
+# COMPUTE-5
+def test_gce_delete_machine_waits_for_omitted_listing() -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    machine = adapter.create("a" * 32)
+    original = cloud.list_instances
+    calls = {"count": 0}
+
+    def omit_once(project: str, zone: str) -> list[dict[str, object]]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return []
+        return original(project, zone)
+
+    cloud.list_instances = omit_once  # type: ignore[method-assign]
+    adapter.delete_machine(machine)
+    assert cloud.deletes == [(policy.project, policy.zone, machine.name)]
+    assert machine.name not in cloud.names()
+
+
+# COMPUTE-5
+def test_gce_delete_created_removes_owned_peer_with_foreign_canonical() -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    session = "a" * 32
+    canonical = machine_name(INSTALLATION, session)
+    cloud.seed(policy.project, policy.zone, canonical, {"team": "foreign"})
+    cloud.seed(
+        policy.project,
+        policy.zone,
+        "wrong-name",
+        cast(dict[str, object], labels_for(INSTALLATION, session)),
+    )
+    adapter.delete_created(session)
+    assert cloud.deletes == [(policy.project, policy.zone, "wrong-name")]
+    assert "wrong-name" not in cloud.names()
+    assert canonical in cloud.names()

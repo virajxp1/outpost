@@ -17,6 +17,7 @@ from outpost.kernel.compute import (
     WORKER_RUNTIME,
     ComputeError,
     Machine,
+    MachineAddressError,
     WorkerBootstrap,
     checked_session_id,
     existing_machine,
@@ -164,34 +165,38 @@ class GceTransport(Protocol):
         ...
 
 
-def _poll[T](probe: Callable[[], T | None]) -> T | None:
-    for attempt in range(len(CLEANUP_DELAYS) + 1):
-        value = probe()
-        if value is not None:
+def _wait[T](probe: Callable[[], T], done: Callable[[T], bool]) -> T:
+    value = probe()
+    for delay in CLEANUP_DELAYS:
+        if done(value):
             return value
-        if attempt < len(CLEANUP_DELAYS):
-            sleep(CLEANUP_DELAYS[attempt])
-    return None
+        sleep(delay)
+        value = probe()
+    return value
+
+
+def _poll[T](probe: Callable[[], T | None]) -> T | None:
+    return _wait(probe, lambda value: value is not None)
 
 
 def _private_address(row: Mapping[str, object]) -> str:
     interfaces = row.get("networkInterfaces")
     if not isinstance(interfaces, list):
-        raise GceError("malformed network interfaces")
+        raise MachineAddressError("malformed network interfaces")
     items = cast(list[object], interfaces)
     if len(items) != 1:
-        raise GceError("malformed network interfaces")
+        raise MachineAddressError("malformed network interfaces")
     raw_interface = items[0]
     if not isinstance(raw_interface, Mapping):
-        raise GceError("malformed network interfaces")
+        raise MachineAddressError("malformed network interfaces")
     interface = cast(Mapping[str, object], raw_interface)
     if interface.get("accessConfigs") or interface.get("ipv6AccessConfigs"):
-        raise GceError("instance exposes a public address")
+        raise MachineAddressError("instance exposes a public address")
     raw_ip = interface.get("networkIP")
     if not isinstance(raw_ip, str):
-        raise GceError("malformed network address")
+        raise MachineAddressError("malformed network address")
     if not is_private_address(raw_ip, allow_loopback=False):
-        raise GceError("instance address is not private")
+        raise MachineAddressError("instance address is not private")
     return raw_ip
 
 
@@ -367,7 +372,7 @@ class Gce:
                 session,
                 GceError,
             )
-        except GceError as error:
+        except (GceError, MachineAddressError) as error:
             failure = self._discard(found.name)
             if failure is not None:
                 raise GceError(
@@ -436,7 +441,7 @@ class Gce:
             return self._reply_machine(
                 cast(Mapping[str, object], reply), session, name, expected
             )
-        except GceError as error:
+        except (GceError, MachineAddressError) as error:
             failure = self._discard(name)
             if failure is not None:
                 raise GceError(
@@ -456,7 +461,7 @@ class Gce:
     def _remove_names(
         self,
         names: set[str],
-        confirm: Callable[[], bool | None],
+        confirmed: Callable[[], bool],
     ) -> None:
         policy = self._policy
         for name in sorted(names):
@@ -464,35 +469,29 @@ class Gce:
                 self._transport.delete_instance(policy.project, policy.zone, name)
             except Exception:
                 raise GceError("instance deletion failed") from None
-        if _poll(confirm) is None:
+        if _poll(lambda: True if confirmed() else None) is None:
             raise GceError("instance removal could not be confirmed")
 
     def _delete(self, session: str, *, created: bool) -> None:
-        owned_rows: list[Mapping[str, object]] = []
-        machines: list[Machine] = []
-        for attempt in range(len(CLEANUP_DELAYS) + 1):
-            owned_rows = self._rows(tolerant=True)
-            machines = self._owned_from_rows(
-                owned_rows,
+        def snapshot() -> tuple[list[Mapping[str, object]], list[Machine]]:
+            rows = self._rows(tolerant=True)
+            return rows, self._owned_from_rows(
+                rows,
                 session,
                 check_addresses=False,
                 skip_malformed=True,
             )
-            if machines:
-                break
-            if attempt < len(CLEANUP_DELAYS):
-                sleep(CLEANUP_DELAYS[attempt])
+
+        owned_rows, machines = _wait(snapshot, lambda item: bool(item[1]))
         names = {machine.name for machine in machines}
         canonical = machine_name(self._policy.installation_id, session)
         if created:
             occupying = any(row.get("name") == canonical for row in owned_rows)
-            if occupying and canonical not in names:
-                raise GceError("instance name is not owned by this installation")
-            names.add(canonical)
+            if not (occupying and canonical not in names):
+                names.add(canonical)
 
-        def absent() -> bool | None:
-            remaining = self._owned(session, check_addresses=False, skip_malformed=True)
-            return True if not remaining else None
+        def absent() -> bool:
+            return not self._owned(session, check_addresses=False, skip_malformed=True)
 
         self._remove_names(names, absent)
 
@@ -513,8 +512,12 @@ class Gce:
         session = self._session_id(machine.session_id)
         if _INSTANCE.fullmatch(machine.name) is None or len(machine.name) > 63:
             raise GceError("malformed instance name")
-        rows = self._rows(tolerant=True)
-        matching = [row for row in rows if row.get("name") == machine.name]
+
+        def find() -> list[Mapping[str, object]]:
+            rows = self._rows(tolerant=True)
+            return [row for row in rows if row.get("name") == machine.name]
+
+        matching = _wait(find, lambda rows: bool(rows))
         if not matching:
             return  # Already absent; never blindly delete an unlisted name.
         owned = _machine_from_row(
@@ -526,13 +529,9 @@ class Gce:
         if owned is None:
             raise GceError("instance is not owned by this installation")
 
-        def absent() -> bool | None:
+        def absent() -> bool:
             current = self._rows(tolerant=True)
-            return (
-                None
-                if any(row.get("name") == machine.name for row in current)
-                else True
-            )
+            return not any(row.get("name") == machine.name for row in current)
 
         self._remove_names({machine.name}, absent)
 
@@ -550,7 +549,7 @@ class Gce:
             if not isinstance(error, Exception):
                 interrupted = error
         try:
-            self.delete(job.session_id)
+            self.delete_created(job.session_id)
         except BaseException as error:
             failures.append(f"instance removal failed ({type(error).__name__})")
             if not isinstance(error, Exception) and interrupted is None:
