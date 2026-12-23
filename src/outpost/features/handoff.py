@@ -1,8 +1,6 @@
 """Private, immutable bundle files. Only a committed artifact row grants use."""
 
 import logging
-import os
-import re
 import stat
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -14,8 +12,13 @@ from sqlmodel import Session, select
 
 from outpost.db.queue import Artifact, Task
 from outpost.features.bundles import validate_result
-
-_KEY = re.compile("[0-9a-f]{32}")
+from outpost.kernel.validation import SESSION_ID
+from outpost.private import (
+    create_private_file,
+    private_directory,
+    private_read,
+    sync_directory,
+)
 
 
 @dataclass(frozen=True)
@@ -59,23 +62,6 @@ def assignment(task: Task) -> Assignment | None:
     return Assignment(task.number, task.session_id, task.request.repository, task.base)
 
 
-def private_directory(directory: Path) -> bool:
-    info = directory.lstat()
-    return (
-        stat.S_ISDIR(info.st_mode)
-        and not info.st_mode & 0o077
-        and info.st_uid == os.getuid()
-    )
-
-
-def _sync(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def stage(
     directory: Path,
     assigned: Assignment,
@@ -105,36 +91,25 @@ def stage(
     if not private_directory(directory):
         raise PermissionError("Expected a private artifact directory")
     path = directory / f"{record.key}.bundle"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "wb") as file:
-        file.write(clean.bundle)
-        file.flush()
-        os.fsync(file.fileno())
-    _sync(directory)
-    _sync(directory.parent)
+    if not create_private_file(path, clean.bundle):
+        raise FileExistsError(path)
+    sync_directory(directory)
+    sync_directory(directory.parent)
     return record
 
 
 def read(directory: Path, assigned: Assignment, record: Artifact) -> Work | None:
     """Return the exact verified bytes, never a path for a later reopen."""
-    if not _KEY.fullmatch(record.key):
+    if not SESSION_ID.fullmatch(record.key):
         return None
     path = directory / f"{record.key}.bundle"
     try:
         if not private_directory(directory):
             return None
-        info = path.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or not info.st_mode & stat.S_IRUSR
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-            or info.st_size != record.size
-        ):
-            return None
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
-            data = file.read(record.size + 1)
+        data = private_read(path, record.size)
     except OSError:
+        return None
+    if len(data) != record.size:
         return None
     work = Work(assigned, record.tip, record.digest, data)
     return work if work.intact() else None
@@ -142,7 +117,7 @@ def read(directory: Path, assigned: Assignment, record: Artifact) -> Work | None
 
 def discard(directory: Path, key: str) -> None:
     """A committed replacement must survive cleanup failure. Retry on restart."""
-    if not _KEY.fullmatch(key):
+    if not SESSION_ID.fullmatch(key):
         return
     path = directory / f"{key}.bundle"
     try:

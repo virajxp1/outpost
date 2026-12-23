@@ -19,6 +19,7 @@ from outpost.adapters.compute.devcontainer import launch
 from outpost.adapters.git import git
 from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
+from outpost.kernel.routes import task_path
 from outpost.kernel.tasks import State, TaskRequest
 from outpost.worker.main import run
 from outpost.worker.opencode import EXECUTABLE
@@ -148,7 +149,7 @@ def expected(scenario, record, error):
 def drive(core, backend, prompt, scenario, record):
     """Run the worker over the core's HTTP surface and return a closed session."""
     job, token = backend.launches[0]
-    path = f"/tasks/1/{job.session_id}/"
+    path = task_path(1, job.session_id, "")
     auth = "Bearer " + token.get_secret_value()
     client = TestClient(core.worker, headers={"Authorization": auth})
 

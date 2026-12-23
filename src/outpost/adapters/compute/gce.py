@@ -28,14 +28,13 @@ from outpost.kernel.compute import (
     require_installation_id,
     sort_machines,
 )
+from outpost.kernel.validation import GCP_NAME as _INSTANCE
+from outpost.kernel.validation import GCP_NAME_ID as _NAME_ID
+from outpost.kernel.validation import GCP_PROJECT as _PROJECT
+from outpost.kernel.validation import GCP_PROJECT_ID as _PROJECT_ID
+from outpost.kernel.validation import GCP_REGION_ID as _REGION_ID
+from outpost.kernel.validation import GCP_ZONE as _ZONE
 
-_PROJECT_ID = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
-_PROJECT = re.compile(_PROJECT_ID)
-_ZONE_ID = r"[a-z]+-[a-z]+[0-9]+-[a-z]"
-_ZONE = re.compile(_ZONE_ID)
-_REGION_ID = r"[a-z]+-[a-z]+[0-9]+"
-_NAME_ID = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
-_INSTANCE = re.compile(_NAME_ID)
 _IMAGE = re.compile(
     rf"projects/(?P<project>{_PROJECT_ID})/global/images/(?P<name>{_NAME_ID})"
 )

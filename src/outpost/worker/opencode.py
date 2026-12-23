@@ -23,6 +23,7 @@ from typing import Any, cast
 from outpost.adapters.compute.devcontainer import Worker
 from outpost.adapters.compute.docker import OPENCODE_ROOT, DockerError
 from outpost.kernel.chat import unique_fields
+from outpost.kernel.validation import POSITIVE_INT_PATTERN
 from outpost.worker import repository
 
 VERSION = "2.4.6"
@@ -329,7 +330,7 @@ def server(
         _send(process, f"{password}\n{json.dumps(config(sources))}\n".encode())
         pipe = BufferedReader(Pipe(process, process))
         pid = pipe.readline(16).decode().strip()
-        if not re.fullmatch("[1-9][0-9]*", pid):
+        if not re.fullmatch(POSITIVE_INT_PATTERN, pid):
             raise OSError("Expected the OpenCode process ID")
         agent = Agent(worker, pid, process, password)
         try:

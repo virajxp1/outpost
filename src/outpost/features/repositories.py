@@ -1,6 +1,5 @@
 """Check the disposable repository before task admission or base transfer."""
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +11,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from outpost.adapters.git import (
-    SHA1_PATTERN,
     BundleError,
     GitUnavailable,
     git,
@@ -28,13 +26,13 @@ from outpost.adapters.github import (
 )
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
+from outpost.kernel.validation import SHA1_PATTERN, TASK_REF, slug_text
 
 _NONE: Mapping[str, str] = MappingProxyType({})
-_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 def _name(value: str) -> bool:
-    return bool(_NAME.fullmatch(value)) and value not in {".", ".."}
+    return slug_text(value, segments=1) is not None
 
 
 class _Evidence(BaseModel):
@@ -286,7 +284,7 @@ class RepositoryPolicy:
         published: Mapping[str, str],
     ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """The publisher must prove the returned task head against its bundle."""
-        if not re.fullmatch(r"refs/heads/outpost/[1-9][0-9]*", ref):
+        if not TASK_REF.fullmatch(ref):
             raise RepositoryDenied("Invalid publication ref")
         return self._review(app, self.owner, repository, ref, final, published)
 

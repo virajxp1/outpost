@@ -18,6 +18,7 @@ from time import monotonic
 
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
 from outpost.kernel.compute import WorkerBootstrap
+from outpost.kernel.routes import task_path
 from outpost.listeners import pinned_request
 from outpost.worker.opencode import Agent, repair, server
 from outpost.worker.repository import (
@@ -55,7 +56,7 @@ class Job(WorkerBootstrap):
                 self.port,
                 self.pin,
                 "GET" if action == "base" else "POST",
-                f"/tasks/{self.number}/{self.session_id}/{action}",
+                task_path(self.number, self.session_id, action),
                 self.token.get_secret_value(),
                 body,
                 timeout=_SECONDS.get(action, 30),

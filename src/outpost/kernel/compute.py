@@ -1,7 +1,6 @@
 """Shared lifecycle contract for disposable Docker and Compute Engine machines."""
 
 import json
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
@@ -10,13 +9,20 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
+from outpost.kernel.validation import (
+    INSTALLATION,
+    PIN_ANCHORED,
+    SESSION_ANCHORED,
+    SESSION_ID,
+    SHA1_PATTERN,
+)
+
 INSTALLATION_LABEL = "outpost-installation"
 SESSION_LABEL = "outpost-session"
 MAX_DEADLINE_SECONDS = 8 * 60 * 60
 CLEANUP_DELAYS = (0.2, 0.5, 1.0)
 WORKER_RUNTIME = "outpost.worker.main"
-_SESSION = re.compile(r"[0-9a-f]{32}")
-_INSTALLATION = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_INSTALLATION = INSTALLATION
 LOOPBACK = IPv4Network("127.0.0.0/8")
 PRIVATE_NETWORKS = (
     IPv4Network("10.0.0.0/8"),
@@ -36,7 +42,7 @@ def require_installation_id(value: object) -> str:
 
 
 def require_session_id(value: object) -> str:
-    if not isinstance(value, str) or _SESSION.fullmatch(value) is None:
+    if not isinstance(value, str) or SESSION_ID.fullmatch(value) is None:
         raise ComputeError("invalid session ID")
     return value
 
@@ -78,7 +84,7 @@ def parse_machine_labels(
     if raw.get(INSTALLATION_LABEL) != installation:
         return None
     session = raw.get(SESSION_LABEL)
-    if not isinstance(session, str) or _SESSION.fullmatch(session) is None:
+    if not isinstance(session, str) or SESSION_ID.fullmatch(session) is None:
         return None
     return session, {
         INSTALLATION_LABEL: installation,
@@ -169,11 +175,11 @@ class WorkerBootstrap(BaseModel):
 
     address: str
     port: int = Field(ge=1, le=65535)
-    pin: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pin: str = Field(pattern=PIN_ANCHORED)
     number: int = Field(ge=1)
-    session_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    session_id: str = Field(pattern=SESSION_ANCHORED)
     token: SecretStr
-    base: str = Field(pattern=r"^[0-9a-f]{40}$")
+    base: str = Field(pattern=SHA1_PATTERN)
     prompt: str = Field(min_length=1, repr=False)
     live_model: str | None = Field(default=None, min_length=1)
 

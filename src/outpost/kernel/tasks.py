@@ -12,22 +12,26 @@ from pydantic import (
     model_validator,
 )
 
+from outpost.kernel.validation import TASK_NUMBER_PATTERN, slug_text
+
 # Limits stored in SQLite stay within a signed 32-bit integer.
 MAX_INT32 = 2**31 - 1
 # Task numbers and reservation IDs are positive SQLite rowids.
 MAX_ROWID = 2**63 - 1
 
 
-def _reject_dot_segments(value: str) -> str:
+def _repository_slug(value: str) -> str:
     if any(part in {".", ".."} for part in value.split("/")):
         raise ValueError("repository names cannot be dot segments")
-    return value
+    parsed = slug_text(value, segments=2)
+    if parsed is None:
+        raise ValueError("invalid repository name")
+    return parsed
 
 
 Repository = Annotated[
     str,
-    Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"),
-    AfterValidator(_reject_dot_segments),
+    AfterValidator(_repository_slug),
 ]
 
 
@@ -82,7 +86,7 @@ FINAL = frozenset(State) - _NEXT.keys()
 def is_draft_url(repository: str, url: str) -> bool:
     """GitHub ignores ASCII case in the repository name."""
     repo = re.escape(repository)
-    pattern = rf"https://github\.com/(?ai:{repo})/pull/[1-9][0-9]*"
+    pattern = rf"https://github\.com/(?ai:{repo})/pull/{TASK_NUMBER_PATTERN}"
     return re.fullmatch(pattern, url) is not None
 
 

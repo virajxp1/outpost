@@ -7,15 +7,11 @@ import json
 import os
 import re
 import secrets
-import stat
-import subprocess
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import closing, nullcontext, suppress
-from hashlib import sha256
 from pathlib import Path
-from ssl import PEM_cert_to_DER_cert
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from typing import Annotated, Any, Self
@@ -26,6 +22,7 @@ from pydantic import (
     Field,
     SecretStr,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
@@ -35,18 +32,25 @@ from outpost.adapters.github_live import installation, refuse_outpost
 from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
 from outpost.db.lock import CoreRunning, core_lock
-from outpost.features.handoff import private_directory
+from outpost.features.identity import IdentityDenied, create_gateway_identity
 from outpost.features.installation import stop_marker
 from outpost.features.local import LocalCompute
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import unique_fields
+from outpost.kernel.layout import DATABASE
 from outpost.kernel.tasks import MAX_INT32, Repository
+from outpost.kernel.validation import slug_text
+from outpost.private import (
+    create_private_file,
+    private_directory,
+    private_regular,
+)
 from outpost.service import run_core
 from outpost.surfaces.cli.client import read_token
 from outpost.worker.tools import TOOLS
 
-QUEUE = "tasks.db"
+QUEUE = DATABASE
 OWNER_TOKEN = "owner-token"
 APP_KEY = "app.pem"
 _LOCAL = "127.0.0.1"
@@ -73,11 +77,27 @@ class Settings(BaseModel):
     repository: Repository
     app_id: int = Field(gt=0)
     installation_id: int = Field(gt=0)
-    model: str = Field(pattern=r"^[\w.-]+/[\w.-]+$")
-    provider: str = Field(pattern=r"^[\w.-]+(/[\w.-]+)*$")
+    model: str = Field(min_length=1)
+    provider: str = Field(min_length=1)
     input_price: Amount
     output_price: Amount
     daily_cents: Amount
+
+    @field_validator("model")
+    @classmethod
+    def model_slug(cls, value: str) -> str:
+        parsed = slug_text(value, segments=2)
+        if parsed is None:
+            raise ValueError("invalid model")
+        return parsed
+
+    @field_validator("provider")
+    @classmethod
+    def provider_slug(cls, value: str) -> str:
+        parsed = slug_text(value, segments=None)
+        if parsed is None:
+            raise ValueError("invalid provider")
+        return parsed
 
     @model_validator(mode="after")
     def disposable(self) -> Self:
@@ -150,17 +170,13 @@ def _secret(path: Path) -> SecretStr:
 
 def _key(path: Path) -> None:
     try:
-        info = path.lstat()
+        private_regular(path)
     except FileNotFoundError:
         raise SetupError(f"Missing {path.name}") from None
-    if (
-        not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
-    ):
+    except PermissionError:
         raise SetupError(
             f"{path.name} must be a regular file readable only by you (chmod 600)"
-        )
+        ) from None
 
 
 def _owner(root: Path) -> SecretStr:
@@ -175,12 +191,9 @@ def _owner(root: Path) -> SecretStr:
                 raise
             path.unlink()
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    if not create_private_file(temporary, (secrets.token_hex(32) + "\n").encode()):
+        raise OSError("Owner token temporary path already exists")
     try:
-        with os.fdopen(fd, "w") as file:
-            file.write(secrets.token_hex(32) + "\n")
-            file.flush()
-            os.fsync(file.fileno())
         os.replace(temporary, path)
     except BaseException:
         with suppress(OSError):
@@ -191,21 +204,11 @@ def _owner(root: Path) -> SecretStr:
 
 def _certificate(folder: Path) -> tuple[Path, Path, str]:
     """Create the worker listener's identity for this run and return its pin."""
-    cert, key = folder / "cert", folder / "key"
     try:
-        subprocess.run(
-            [
-                *("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes"),
-                *("-days", "1", "-subj", "/CN=outpost"),
-                *("-keyout", str(key), "-out", str(cert)),
-            ],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise SetupError("OpenSSL could not create a certificate") from None
-    return cert, key, sha256(PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+        identity = create_gateway_identity(folder / "identity", days=1)
+    except IdentityDenied as error:
+        raise SetupError(str(error)) from None
+    return identity.cert, identity.key, identity.pin
 
 
 def _route(

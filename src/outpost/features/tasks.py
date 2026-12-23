@@ -1,6 +1,5 @@
 """Trusted core operations on the local task queue."""
 
-import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from io import BytesIO, FileIO
@@ -13,7 +12,6 @@ from pydantic import SecretStr
 from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, func, select, update
 
-from outpost.adapters.git import SHA1_PATTERN
 from outpost.db.queue import Artifact, Event, Queue, Reservation, Task
 from outpost.features import handoff, sessions
 from outpost.features.retries import Retries
@@ -30,6 +28,7 @@ from outpost.kernel.tasks import (
     timeout,
     within,
 )
+from outpost.kernel.validation import SHA1_ID
 
 
 class TaskNotFound(Exception):
@@ -290,7 +289,7 @@ class TaskEngine:
             self.retries.failed(candidate.number)
             raise
         self.retries.clear(candidate.number)
-        if type(base) is not str or not re.fullmatch(SHA1_PATTERN, base):
+        if type(base) is not str or not SHA1_ID.fullmatch(base):
             return None
         with self._queue.write() as db:
             now = self._clock()
