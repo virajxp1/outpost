@@ -572,11 +572,16 @@ def test_identity_validity_and_rotation(
 ) -> None:
     original = identity_module.time
     expired_root = tmp_path / "expired"
-    CoreStorage.open(expired_root)
+    expired = CoreStorage.open(expired_root)
     future_root = tmp_path / "future"
     CoreStorage.open(future_root)
-    rotation_root = tmp_path / "rotation"
-    rotatable = CoreStorage.open(rotation_root)
+    rotatable = CoreStorage.open(tmp_path / "rotation")
+    damaged_root = tmp_path / "damaged"
+    damaged = CoreStorage.open(damaged_root)
+    other = CoreStorage.open(tmp_path / "other")
+    damaged.identity.key.write_bytes(other.identity.key.read_bytes())
+    with pytest.raises(CloudDenied):
+        CoreStorage.open(damaged_root)
     base = time.time()
     monkeypatch.setattr(identity_module, "time", lambda: base + 366 * 86400)
     with pytest.raises(CloudDenied):
@@ -585,10 +590,50 @@ def test_identity_validity_and_rotation(
     with pytest.raises(CloudDenied):
         CoreStorage.open(future_root)
     monkeypatch.setattr(identity_module, "time", original)
+    recovered = CoreStorage.rotate(expired_root, days=1)
+    assert recovered.identity.pin != expired.identity.pin
+    assert CoreStorage.open(expired_root).identity.pin == recovered.identity.pin
+    fixed = CoreStorage.rotate(damaged_root, days=1)
+    assert fixed.identity.pin != damaged.identity.pin
+    assert CoreStorage.open(damaged_root).identity.pin == fixed.identity.pin
+    rotation_root = tmp_path / "rotation-valid"
+    rotatable = CoreStorage.open(rotation_root)
     rotated = rotatable.rotate_identity(days=1)
     assert rotated.identity.pin != rotatable.identity.pin
     assert CoreStorage.open(rotation_root).identity.pin == rotated.identity.pin
     assert not list(rotation_root.glob(".gateway-*"))
+
+
+# CLOUD-5
+def test_open_cleans_stale_identity_leftovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "core"
+    storage = CoreStorage.open(root)
+    stale_tmp = root / ".gateway-tmp-old"
+    stale_tmp.mkdir(mode=0o700)
+    (stale_tmp / "key").write_text("new-key")
+    stale_backup = root / ".gateway-backup-old"
+    stale_backup.mkdir(mode=0o700)
+    (stale_backup / "key").write_text("old-key")
+    reopened = CoreStorage.open(root)
+    assert reopened.identity.pin == storage.identity.pin
+    assert not stale_tmp.exists() and not stale_backup.exists()
+
+    original_rmtree = identity_module.rmtree
+
+    def fail_backup(path: Path, ignore_errors: bool = False) -> None:
+        if path.name.startswith(".gateway-backup-"):
+            raise OSError("injected")
+        original_rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(identity_module, "rmtree", fail_backup)
+    rotated = storage.rotate_identity(days=1)
+    assert list(root.glob(".gateway-backup-*"))
+    monkeypatch.setattr(identity_module, "rmtree", original_rmtree)
+    assert CoreStorage.open(root).identity.pin == rotated.identity.pin
+    assert not list(root.glob(".gateway-backup-*"))
+    assert not list(root.glob(".gateway-tmp-*"))
 
 
 # CLOUD-5

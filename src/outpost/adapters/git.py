@@ -10,8 +10,11 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-SHA1_PATTERN = r"^[0-9a-f]{40}$"
-_RESULT = re.compile(rb"# v2 git bundle\n([0-9a-f]{40}) refs/heads/result\n\n(?=PACK)")
+from outpost.kernel.validation import SHA1
+
+_RESULT = re.compile(
+    rb"# v2 git bundle\n(" + SHA1.encode() + rb") refs/heads/result\n\n(?=PACK)"
+)
 
 
 _MAX_OBJECTS = 50_000

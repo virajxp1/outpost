@@ -153,10 +153,14 @@ files and pin. If the identity is incomplete, damaged, missing beside existing
 task data, or its key does not match the certificate, startup refuses instead
 of silently rotating the pin. Rotating it later requires updating every
 worker's pinned value: while the core is stopped, call
-`storage.rotate_identity()` explicitly, record the new pin from the returned
-`CoreStorage`, and distribute that pin before workers reconnect. Startup never
-rotates an expired or invalid identity automatically. Do not copy
-`gateway/key` off the core.
+`CoreStorage.rotate(Path("/var/lib/outpost"), require_mount=True)` explicitly
+(also when the old identity is expired or damaged, when `CoreStorage.open`
+refuses), record the new pin from the returned storage, and distribute that pin
+before workers reconnect. Startup never rotates an expired or invalid identity
+automatically. If rotation is interrupted with `gateway/` missing and a
+`.gateway-backup-*` directory present, restore that backup to `gateway/` or
+retry rotation explicitly; a later successful open removes stale temporary and
+backup copies. Do not copy `gateway/key` off the core.
 
 Print the pin from an Outpost checkout the core user can read, using the
 absolute `uv` path and a writable home, cache and virtual environment on the

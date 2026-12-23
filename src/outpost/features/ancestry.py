@@ -5,13 +5,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from outpost.adapters.git import (
-    SHA1_PATTERN,
     BundleError,
     git,
     index_pack,
     require_commit,
 )
 from outpost.features.handoff import Work
+from outpost.kernel.validation import SHA1_PATTERN
 
 
 def verify(work: Work, head: str | None) -> None:

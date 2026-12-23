@@ -35,6 +35,10 @@ class GatewayIdentity:
     pin: str
 
 
+def _identity_paths(folder: Path, pin: str) -> GatewayIdentity:
+    return GatewayIdentity(folder / "cert", folder / "key", pin)
+
+
 def _openssl(args: list[str], *, data: bytes | None, error: str) -> bytes:
     try:
         return run_openssl(args, input=data, timeout=30, error=error)
@@ -95,7 +99,7 @@ def _load_identity(folder: Path) -> GatewayIdentity:
         raise IdentityDenied("Gateway identity certificate is not yet valid")
     if _certificate_time(cert_bytes, "notAfter") <= now:
         raise IdentityDenied("Gateway identity certificate expired")
-    return GatewayIdentity(cert, key, sha256(der).hexdigest())
+    return _identity_paths(folder, sha256(der).hexdigest())
 
 
 def _generate_identity(folder: Path, *, days: int) -> None:
@@ -143,8 +147,12 @@ def _locked_parent(parent: Path, *, exclusive: bool = True) -> Generator[None]:
 
 
 def load_gateway_identity(folder: Path) -> GatewayIdentity:
-    with _locked_parent(folder.parent, exclusive=False):
-        return _load_identity(folder)
+    parent = folder.parent
+    with _locked_parent(parent):
+        identity = _load_identity(folder)
+        _clean_stale(parent, f".{folder.name}-tmp-")
+        _clean_stale(parent, f".{folder.name}-backup-")
+        return identity
 
 
 def _missing(path: Path) -> bool:
@@ -205,7 +213,7 @@ def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
             temporary.rename(folder)
         except OSError:
             raise IdentityDenied("Could not create gateway identity") from None
-        return GatewayIdentity(folder / "cert", folder / "key", pin)
+        return _identity_paths(folder, pin)
 
 
 def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
@@ -224,10 +232,12 @@ def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
             try:
                 backup.rename(folder)
             except OSError:
-                raise IdentityDenied("Could not restore gateway identity") from None
+                raise IdentityDenied(
+                    f"Could not restore gateway identity; recover {backup.name}"
+                ) from None
             raise IdentityDenied("Could not rotate gateway identity") from None
         try:
             rmtree(backup)
         except OSError:
             _log.warning("Could not remove previous gateway identity")
-        return GatewayIdentity(folder / "cert", folder / "key", pin)
+        return _identity_paths(folder, pin)

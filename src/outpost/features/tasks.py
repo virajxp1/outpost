@@ -13,7 +13,6 @@ from pydantic import SecretStr
 from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, func, select, update
 
-from outpost.adapters.git import SHA1_PATTERN
 from outpost.db.queue import Artifact, Event, Queue, Reservation, Task
 from outpost.features import handoff, sessions
 from outpost.features.retries import Retries
@@ -30,6 +29,7 @@ from outpost.kernel.tasks import (
     timeout,
     within,
 )
+from outpost.kernel.validation import SHA1_PATTERN
 
 
 class TaskNotFound(Exception):

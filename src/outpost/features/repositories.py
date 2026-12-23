@@ -12,7 +12,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from outpost.adapters.git import (
-    SHA1_PATTERN,
     BundleError,
     GitUnavailable,
     git,
@@ -28,7 +27,7 @@ from outpost.adapters.github import (
 )
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
-from outpost.kernel.validation import SLUG_SEGMENT_PATTERN
+from outpost.kernel.validation import SHA1_PATTERN, SLUG_SEGMENT_PATTERN
 
 _NONE: Mapping[str, str] = MappingProxyType({})
 _NAME = re.compile(SLUG_SEGMENT_PATTERN)

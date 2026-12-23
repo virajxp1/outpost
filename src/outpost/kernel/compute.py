@@ -10,7 +10,12 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
-from outpost.kernel.validation import PIN_ANCHORED, SESSION_ANCHORED, SESSION_ID
+from outpost.kernel.validation import (
+    PIN_ANCHORED,
+    SESSION_ANCHORED,
+    SESSION_ID,
+    SHA1_PATTERN,
+)
 
 INSTALLATION_LABEL = "outpost-installation"
 SESSION_LABEL = "outpost-session"
@@ -174,7 +179,7 @@ class WorkerBootstrap(BaseModel):
     number: int = Field(ge=1)
     session_id: str = Field(pattern=SESSION_ANCHORED)
     token: SecretStr
-    base: str = Field(pattern=r"^[0-9a-f]{40}$")
+    base: str = Field(pattern=SHA1_PATTERN)
     prompt: str = Field(min_length=1, repr=False)
     live_model: str | None = Field(default=None, min_length=1)
 

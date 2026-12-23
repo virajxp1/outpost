@@ -302,7 +302,9 @@ class CoreStorage:
     identity: GatewayIdentity
 
     @classmethod
-    def open(cls, root: Path, *, require_mount: bool = False) -> "CoreStorage":
+    def _layout(
+        cls, root: Path, *, require_mount: bool
+    ) -> tuple[Path, Path, Path, Path]:
         if require_mount and not os.path.ismount(root):
             raise CloudDenied("Core storage must be a mounted persistent disk")
         try:
@@ -329,24 +331,33 @@ class CoreStorage:
             raise CloudDenied("Cannot create core mirror storage") from None
         if not private_directory_for_write(mirrors):
             raise CloudDenied("Core mirror storage must be an owner-only directory")
-        identity = _open_identity(resolved)
-        return cls(
-            resolved,
-            resolved / DATABASE,
-            mirrors,
-            resolved / GATEWAY,
-            identity,
+        return resolved, resolved / DATABASE, mirrors, resolved / GATEWAY
+
+    @classmethod
+    def open(cls, root: Path, *, require_mount: bool = False) -> "CoreStorage":
+        resolved, database, mirrors, gateway = cls._layout(
+            root, require_mount=require_mount
         )
+        identity = _open_identity(resolved)
+        return cls(resolved, database, mirrors, gateway, identity)
+
+    @classmethod
+    def rotate(
+        cls, root: Path, *, days: int = 365, require_mount: bool = False
+    ) -> "CoreStorage":
+        """Explicitly replace the gateway identity even when the old one is unusable."""
+        resolved, database, mirrors, gateway = cls._layout(
+            root, require_mount=require_mount
+        )
+        try:
+            identity = rotate_gateway_identity(gateway, days=days)
+        except IdentityDenied as error:
+            raise CloudDenied(str(error)) from None
+        return cls(resolved, database, mirrors, gateway, identity)
 
     def rotate_identity(self, *, days: int = 365) -> "CoreStorage":
         """Explicitly replace the gateway identity and return updated storage."""
-        try:
-            identity = rotate_gateway_identity(self.gateway, days=days)
-        except IdentityDenied as error:
-            raise CloudDenied(str(error)) from None
-        return type(self)(
-            self.root, self.database, self.mirrors, self.gateway, identity
-        )
+        return type(self).rotate(self.root, days=days)
 
 
 @dataclass(frozen=True)
