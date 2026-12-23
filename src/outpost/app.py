@@ -20,6 +20,11 @@ from outpost.adapters.github import (
     RepositoryDenied,
 )
 from outpost.adapters.openrouter import OpenRouter
+from outpost.features.access import (
+    AccessDenied,
+    AccessRequest,
+    PrivateAccess,
+)
 from outpost.features.bundles import (
     MAX_BASE_BYTES,
     MAX_COMMITS,
@@ -156,6 +161,26 @@ class _Backend:
         return self.publisher.publish(work)
 
 
+class _AccessRunner(Runner):
+    """Reap private session channels after every queue lifecycle step."""
+
+    def __init__(
+        self, engine: TaskEngine, backend: _Backend, access: PrivateAccess
+    ) -> None:
+        super().__init__(engine, backend)
+        self._access = access
+
+    def tick(self) -> None:
+        try:
+            super().tick()
+        finally:
+            self._access.reap()
+
+
+def _peer(request: Request) -> str:
+    return request.client.host if request.client is not None else ""
+
+
 class Core:
     def __init__(
         self,
@@ -167,6 +192,7 @@ class Core:
         routes: Mapping[str, Route],
         *,
         chat_routes: Mapping[str, OpenRouter] | None = None,
+        access: PrivateAccess | None = None,
     ) -> None:
         key = owner_key(owner_token)
         path = path.resolve()
@@ -181,11 +207,19 @@ class Core:
                 return policy.check(app, policy.owner, task.repository, published).sha
 
         engine = TaskEngine(path, capacity=1, admit=_admission(approve))
+        if access is not None:
+            access.bind(engine)
+        self.access = access
         self.publisher = Publisher(engine, policy, installation)
-        self.runner = Runner(engine, _Backend(compute, self.publisher))
+        backend = _Backend(compute, self.publisher)
+        self.runner: Runner = (
+            _AccessRunner(engine, backend, access)
+            if access is not None
+            else Runner(engine, backend)
+        )
         gateway = Gateway(engine, routes, chat_routes=chat_routes)
 
-        _owner_routes(self.owner, engine, key, approve)
+        _owner_routes(self.owner, engine, key, approve, access)
 
         prefix = TASK_PREFIX
 
@@ -215,29 +249,122 @@ class Core:
                 headers={"Cache-Control": "no-store"},
             )
 
-        _worker_posts(self.worker, engine, gateway, prefix)
+        _worker_posts(self.worker, engine, gateway, prefix, access)
+
+
+def _owner_only(request: Request, key: str) -> None:
+    if not compare_digest(_bearer(request), key):
+        raise HTTPException(401)
+
+
+def _trusted_boundary(app: FastAPI, access: PrivateAccess) -> None:
+    @app.middleware("http")
+    async def trusted_owner_boundary(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        try:
+            access.verify(request.headers, peer=_peer(request), surface="owner")
+        except AccessDenied:
+            return Response(status_code=403)
+        return await call_next(request)
+
+
+def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
+    @app.post("/tasks/{number:int}/sessions/{session}/access", status_code=201)
+    async def open_access(
+        number: int, session: str, request: Request
+    ) -> dict[str, object]:
+        _owner_only(request, key)
+        try:
+            payload = AccessRequest.model_validate_json(
+                await _body(request, _JSON_LIMIT)
+            )
+        except ValidationError:
+            raise HTTPException(422) from None
+        try:
+            grant = await run_in_threadpool(
+                access.open,
+                request.headers,
+                peer=_peer(request),
+                number=number,
+                session=session,
+                request=payload,
+            )
+        except AccessDenied:
+            raise HTTPException(403) from None
+        return {
+            "connection": grant.connection,
+            "kind": grant.kind.value,
+            "port": grant.port,
+        }
+
+    @app.get("/tasks/{number:int}/sessions/{session}/access/{connection}")
+    def check_access(
+        number: int, session: str, connection: str, request: Request
+    ) -> dict[str, bool]:
+        _owner_only(request, key)
+        try:
+            access.check(
+                request.headers,
+                peer=_peer(request),
+                number=number,
+                session=session,
+                connection=connection,
+            )
+        except AccessDenied:
+            raise HTTPException(403) from None
+        return {"connected": True}
+
+    @app.delete(
+        "/tasks/{number:int}/sessions/{session}/access/{connection}",
+        status_code=204,
+    )
+    def close_access(
+        number: int, session: str, connection: str, request: Request
+    ) -> Response:
+        _owner_only(request, key)
+        try:
+            access.disconnect(
+                request.headers,
+                peer=_peer(request),
+                number=number,
+                session=session,
+                connection=connection,
+            )
+        except AccessDenied:
+            raise HTTPException(403) from None
+        return Response(status_code=204)
 
 
 def _owner_routes(
-    app: FastAPI, engine: TaskEngine, key: str, approve: Callable[[TaskRequest], str]
+    app: FastAPI,
+    engine: TaskEngine,
+    key: str,
+    approve: Callable[[TaskRequest], str],
+    access: PrivateAccess | None = None,
 ) -> None:
-    def owner_only(request: Request) -> None:
-        if not compare_digest(_bearer(request), key):
-            raise HTTPException(401)
+    if access is not None:
+        _trusted_boundary(app, access)
 
     @app.get("/tasks/{number:int}")
     def status(number: int, request: Request) -> TaskView:
-        owner_only(request)
+        _owner_only(request, key)
         return engine.get(number).view
 
     @app.post("/tasks/{number:int}/cancel")
     def cancel(number: int, request: Request) -> TaskView:
-        owner_only(request)
-        return engine.cancel(number).view
+        _owner_only(request, key)
+        view = engine.cancel(number).view
+        if access is not None:
+            access.revoke_task(number)
+        return view
+
+    if access is not None:
+        _access_routes(app, key, access)
 
     @app.post("/tasks", status_code=201)
     async def submit(request: Request) -> dict[str, int]:
-        owner_only(request)
+        _owner_only(request, key)
         try:
             task = TaskRequest.model_validate_json(await _body(request, _JSON_LIMIT))
         except ValidationError:
@@ -248,48 +375,58 @@ def _owner_routes(
 
 
 def _worker_posts(
-    app: FastAPI, engine: TaskEngine, gateway: Gateway, prefix: str
+    app: FastAPI,
+    engine: TaskEngine,
+    gateway: Gateway,
+    prefix: str,
+    access: PrivateAccess | None = None,
 ) -> None:
     @app.post(prefix + "{action}")
     async def dispatch(
         number: int, session: str, action: str, request: Request
     ) -> dict[str, str]:
-        limits = {
-            "ready": 0,
-            "heartbeat": 0,
-            "model": _JSON_LIMIT,
-            "checkpoint": MAX_BASE_BYTES,
-            "result": MAX_BASE_BYTES,
-        }
-        if action not in limits:
-            raise HTTPException(404)
-        token = _bearer(request)
-        args = (number, session, token)
-        await run_in_threadpool(engine.check_worker, *args)
-        if action in ("checkpoint", "result"):
-            save = (
-                engine.save_checkpoint if action == "checkpoint" else engine.accept_work
-            )
-            with TemporaryFile(buffering=0) as stream:
-                await _receive(request, stream, limits[action])
-                stream.seek(0)
-                task = await run_in_threadpool(
-                    save,
-                    *args,
-                    stream,
-                    max_bytes=MAX_BASE_BYTES,
-                    max_commits=MAX_COMMITS,
+        try:
+            limits = {
+                "ready": 0,
+                "heartbeat": 0,
+                "model": _JSON_LIMIT,
+                "checkpoint": MAX_BASE_BYTES,
+                "result": MAX_BASE_BYTES,
+            }
+            if action not in limits:
+                raise HTTPException(404)
+            token = _bearer(request)
+            args = (number, session, token)
+            await run_in_threadpool(engine.check_worker, *args)
+            if action in ("checkpoint", "result"):
+                save = (
+                    engine.save_checkpoint
+                    if action == "checkpoint"
+                    else engine.accept_work
                 )
-                return {"state": task.state}
-        data = await _body(request, limits[action])
-        if action == "model":
-            try:
-                payload: object = json.loads(data)
-            except (ValueError, RecursionError):
-                raise HTTPException(422) from None
-            text = await run_in_threadpool(gateway.complete, *args, payload)
-            return {"text": text}
-        state = await run_in_threadpool(
-            engine.worker_contact, *args, Signal[action.upper()]
-        )
-        return {"state": state}
+                with TemporaryFile(buffering=0) as stream:
+                    await _receive(request, stream, limits[action])
+                    stream.seek(0)
+                    task = await run_in_threadpool(
+                        save,
+                        *args,
+                        stream,
+                        max_bytes=MAX_BASE_BYTES,
+                        max_commits=MAX_COMMITS,
+                    )
+                    return {"state": task.state}
+            data = await _body(request, limits[action])
+            if action == "model":
+                try:
+                    payload: object = json.loads(data)
+                except (ValueError, RecursionError):
+                    raise HTTPException(422) from None
+                text = await run_in_threadpool(gateway.complete, *args, payload)
+                return {"text": text}
+            state = await run_in_threadpool(
+                engine.worker_contact, *args, Signal[action.upper()]
+            )
+            return {"state": state}
+        finally:
+            if access is not None:
+                access.reap()

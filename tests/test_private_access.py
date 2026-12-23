@@ -1,0 +1,536 @@
+"""Private owner exposure and jump-host session access, with fakes only."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
+from typing import cast
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr, ValidationError
+from support import core as support_core
+from support import proposal
+from test_repositories import BRANCH, POLICY, REPO, Fixture
+from test_runner import Fake
+
+from outpost.adapters.git import git
+from outpost.app import Core
+from outpost.features.access import (
+    SERVE_HEADERS_INFO,
+    AccessDenied,
+    AccessKind,
+    AccessRequest,
+    JumpHost,
+    JumpTarget,
+    OwnerBoundary,
+    PrivateAccess,
+    ServeSpec,
+    TailscaleServe,
+)
+from outpost.kernel.tasks import Signal, State, TaskRequest
+
+OWNER = "owner@example.com"
+OWNER_SECRET = "synthetic-owner-secret-0123456789"
+PEER = "127.0.0.1"
+SESSION = "a" * 32
+TAILSCALE = {
+    "Tailscale-Headers-Info": SERVE_HEADERS_INFO,
+    "Tailscale-User-Login": OWNER,
+}
+TASK = dict(
+    repository=REPO,
+    prompt="private access test",
+    budget_cents=10,
+    time_limit_seconds=120,
+)
+
+
+class ServeFake:
+    def __init__(self) -> None:
+        self.enabled: list[ServeSpec] = []
+        self.disabled = 0
+
+    def enable(self, spec: ServeSpec) -> None:
+        self.enabled.append(spec)
+
+    def disable(self) -> None:
+        self.disabled += 1
+
+
+class JumpFake:
+    def __init__(self) -> None:
+        self.opened: list[JumpTarget] = []
+        self.closed: list[str] = []
+        self.fail = False
+
+    def open(self, target: JumpTarget) -> str:
+        if self.fail:
+            raise OSError("jump host unavailable")
+        self.opened.append(target)
+        return f"forward-{len(self.opened)}"
+
+    def close(self, connection: str) -> None:
+        self.closed.append(connection)
+
+
+def private_access(
+    engine: object | None = None,
+    *,
+    address: str = "10.42.1.5",
+    transport: JumpFake | None = None,
+) -> tuple[PrivateAccess, JumpFake]:
+    jump_transport = transport or JumpFake()
+    access = PrivateAccess(
+        OWNER,
+        JumpHost(lambda _: address, jump_transport),
+        engine=engine,  # type: ignore[arg-type]
+    )
+    return access, jump_transport
+
+
+def live_core(
+    tmp_path: Path, *, address: str = "10.42.1.5"
+) -> tuple[Core, TestClient, Fake, JumpFake, PrivateAccess, str, bytes]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    source = tmp_path / "repo"
+    source.mkdir()
+    base, _, bundle = proposal(source)
+    git(source, "branch", BRANCH, base)
+    remote = Fixture(base)
+    remote.bundle = git(
+        source, "bundle", "create", "--version=2", "-", f"refs/heads/{BRANCH}"
+    )
+    backend = Fake()
+    access, jump_transport = private_access(address=address)
+    core = Core(
+        tmp_path / "queue",
+        SecretStr(OWNER_SECRET),
+        POLICY,
+        remote.app(),
+        backend,
+        {},
+        access=access,
+    )
+    core.runner.engine.set_daily_budget(100)
+    owner = TestClient(core.owner, client=(PEER, 50000))
+    owner.headers.update(TAILSCALE)
+    owner.headers["Authorization"] = "Bearer " + OWNER_SECRET
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    core.runner.tick()
+    job, secret = backend.launches[0]
+    engine = core.runner.engine
+    engine.worker_contact(1, job.session_id, secret.get_secret_value(), Signal.READY)
+    assert engine.get(1).state == State.RUNNING
+    return core, owner, backend, jump_transport, access, job.session_id, bundle
+
+
+# ACCESS-1
+def test_tailscale_serve_exposes_loopback_owner_only() -> None:
+    serve = TailscaleServe(OWNER)
+    spec = serve.spec(18500)
+    assert spec.target_host == "127.0.0.1"
+    assert spec.owner_port == 18500
+    assert spec.funnel is False
+    assert spec.arguments == (
+        "tailscale",
+        "serve",
+        "--bg",
+        "--https=443",
+        "http://127.0.0.1:18500",
+    )
+    assert "--funnel" not in spec.arguments
+    transport = ServeFake()
+    assert serve.enable(18500, transport) == spec
+    serve.disable(transport)
+    assert transport.enabled == [spec] and transport.disabled == 1
+
+
+# ACCESS-1
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"funnel": True},
+        {"target_host": "0.0.0.0"},
+        {"target_host": "10.42.0.2"},
+        {"target_host": "example.com"},
+        {"owner_port": 0},
+        {"owner_port": 65536},
+        {"owner_port": True},
+        {"https_port": 0},
+    ],
+)
+def test_tailscale_serve_refuses_public_or_invalid_route(
+    options: dict[str, object],
+) -> None:
+    with pytest.raises(AccessDenied):
+        replace(ServeSpec(owner_port=18500), **options)
+
+
+# ACCESS-1
+def test_tailscale_serve_refuses_invalid_owner_and_listener() -> None:
+    for login in ("", "owner example.com", "owner\n@example.com", "owner@example.com "):
+        with pytest.raises(AccessDenied):
+            TailscaleServe(login)
+    for port in (0, 65536, True, "18500"):
+        with pytest.raises(AccessDenied):
+            TailscaleServe(OWNER).spec(port)  # type: ignore[arg-type]
+
+
+# ACCESS-2
+def test_owner_boundary_accepts_only_configured_owner() -> None:
+    boundary = OwnerBoundary(OWNER)
+    assert boundary.verify(TAILSCALE, peer=PEER, surface="owner") == OWNER
+    headers = {
+        "tailscale-user-login": OWNER,
+        "tailscale-headers-info": SERVE_HEADERS_INFO,
+    }
+    assert boundary.verify(headers, peer=PEER, surface="owner") == OWNER
+
+
+# ACCESS-2
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Tailscale-User-Login": OWNER},
+        {"Tailscale-Headers-Info": SERVE_HEADERS_INFO},
+        {
+            "Tailscale-User-Login": "someone@example.com",
+            "Tailscale-Headers-Info": SERVE_HEADERS_INFO,
+        },
+        {
+            "Tailscale-User-Login": [OWNER, "someone@example.com"],
+            "Tailscale-Headers-Info": SERVE_HEADERS_INFO,
+        },
+        {
+            "Tailscale-User-Login": f"{OWNER}, someone@example.com",
+            "Tailscale-Headers-Info": SERVE_HEADERS_INFO,
+        },
+        {
+            "Tailscale-User-Login": OWNER,
+            "Tailscale-Headers-Info": "https://example.com/headers",
+        },
+        {
+            "Tailscale-User-Login": OWNER,
+            "Tailscale-Headers-Info": "https://tailscale.com/s/serve-h\u00e9aders",
+        },
+        {
+            "Tailscale-User-Login": OWNER,
+            "Tailscale-Headers-Info": [SERVE_HEADERS_INFO, SERVE_HEADERS_INFO],
+        },
+    ],
+)
+def test_owner_boundary_rejects_missing_or_wrong_identity(
+    headers: dict[str, object],
+) -> None:
+    with pytest.raises(AccessDenied):
+        OwnerBoundary(OWNER).verify(headers, peer=PEER, surface="owner")
+
+
+# ACCESS-3
+@pytest.mark.parametrize(
+    "headers",
+    [
+        dict(TAILSCALE, **{"Tailscale-Funnel-Request": "?1"}),
+        dict(TAILSCALE, **{"X-Forwarded-User": OWNER}),
+        dict(TAILSCALE, **{"X-Remote-User": OWNER}),
+        dict(TAILSCALE, **{"X-Forwarded-Email": OWNER}),
+        dict(TAILSCALE, **{"Tailscale_User_Login": "someone@example.com"}),
+        {
+            "Tailscale-Headers-Info": SERVE_HEADERS_INFO,
+            "tailscale_user_login": OWNER,
+        },
+    ],
+)
+def test_owner_boundary_rejects_untrusted_identity_headers(
+    headers: dict[str, object],
+) -> None:
+    with pytest.raises(AccessDenied):
+        OwnerBoundary(OWNER).verify(headers, peer=PEER, surface="owner")
+
+
+# ACCESS-3
+@pytest.mark.parametrize("peer", ["10.42.0.2", "203.0.113.5", "::1", "testclient", ""])
+def test_owner_boundary_rejects_non_loopback_peer_and_worker_surface(peer: str) -> None:
+    boundary = OwnerBoundary(OWNER)
+    if peer not in (PEER, "::1"):
+        with pytest.raises(AccessDenied):
+            boundary.verify(TAILSCALE, peer=peer, surface="owner")
+    with pytest.raises(AccessDenied):
+        boundary.verify(TAILSCALE, peer=PEER, surface="worker")
+
+
+# ACCESS-4
+@pytest.mark.usefixtures("validation_cli")
+def test_owner_accesses_live_session_through_jump_host(tmp_path: Path) -> None:
+    core, owner, _, transport, _, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    grants: list[dict[str, object]] = []
+    for body in ({"kind": "agent"}, {"kind": "shell"}, {"kind": "port", "port": 4096}):
+        reply = owner.post(path, json=body)
+        assert reply.status_code == 201
+        grant = cast(dict[str, object], reply.json())
+        assert grant["kind"] == body["kind"]
+        assert grant["port"] == body.get("port")
+        grants.append(grant)
+    assert [target.kind for target in transport.opened] == [
+        AccessKind.AGENT,
+        AccessKind.SHELL,
+        AccessKind.PORT,
+    ]
+    assert [target.port for target in transport.opened] == [None, None, 4096]
+    assert all(target.address == "10.42.1.5" for target in transport.opened)
+    assert all(
+        target.number == 1 and target.session == session for target in transport.opened
+    )
+    assert OWNER_SECRET not in repr(transport.opened)
+    assert "owner" not in repr(transport.opened).lower()
+    for grant in grants:
+        check = owner.get(f"{path}/{grant['connection']}")
+        assert check.status_code == 200 and check.json() == {"connected": True}
+    assert core.runner.engine.get(1).state == State.RUNNING
+
+
+# ACCESS-4
+@pytest.mark.usefixtures("validation_cli")
+def test_owner_access_rejects_wrong_or_inactive_session(tmp_path: Path) -> None:
+    core, owner, _, transport, _, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    for number, other in ((1, "b" * 32), (2, session), (1, "bad")):
+        reply = owner.post(
+            f"/tasks/{number}/sessions/{other}/access", json={"kind": "shell"}
+        )
+        assert reply.status_code == 403
+    assert transport.opened == []
+    core.runner.engine.cancel(1)
+    assert owner.post(path, json={"kind": "shell"}).status_code == 403
+    assert transport.opened == []
+    assert owner.post(path, json={"kind": "port"}).status_code == 422
+    assert owner.post(path, json={"kind": "port", "port": 0}).status_code == 422
+    assert owner.post(path, json={"kind": "port", "port": 65536}).status_code == 422
+    assert owner.post(path, json={"kind": "shell", "port": 4096}).status_code == 422
+    assert owner.post(path, json={"kind": "shell", "extra": 1}).status_code == 422
+
+
+# ACCESS-4
+@pytest.mark.usefixtures("validation_cli")
+def test_jump_access_refuses_public_target_and_cleans_up_transport_error(
+    tmp_path: Path,
+) -> None:
+    _, owner, _, transport, _, session, _ = live_core(tmp_path, address="203.0.113.9")
+    path = f"/tasks/1/sessions/{session}/access"
+    assert owner.post(path, json={"kind": "agent"}).status_code == 403
+    assert transport.opened == []
+
+    _, owner, _, transport, access, session, _ = live_core(tmp_path / "second")
+    transport.fail = True
+    path = f"/tasks/1/sessions/{session}/access"
+    assert owner.post(path, json={"kind": "agent"}).status_code == 503
+    transport.fail = False
+    assert transport.opened == []
+    assert access.active_connections() == ()
+
+
+# ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_http_boundary_rejects_identity_and_public_route_problems(
+    tmp_path: Path,
+) -> None:
+    core, owner, _, transport, _, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    cases: list[tuple[Mapping[str, str], tuple[str, int]]] = [
+        ({}, (PEER, 50000)),
+        ({"Tailscale-User-Login": OWNER}, (PEER, 50000)),
+        (
+            {
+                "Tailscale-User-Login": "someone@example.com",
+                "Tailscale-Headers-Info": SERVE_HEADERS_INFO,
+            },
+            (PEER, 50000),
+        ),
+        (TAILSCALE | {"Tailscale-Funnel-Request": "?1"}, (PEER, 50000)),
+        (TAILSCALE | {"X-Forwarded-User": OWNER}, (PEER, 50000)),
+        (TAILSCALE, ("10.42.0.2", 50000)),
+        (TAILSCALE, ("testclient", 50000)),
+    ]
+    for override, client in cases:
+        bad = TestClient(core.owner, client=client)
+        headers = {"Authorization": "Bearer " + OWNER_SECRET}
+        headers.update(override)
+        assert (
+            bad.post(path, json={"kind": "shell"}, headers=headers).status_code == 403
+        )
+    assert transport.opened == []
+    assert owner.get("/tasks/1").status_code == 200
+
+
+# ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_cancel_closes_all_active_forwards_and_denies_reconnections(
+    tmp_path: Path,
+) -> None:
+    _, owner, _, transport, access, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    connections: list[str] = []
+    for body in ({"kind": "agent"}, {"kind": "shell"}, {"kind": "port", "port": 4096}):
+        reply = owner.post(path, json=body)
+        connections.append(cast(str, reply.json()["connection"]))
+    assert access.active_connections() == tuple(connections)
+    assert owner.post("/tasks/1/cancel").status_code == 200
+    assert sorted(transport.closed) == sorted(connections)
+    assert access.active_connections() == ()
+    for connection in connections:
+        assert owner.get(f"{path}/{connection}").status_code == 403
+    assert owner.post(path, json={"kind": "agent"}).status_code == 403
+    assert transport.opened != [] and len(transport.opened) == 3
+
+
+# ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_session_closure_on_worker_result_or_timeout_closes_forwards(
+    tmp_path: Path,
+) -> None:
+    core, owner, backend, transport, access, session, bundle = live_core(
+        tmp_path / "result"
+    )
+    path = f"/tasks/1/sessions/{session}/access"
+    connection = cast(
+        str, owner.post(path, json={"kind": "agent"}).json()["connection"]
+    )
+    worker = TestClient(core.worker)
+    worker.headers["Authorization"] = (
+        "Bearer " + backend.launches[0][1].get_secret_value()
+    )
+    result = worker.post(f"/tasks/1/{session}/result", content=bundle)
+    assert result.status_code == 200
+    assert result.json() == {"state": "SHIPPING"}
+    assert transport.closed == [connection]
+    assert access.active_connections() == ()
+    assert owner.get(f"{path}/{connection}").status_code == 403
+
+    core2, owner2, _, transport2, access2, session2, _ = live_core(tmp_path / "timeout")
+    path2 = f"/tasks/1/sessions/{session2}/access"
+    connection2 = cast(
+        str, owner2.post(path2, json={"kind": "shell"}).json()["connection"]
+    )
+    core2.runner.engine.cancel(1)
+    core2.runner.tick()
+    assert transport2.closed == [connection2]
+    assert access2.active_connections() == ()
+
+
+# ACCESS-5 ACCESS-6
+@pytest.mark.usefixtures("validation_cli")
+def test_owner_can_disconnect_one_forward_and_worker_privileges_stay_separate(
+    tmp_path: Path,
+) -> None:
+    core, owner, backend, transport, _, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    first = cast(str, owner.post(path, json={"kind": "agent"}).json()["connection"])
+    second = cast(str, owner.post(path, json={"kind": "shell"}).json()["connection"])
+    assert owner.delete(f"{path}/{first}").status_code == 204
+    assert transport.closed == [first]
+    assert owner.get(f"{path}/{first}").status_code == 403
+    assert owner.get(f"{path}/{second}").status_code == 200
+
+    worker = TestClient(core.worker)
+    worker_headers = {
+        "Authorization": "Bearer " + backend.launches[0][1].get_secret_value()
+    }
+    assert worker.post(path, json={"kind": "agent"}).status_code == 404
+    assert (
+        worker.post(
+            f"/tasks/1/{session}/heartbeat",
+            headers=TAILSCALE | {"Authorization": "Bearer " + OWNER_SECRET},
+        ).status_code
+        == 401
+    )
+    assert (
+        owner.post(
+            path,
+            json={"kind": "shell"},
+            headers={"Authorization": "Bearer " + worker_headers["Authorization"][7:]},
+        ).status_code
+        == 401
+    )
+    assert len(transport.opened) == 2
+
+
+# ACCESS-4
+def test_access_request_validates_kind_and_scoped_port() -> None:
+    assert AccessRequest.model_validate({"kind": "agent"}).port is None
+    assert AccessRequest.model_validate({"kind": "port", "port": 4096}).port == 4096
+    for value in (
+        {"kind": "port"},
+        {"kind": "port", "port": 0},
+        {"kind": "port", "port": 65536},
+        {"kind": "port", "port": True},
+        {"kind": "shell", "port": 4096},
+        {"kind": "other"},
+        {"kind": "shell", "extra": "value"},
+    ):
+        with pytest.raises(ValidationError):
+            AccessRequest.model_validate(value)
+
+
+# ACCESS-5
+def test_direct_access_checks_revocation_and_single_engine_binding(
+    tmp_path: Path,
+) -> None:
+    engine = support_core(tmp_path / "queue", 1)
+    engine.submit(
+        TaskRequest(
+            repository=REPO,
+            prompt="direct access",
+            budget_cents=10,
+            time_limit_seconds=120,
+        )
+    )
+    claimed = engine.claim(managed=True)
+    assert claimed is not None and claimed.session_id is not None
+    session = claimed.session_id
+    access, transport = private_access(engine)
+    access.bind(engine)
+    with pytest.raises(AccessDenied):
+        access.check(
+            TAILSCALE,
+            peer=PEER,
+            number=1,
+            session=session,
+            connection="missing",
+        )
+    grant = access.open(
+        TAILSCALE,
+        peer=PEER,
+        number=1,
+        session=session,
+        request=AccessRequest(kind=AccessKind.AGENT),
+    )
+    assert grant.connection == "forward-1"
+    access.revoke_task(1)
+    assert transport.closed == ["forward-1"]
+    with pytest.raises(AccessDenied):
+        access.check(
+            TAILSCALE,
+            peer=PEER,
+            number=1,
+            session=session,
+            connection=grant.connection,
+        )
+    other = support_core(tmp_path / "other", 1)
+    with pytest.raises(ValueError):
+        access.bind(other)
+
+    empty, empty_transport = private_access()
+    with pytest.raises(AccessDenied):
+        empty.open(
+            TAILSCALE,
+            peer=PEER,
+            number=1,
+            session=SESSION,
+            request=AccessRequest(kind=AccessKind.AGENT),
+        )
+    assert empty_transport.opened == []
+    assert empty.serve.spec(9000).target_host == "127.0.0.1"
