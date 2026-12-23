@@ -66,6 +66,12 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
         raise GitUnavailable(f"Git {args[0]} unavailable") from None
 
 
+def protected_path(path: str) -> bool:
+    """Paths the validator refuses on any published branch."""
+    parts = path.lower().split("/")
+    return parts[0] == ".github" or ".gitmodules" in parts
+
+
 def require_commit(directory: Path, oid: str) -> None:
     # Batch mode reports a missing object on stdout with a successful exit.
     kind = git(
@@ -90,8 +96,7 @@ def _check_paths(directory: Path, commit: str) -> None:
         commit,
     )
     for path in paths.split(b"\0"):
-        parts = path.lower().split(b"/")
-        if parts[0] == b".github" or b".gitmodules" in parts:
+        if protected_path(path.decode("utf-8", "replace")):
             raise BundleError("Protected repository path")
 
 

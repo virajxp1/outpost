@@ -63,6 +63,10 @@ class _Protection(_Evidence):
     branch: str
     active: bool
     require_pull_request: bool
+    # Contents write can merge, but the App cannot approve its own pull request.
+    required_approvals: int
+    # Otherwise it could add a commit after the owner's approval, then merge.
+    dismiss_stale_approvals: bool
     force_pushes: bool
     deletions: bool
     bypass_actors: list[str]
@@ -126,6 +130,8 @@ class _Snapshot(_Evidence):
             rule.branch != self.default_branch
             or not rule.active
             or not rule.require_pull_request
+            or rule.required_approvals < 1
+            or not rule.dismiss_stale_approvals
             or rule.force_pushes
             or rule.deletions
             or rule.bypass_actors
@@ -252,7 +258,10 @@ class RepositoryPolicy:
             reason = "GATE-1 through GATE-6: incomplete or unsafe evidence"
         except RepositoryDenied as error:
             reason = str(error)
-        raise RepositoryDenied(f"{reason}. Leave the App uninstalled")
+        raise RepositoryDenied(
+            f"{reason}. Leave the App uninstalled; if it is already installed, "
+            "withhold credentials and suspend or uninstall it"
+        )
 
     def check(
         self,
