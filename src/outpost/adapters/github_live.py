@@ -157,7 +157,7 @@ def installation_token(
     path = f"/app/installations/{installation_id}/access_tokens"
     try:
         issued = request(_jwt(app_id, key), path, "POST")
-    except OSError:
+    except (OSError, KeyboardInterrupt):
         logging.getLogger(__name__).error(
             "GitHub token reply was lost. Uninstall the App or wait one hour"
         )

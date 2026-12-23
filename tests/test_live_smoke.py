@@ -504,6 +504,25 @@ def test_lost_token_mint_warns(
 
 
 # SMOKE-5
+def test_interrupted_token_mint_warns(
+    remote: GitHub, caplog: pytest.LogCaptureFixture
+) -> None:
+    original = remote.answer
+
+    def answer(method: str, path: str, body: Any) -> Any:
+        if path.endswith("/access_tokens"):
+            raise KeyboardInterrupt
+        return original(method, path, body)
+
+    with (
+        patch.object(remote, "answer", answer),
+        pytest.raises(SystemExit, match="KeyboardInterrupt"),
+    ):
+        run_github(remote)
+    assert "Uninstall the App or wait one hour" in caplog.text
+
+
+# SMOKE-5
 def test_retire_already_clean(remote: GitHub) -> None:
     with (
         patch.object(github_live, "request", remote),
