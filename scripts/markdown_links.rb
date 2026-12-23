@@ -4,8 +4,6 @@ require "pathname"
 
 module MarkdownLinks
   LINK = /\[([^\]]*)\]\(([^)\s]+)\)/.freeze
-  FENCE_OPEN = /\A(?:[ \t]*>[ \t]*)*[ \t]*(`{3,}|~{3,})/.freeze
-  FENCE_CLOSE = /\A(?:[ \t]*>[ \t]*)*[ \t]*(`{3,}|~{3,})\s*\z/.freeze
 
   def self.live_links(line, code_masked)
     links = []
@@ -120,24 +118,46 @@ module MarkdownLinks
     fence_len = 0
     in_comment = false
     text.to_s.each_line.with_index(1) do |line, number|
+      marker = fence_marker(line)
       if fence_char
-        closing = line[FENCE_CLOSE, 1]
-        if closing && closing[0] == fence_char && closing.length >= fence_len
+        if marker && marker[0] == fence_char && marker[1] >= fence_len &&
+           marker[2].empty?
           fence_char = nil
           fence_len = 0
         end
         next
       end
-      opening = line[FENCE_OPEN, 1]
-      if opening && !in_comment
-        fence_char = opening[0]
-        fence_len = opening.length
+      if marker && !in_comment
+        fence_char = marker[0]
+        fence_len = marker[1]
         next
       end
       comment_masked, code_masked, in_comment = mask_line(line, in_comment)
       lines << [line, comment_masked, code_masked, number]
     end
     lines
+  end
+
+  def self.fence_marker(line)
+    text = strip_blockquotes(line).strip
+    return nil if text.empty?
+
+    char = text[0]
+    return nil unless char == "`" || char == "~"
+
+    count = 0
+    count += 1 while count < text.length && text[count] == char
+    return nil if count < 3
+
+    [char, count, text[count..-1].to_s]
+  end
+
+  def self.strip_blockquotes(line)
+    text = line.lstrip
+    while text.start_with?(">")
+      text = text[1..-1].to_s.lstrip
+    end
+    text
   end
 
   def self.backtick_runs(line)
