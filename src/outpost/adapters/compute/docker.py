@@ -25,6 +25,7 @@ from outpost.kernel.compute import (
     require_installation_id,
     sort_machines,
 )
+from outpost.kernel.validation import HEX64
 
 HARDENED_FLAGS = (
     "--network=none",
@@ -171,7 +172,7 @@ class Docker:
             "--quiet",
             *(f"--filter=label={label}" for label in labels),
         ).splitlines()
-        if any(not re.fullmatch("[0-9a-f]{64}", item) for item in ids):
+        if any(not re.fullmatch(HEX64, item) for item in ids):
             raise DockerError("invalid Docker container list")
         return ids
 
@@ -268,7 +269,7 @@ class Docker:
             if found is not None:
                 return found
             raise
-        if not re.fullmatch("[0-9a-f]{64}", container_id):
+        if not re.fullmatch(HEX64, container_id):
             raise DockerError("invalid Docker container ID")
         return self._machine(name, container_id, session, labels)
 
@@ -342,7 +343,7 @@ class Docker:
                 *HARDENED_FLAGS,
                 *options,
             )
-            if not re.fullmatch("[0-9a-f]{64}", cid):
+            if not re.fullmatch(HEX64, cid):
                 raise DockerError("invalid Docker container ID")
             uncertain = False
             yield self._host, cid

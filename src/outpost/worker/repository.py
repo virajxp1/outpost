@@ -7,7 +7,7 @@ from pathlib import Path
 from outpost.adapters.compute.devcontainer import DevcontainerError, Snapshot, parse
 from outpost.adapters.git import BundleError, git, index_pack, require_commit
 from outpost.features.bundles import MAX_BASE_BYTES
-from outpost.kernel.validation import SHA1
+from outpost.kernel.validation import SHA1_ID
 
 ANSWER = "answer.txt"
 FIXTURE_SOURCE = ANSWER
@@ -36,7 +36,7 @@ def checkout(repo: Path, data: bytes, base: str, *, live: bool = False) -> Snaps
     header = f"# v2 git bundle\n{base} refs/heads/base\n\n".encode()
     if (
         len(data) > MAX_BASE_BYTES
-        or not re.fullmatch(SHA1, base)
+        or not SHA1_ID.fullmatch(base)
         or not data.startswith(header + b"PACK")
     ):
         raise BundleError("Expected only the assigned base")

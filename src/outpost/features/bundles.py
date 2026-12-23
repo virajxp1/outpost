@@ -7,7 +7,7 @@ from pathlib import Path
 
 from outpost.adapters.git import BundleError as BundleError
 from outpost.adapters.validation import run_validation
-from outpost.kernel.validation import SHA1, SHA1_PATTERN
+from outpost.kernel.validation import SHA1, SHA1_ID
 
 MAX_COMMITS = 64
 MAX_BASE_BYTES = 16 << 20
@@ -26,7 +26,7 @@ def _positive(value: int, maximum: int) -> None:
 
 def _check(base: str, max_bytes: int) -> None:
     _positive(max_bytes, MAX_BASE_BYTES)
-    if type(base) is not str or not re.fullmatch(SHA1_PATTERN, base):
+    if type(base) is not str or not SHA1_ID.fullmatch(base):
         raise BundleError("Expected a full lowercase SHA-1 base")
 
 

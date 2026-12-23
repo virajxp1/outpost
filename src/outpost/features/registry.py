@@ -20,6 +20,7 @@ from outpost.features.identity import (
     GatewayIdentity,
     IdentityDenied,
     create_gateway_identity,
+    has_identity_backup,
     load_gateway_identity,
     rotate_gateway_identity,
 )
@@ -175,17 +176,23 @@ def _verify_pin(expected: str, presented: object) -> None:
         raise CloudDenied("Untrusted gateway pin")
 
 
-def _host(value: object) -> str:
-    if type(value) is not str or not _HOST.fullmatch(value):
-        raise CloudDenied("Invalid host name")
+def _is_numeric_host(value: str) -> bool:
     try:
         ip_address(value)
     except ValueError:
         try:
             socket.inet_aton(value)
         except OSError:
-            return value
-    raise CloudDenied("Host must not be an IP address")
+            return False
+    return True
+
+
+def _host(value: object) -> str:
+    if type(value) is not str or _is_numeric_host(value):
+        raise CloudDenied("Host must be a host name, not an IP address")
+    if not _HOST.fullmatch(value):
+        raise CloudDenied("Invalid host name")
+    return value
 
 
 def _model(value: object) -> str:
@@ -240,9 +247,9 @@ def _has_durable_state(root: Path) -> bool:
     except CloudDenied:
         return True
     try:
-        if next(root.glob(f".{GATEWAY}-backup-*"), None) is not None:
+        if has_identity_backup(root / GATEWAY):
             return True
-    except OSError:
+    except IdentityDenied:
         return True
     try:
         return _mirrors_have_content(root)
@@ -300,6 +307,7 @@ class CoreStorage:
     mirrors: Path
     gateway: Path
     identity: GatewayIdentity
+    require_mount: bool = False
 
     @classmethod
     def _layout(
@@ -339,7 +347,14 @@ class CoreStorage:
             root, require_mount=require_mount
         )
         identity = _open_identity(resolved)
-        return cls(resolved, database, mirrors, gateway, identity)
+        return cls(
+            resolved,
+            database,
+            mirrors,
+            gateway,
+            identity,
+            require_mount=require_mount,
+        )
 
     @classmethod
     def rotate(
@@ -353,11 +368,18 @@ class CoreStorage:
             identity = rotate_gateway_identity(gateway, days=days)
         except IdentityDenied as error:
             raise CloudDenied(str(error)) from None
-        return cls(resolved, database, mirrors, gateway, identity)
+        return cls(
+            resolved,
+            database,
+            mirrors,
+            gateway,
+            identity,
+            require_mount=require_mount,
+        )
 
     def rotate_identity(self, *, days: int = 365) -> "CoreStorage":
         """Explicitly replace the gateway identity and return updated storage."""
-        return type(self).rotate(self.root, days=days)
+        return type(self).rotate(self.root, days=days, require_mount=self.require_mount)
 
 
 @dataclass(frozen=True)

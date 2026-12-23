@@ -27,7 +27,7 @@ from outpost.adapters.github import (
     Snapshot,
     Target,
 )
-from outpost.features.openssl import OpenSslError, run_openssl
+from outpost.adapters.openssl import OpenSslError, run_openssl
 from outpost.private import private_regular
 
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}

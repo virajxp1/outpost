@@ -605,6 +605,41 @@ def test_identity_validity_and_rotation(
 
 
 # CLOUD-5
+def test_rotation_recovers_interrupted_swap(tmp_path: Path) -> None:
+    root = tmp_path / "interrupted"
+    storage = CoreStorage.open(root)
+    backup = root / ".gateway-backup-old"
+    storage.gateway.rename(backup)
+    stale = root / ".gateway-tmp-old"
+    stale.mkdir(mode=0o700)
+    recovered = CoreStorage.rotate(root, days=1)
+    assert recovered.identity.pin != storage.identity.pin
+    assert CoreStorage.open(root).identity.pin == recovered.identity.pin
+    assert not backup.exists() and not stale.exists()
+
+
+# CLOUD-5
+def test_rotate_keeps_mount_requirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "mounted"
+    expected = root.resolve()
+
+    def is_mount(path: Path | str) -> bool:
+        return Path(path).resolve() == expected
+
+    monkeypatch.setattr("outpost.features.registry.os.path.ismount", is_mount)
+    storage = CoreStorage.open(root, require_mount=True)
+
+    def not_mounted(_path: Path | str) -> bool:
+        return False
+
+    monkeypatch.setattr("outpost.features.registry.os.path.ismount", not_mounted)
+    with pytest.raises(CloudDenied):
+        storage.rotate_identity(days=1)
+
+
+# CLOUD-5
 def test_open_cleans_stale_identity_leftovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -15,7 +15,7 @@ from ssl import PEM_cert_to_DER_cert, cert_time_to_seconds
 from tempfile import mkdtemp
 from time import time
 
-from outpost.features.openssl import OpenSslError, run_openssl
+from outpost.adapters.openssl import OpenSslError, run_openssl
 from outpost.private import private_directory_for_write, private_read
 
 _MAX_IDENTITY_BYTES = 1 << 20
@@ -165,6 +165,34 @@ def _missing(path: Path) -> bool:
     return False
 
 
+def _backups(folder: Path) -> list[Path]:
+    try:
+        return list(folder.parent.glob(f".{folder.name}-backup-*"))
+    except OSError:
+        raise IdentityDenied("Could not inspect gateway identity") from None
+
+
+def has_identity_backup(folder: Path) -> bool:
+    return bool(_backups(folder))
+
+
+def _remove_backups(folder: Path) -> None:
+    for backup in _backups(folder):
+        try:
+            rmtree(backup)
+        except OSError:
+            _log.warning("Could not remove previous gateway identity")
+
+
+def _restore_backup(backup: Path, folder: Path) -> None:
+    try:
+        backup.rename(folder)
+    except OSError:
+        raise IdentityDenied(
+            f"Could not restore gateway identity; recover {backup.name}"
+        ) from None
+
+
 def _clean_stale(parent: Path, prefix: str) -> None:
     try:
         entries = list(parent.glob(f"{prefix}*"))
@@ -220,7 +248,14 @@ def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
     """Explicitly replace an existing identity and return its new pin."""
     with _staged_identity(folder, days=days) as (temporary, pin):
         if _missing(folder):
-            raise IdentityDenied("Gateway identity is missing")
+            if not _backups(folder):
+                raise IdentityDenied("Gateway identity is missing")
+            try:
+                temporary.rename(folder)
+            except OSError:
+                raise IdentityDenied("Could not rotate gateway identity") from None
+            _remove_backups(folder)
+            return _identity_paths(folder, pin)
         backup = folder.parent / f".{folder.name}-backup-{secrets.token_hex(4)}"
         try:
             folder.rename(backup)
@@ -229,15 +264,7 @@ def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
         try:
             temporary.rename(folder)
         except OSError:
-            try:
-                backup.rename(folder)
-            except OSError:
-                raise IdentityDenied(
-                    f"Could not restore gateway identity; recover {backup.name}"
-                ) from None
+            _restore_backup(backup, folder)
             raise IdentityDenied("Could not rotate gateway identity") from None
-        try:
-            rmtree(backup)
-        except OSError:
-            _log.warning("Could not remove previous gateway identity")
+        _remove_backups(folder)
         return _identity_paths(folder, pin)
