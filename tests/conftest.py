@@ -7,13 +7,7 @@ from support_validation import fake_validation_cli as fake_validation_cli
 from support_validation import validation_cli as validation_cli
 
 
-class _SkipReport(Protocol):
-    nodeid: str
-
-
 class _TerminalReporter(Protocol):
-    stats: dict[str, list[_SkipReport]]
-
     def write_sep(self, sep: str, title: str) -> None: ...
 
 
@@ -22,6 +16,7 @@ class _TerminalReporter(Protocol):
 # intentionally skipped tests today, so keep this empty unless a skip is
 # verified as legitimate for every CI environment.
 SKIP_ALLOWLIST: dict[str, str] = {}
+_blocked: list[str] = []
 
 
 def _ci_enabled() -> bool:
@@ -31,30 +26,49 @@ def _ci_enabled() -> bool:
 def _is_allowlisted(nodeid: str) -> bool:
     base = nodeid.split("[", 1)[0]
     return any(
-        reason.strip() and key in (nodeid, base)
+        reason.strip() and key.strip() and key in (nodeid, base)
         for key, reason in SKIP_ALLOWLIST.items()
     )
+
+
+def _record(nodeid: str) -> None:
+    if nodeid not in _blocked:
+        _blocked.append(nodeid)
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    _blocked.clear()
+
+
+def pytest_collectreport(report: pytest.CollectReport) -> None:
+    if report.skipped:
+        _record(report.nodeid)
+
+
+def pytest_runtest_logreport(report: pytest.TestReport) -> None:
+    if report.skipped or hasattr(report, "wasxfail"):
+        _record(report.nodeid)
 
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     if not _ci_enabled():
         return
 
+    unexpected = [nodeid for nodeid in _blocked if not _is_allowlisted(nodeid)]
+    if not unexpected:
+        return
+
     reporter = cast(
         _TerminalReporter | None,
         session.config.pluginmanager.get_plugin("terminalreporter"),
     )
-    if reporter is None:
-        return
-
-    skipped = [report.nodeid for report in reporter.stats.get("skipped", [])]
-    unexpected = [nodeid for nodeid in skipped if not _is_allowlisted(nodeid)]
-    if unexpected:
+    if reporter is not None:
         reporter.write_sep(
             "=",
-            f"{len(unexpected)} unexpected skipped test(s) in CI; failing run: "
-            + ", ".join(unexpected),
+            f"{len(unexpected)} unexpected skipped or xfail/xpass test(s) in CI; "
+            "failing run: " + ", ".join(unexpected),
         )
+    if session.exitstatus == pytest.ExitCode.OK:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 

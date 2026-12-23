@@ -4,6 +4,8 @@ require "pathname"
 require "set"
 require "yaml"
 
+require_relative "markdown_links"
+
 if ENV.key?("PR_TITLE") && !ENV["PR_TITLE"].match?(/\A[a-z]+(?:\([^()\s]+\))?!?: \S.*\z/)
   abort "Expected a Conventional Commits title, e.g. docs: explain setup"
 end
@@ -16,10 +18,8 @@ paths.grep(/\.md\z/).each do |file|
   next unless File.file?(file)
 
   File.foreach(file).with_index(1) do |line, number|
-    line.scan(/\[[^\]]*\]\(([^)\s]+)\)/) do |url,|
-      next if url.match?(%r{\A(?:[a-zA-Z][\w+.-]*:|//|[?#])})
-
-      target = Pathname(file).dirname.join(url.split(/[?#]/).first).cleanpath.to_s
+    MarkdownLinks.local_links(line).each do |_label, url, path|
+      target = MarkdownLinks.resolve(file, path).to_s
       next if paths.include?(target) && File.file?(target)
       next if target == "."
       next if File.directory?(target) && paths.any? { |path| path.start_with?("#{target}/") }

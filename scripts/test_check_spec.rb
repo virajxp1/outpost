@@ -67,7 +67,7 @@ end
 spec = <<~MD
   | ID | Behavior | Verification |
   | --- | --- | --- |
-  | EX-1 | Works. | [test_one, test_two and test_three](../../tests/test_example.py#checks) |
+  | EX-1 | Works. | [test_one, test_two, test_three and test_async](../../tests/test_example.py#checks) |
   | EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |
 MD
 tests = <<~PY
@@ -81,12 +81,20 @@ tests = <<~PY
   def test_three():
       pass
 
+  async def test_async():
+      pass
+
   # EX-2
   def test_four():
       pass
 PY
 
 check_spec_links("valid spec links", spec, tests)
+check_spec_links(
+  "nonstandard requirement ID",
+  spec.sub("EX-2", "AUTH-1A"),
+  tests.sub("EX-2", "AUTH-1A")
+)
 check_spec_links(
   "renamed test",
   spec,
@@ -112,7 +120,16 @@ check_spec_links(
     "| EX-2 | Links a fixture. | None |"
   ),
   tests,
-  "requirement EX-2 has no test link"
+  "requirement EX-2 has no test link in verification"
+)
+check_spec_links(
+  "behavior link without verification link",
+  spec.sub(
+    "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |",
+    "| EX-2 | See [helper](../../tests/test_example.py). | None |"
+  ),
+  tests,
+  "requirement EX-2 has no test link in verification"
 )
 check_spec_links(
   "requirement missing from linked test",
@@ -120,3 +137,20 @@ check_spec_links(
   tests.sub("# EX-2\n", ""),
   "requirement EX-2 is not mentioned in any linked test file"
 )
+
+Dir.mktmpdir do |root|
+  ignored = <<~MD
+
+    Inline `[fake](../../tests/test_missing.py)` and <!-- [hidden](../../tests/test_missing.py) -->.
+    ```markdown
+    [fenced](../../tests/test_missing.py)
+    ```
+  MD
+  write_spec_tree(root, spec + ignored, tests)
+  File.write(
+    File.join(root, "docs/spec/README.md"),
+    "| SEARCH-1 | Example | [demo](../../tests/test_missing.py) |\n"
+  )
+  errors = SpecLinks.validate(root)
+  abort "Accepted markdown examples: #{errors.join("; ")}" unless errors.empty?
+end
