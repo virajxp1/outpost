@@ -212,9 +212,14 @@ check_spec_links(
 )
 check_spec_links(
   "multiline code span",
-  "# Notes\n\nUse `code\nspan` here.\n\n" + spec,
+  "# Notes\n\n`[fake](../../tests/test_missing.py)\ncontinues` here.\n\n" + spec,
+  tests
+)
+check_spec_links(
+  "quoted fence ends with quote",
+  spec + "\n> ```\n> example\n[broken](../../tests/test_missing.py)\n",
   tests,
-  "multiline code spans are not supported"
+  "missing test file tests/test_missing.py"
 )
 check_spec_links(
   "same-line code span ending with escaped backtick",
@@ -281,6 +286,60 @@ check_spec_links(
   "indented code block",
   spec + "\n    [broken](../../tests/test_missing.py)\n",
   tests
+)
+check_spec_links(
+  "indented list continuation",
+  spec + "\n- Item\n    [broken](../../tests/test_missing.py)\n",
+  tests,
+  "missing test file tests/test_missing.py"
+)
+check_spec_links(
+  "link with title",
+  spec.sub("[test_four](../../tests/test_example.py)") { '[test_four](../../tests/test_example.py "title")' },
+  tests
+)
+check_spec_links(
+  "link label with code brackets",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[see `a[0]` test_four](../../tests/test_example.py)" },
+  tests
+)
+check_spec_links(
+  "image-wrapped link",
+  spec + "\n[![alt](../../tests/fixtures/example/Dockerfile)](../../tests/test_missing.py)\n",
+  tests,
+  "missing test file tests/test_missing.py"
+)
+check_spec_links(
+  "reference-style link rejected",
+  spec + "\n[text][ref]\n",
+  tests,
+  "reference-style links are not supported"
+)
+check_spec_links(
+  "reference definition rejected",
+  spec + "\n[ref]: missing.md\n",
+  tests,
+  "reference link definitions are not supported"
+)
+check_spec_links(
+  "unittest subclass test",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_case](../../tests/test_example.py)" },
+  tests + "\n\nimport unittest\n\nclass Helper(unittest.TestCase):\n    def test_case(self):\n        pass\n"
+)
+check_spec_links(
+  "imported test function",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_imported](../../tests/test_example.py)" },
+  tests + "\n\nfrom helpers import test_imported\n"
+)
+check_spec_links(
+  "conditional test function",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_conditional](../../tests/test_example.py)" },
+  tests + "\n\nif True:\n    def test_conditional():\n        pass\n"
+)
+check_spec_links(
+  "non-ASCII test name",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_café](../../tests/test_example.py)" },
+  tests + "\n\ndef test_café():\n    pass\n"
 )
 
 Dir.mktmpdir do |root|

@@ -62,9 +62,6 @@ module SpecLinks
 
   def self.validate_document(doc, doc_name, root, contents, definitions)
     lines = MarkdownLinks.live_lines(File.read(doc.to_s))
-    multiline = multiline_code_span_error(doc_name, lines)
-    return [multiline] if multiline
-
     errors = []
     requirement_table = false
     header_pending = false
@@ -72,6 +69,9 @@ module SpecLinks
     table_rows = false
     lines.each do |line, comment_masked, code_masked, number|
       location = "#{doc_name}:#{number}"
+      MarkdownLinks.link_syntax_errors(line, code_masked).each do |message|
+        errors << "#{location}: #{message}"
+      end
       if comment_masked.strip.empty?
         if header_pending
           errors << "#{location}: missing separator after requirement table header"
@@ -123,31 +123,6 @@ module SpecLinks
       end
     end
     errors
-  end
-
-  def self.multiline_code_span_error(doc_name, lines)
-    lines.each_with_index do |(_line, comment_masked, _code_masked, number), index|
-      next if comment_masked.strip.empty?
-
-      unmatched = MarkdownLinks.unmatched_backtick_runs(comment_masked)
-      next if unmatched.empty?
-
-      closing_line = nil
-      lines[(index + 1)..-1].to_a.each do |_next_line, next_comment, _next_code, next_number|
-        break if next_comment.strip.empty?
-
-        runs = MarkdownLinks.backtick_run_lengths(next_comment)
-        if runs.any? { |run| unmatched.include?(run) }
-          closing_line = next_number
-          break
-        end
-      end
-      next unless closing_line
-
-      return "#{doc_name}:#{number}: multiline code spans are not supported " \
-             "(closes on line #{closing_line})"
-    end
-    nil
   end
 
   def self.validate_requirement_row(
@@ -208,7 +183,7 @@ module SpecLinks
       return relative
     end
 
-    names = label.scan(/\btest_\w+\b/).uniq
+    names = label.scan(/(?<![\p{L}\p{N}_])test_[\p{L}\p{N}_]+/).uniq
     if require_test_name && names.empty?
       errors << "#{location}: #{relative} link '#{label}' names no test"
       return relative
@@ -249,28 +224,72 @@ module SpecLinks
     import ast
     import sys
 
-    tree = ast.parse(sys.stdin.read())
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("test_"):
-                print(node.name)
-        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-            methods = {
-                child.name: child
-                for child in node.body
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-            }
-            if "__init__" in methods:
-                continue
-            for name in methods:
-                if name.startswith("test_"):
-                    print(name)
+    def collect(nodes):
+        names = []
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name.startswith("test_"):
+                    names.append(node.name)
+            elif isinstance(node, ast.ClassDef):
+                bases = [
+                    base.id if isinstance(base, ast.Name) else getattr(base, "attr", "")
+                    for base in node.bases
+                ]
+                is_unittest = any(base.endswith("TestCase") for base in bases)
+                methods = [
+                    child
+                    for child in node.body
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                ]
+                has_init = any(method.name == "__init__" for method in methods)
+                if is_unittest or (node.name.startswith("Test") and not has_init):
+                    for method in methods:
+                        if method.name.startswith("test_"):
+                            names.append(method.name)
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    name = alias.asname or alias.name
+                    if name.startswith("test_"):
+                        names.append(name)
+            elif isinstance(
+                node,
+                (
+                    ast.If,
+                    ast.For,
+                    ast.AsyncFor,
+                    ast.While,
+                    ast.With,
+                    ast.AsyncWith,
+                    ast.Try,
+                    ast.Match,
+                ),
+            ):
+                names.extend(collect(node.body))
+                names.extend(collect(getattr(node, "orelse", [])))
+                for handler in getattr(node, "handlers", []):
+                    names.extend(collect(handler.body))
+                names.extend(collect(getattr(node, "finalbody", [])))
+        return names
+
+    for name in dict.fromkeys(collect(ast.parse(sys.stdin.read()).body)):
+        print(name)
   PY
+
+  def self.python_command
+    @python_command ||= begin
+      venv = File.expand_path("../.venv/bin/python", __dir__)
+      if File.executable?(venv)
+        [venv]
+      else
+        ["uv", "run", "--locked", "--extra", "core", "python"]
+      end
+    end
+  end
 
   def self.test_definitions(test_file, contents, definitions)
     key = test_file.to_s
     definitions[key] ||= begin
-      stdout = IO.popen(["python3", "-c", PYTHON_TEST_DEFINITIONS], "r+") do |io|
+      stdout = IO.popen(python_command + ["-c", PYTHON_TEST_DEFINITIONS], "r+") do |io|
         io.write(content(test_file, contents))
         io.close_write
         io.read

@@ -18,6 +18,9 @@ paths.grep(/\.md\z/).each do |file|
   next unless File.file?(file)
 
   MarkdownLinks.live_lines(File.read(file)).each do |line, _comment, code_masked, number|
+    MarkdownLinks.link_syntax_errors(line, code_masked).each do |message|
+      errors << "#{file}:#{number}: #{message}"
+    end
     MarkdownLinks.live_links(line, code_masked).each do |_label, url, path|
       target = MarkdownLinks.resolve(file, path).to_s
       next if paths.include?(target) && File.file?(target)

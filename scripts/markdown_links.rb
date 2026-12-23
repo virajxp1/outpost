@@ -8,10 +8,10 @@ module MarkdownLinks
     i = 0
     while i < line.length
       if line[i] == "[" && !escaped?(line, i) && code_masked[i] != " "
-        label_end = label_end_index(line, i + 1)
+        label_end = label_end_index(line, code_masked, i + 1)
         if label_end && line[label_end + 1] == "(" &&
            code_masked[label_end + 1] != " "
-          parsed = parse_destination(line, label_end + 2)
+          parsed = parse_link(line, label_end + 2)
           if parsed
             url, close = parsed
             path = url.split(/[?#]/, 2).first
@@ -29,29 +29,101 @@ module MarkdownLinks
     links
   end
 
-  def self.label_end_index(line, start)
+  def self.link_syntax_errors(line, code_masked)
+    errors = []
+    i = 0
+    while i < line.length
+      if line[i] == "]" && !escaped?(line, i) && code_masked[i] != " "
+        j = i + 1
+        j += 1 while j < line.length && (line[j] == " " || line[j] == "\t")
+        if j < line.length && line[j] == "[" && code_masked[j] != " "
+          errors << "reference-style links are not supported"
+          return errors
+        end
+      end
+      i += 1
+    end
+    if code_masked.match?(/\A\s{0,3}\[[^\]]+\]:\s*\S/)
+      errors << "reference link definitions are not supported"
+    end
+    errors
+  end
+
+  def self.label_end_index(line, code_masked, start)
+    depth = 0
     i = start
     while i < line.length
-      return i if line[i] == "]" && !escaped?(line, i)
-      return nil if line[i] == "["
+      if code_masked[i] != " "
+        if line[i] == "[" && !escaped?(line, i)
+          depth += 1
+        elsif line[i] == "]" && !escaped?(line, i)
+          return i if depth.zero?
 
+          depth -= 1
+        end
+      end
       i += 1
     end
     nil
   end
 
-  def self.parse_destination(line, start)
+  def self.parse_link(line, start)
     return nil if start >= line.length
 
     if line[start] == "<"
       closing = line.index(">", start + 1)
-      return nil unless closing && line[closing + 1] == ")"
+      return nil unless closing
 
-      return [line[(start + 1)...closing], closing + 1]
+      url = line[(start + 1)...closing]
+      pos = closing + 1
+    else
+      j = start
+      depth = 0
+      while j < line.length
+        char = line[j]
+        break if char == "\n" || char == "\r"
+
+        if char == "\\"
+          j += 2
+          next
+        elsif char == "("
+          depth += 1
+          j += 1
+        elsif char == ")"
+          break if depth.zero?
+
+          depth -= 1
+          j += 1
+        elsif char =~ /\s/
+          break
+        else
+          j += 1
+        end
+      end
+      return nil if j == start
+
+      url = line[start...j]
+      pos = j
     end
 
-    j = start
-    depth = 0
+    close = link_title_end(line, pos)
+    return nil unless close
+
+    [url, close]
+  end
+
+  def self.link_title_end(line, pos)
+    i = pos
+    i += 1 while i < line.length && (line[i] == " " || line[i] == "\t")
+    return nil if i >= line.length
+    return i if line[i] == ")"
+
+    opener = line[i]
+    return nil unless ['"', "'", "("].include?(opener)
+
+    closing = opener == "(" ? ")" : opener
+    j = i + 1
+    closed = nil
     while j < line.length
       char = line[j]
       break if char == "\n" || char == "\r"
@@ -59,24 +131,17 @@ module MarkdownLinks
       if char == "\\"
         j += 2
         next
-      elsif char == "("
-        depth += 1
-        j += 1
-      elsif char == ")"
-        if depth.zero?
-          return nil if j == start
-
-          return [line[start...j], j]
-        end
-        depth -= 1
-        j += 1
-      elsif char =~ /\s/
+      elsif char == closing
+        closed = j
         break
-      else
-        j += 1
       end
+      j += 1
     end
-    nil
+    return nil unless closed
+
+    i = closed + 1
+    i += 1 while i < line.length && (line[i] == " " || line[i] == "\t")
+    i < line.length && line[i] == ")" ? i : nil
   end
 
   def self.escaped?(text, index)
@@ -167,12 +232,17 @@ module MarkdownLinks
   end
 
   def self.live_lines(text)
+    raw_lines = text.to_s.lines
     lines = []
     fence_char = nil
     fence_len = 0
     fence_depth = 0
     in_comment = false
-    text.to_s.each_line.with_index(1) do |line, number|
+    code_run = nil
+    indented_code = false
+    previous_blank = true
+    raw_lines.each_with_index do |line, index|
+      number = index + 1
       marker = fence_marker(line)
       if fence_char
         if marker && marker[0] == fence_char && marker[1] >= fence_len &&
@@ -180,23 +250,48 @@ module MarkdownLinks
           fence_char = nil
           fence_len = 0
           fence_depth = 0
+          next
         elsif marker && marker[3] < fence_depth
           fence_char = marker[0]
           fence_len = marker[1]
           fence_depth = marker[3]
+          next
         end
-        next
+        _text, line_depth = strip_blockquotes(line)
+        if line_depth < fence_depth
+          fence_char = nil
+          fence_len = 0
+          fence_depth = 0
+        else
+          next
+        end
       end
-      if !in_comment && (line.start_with?("    ") || line.start_with?("\t"))
-        next
-      end
-      if marker && !in_comment
+
+      if !in_comment && marker
         fence_char = marker[0]
         fence_len = marker[1]
         fence_depth = marker[3]
         next
       end
-      comment_masked, code_masked, in_comment = mask_line(line, in_comment)
+
+      if !in_comment
+        if line.strip.empty?
+          next if indented_code
+
+          previous_blank = true
+        else
+          indented = line.start_with?("    ", "\t")
+          if indented && (indented_code || previous_blank)
+            indented_code = true
+            next
+          end
+          indented_code = false
+          previous_blank = false
+        end
+      end
+
+      comment_masked, code_masked, in_comment, code_run =
+        mask_line(line, in_comment, code_run, raw_lines, index)
       lines << [line, comment_masked, code_masked, number]
     end
     lines
@@ -239,45 +334,23 @@ module MarkdownLinks
     [text, depth]
   end
 
-  def self.unmatched_backtick_runs(line)
-    unmatched = []
-    i = 0
-    while i < line.length
-      if line[i] == "`" && !escaped?(line, i)
-        run = backtick_run(line, i)
-        closing = closing_backticks(line, i + run, run)
-        if closing
-          i = closing + run
-        else
-          unmatched << run
-          i += run
-        end
-      else
-        i += 1
-      end
-    end
-    unmatched
-  end
-
-  def self.backtick_run_lengths(line)
-    lengths = []
-    i = 0
-    while i < line.length
-      if line[i] == "`"
-        run = backtick_run(line, i)
-        lengths << run
-        i += run
-      else
-        i += 1
-      end
-    end
-    lengths
-  end
-
-  def self.mask_line(line, in_comment)
+  def self.mask_line(line, in_comment, code_run, raw_lines, index)
     comment_masked = line.dup
     code_masked = line.dup
     i = 0
+    if code_run
+      closing = find_backtick_run(line, 0, code_run)
+      unless closing
+        mask_range(code_masked, 0, line.length)
+        return [comment_masked, code_masked, in_comment, code_run]
+      end
+
+      finish = closing + code_run
+      mask_range(code_masked, 0, finish)
+      code_run = nil
+      i = finish
+    end
+
     while i < line.length
       if in_comment
         if line[i, 3] == "-->"
@@ -297,12 +370,16 @@ module MarkdownLinks
 
       if line[i] == "`" && !escaped?(line, i)
         run = backtick_run(line, i)
-        closing = closing_backticks(line, i + run, run)
+        closing = find_backtick_run(line, i + run, run)
         if closing
           finish = closing + run
-          code_masked[i, finish - i] = mask_text(line[i...finish])
+          mask_range(code_masked, i, finish)
           i = finish
           next
+        elsif multiline_closing_line(raw_lines, index, run)
+          mask_range(code_masked, i, line.length)
+          code_run = run
+          break
         else
           i += run
           next
@@ -319,16 +396,23 @@ module MarkdownLinks
       end
       i += 1
     end
-    [comment_masked, code_masked, in_comment]
+    [comment_masked, code_masked, in_comment, code_run]
   end
 
-  def self.backtick_run(line, start)
-    finish = start
-    finish += 1 while finish < line.length && line[finish] == "`"
-    finish - start
+  def self.multiline_closing_line(raw_lines, index, run)
+    j = index + 1
+    while j < raw_lines.length
+      line = raw_lines[j]
+      break if line.strip.empty?
+      break if fence_marker(line)
+      return j if find_backtick_run(line, 0, run)
+
+      j += 1
+    end
+    nil
   end
 
-  def self.closing_backticks(line, start, run)
+  def self.find_backtick_run(line, start, run)
     i = start
     while i < line.length
       if line[i] == "`"
@@ -341,6 +425,16 @@ module MarkdownLinks
       end
     end
     nil
+  end
+
+  def self.backtick_run(line, start)
+    finish = start
+    finish += 1 while finish < line.length && line[finish] == "`"
+    finish - start
+  end
+
+  def self.mask_range(text, from, to)
+    text[from...to] = mask_text(text[from...to].to_s) if to > from
   end
 
   def self.mask_text(text)
