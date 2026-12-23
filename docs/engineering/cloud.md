@@ -79,9 +79,9 @@ Identity-Aware Proxy tunnel from an account you authorize for the project:
 operator rule allows SSH only from Google's IAP range on the core tag; remove
 it when you use startup scripts instead and do not widen it to the internet.
 
-worker's guest image must point `/etc/resolv.conf` at `core_ip`, not GCP's
-default metadata resolver at `169.254.169.254`. VPC firewall rules do not filter
-that link-local traffic, so the guest image must also block metadata and
+Each worker's guest image must point `/etc/resolv.conf` at `core_ip`, not
+GCP's default metadata resolver at `169.254.169.254`. VPC firewall rules do not
+filter that link-local traffic, so the guest image must also block metadata and
 link-local traffic (for example a blackhole route/reject rule for
 `169.254.169.254` or metadata concealment) before the worker runs. Worker
 bootstrap owns this guest configuration and the phase 2 cloud canary verifies

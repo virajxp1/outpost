@@ -362,6 +362,9 @@ def test_refuse_model_outside_policy(tmp_path: Path) -> None:
         )
     with pytest.raises(CloudDenied):
         cloud.model_route(1, SESSION, "other/model")
+    for model in ("../x", "a/.."):
+        with pytest.raises(CloudDenied):
+            cloud.model_route(1, SESSION, model)
 
 
 # CLOUD-4
@@ -561,6 +564,14 @@ def test_storage_refuses_missing_durable_state(tmp_path: Path) -> None:
     rmtree(storage.gateway)
     with pytest.raises(CloudDenied):
         CoreStorage.open(marker_root)
+    replaced = CoreStorage.rotate(marker_root, days=1)
+    assert CoreStorage.open(marker_root).identity.pin == replaced.identity.pin
+
+    no_mirrors = tmp_path / "no-mirrors"
+    storage = CoreStorage.open(no_mirrors)
+    rmtree(storage.mirrors)
+    rotated = CoreStorage.rotate(no_mirrors, days=1)
+    assert rotated.mirrors.is_dir()
 
 
 # CLOUD-5
@@ -597,6 +608,9 @@ def test_identity_cleanup_uses_literal_names_and_checks_parent(
     with pytest.raises(IdentityDenied):
         open_gateway_identity(orphan, required=lambda: False)
     assert orphan_backup.is_dir() and not orphan.exists()
+
+    with pytest.raises(IdentityDenied):
+        create_gateway_identity(parent / ".hidden", days=1)
 
     original = identity_module.sync_directory
 
@@ -682,6 +696,7 @@ def test_identity_validity_and_rotation(
     assert CoreStorage.open(damaged_root).identity.pin == fixed.identity.pin
     rotation_root = tmp_path / "rotation-valid"
     rotatable = CoreStorage.open(rotation_root)
+    rotatable.gateway.chmod(0o500)
     rotated = rotatable.rotate_identity(days=1)
     assert rotated.identity.pin != rotatable.identity.pin
     assert CoreStorage.open(rotation_root).identity.pin == rotated.identity.pin

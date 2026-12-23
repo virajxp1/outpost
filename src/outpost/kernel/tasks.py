@@ -12,7 +12,7 @@ from pydantic import (
     model_validator,
 )
 
-from outpost.kernel.validation import SLUG_ANCHORED
+from outpost.kernel.validation import SLUG_ANCHORED, TASK_NUMBER_PATTERN
 
 # Limits stored in SQLite stay within a signed 32-bit integer.
 MAX_INT32 = 2**31 - 1
@@ -84,7 +84,7 @@ FINAL = frozenset(State) - _NEXT.keys()
 def is_draft_url(repository: str, url: str) -> bool:
     """GitHub ignores ASCII case in the repository name."""
     repo = re.escape(repository)
-    pattern = rf"https://github\.com/(?ai:{repo})/pull/[1-9][0-9]*"
+    pattern = rf"https://github\.com/(?ai:{repo})/pull/{TASK_NUMBER_PATTERN}"
     return re.fullmatch(pattern, url) is not None
 
 

@@ -50,8 +50,7 @@ def _sync(path: Path, flags: int) -> None:
         os.close(fd)
 
 
-def private_regular_info(path: Path, *, writable: bool = False) -> os.stat_result:
-    """Open an owner-only regular file without following links and return fstat."""
+def _open_private(path: Path, *, writable: bool = False) -> tuple[int, os.stat_result]:
     info = path.lstat()
     if not is_private_regular(info, writable=writable):
         raise PermissionError("Expected a private regular file")
@@ -63,9 +62,17 @@ def private_regular_info(path: Path, *, writable: bool = False) -> os.stat_resul
             opened.st_ino,
         ) != (info.st_dev, info.st_ino):
             raise PermissionError("Private file changed while opening")
-        return opened
-    finally:
+        return fd, opened
+    except BaseException:
         os.close(fd)
+        raise
+
+
+def private_regular_info(path: Path, *, writable: bool = False) -> os.stat_result:
+    """Open an owner-only regular file without following links and return fstat."""
+    fd, opened = _open_private(path, writable=writable)
+    os.close(fd)
+    return opened
 
 
 def create_private_file(path: Path, data: bytes = b"") -> bool:
@@ -109,17 +116,8 @@ def private_read(path: Path, limit: int) -> bytes:
     """Read an owner-only regular file without following links."""
     if type(limit) is not int or limit < 0:
         raise PermissionError("Invalid read limit")
-    info = path.lstat()
-    if not is_private_regular(info):
-        raise PermissionError("Expected a private regular file")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd, _ = _open_private(path)
     with os.fdopen(fd, "rb") as file:
-        opened = os.fstat(file.fileno())
-        if not is_private_regular(opened) or (
-            opened.st_dev,
-            opened.st_ino,
-        ) != (info.st_dev, info.st_ino):
-            raise PermissionError("Private file changed while opening")
         data = file.read(limit + 1)
     if len(data) > limit:
         raise PermissionError("Private file exceeds its size limit")

@@ -179,6 +179,11 @@ def _missing(path: Path) -> bool:
     return False
 
 
+def _check_folder(folder: Path) -> None:
+    if not folder.name or folder.name.startswith("."):
+        raise IdentityDenied("Invalid gateway identity directory name")
+
+
 def _sibling_prefix(folder: Path, kind: str) -> str:
     return f".{folder.name}-{kind}-"
 
@@ -211,6 +216,30 @@ def _cleanup_failure(strict: bool) -> None:
     _log.warning("Could not remove previous gateway identity")
 
 
+def _make_writable(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    try:
+        path.chmod(0o700)
+        children = list(path.iterdir())
+    except OSError:
+        return
+    for child in children:
+        _make_writable(child)
+
+
+def _remove_tree(path: Path) -> None:
+    try:
+        rmtree(path)
+    except OSError:
+        _make_writable(path)
+        rmtree(path)
+
+
 def _clean_matching(folder: Path, kind: str, *, strict: bool) -> None:
     try:
         entries = _matching(folder, kind)
@@ -223,7 +252,7 @@ def _clean_matching(folder: Path, kind: str, *, strict: bool) -> None:
         try:
             info = path.lstat()
             if stat.S_ISDIR(info.st_mode):
-                rmtree(path)
+                _remove_tree(path)
             else:
                 path.unlink()
         except OSError:
@@ -264,6 +293,7 @@ def _load_and_clean_locked(folder: Path) -> GatewayIdentity:
 
 
 def load_gateway_identity(folder: Path) -> GatewayIdentity:
+    _check_folder(folder)
     with _locked_parent(folder.parent):
         return _load_and_clean_locked(folder)
 
@@ -287,6 +317,7 @@ def _staged_locked(folder: Path, *, days: int) -> Generator[tuple[Path, str]]:
 
 @contextmanager
 def _staged_identity(folder: Path, *, days: int) -> Generator[tuple[Path, str]]:
+    _check_folder(folder)
     if type(days) is not int or not 1 <= days <= 3650:
         raise IdentityDenied("Invalid identity lifetime")
     with _locked_parent(folder.parent):
@@ -315,6 +346,7 @@ def open_gateway_identity(
     folder: Path, *, required: Callable[[], bool]
 ) -> GatewayIdentity:
     """Load or create the identity atomically under one parent lock."""
+    _check_folder(folder)
     with _locked_parent(folder.parent):
         if _missing(folder):
             if _backups(folder) or required():
@@ -351,8 +383,6 @@ def rotate_gateway_identity(
     """Explicitly replace an existing identity and return its new pin."""
     with _staged_identity(folder, days=days) as (temporary, pin):
         if _missing(folder):
-            if not _backups(folder):
-                raise IdentityDenied("Gateway identity is missing")
             identity, synced = _install_staged(
                 temporary, folder, pin, "Could not rotate gateway identity"
             )

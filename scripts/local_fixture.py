@@ -2,16 +2,14 @@
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from hashlib import sha256
 from pathlib import Path
-from ssl import PEM_cert_to_DER_cert
 from threading import Event
 from time import monotonic, sleep
 
 from check_worker import POLICY, REPO, Record, provider, repository
 from local_core import prepare
 from test_cli_flow import URL, outpost
-from test_listeners import LOCAL
+from test_listeners import LOCAL, stored_identity
 from test_publication import REF, Remote
 
 from outpost.adapters.compute.docker import Docker
@@ -35,13 +33,12 @@ class Manual:
 def harness(root, compute, routes, daily, *, chat_routes=None, close=True, remote=None):
     path = root / "tasks.db"
     if remote is None:
-        owner, token, cert, key = prepare(root)
+        owner, token, cert, key, pin = prepare(root)
         remote = repository(root / "source", Remote)
     else:
         token = root / "owner-token"
         owner = read_token(token)
-        cert, key = root / "cert", root / "key"
-    pin = sha256(PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+        cert, key, pin = stored_identity(root)
     started = Future()
     stop = Event()
     backend = compute(lambda: (LOCAL, started.result()[1]), pin)

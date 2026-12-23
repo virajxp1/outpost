@@ -7,9 +7,7 @@ import signal
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
-from hashlib import sha256
 from pathlib import Path
-from ssl import PEM_cert_to_DER_cert
 from threading import Event
 
 from check_worker import repository
@@ -45,12 +43,12 @@ def prepare(root):
     path.touch(mode=0o600)
     path.write_text(token.get_secret_value() + "\n")
     TaskEngine(root / "tasks.db").set_daily_budget(500)
-    cert, key, _ = identity(root)
-    return token, path, cert, key
+    cert, key, pin = identity(root)
+    return token, path, cert, key, pin
 
 
 def main(root):
-    token, path, cert, key = prepare(root)
+    token, path, cert, key, pin = prepare(root)
     remote = repository(root / "source", Remote)
     started = Future()
     stop = Event()
@@ -58,7 +56,7 @@ def main(root):
         signal.signal(number, lambda *_: stop.set())
     compute = LocalCompute(
         lambda: (LOCAL, started.result(timeout=10)[1]),
-        sha256(PEM_cert_to_DER_cert(cert.read_text())).hexdigest(),
+        pin,
     )
     # Closing runs last, after the core stops, even if the core fails.
     with closing(compute), ThreadPoolExecutor(1) as pool:

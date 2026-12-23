@@ -9,7 +9,7 @@ from threading import Event
 import pytest
 from fastapi import FastAPI, Request
 
-from outpost.features.identity import create_gateway_identity
+from outpost.features.identity import create_gateway_identity, load_gateway_identity
 from outpost.listeners import pinned_request, serve
 
 LOCAL = "127.0.0.1"
@@ -24,10 +24,19 @@ class Loop:
         stop.wait(10)
 
 
+def _identity_folder(root: Path) -> Path:
+    return root / "identity-parent" / "identity"
+
+
 def identity(tmp_path: Path) -> tuple[Path, Path, str]:
-    parent = tmp_path / "identity-parent"
-    parent.mkdir(mode=0o700, exist_ok=True)
-    gateway = create_gateway_identity(parent / "identity", days=1)
+    folder = _identity_folder(tmp_path)
+    folder.parent.mkdir(mode=0o700, exist_ok=True)
+    gateway = create_gateway_identity(folder, days=1)
+    return gateway.cert, gateway.key, gateway.pin
+
+
+def stored_identity(tmp_path: Path) -> tuple[Path, Path, str]:
+    gateway = load_gateway_identity(_identity_folder(tmp_path))
     return gateway.cert, gateway.key, gateway.pin
 
 

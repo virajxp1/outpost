@@ -42,10 +42,10 @@ from outpost.kernel.validation import (
     GCP_ZONE,
     SESSION_ID,
     SESSION_PATTERN,
-    SLUG,
     TASK_NUMBER_PATTERN,
     pin_text,
     pins_match,
+    slug_text,
 )
 from outpost.private import (
     create_private_file,
@@ -203,9 +203,10 @@ def _host(value: object) -> str:
 
 
 def _model(value: object) -> str:
-    if type(value) is not str or not SLUG.fullmatch(value):
+    model = slug_text(value)
+    if model is None:
         raise CloudDenied("Invalid model name")
-    return value
+    return model
 
 
 def _values(
@@ -422,6 +423,27 @@ class CoreStorage:
         )
 
     @classmethod
+    def _recovery_layout(
+        cls, root: Path, *, require_mount: bool
+    ) -> tuple[Path, Path, Path, Path]:
+        if require_mount and not os.path.ismount(root):
+            raise CloudDenied("Core storage must be a mounted persistent disk")
+        _private_directory(
+            root, "Core storage must be an owner-only directory", create=False
+        )
+        resolved = root.resolve()
+        state = _storage_state(resolved)
+        if not state.database:
+            raise CloudDenied("Core database is missing from existing core storage")
+        mirrors = resolved / MIRRORS
+        _private_directory(
+            mirrors,
+            "Core mirror storage must be an owner-only directory",
+            create=True,
+        )
+        return resolved, resolved / DATABASE, mirrors, resolved / GATEWAY
+
+    @classmethod
     def rotate(
         cls,
         root: Path,
@@ -430,8 +452,8 @@ class CoreStorage:
         require_mount: bool = False,
     ) -> "CoreStorage":
         """Explicitly replace the gateway identity even when the old one is unusable."""
-        resolved, database, mirrors, gateway = cls._layout(
-            root, require_mount=require_mount, create=False
+        resolved, database, mirrors, gateway = cls._recovery_layout(
+            root, require_mount=require_mount
         )
         identity = _cloud_identity(lambda: rotate_gateway_identity(gateway, days=days))
         _ensure_marker(resolved)

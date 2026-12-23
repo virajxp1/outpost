@@ -22,6 +22,7 @@ from pydantic import (
     Field,
     SecretStr,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
@@ -39,7 +40,7 @@ from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import unique_fields
 from outpost.kernel.layout import DATABASE
 from outpost.kernel.tasks import MAX_INT32, Repository
-from outpost.kernel.validation import SLUG_ANCHORED
+from outpost.kernel.validation import slug_text
 from outpost.private import (
     create_private_file,
     private_directory,
@@ -76,11 +77,27 @@ class Settings(BaseModel):
     repository: Repository
     app_id: int = Field(gt=0)
     installation_id: int = Field(gt=0)
-    model: str = Field(pattern=SLUG_ANCHORED)
-    provider: str = Field(pattern=r"^[\w.-]+(/[\w.-]+)*$")
+    model: str = Field(min_length=1)
+    provider: str = Field(min_length=1)
     input_price: Amount
     output_price: Amount
     daily_cents: Amount
+
+    @field_validator("model")
+    @classmethod
+    def model_slug(cls, value: str) -> str:
+        parsed = slug_text(value, segments=2)
+        if parsed is None:
+            raise ValueError("invalid model")
+        return parsed
+
+    @field_validator("provider")
+    @classmethod
+    def provider_slug(cls, value: str) -> str:
+        parsed = slug_text(value, segments=None)
+        if parsed is None:
+            raise ValueError("invalid provider")
+        return parsed
 
     @model_validator(mode="after")
     def disposable(self) -> Self:
