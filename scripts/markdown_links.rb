@@ -36,21 +36,34 @@ module MarkdownLinks
         next
       end
 
-      if in_comment
-        next unless line.include?("-->")
-
-        in_comment = false
-        line = line.split("-->", 2)[1]
-      end
-
-      line = line.gsub(/<!--.*?-->/, "")
-      if line.include?("<!--")
-        line = line.split("<!--", 2)[0]
-        in_comment = true
-      end
+      line, in_comment = strip_comments(line, in_comment)
       line = line.gsub(/`+[^`]*`+/, "")
       lines << [line, number]
     end
     lines
+  end
+
+  def self.strip_comments(line, in_comment)
+    output = String.new
+    rest = line
+    loop do
+      if in_comment
+        closing = rest.index("-->")
+        break unless closing
+
+        rest = rest[(closing + 3)..-1] || ""
+        in_comment = false
+      else
+        opening = rest.index("<!--")
+        unless opening
+          output << rest
+          break
+        end
+        output << rest[0...opening]
+        rest = rest[(opening + 4)..-1] || ""
+        in_comment = true
+      end
+    end
+    [output, in_comment]
   end
 end
