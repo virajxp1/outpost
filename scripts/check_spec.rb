@@ -11,16 +11,12 @@ module ChangeSpec
   HEADINGS = ["What", "Why", ACCEPTANCE, "Out of scope"].freeze
 
   def self.validate(body)
+    text = body.to_s
+    hidden = MarkdownLinks.hidden_lines(text)
     sections = {}
     section = nil
-    fence = nil
-    body.to_s.gsub(/<!--.*?(?:-->|\z)/m, "").each_line do |line|
-      if fence
-        fence = nil if line.strip.start_with?(fence)
-        next
-      end
-      fence = line[/^ {0,3}(`{3,}|~{3,})/, 1]
-      next if fence
+    text.each_line.with_index(1) do |line, number|
+      next if hidden.include?(number)
 
       heading = line.match(/^##\s+(.+)/)
       if heading
@@ -52,7 +48,6 @@ module ChangeSpec
 end
 
 module SpecLinks
-  MISSING_SEPARATOR = "missing separator after requirement table header"
   PYTHON_TEST_DEFINITIONS = <<~'PY'.freeze
     import contextlib
     import io
@@ -112,13 +107,10 @@ module SpecLinks
     test_files = {}
     documents.each do |doc, _doc_name, _source, scan|
       scan.fetch(:links).each do |link|
-        path = MarkdownLinks.href_path(link.fetch("href"))
-        next unless path
+        resolved = resolve_test_link(doc, link.fetch("href"), root)
+        next unless resolved
 
-        relative = test_relative(doc, path, root)
-        next unless relative
-
-        file = root.join(relative)
+        _relative, file = resolved
         test_files[file.to_s] = file if file.file?
       end
     end
@@ -221,13 +213,10 @@ module SpecLinks
   def self.validate_link(
     label, href, doc, root, location, errors, contents, require_test_name:
   )
-    path = MarkdownLinks.href_path(href)
-    return nil unless path
+    resolved = resolve_test_link(doc, href, root)
+    return nil unless resolved
 
-    relative = test_relative(doc, path, root)
-    return nil unless relative
-
-    test_file = root.join(relative)
+    relative, test_file = resolved
     unless test_file.file?
       errors << "#{location}: missing test file #{relative} for '#{label}'"
       return relative
@@ -257,6 +246,16 @@ module SpecLinks
       cells[2].strip.downcase == "verification"
   end
 
+  def self.resolve_test_link(doc, href, root)
+    path = MarkdownLinks.href_path(href)
+    return nil unless path
+
+    relative = test_relative(doc, path, root)
+    return nil unless relative
+
+    [relative, root.join(relative)]
+  end
+
   def self.test_relative(doc, path, root)
     target = MarkdownLinks.resolve(doc, path)
     relative = target.relative_path_from(root).to_s
@@ -272,6 +271,10 @@ module SpecLinks
     contents[file.to_s] ||= File.read(file.to_s)
   end
 
+  def self.definition_key(file, contents)
+    "#{File.realpath(file.to_s)}:#{Digest::SHA256.hexdigest(content(file, contents))}"
+  end
+
   def self.preload_definitions(files, contents)
     return if files.empty?
 
@@ -281,10 +284,8 @@ module SpecLinks
       by_path[entry.fetch("path")] << entry.fetch("name")
     end
     files.each do |file|
-      source = content(file, contents)
-      digest = Digest::SHA256.hexdigest(source)
       real = File.realpath(file.to_s)
-      @definition_cache["#{real}:#{digest}"] = by_path[real].uniq
+      @definition_cache[definition_key(file, contents)] = by_path[real].uniq
     end
   end
 
@@ -300,11 +301,10 @@ module SpecLinks
   end
 
   def self.test_definitions(test_file, contents)
-    source = content(test_file, contents)
-    digest = Digest::SHA256.hexdigest(source)
+    key = definition_key(test_file, contents)
     real = File.realpath(test_file.to_s)
     @definition_cache ||= {}
-    @definition_cache["#{real}:#{digest}"] ||= begin
+    @definition_cache[key] ||= begin
       collect_definitions([test_file.to_s])
         .select { |entry| entry.fetch("path") == real }
         .map { |entry| entry.fetch("name") }

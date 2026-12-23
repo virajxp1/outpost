@@ -211,8 +211,8 @@ def test_ci_zero_skips_passes(monkeypatch: pytest.MonkeyPatch) -> None:
 def _run_probe_skip(
     env_value: str, *extra_args: str
 ) -> subprocess.CompletedProcess[str]:
-    root = Path(__file__).resolve().parent.parent
-    with tempfile.TemporaryDirectory(dir=str(root), prefix=".skip_policy_") as tmp:
+    tests_dir = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory(prefix="skip_policy_") as tmp:
         probe = Path(tmp) / "test_skip_probe.py"
         probe.write_text(
             "import pytest\n\n\n"
@@ -223,9 +223,21 @@ def _run_probe_skip(
         )
         env = os.environ.copy()
         env["CI"] = env_value
+        pythonpath = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            str(tests_dir) if not pythonpath else f"{tests_dir}{os.pathsep}{pythonpath}"
+        )
         return subprocess.run(
-            [sys.executable, "-m", "pytest", *extra_args, str(probe)],
-            cwd=root,
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-p",
+                "ci_skip_policy",
+                *extra_args,
+                str(probe),
+            ],
+            cwd=tmp,
             env=env,
             check=False,
             capture_output=True,

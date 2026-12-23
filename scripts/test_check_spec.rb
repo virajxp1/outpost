@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "fileutils"
+require "open3"
+require "rbconfig"
 require "tmpdir"
 
 require_relative "check_spec"
@@ -508,4 +510,99 @@ Dir.mktmpdir do |root|
   write_spec_tree(root, spec + ignored, tests)
   errors = SpecLinks.validate(root)
   abort "Accepted markdown examples: #{errors.join("; ")}" unless errors.empty?
+end
+
+check_spec_links(
+  "inline HTML separates test names in a verification link",
+  spec.sub(
+    "[test_one, test_two, test_three and test_async](../../tests/test_example.py#checks)"
+  ) { "[test_one<br>test_two](../../tests/test_example.py)" },
+  tests
+)
+check_spec_links(
+  "requirement table directly after a paragraph line",
+  "Notes:\n" + spec,
+  tests
+)
+
+Dir.mktmpdir do |root|
+  prose = "\nSee [first](../../tests/test_missing.py) and\n" \
+          "[second](../../tests/test_missing.py).\n"
+  document = spec + prose
+  write_spec_tree(root, document, tests)
+  errors = SpecLinks.validate(root)
+  first_line = document.lines.index { |line| line.include?("[first]") } + 1
+  second_line = document.lines.index { |line| line.include?("[second]") } + 1
+  expected = [
+    "docs/spec/example.md:#{first_line}: missing test file tests/test_missing.py",
+    "docs/spec/example.md:#{second_line}: missing test file tests/test_missing.py"
+  ]
+  abort "Wrong repeated-link errors: #{errors.inspect}" unless errors.length == 2
+  expected.each_with_index do |message, index|
+    abort "Wrong repeated-link errors: #{errors.inspect}" unless errors[index].include?(message)
+  end
+end
+
+Dir.mktmpdir do |root|
+  document = File.join(root, "docs/spec/example.md")
+  FileUtils.mkdir_p(File.dirname(document))
+  unicode_test = File.join(root, "tests/test_café.py")
+  FileUtils.mkdir_p(File.dirname(unicode_test))
+  File.write(unicode_test, "# EX-1\ndef test_café():\n    pass\n")
+  File.write(document, <<~MD)
+    | ID | Behavior | Verification |
+    | --- | --- | --- |
+    | EX-1 | Works. | [test_café](../../tests/test_café.py) |
+  MD
+  errors = SpecLinks.validate(root)
+  abort "Rejected non-ASCII test path: #{errors.join("; ")}" unless errors.empty?
+
+  File.delete(unicode_test)
+  space_test = File.join(root, "tests/test_space name.py")
+  File.write(space_test, "# EX-1\ndef test_space():\n    pass\n")
+  File.write(document, <<~MD)
+    | ID | Behavior | Verification |
+    | --- | --- | --- |
+    | EX-1 | Works. | [test_space](<../../tests/test_space name.py>) |
+  MD
+  errors = SpecLinks.validate(root)
+  abort "Rejected test path with a space: #{errors.join("; ")}" unless errors.empty?
+end
+
+Dir.mktmpdir do |root|
+  FileUtils.mkdir_p(File.join(root, ".github/ISSUE_TEMPLATE"))
+  %w[bug.yml change.yml].each do |name|
+    FileUtils.cp(
+      File.join(".github/ISSUE_TEMPLATE", name),
+      File.join(root, ".github/ISSUE_TEMPLATE", name)
+    )
+  end
+  FileUtils.mkdir_p(File.join(root, "docs"))
+  File.write(File.join(root, "docs/café.md"), "# Café\n")
+  File.write(File.join(root, "docs/with space.md"), "# Space\n")
+  File.write(
+    File.join(root, "docs/valid.md"),
+    "[café](caf%C3%A9.md) and [space](<with space.md>)\n"
+  )
+  File.write(
+    File.join(root, "docs/table.md"),
+    "| [missing](missing.md) | B | V |\n| --- | --- | --- |\n| X | Y | Z |\n"
+  )
+  abort "Cannot initialize test repository" unless system("git", "init", "-q", chdir: root)
+  abort "Cannot track test files" unless system("git", "add", ".", chdir: root)
+
+  script = File.expand_path("check.rb", __dir__)
+  output, status = Open3.capture2e(RbConfig.ruby, script, chdir: root)
+  unless !status.success? &&
+         output.include?("docs/table.md:1: missing tracked link target missing.md")
+    abort "Check script did not find table header link: #{output}"
+  end
+
+  File.write(
+    File.join(root, "docs/table.md"),
+    "| [present](valid.md) | B | V |\n| --- | --- | --- |\n| X | Y | Z |\n"
+  )
+  abort "Cannot track updated files" unless system("git", "add", ".", chdir: root)
+  output, status = Open3.capture2e(RbConfig.ruby, script, chdir: root)
+  abort "Check script rejected valid links: #{output}" unless status.success?
 end

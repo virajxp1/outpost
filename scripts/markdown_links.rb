@@ -3,6 +3,7 @@
 require "digest"
 require "json"
 require "pathname"
+require "uri"
 
 module MarkdownLinks
   PYTHON_SCAN = <<~'PY'.freeze
@@ -14,13 +15,31 @@ module MarkdownLinks
     text = sys.stdin.read()
     lines = text.splitlines()
     common_tokens = MarkdownIt("commonmark").parse(text)
-    paragraphs = []
+    paragraph_inlines = []
+    in_paragraph = False
     for token in common_tokens:
-        if token.type == "paragraph_open" and token.map:
-            paragraphs.append((token.map[0], token.map[1]))
+        if token.type == "paragraph_open":
+            in_paragraph = True
+        elif token.type == "paragraph_close":
+            in_paragraph = False
+        elif token.type == "inline" and in_paragraph and token.map:
+            paragraph_inlines.append(token)
 
     def table_allowed(header_index):
-        return not any(start < header_index < end for start, end in paragraphs)
+        header = " ".join(lines[header_index].split()) if header_index < len(lines) else ""
+        if not header:
+            return True
+        for token in paragraph_inlines:
+            start, end = token.map
+            if not start <= header_index < end:
+                continue
+            for child in token.children or []:
+                if child.type != "code_inline":
+                    continue
+                content = " ".join(child.content.split())
+                if header in content:
+                    return False
+        return True
 
     def token_text(tokens):
         parts = []
@@ -29,23 +48,35 @@ module MarkdownLinks
                 parts.append(token.content)
             elif token.type == "image":
                 parts.append(token_text(token.children) or (token.attrGet("alt") or ""))
-            elif token.type in ("softbreak", "hardbreak"):
+            elif token.type in ("softbreak", "hardbreak", "html_inline"):
                 parts.append(" ")
             elif token.children:
                 parts.append(token_text(token.children))
         return "".join(parts)
 
-    def find_line(start_line, end_line, href, label):
-        for index in range(max(0, start_line - 1), min(end_line, len(lines))):
-            if href and href in lines[index]:
-                return index + 1
-        for index in range(max(0, start_line - 1), min(end_line, len(lines))):
-            if label and label in lines[index]:
-                return index + 1
+    def image_info(token):
+        return token.attrGet("src") or "", token.attrGet("alt") or token_text(token.children)
+
+    def find_line(start_line, end_line, href, label, used):
+        first = max(0, start_line - 1)
+        last = min(end_line, len(lines))
+        for needle in (href, label):
+            if not needle:
+                continue
+            for index in range(first, last):
+                seen = used.get((index, needle), 0)
+                if lines[index].count(needle) > seen:
+                    used[(index, needle)] = seen + 1
+                    return index + 1
         return start_line
+
+    def add_link(found, used, start_line, end_line, label, href, cell):
+        line = find_line(start_line, end_line, href, label, used)
+        found.append({"line": line, "label": label, "href": href, "cell": cell})
 
     def collect_links(children, start_line, end_line, cell):
         found = []
+        used = {}
         index = 0
         while index < len(children):
             token = children[index]
@@ -58,24 +89,16 @@ module MarkdownLinks
                     child = children[end]
                     label_parts.append(token_text([child]))
                     if child.type == "image":
-                        src = child.attrGet("src") or ""
-                        alt = child.attrGet("alt") or token_text(child.children)
-                        nested.append((src, alt))
+                        nested.append(image_info(child))
                     end += 1
                 label = "".join(label_parts)
-                line = find_line(start_line, end_line, href, label)
-                found.append({"line": line, "label": label, "href": href, "cell": cell})
+                add_link(found, used, start_line, end_line, label, href, cell)
                 for src, alt in nested:
-                    nested_line = find_line(start_line, end_line, src, alt)
-                    found.append(
-                        {"line": nested_line, "label": alt, "href": src, "cell": cell}
-                    )
+                    add_link(found, used, start_line, end_line, alt, src, cell)
                 index = end + 1
             elif token.type == "image":
-                src = token.attrGet("src") or ""
-                alt = token.attrGet("alt") or token_text(token.children)
-                line = find_line(start_line, end_line, src, alt)
-                found.append({"line": line, "label": alt, "href": src, "cell": cell})
+                src, alt = image_info(token)
+                add_link(found, used, start_line, end_line, alt, src, cell)
                 index += 1
             else:
                 index += 1
@@ -84,12 +107,18 @@ module MarkdownLinks
     tables = []
     table_links = []
     accepted_ranges = []
+    hidden_lines = set()
     current = None
     section = None
     row = None
     row_links = []
     cell_index = -1
     for token in MarkdownIt("commonmark").enable("table").parse(text):
+        if token.map and (
+            token.type == "fence"
+            or (token.type == "html_block" and token.content.lstrip().startswith("<!--"))
+        ):
+            hidden_lines.update(range(token.map[0] + 1, token.map[1] + 1))
         if token.type == "table_open":
             current = {
                 "line": (token.map[0] + 1) if token.map else 1,
@@ -126,6 +155,7 @@ module MarkdownLinks
             if current is not False and row is not None:
                 if section == "head":
                     current["header"] = row["cells"]
+                    table_links.extend(row_links)
                 else:
                     current["rows"].append(row)
                     table_links.extend(row_links)
@@ -149,7 +179,15 @@ module MarkdownLinks
             collect_links(token.children or [], start + 1, end, None)
         )
     links.extend(table_links)
-    print(json.dumps({"tables": tables, "links": links}))
+    print(
+        json.dumps(
+            {
+                "tables": tables,
+                "links": links,
+                "hidden_lines": sorted(hidden_lines),
+            }
+        )
+    )
   PY
 
   def self.python_command
@@ -181,15 +219,24 @@ module MarkdownLinks
     @scan_cache[digest] ||= begin
       stdout = run_python(PYTHON_SCAN, stdin: source, error: "Cannot parse Markdown")
       data = JSON.parse(stdout)
-      { tables: data.fetch("tables"), links: data.fetch("links") }
+      {
+        tables: data.fetch("tables"),
+        links: data.fetch("links"),
+        hidden_lines: data.fetch("hidden_lines")
+      }
     end
+  end
+
+  def self.hidden_lines(text)
+    source = text.to_s
+    source.empty? ? [] : scan_document(source).fetch(:hidden_lines)
   end
 
   def self.href_path(href)
     return nil if href.match?(%r{\A(?:[a-zA-Z][\w+.-]*:|//|[?#])})
 
     path = href.split(/[?#]/, 2).first
-    path.nil? || path.empty? ? nil : path
+    path.nil? || path.empty? ? nil : URI::DEFAULT_PARSER.unescape(path)
   end
 
   def self.resolve(doc, path)
