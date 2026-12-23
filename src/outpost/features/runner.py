@@ -1,6 +1,7 @@
 """Single core queue driver. All external effects use trusted, bounded adapters."""
 
 import logging
+from collections.abc import Callable
 from threading import Event, Lock
 from typing import Protocol
 
@@ -49,9 +50,16 @@ class Backend(Compute, Protocol):
 
 
 class Runner:
-    def __init__(self, engine: TaskEngine, backend: Backend) -> None:
+    def __init__(
+        self,
+        engine: TaskEngine,
+        backend: Backend,
+        *,
+        after_sweep: Callable[[], None] | None = None,
+    ) -> None:
         self.engine = engine
         self.backend = backend
+        self._after_sweep = after_sweep
         self._lock = Lock()
         engine.restart()
 
@@ -62,18 +70,23 @@ class Runner:
 
     def tick(self) -> None:
         with self._lock:
-            self.engine.sweep()
+            swept = bool(self.engine.sweep())
+        if swept and self._after_sweep is not None:
+            self._after_sweep()
+        with self._lock:
             self._failed_starts()
             self._exits()
             self._publish()
+            task: Task | None = None
             try:
                 task = self.engine.claim(managed=True)
             except OSError:
                 _log.warning("Admission unavailable, retrying next tick")
-                return
             if task is not None:
                 self._launch(task)
                 self._exits()
+        if self._after_sweep is not None:
+            self._after_sweep()
 
     def _launch(self, task: Task) -> None:
         job = assignment(task)

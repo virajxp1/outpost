@@ -20,6 +20,12 @@ from outpost.adapters.github import (
     RepositoryDenied,
 )
 from outpost.adapters.openrouter import OpenRouter
+from outpost.features.access import (
+    AccessDenied,
+    AccessRequest,
+    PrivateAccess,
+    claims_identity,
+)
 from outpost.features.bundles import (
     MAX_BASE_BYTES,
     MAX_COMMITS,
@@ -35,7 +41,13 @@ from outpost.features.runner import Compute, Runner
 from outpost.features.tasks import SessionDenied, TaskEngine, TaskNotFound
 from outpost.kernel.owner import owner_key
 from outpost.kernel.routes import TASK_PREFIX
-from outpost.kernel.tasks import Signal, TaskConflict, TaskRequest, TaskView
+from outpost.kernel.tasks import (
+    ACTIVE_STATES,
+    Signal,
+    TaskConflict,
+    TaskRequest,
+    TaskView,
+)
 
 RECEIVE_SECONDS = 30
 _JSON_LIMIT = 65536
@@ -93,6 +105,7 @@ def _surface() -> FastAPI:
     async def denied(request: Request, exc: Exception) -> Response:
         return Response(status_code=401)
 
+    @app.exception_handler(AccessDenied)
     @app.exception_handler(RepositoryDenied)
     @app.exception_handler(ModelRefused)
     async def refused(request: Request, exc: Exception) -> Response:
@@ -156,6 +169,20 @@ class _Backend:
         return self.publisher.publish(work)
 
 
+def _peer(request: Request) -> str:
+    return request.client.host if request.client is not None else ""
+
+
+def _worker_identity_guard(app: FastAPI) -> None:
+    @app.middleware("http")
+    async def reject_worker_identity(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if claims_identity(request.headers):
+            return Response(status_code=403)
+        return await call_next(request)
+
+
 class Core:
     def __init__(
         self,
@@ -167,11 +194,13 @@ class Core:
         routes: Mapping[str, Route],
         *,
         chat_routes: Mapping[str, OpenRouter] | None = None,
+        access: PrivateAccess | None = None,
     ) -> None:
         key = owner_key(owner_token)
         path = path.resolve()
         self.owner = _surface()
         self.worker = _surface()
+        _worker_identity_guard(self.worker)
 
         installation = Installation(path, github)
 
@@ -181,63 +210,185 @@ class Core:
                 return policy.check(app, policy.owner, task.repository, published).sha
 
         engine = TaskEngine(path, capacity=1, admit=_admission(approve))
+        if access is not None:
+            access.bind(engine)
+        self.access = access
         self.publisher = Publisher(engine, policy, installation)
-        self.runner = Runner(engine, _Backend(compute, self.publisher))
+        backend = _Backend(compute, self.publisher)
+        self.runner = Runner(
+            engine,
+            backend,
+            after_sweep=access.reap if access is not None else None,
+        )
         gateway = Gateway(engine, routes, chat_routes=chat_routes)
 
-        _owner_routes(self.owner, engine, key, approve)
+        _owner_routes(self.owner, engine, key, approve, access)
 
         prefix = TASK_PREFIX
 
         @self.worker.get(prefix + "base")
         def base(number: int, session: str, request: Request) -> Response:
-            token = _bearer(request)
-            engine.check_worker(number, session, token)
-            assigned = engine.assignment(number)
-            if assigned is None or assigned.repository != policy.repository:
-                raise SessionDenied
-            with TemporaryDirectory(dir=path.parent) as root:
-                with installation.access() as app:
-                    mirror = policy.prepare(
-                        app,
-                        policy.owner,
-                        assigned.repository,
-                        Path(root),
-                        engine.published(assigned.repository),
+            try:
+                token = _bearer(request)
+                engine.check_worker(number, session, token)
+                assigned = engine.assignment(number)
+                if assigned is None or assigned.repository != policy.repository:
+                    raise SessionDenied
+                with TemporaryDirectory(dir=path.parent) as root:
+                    with installation.access() as app:
+                        mirror = policy.prepare(
+                            app,
+                            policy.owner,
+                            assigned.repository,
+                            Path(root),
+                            engine.published(assigned.repository),
+                        )
+                    if mirror.base.sha != assigned.base:
+                        raise RepositoryDenied
+                    data = export_base(
+                        mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES
                     )
-                if mirror.base.sha != assigned.base:
-                    raise RepositoryDenied
-                data = export_base(mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES)
-            engine.check_worker(number, session, token)
-            return Response(
-                data,
-                media_type="application/octet-stream",
-                headers={"Cache-Control": "no-store"},
-            )
+                engine.check_worker(number, session, token)
+                return Response(
+                    data,
+                    media_type="application/octet-stream",
+                    headers={"Cache-Control": "no-store"},
+                )
+            except SessionDenied:
+                if access is not None:
+                    access.reap()
+                raise
 
-        _worker_posts(self.worker, engine, gateway, prefix)
+        _worker_posts(self.worker, engine, gateway, prefix, access)
+
+
+def _owner_only(request: Request, key: str) -> None:
+    if not compare_digest(_bearer(request), key):
+        raise HTTPException(401)
+
+
+def _trusted_boundary(app: FastAPI, access: PrivateAccess) -> None:
+    @app.middleware("http")
+    async def trusted_owner_boundary(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if claims_identity(request.headers):
+            try:
+                request.state.owner = access.verify(
+                    request.headers, peer=_peer(request), surface="owner"
+                )
+            except AccessDenied:
+                return Response(status_code=403)
+        return await call_next(request)
+
+
+def _boundary_owner(request: Request, access: PrivateAccess) -> str:
+    owner: object = getattr(request.state, "owner", None)
+    if type(owner) is str:
+        return owner
+    verified = access.verify(request.headers, peer=_peer(request), surface="owner")
+    request.state.owner = verified
+    return verified
+
+
+def _access_routes(
+    app: FastAPI, key: str, access: PrivateAccess, engine: TaskEngine
+) -> None:
+    @app.get("/tasks/{number:int}/access/session")
+    def active_session(number: int, request: Request) -> dict[str, str]:
+        _boundary_owner(request, access)
+        _owner_only(request, key)
+        task = engine.get(number)
+        if task.state not in ACTIVE_STATES or task.session_id is None:
+            raise TaskConflict("no active session")
+        return {"session": task.session_id}
+
+    @app.post("/tasks/{number:int}/sessions/{session}/access", status_code=201)
+    async def open_access(
+        number: int, session: str, request: Request
+    ) -> dict[str, object]:
+        owner = _boundary_owner(request, access)
+        _owner_only(request, key)
+        try:
+            payload = AccessRequest.model_validate_json(
+                await _body(request, _JSON_LIMIT)
+            )
+        except ValidationError:
+            raise HTTPException(422) from None
+        grant = await run_in_threadpool(
+            access.open_verified,
+            owner,
+            number=number,
+            session=session,
+            request=payload,
+        )
+        return {
+            "connection": grant.connection,
+            "kind": grant.kind.value,
+            "port": grant.port,
+        }
+
+    @app.get("/tasks/{number:int}/sessions/{session}/access/{connection}")
+    def check_access(
+        number: int, session: str, connection: str, request: Request
+    ) -> dict[str, bool]:
+        owner = _boundary_owner(request, access)
+        _owner_only(request, key)
+        access.check_verified(
+            owner,
+            number=number,
+            session=session,
+            connection=connection,
+        )
+        return {"connected": True}
+
+    @app.delete(
+        "/tasks/{number:int}/sessions/{session}/access/{connection}",
+        status_code=204,
+    )
+    def close_access(
+        number: int, session: str, connection: str, request: Request
+    ) -> Response:
+        owner = _boundary_owner(request, access)
+        _owner_only(request, key)
+        access.disconnect_verified(
+            owner,
+            number=number,
+            session=session,
+            connection=connection,
+        )
+        return Response(status_code=204)
 
 
 def _owner_routes(
-    app: FastAPI, engine: TaskEngine, key: str, approve: Callable[[TaskRequest], str]
+    app: FastAPI,
+    engine: TaskEngine,
+    key: str,
+    approve: Callable[[TaskRequest], str],
+    access: PrivateAccess | None = None,
 ) -> None:
-    def owner_only(request: Request) -> None:
-        if not compare_digest(_bearer(request), key):
-            raise HTTPException(401)
+    if access is not None:
+        _trusted_boundary(app, access)
 
     @app.get("/tasks/{number:int}")
     def status(number: int, request: Request) -> TaskView:
-        owner_only(request)
+        _owner_only(request, key)
         return engine.get(number).view
 
     @app.post("/tasks/{number:int}/cancel")
     def cancel(number: int, request: Request) -> TaskView:
-        owner_only(request)
-        return engine.cancel(number).view
+        _owner_only(request, key)
+        view = engine.cancel(number).view
+        if access is not None:
+            access.revoke_task(number)
+        return view
+
+    if access is not None:
+        _access_routes(app, key, access, engine)
 
     @app.post("/tasks", status_code=201)
     async def submit(request: Request) -> dict[str, int]:
-        owner_only(request)
+        _owner_only(request, key)
         try:
             task = TaskRequest.model_validate_json(await _body(request, _JSON_LIMIT))
         except ValidationError:
@@ -248,48 +399,64 @@ def _owner_routes(
 
 
 def _worker_posts(
-    app: FastAPI, engine: TaskEngine, gateway: Gateway, prefix: str
+    app: FastAPI,
+    engine: TaskEngine,
+    gateway: Gateway,
+    prefix: str,
+    access: PrivateAccess | None = None,
 ) -> None:
+    async def reap() -> None:
+        if access is not None:
+            await run_in_threadpool(access.reap)
+
     @app.post(prefix + "{action}")
     async def dispatch(
         number: int, session: str, action: str, request: Request
     ) -> dict[str, str]:
-        limits = {
-            "ready": 0,
-            "heartbeat": 0,
-            "model": _JSON_LIMIT,
-            "checkpoint": MAX_BASE_BYTES,
-            "result": MAX_BASE_BYTES,
-        }
-        if action not in limits:
-            raise HTTPException(404)
-        token = _bearer(request)
-        args = (number, session, token)
-        await run_in_threadpool(engine.check_worker, *args)
-        if action in ("checkpoint", "result"):
-            save = (
-                engine.save_checkpoint if action == "checkpoint" else engine.accept_work
-            )
-            with TemporaryFile(buffering=0) as stream:
-                await _receive(request, stream, limits[action])
-                stream.seek(0)
-                task = await run_in_threadpool(
-                    save,
-                    *args,
-                    stream,
-                    max_bytes=MAX_BASE_BYTES,
-                    max_commits=MAX_COMMITS,
+        try:
+            limits = {
+                "ready": 0,
+                "heartbeat": 0,
+                "model": _JSON_LIMIT,
+                "checkpoint": MAX_BASE_BYTES,
+                "result": MAX_BASE_BYTES,
+            }
+            if action not in limits:
+                raise HTTPException(404)
+            token = _bearer(request)
+            args = (number, session, token)
+            await run_in_threadpool(engine.check_worker, *args)
+            if action in ("checkpoint", "result"):
+                save = (
+                    engine.save_checkpoint
+                    if action == "checkpoint"
+                    else engine.accept_work
                 )
-                return {"state": task.state}
-        data = await _body(request, limits[action])
-        if action == "model":
-            try:
-                payload: object = json.loads(data)
-            except (ValueError, RecursionError):
-                raise HTTPException(422) from None
-            text = await run_in_threadpool(gateway.complete, *args, payload)
-            return {"text": text}
-        state = await run_in_threadpool(
-            engine.worker_contact, *args, Signal[action.upper()]
-        )
-        return {"state": state}
+                with TemporaryFile(buffering=0) as stream:
+                    await _receive(request, stream, limits[action])
+                    stream.seek(0)
+                    task = await run_in_threadpool(
+                        save,
+                        *args,
+                        stream,
+                        max_bytes=MAX_BASE_BYTES,
+                        max_commits=MAX_COMMITS,
+                    )
+                    if action == "result":
+                        await reap()
+                    return {"state": task.state}
+            data = await _body(request, limits[action])
+            if action == "model":
+                try:
+                    payload: object = json.loads(data)
+                except (ValueError, RecursionError):
+                    raise HTTPException(422) from None
+                text = await run_in_threadpool(gateway.complete, *args, payload)
+                return {"text": text}
+            state = await run_in_threadpool(
+                engine.worker_contact, *args, Signal[action.upper()]
+            )
+            return {"state": state}
+        except (SessionDenied, TaskConflict, ModelRefused):
+            await reap()
+            raise
