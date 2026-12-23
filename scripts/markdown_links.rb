@@ -15,9 +15,12 @@ module MarkdownLinks
           if parsed
             url, close = parsed
             path = url.split(/[?#]/, 2).first
+            label = line[(i + 1)...label_end]
+            label_mask = code_masked[(i + 1)...label_end].to_s
+            links.concat(live_links(label, label_mask))
             unless url.match?(%r{\A(?:[a-zA-Z][\w+.-]*:|//|[?#])}) ||
                    path.nil? || path.empty?
-              links << [line[(i + 1)...label_end], url, path]
+              links << [label, url, path]
             end
             i = close + 1
             next
@@ -30,23 +33,22 @@ module MarkdownLinks
   end
 
   def self.link_syntax_errors(line, code_masked)
-    errors = []
-    i = 0
-    while i < line.length
-      if line[i] == "]" && !escaped?(line, i) && code_masked[i] != " "
-        j = i + 1
-        j += 1 while j < line.length && (line[j] == " " || line[j] == "\t")
-        if j < line.length && line[j] == "[" && code_masked[j] != " "
-          errors << "reference-style links are not supported"
-          return errors
-        end
-      end
-      i += 1
+    return ["reference link definitions are not supported"] if code_masked.match?(/\A\s{0,3}\[[^\]]+\]:\s*\S/)
+
+    []
+  end
+
+  def self.scan_document(text)
+    live_lines(text).map do |line, comment_masked, code_masked, number|
+      [
+        line,
+        comment_masked,
+        code_masked,
+        number,
+        link_syntax_errors(line, code_masked),
+        live_links(line, code_masked)
+      ]
     end
-    if code_masked.match?(/\A\s{0,3}\[[^\]]+\]:\s*\S/)
-      errors << "reference link definitions are not supported"
-    end
-    errors
   end
 
   def self.label_end_index(line, code_masked, start)
@@ -241,6 +243,7 @@ module MarkdownLinks
     code_run = nil
     indented_code = false
     previous_blank = true
+    list_context = false
     raw_lines.each_with_index do |line, index|
       number = index + 1
       marker = fence_marker(line)
@@ -280,13 +283,23 @@ module MarkdownLinks
 
           previous_blank = true
         else
+          list_marker = line.match?(/\A\s*(?:[-+*]|\d+[.)])\s+/)
           indented = line.start_with?("    ", "\t")
-          if indented && (indented_code || previous_blank)
+          if list_marker
+            list_context = true
+            indented_code = false
+            previous_blank = false
+          elsif list_context && (indented || line.match?(/\A[ \t]/))
+            indented_code = false
+            previous_blank = false
+          elsif indented && (indented_code || previous_blank)
             indented_code = true
             next
+          else
+            indented_code = false
+            previous_blank = false
+            list_context = false
           end
-          indented_code = false
-          previous_blank = false
         end
       end
 

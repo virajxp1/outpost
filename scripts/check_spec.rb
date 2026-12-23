@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "digest"
 require "json"
 require "pathname"
 
@@ -47,37 +48,74 @@ module ChangeSpec
 end
 
 module SpecLinks
+  MISSING_SEPARATOR = "missing separator after requirement table header"
+  PYTHON_TEST_DEFINITIONS = <<~'PY'.freeze
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--collect-only",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            sys.argv[1],
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode not in (0, 5):
+        sys.stderr.write(result.stdout + result.stderr)
+        raise SystemExit(result.returncode)
+    for line in result.stdout.splitlines():
+        if "::" not in line:
+            continue
+        name = line.rsplit("::", 1)[-1].split("[", 1)[0]
+        print(name)
+  PY
+
   def self.validate(root)
     root = Pathname.new(root)
     contents = {}
-    definitions = {}
     Dir.glob(root.join("docs/spec/**/*.md").to_s).sort.flat_map do |file|
       doc = Pathname.new(file)
       doc_name = doc.relative_path_from(root).to_s
       next [] if doc_name == "docs/spec/README.md"
 
-      validate_document(doc, doc_name, root, contents, definitions)
+      validate_document(doc, doc_name, root, contents)
     end
   end
 
-  def self.validate_document(doc, doc_name, root, contents, definitions)
-    lines = MarkdownLinks.live_lines(File.read(doc.to_s))
+  def self.validate_document(doc, doc_name, root, contents)
     errors = []
     requirement_table = false
     header_pending = false
-    table_declared = false
-    table_rows = false
-    lines.each do |line, comment_masked, code_masked, number|
+    header_location = nil
+    table_location = nil
+    current_table_rows = false
+    any_table = false
+    close_table = lambda do
+      if requirement_table && !current_table_rows
+        errors << "#{table_location}: requirement table has no rows"
+      end
+      requirement_table = false
+      current_table_rows = false
+    end
+
+    MarkdownLinks.scan_document(File.read(doc.to_s)).each do |line, comment_masked, code_masked, number, syntax_errors, links|
       location = "#{doc_name}:#{number}"
-      MarkdownLinks.link_syntax_errors(line, code_masked).each do |message|
+      syntax_errors.each do |message|
         errors << "#{location}: #{message}"
       end
       if comment_masked.strip.empty?
         if header_pending
-          errors << "#{location}: missing separator after requirement table header"
+          errors << "#{location}: #{MISSING_SEPARATOR}"
           header_pending = false
         end
-        requirement_table = false
+        close_table.call
         next
       end
 
@@ -87,54 +125,50 @@ module SpecLinks
         header_pending = false
         if MarkdownLinks.separator_row?(comment_cells) && cells.length == 3
           requirement_table = true
-          table_declared = true
+          current_table_rows = false
+          any_table = true
+          table_location = header_location
           next
         else
-          errors << "#{location}: missing separator after requirement table header"
+          errors << "#{location}: #{MISSING_SEPARATOR}"
         end
       end
       if requirement_header?(comment_cells)
+        close_table.call
         header_pending = true
-        requirement_table = false
+        header_location = location
         next
       end
-      if requirement_table && !comment_masked.include?("|")
-        requirement_table = false
-      end
+      close_table.call if requirement_table && !comment_masked.include?("|")
 
       if requirement_table
-        table_rows = true
-        validate_requirement_row(cells, comment_cells, doc, root, location, errors, contents, definitions)
+        current_table_rows = true
+        validate_requirement_row(cells, comment_cells, doc, root, location, errors, contents)
       else
-        MarkdownLinks.live_links(line, code_masked).each do |label, _url, path|
+        links.each do |label, _url, path|
           validate_link(
-            label, path, doc, root, location, errors, contents, definitions,
+            label, path, doc, root, location, errors, contents,
             require_test_name: false
           )
         end
       end
     end
-    errors << "#{doc_name}: missing separator after requirement table header" if header_pending
-    if !table_rows
-      if table_declared
-        errors << "#{doc_name}: requirement table has no rows"
-      else
-        errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns"
-      end
+    errors << "#{header_location}: #{MISSING_SEPARATOR}" if header_pending
+    close_table.call
+    unless any_table
+      errors << "#{doc_name}: no requirement table with ID, Behavior and Verification columns"
     end
     errors
   end
 
-  def self.validate_requirement_row(
-    cells, comment_cells, doc, root, location, errors, contents, definitions
-  )
+  def self.validate_requirement_row(cells, comment_cells, doc, root, location, errors, contents)
     verification_paths = []
     resolved = cells.each_with_index.map do |(raw, _comment, code_mask), index|
       links = MarkdownLinks.live_links(raw, code_mask)
       verification_paths = links.map { |_label, _url, path| path } if index == 2
       links.map do |label, _url, path|
         validate_link(
-          label, path, doc, root, location, errors, contents, definitions,
+          label, path, doc, root, location, errors, contents,
           require_test_name: index == 2
         )
       end.compact
@@ -170,10 +204,7 @@ module SpecLinks
     end
   end
 
-  def self.validate_link(
-    label, path, doc, root, location, errors, contents, definitions,
-    require_test_name:
-  )
+  def self.validate_link(label, path, doc, root, location, errors, contents, require_test_name:)
     relative = test_relative(doc, path, root)
     return nil unless relative
 
@@ -182,14 +213,15 @@ module SpecLinks
       errors << "#{location}: missing test file #{relative} for '#{label}'"
       return relative
     end
+    return relative unless require_test_name
 
     names = label.scan(/(?<![\p{L}\p{N}_])test_[\p{L}\p{N}_]+/).uniq
-    if require_test_name && names.empty?
+    if names.empty?
       errors << "#{location}: #{relative} link '#{label}' names no test"
       return relative
     end
 
-    definitions_list = test_definitions(test_file, contents, definitions)
+    definitions_list = test_definitions(test_file, contents)
     names.each do |name|
       next if definitions_list.include?(name)
 
@@ -220,61 +252,6 @@ module SpecLinks
     contents[file.to_s] ||= File.read(file.to_s)
   end
 
-  PYTHON_TEST_DEFINITIONS = <<~'PY'.freeze
-    import ast
-    import sys
-
-    def collect(nodes):
-        names = []
-        for node in nodes:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if node.name.startswith("test_"):
-                    names.append(node.name)
-            elif isinstance(node, ast.ClassDef):
-                bases = [
-                    base.id if isinstance(base, ast.Name) else getattr(base, "attr", "")
-                    for base in node.bases
-                ]
-                is_unittest = any(base.endswith("TestCase") for base in bases)
-                methods = [
-                    child
-                    for child in node.body
-                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-                ]
-                has_init = any(method.name == "__init__" for method in methods)
-                if is_unittest or (node.name.startswith("Test") and not has_init):
-                    for method in methods:
-                        if method.name.startswith("test_"):
-                            names.append(method.name)
-            elif isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    name = alias.asname or alias.name
-                    if name.startswith("test_"):
-                        names.append(name)
-            elif isinstance(
-                node,
-                (
-                    ast.If,
-                    ast.For,
-                    ast.AsyncFor,
-                    ast.While,
-                    ast.With,
-                    ast.AsyncWith,
-                    ast.Try,
-                    ast.Match,
-                ),
-            ):
-                names.extend(collect(node.body))
-                names.extend(collect(getattr(node, "orelse", [])))
-                for handler in getattr(node, "handlers", []):
-                    names.extend(collect(handler.body))
-                names.extend(collect(getattr(node, "finalbody", [])))
-        return names
-
-    for name in dict.fromkeys(collect(ast.parse(sys.stdin.read()).body)):
-        print(name)
-  PY
-
   def self.python_command
     @python_command ||= begin
       venv = File.expand_path("../.venv/bin/python", __dir__)
@@ -286,17 +263,17 @@ module SpecLinks
     end
   end
 
-  def self.test_definitions(test_file, contents, definitions)
-    key = test_file.to_s
-    definitions[key] ||= begin
-      stdout = IO.popen(python_command + ["-c", PYTHON_TEST_DEFINITIONS], "r+") do |io|
-        io.write(content(test_file, contents))
-        io.close_write
-        io.read
-      end
-      abort "Cannot list tests in #{key}" unless $?.success?
+  def self.test_definitions(test_file, contents)
+    source = content(test_file, contents)
+    digest = Digest::SHA256.hexdigest(source)
+    @definition_cache ||= {}
+    @definition_cache[digest] ||= begin
+      stdout = IO.popen(
+        python_command + ["-c", PYTHON_TEST_DEFINITIONS, test_file.to_s], "r", &:read
+      )
+      abort "Cannot list tests in #{test_file}" unless $?.success?
 
-      stdout.lines.map(&:strip).reject(&:empty?)
+      stdout.lines.map(&:strip).reject(&:empty?).uniq
     end
   end
 

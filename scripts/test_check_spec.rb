@@ -310,16 +310,41 @@ check_spec_links(
   "missing test file tests/test_missing.py"
 )
 check_spec_links(
-  "reference-style link rejected",
-  spec + "\n[text][ref]\n",
-  tests,
-  "reference-style links are not supported"
+  "matrix bracket notation",
+  spec + "\nUse matrix[i][j] in prose.\n",
+  tests
 )
 check_spec_links(
   "reference definition rejected",
   spec + "\n[ref]: missing.md\n",
   tests,
   "reference link definitions are not supported"
+)
+check_spec_links(
+  "prose link naming a test-like helper",
+  spec + "\nSee [test_fixtures helpers](../../tests/test_example.py).\n",
+  tests
+)
+check_spec_links(
+  "nested link inside label",
+  spec + "\n[![alt](../../tests/test_missing_inner.py)](../../tests/test_missing_outer.py)\n",
+  tests,
+  [
+    "missing test file tests/test_missing_inner.py",
+    "missing test file tests/test_missing_outer.py"
+  ]
+)
+check_spec_links(
+  "list item second paragraph",
+  spec + "\n- Item\n\n    [broken](../../tests/test_missing.py)\n",
+  tests,
+  "missing test file tests/test_missing.py"
+)
+check_spec_links(
+  "empty table before valid table",
+  "| ID | Behavior | Verification |\n| --- | --- | --- |\n\n" + spec,
+  tests,
+  "requirement table has no rows"
 )
 check_spec_links(
   "unittest subclass test",
@@ -329,12 +354,27 @@ check_spec_links(
 check_spec_links(
   "imported test function",
   spec.sub("[test_four](../../tests/test_example.py)") { "[test_imported](../../tests/test_example.py)" },
-  tests + "\n\nfrom helpers import test_imported\n"
+  tests + "\n\nfrom os.path import isfile as test_imported\n"
+)
+check_spec_links(
+  "aliased test function",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_alias](../../tests/test_example.py)" },
+  tests + "\n\ntest_alias = test_four\n"
+)
+check_spec_links(
+  "inherited test method",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_inherited](../../tests/test_example.py)" },
+  tests + "\n\nclass Base:\n    def test_inherited(self):\n        pass\n\nclass TestChild(Base):\n    pass\n"
 )
 check_spec_links(
   "conditional test function",
   spec.sub("[test_four](../../tests/test_example.py)") { "[test_conditional](../../tests/test_example.py)" },
   tests + "\n\nif True:\n    def test_conditional():\n        pass\n"
+)
+check_spec_links(
+  "match case test function",
+  spec.sub("[test_four](../../tests/test_example.py)") { "[test_match_case](../../tests/test_example.py)" },
+  tests + "\n\nmatch 1:\n    case 1:\n        def test_match_case():\n            pass\n"
 )
 check_spec_links(
   "non-ASCII test name",
