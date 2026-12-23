@@ -38,6 +38,6 @@ dev = [
 select = ["E", "F", "I", "B", "UP", "C901", "PLR0912", "PLR0915"]
 
 [tool.basedpyright]
-include = ["src", "tests"]
+include = ["src", "tests", "conftest.py"]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"

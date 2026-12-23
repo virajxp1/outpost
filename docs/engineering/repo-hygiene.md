@@ -18,11 +18,12 @@ covers the following cases.
   headings and evidence table. Fill in What, Why and Out of scope. Give every
   criterion a result in the second column. Escape literal table pipes with
   a backslash. To check a draft locally, run `PR_BODY_FILE=path/to/draft.md make check`.
-  The same script checks that every requirement's verification cell links test
-  files that each mention its ID anywhere in the file, and that each test named
-  in a `docs/spec/` verification link exists in the linked test file. It parses
-  Markdown (including code blocks, comments and reference links) and reuses the
-  project's already-locked `markdown-it-py` dependency.
+  The same script checks that every local link target exists, that every
+  requirement's verification cell links test files that each mention its ID
+  anywhere in the file, and that each test named in a `docs/spec/` verification
+  link exists in the linked test file. It parses Markdown (including code
+  blocks, comments and reference links) and reuses the project's already-locked
+  `markdown-it-py` dependency.
   [Tests](../../scripts/test_check_spec.rb) cover valid and drifted spec links.
 - In CI, `pytest` fails when any test is skipped, xfailed, xpassed or a module
   is skipped at collection, unless its pytest node id is listed with a one-line

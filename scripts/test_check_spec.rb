@@ -25,7 +25,15 @@ valid = template.sub("## What\n", "## What\nCheck the proposed change.\n")
   "inline code comment marker" => valid.sub("Check the proposed change.", "Keep `<!--` literal."),
   "escaped comment marker" => valid.sub("External links.", "Literal \\<!-- marker."),
   "duplicate heading keeps content" => valid.sub("## Out of scope\n", "## Why\n\n## Out of scope\n"),
-  "comment marker in criterion" => valid.sub("Reject blanks", "`<!--` ok")
+  "comment marker in criterion" => valid.sub("Reject blanks", "`<!--` ok"),
+  "unclosed comment in tilde fence" => valid.sub(
+    "External links.",
+    "External links.\n~~~html\n<!-- unclosed\n~~~"
+  ),
+  "unclosed comment in backtick fence" => valid.sub(
+    "External links.",
+    "External links.\n```html\n\n<!-- unclosed\n```"
+  )
 }.each do |name, body|
   abort "Rejected #{name}" unless ChangeSpec.validate(body).empty?
 end
@@ -263,6 +271,15 @@ check_spec_links(
   "missing link target missing\u0000.md for 'fixture'"
 )
 check_spec_links(
+  "root-relative link target",
+  spec.sub(
+    "../../tests/fixtures/example/Dockerfile",
+    "/docs/foo.md"
+  ),
+  tests,
+  "missing link target /docs/foo.md for 'fixture'"
+)
+check_spec_links(
   "raw pipe inside a code span",
   spec.sub(
     "| EX-2 | Links a [fixture](../../tests/fixtures/example/Dockerfile). | [test_four](../../tests/test_example.py) |",
@@ -318,6 +335,18 @@ check_spec_links(
   ),
   tests
 )
+Dir.mktmpdir do |root|
+  other_test = File.join(root, "tests/test_other.py")
+  FileUtils.mkdir_p(File.dirname(other_test))
+  File.write(other_test, "def test_other():\n    pass\n")
+  write_spec_tree(root, spec.sub(
+    "[test_four](../../tests/test_example.py)",
+    "[test_four](../../tests/test_example.py), [other tests](../../tests/test_other.py)"
+  ), tests)
+  errors = SpecLinks.validate(root)
+  expected = "requirement EX-2 is not mentioned in tests/test_other.py"
+  abort "Accepted unmentioned second test file: #{errors.inspect}" unless errors.any? { |error| error.include?(expected) }
+end
 check_spec_links(
   "verification link without a test name",
   spec.sub("[test_four](../../tests/test_example.py)") { "[see](../../tests/test_example.py)" },
@@ -504,9 +533,10 @@ check_spec_links(
 check_spec_links(
   "test names without underscores",
   spec.sub("[test_four](../../tests/test_example.py)") do
-    "[test1 and testVersion](../../tests/test_example.py)"
+    "[test1, testVersion, testfoo and test](../../tests/test_example.py)"
   end,
-  tests + "\n\ndef test1():\n    pass\n\n\ndef testVersion():\n    pass\n"
+  tests + "\n\ndef test1():\n    pass\n\n\ndef testVersion():\n    pass\n" \
+          "\n\ndef testfoo():\n    pass\n\n\ndef test():\n    pass\n"
 )
 check_spec_links(
   "unmatched backticks across table rows",
@@ -547,6 +577,13 @@ check_spec_links(
   spec + "\nUse `example\n| ID | Behavior | Verification |\n| --- | --- | --- |\n" \
          "| OLD-1 | Old | None |\nend` in prose with a | b | c\n",
   tests
+)
+check_spec_links(
+  "multiline code span ending on table row line",
+  "Notes: `example\n| ID | Behavior | Verification |\n| --- | --- | --- |\n" \
+  "| OLD-1 | Old | [test_one](../../tests/test_example.py) |` done.\n",
+  tests,
+  "no requirement table with ID, Behavior and Verification columns"
 )
 blockquoted_code_span = <<~MD
   > Use `example

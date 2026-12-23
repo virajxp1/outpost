@@ -16,22 +16,14 @@ module MarkdownLinks
     text = sys.stdin.read()
     lines = text.split("\n")
 
-    def multiline_code_span_spans(content):
-        starts = [0]
-        for index, character in enumerate(content):
-            if character == "\n":
-                starts.append(index + 1)
-
-        def line_of(offset):
-            return bisect.bisect_right(starts, offset) - 1
-
+    def code_spans(source):
         spans = []
-        length = len(content)
+        length = len(source)
         index = 0
         while index < length:
-            character = content[index]
+            character = source[index]
             if character == "\\":
-                if index + 1 < length and content[index + 1] != "\n":
+                if index + 1 < length and source[index + 1] != "\n":
                     index += 2
                 else:
                     index += 1
@@ -40,17 +32,17 @@ module MarkdownLinks
                 index += 1
                 continue
             run_end = index
-            while run_end < length and content[run_end] == "`":
+            while run_end < length and source[run_end] == "`":
                 run_end += 1
             run = run_end - index
             search = run_end
             closing = None
             while search < length:
-                if content[search] != "`":
+                if source[search] != "`":
                     search += 1
                     continue
                 candidate_end = search
-                while candidate_end < length and content[candidate_end] == "`":
+                while candidate_end < length and source[candidate_end] == "`":
                     candidate_end += 1
                 if candidate_end - search == run:
                     closing = candidate_end
@@ -59,24 +51,46 @@ module MarkdownLinks
             if closing is None:
                 index = run_end
                 continue
-            first_line = line_of(index)
-            last_line = line_of(closing - 1)
-            if last_line > first_line:
-                line_start = starts[last_line]
-                line_end = content.find("\n", line_start)
-                if line_end < 0:
-                    line_end = length
-                before = content[line_start:closing - 1]
-                line_text = content[line_start:line_end]
-                spans.append((first_line, last_line, before, line_text))
+            spans.append((index, closing))
             index = closing
         return spans
 
-    def mask_comments(source):
+    def line_starts(source):
+        starts = [0]
+        for index, character in enumerate(source):
+            if character == "\n":
+                starts.append(index + 1)
+        return starts
+
+    def multiline_code_span_spans(content):
+        starts = line_starts(content)
+        length = len(content)
+        spans = []
+        for index, closing in code_spans(content):
+            first_line = bisect.bisect_right(starts, index) - 1
+            last_line = bisect.bisect_right(starts, closing - 1) - 1
+            if last_line <= first_line:
+                continue
+            line_start = starts[last_line]
+            line_end = content.find("\n", line_start)
+            if line_end < 0:
+                line_end = length
+            before = content[line_start:closing - 1]
+            line_text = content[line_start:line_end]
+            after = content[closing:line_end]
+            spans.append((first_line, last_line, before, line_text, after))
+        return spans
+
+    def mask_comments(source, ignored_lines):
         masked = []
         in_comment = False
         code_run = 0
-        for line in source.split("\n"):
+        for line_number, line in enumerate(source.split("\n"), 1):
+            if line_number in ignored_lines:
+                masked.append(line)
+                if not in_comment:
+                    code_run = 0
+                continue
             if not line.strip() and not in_comment:
                 code_run = 0
             output = []
@@ -117,67 +131,34 @@ module MarkdownLinks
         return masked
 
     def mask_code_spans(source):
-        starts = [0]
-        for index, character in enumerate(source):
-            if character == "\n":
-                starts.append(index + 1)
+        starts = line_starts(source)
         masked = [list(line) for line in source.split("\n")]
-        length = len(source)
-        index = 0
-        while index < length:
-            character = source[index]
-            if character == "\\":
-                if index + 1 < length and source[index + 1] != "\n":
-                    index += 2
-                else:
-                    index += 1
-                continue
-            if character != "`":
-                index += 1
-                continue
-            run_end = index
-            while run_end < length and source[run_end] == "`":
-                run_end += 1
-            run = run_end - index
-            search = run_end
-            closing = None
-            while search < length:
-                if source[search] != "`":
-                    search += 1
-                    continue
-                candidate_end = search
-                while candidate_end < length and source[candidate_end] == "`":
-                    candidate_end += 1
-                if candidate_end - search == run:
-                    closing = candidate_end
-                    break
-                search = candidate_end
-            if closing is None:
-                index = run_end
-                continue
+        for index, closing in code_spans(source):
             for position in range(index, closing):
                 if source[position] == "\n":
                     continue
                 line_number = bisect.bisect_right(starts, position) - 1
                 masked[line_number][position - starts[line_number]] = " "
-            index = closing
         return ["".join(characters) for characters in masked]
 
     commonmark = MarkdownIt("commonmark")
     table_parser = MarkdownIt("commonmark").enable("table")
-    visible_lines = mask_comments(text)
     search_lines = mask_code_spans(text)
 
     protected_source_lines = set()
     for token in commonmark.parse(text):
         if token.type == "inline" and token.map and token.content:
             base = token.map[0]
-            for first_line, last_line, before, line_text in multiline_code_span_spans(
+            for first_line, last_line, before, line_text, after in multiline_code_span_spans(
                 token.content
             ):
                 # A closing backtick inside pipe-separated cells belongs to a
                 # real table row, not to a code span that wraps the table.
-                if "|" in before and line_text.count("|") >= 2:
+                if (
+                    "|" in before
+                    and line_text.count("|") >= 2
+                    and "`" in after
+                ):
                     continue
                 closing_line = base + last_line
                 protected_source_lines.update(range(base + first_line, closing_line + 1))
@@ -353,6 +334,8 @@ module MarkdownLinks
             row_links = []
             cell_index = -1
 
+    visible_lines = mask_comments(text, code_lines)
+
     print(
         json.dumps(
             {
@@ -411,11 +394,6 @@ module MarkdownLinks
     end
   end
 
-  def self.hidden_lines(text)
-    source = text.to_s
-    source.empty? ? [] : scan_document(source).fetch(:hidden_lines)
-  end
-
   def self.href_path(href)
     return nil if href.match?(%r{\A(?:[a-zA-Z][\w+.-]*:|//|[?#])})
 
@@ -424,6 +402,8 @@ module MarkdownLinks
   end
 
   def self.resolve(doc, path)
+    return nil if path.to_s.start_with?("/")
+
     Pathname.new(doc.to_s).dirname.join(path).cleanpath
   rescue ArgumentError
     nil
