@@ -28,9 +28,10 @@ from outpost.adapters.github import (
 )
 from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
+from outpost.kernel.validation import SLUG_SEGMENT_PATTERN
 
 _NONE: Mapping[str, str] = MappingProxyType({})
-_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+_NAME = re.compile(SLUG_SEGMENT_PATTERN)
 
 
 def _name(value: str) -> bool:

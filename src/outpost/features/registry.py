@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv4Network, ip_address
 from pathlib import Path
 from typing import cast
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import SplitResult, urljoin, urlsplit
 
 from outpost.features.identity import (
     GatewayIdentity,
@@ -34,6 +34,7 @@ from outpost.kernel.routes import task_path
 from outpost.kernel.tasks import MAX_INT32, within
 from outpost.kernel.validation import (
     GCP_NAME,
+    GCP_NAME_ID,
     GCP_PROJECT,
     GCP_REGION,
     GCP_ZONE,
@@ -48,10 +49,7 @@ from outpost.private import (
     private_regular,
 )
 
-_HOST = re.compile(
-    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+"
-)
+_HOST = re.compile(rf"{GCP_NAME_ID}(?:\.{GCP_NAME_ID})+")
 _MODEL_ROUTE = re.compile(
     task_path(
         r"(?P<number>[1-9][0-9]*)",
@@ -150,15 +148,14 @@ class NetworkPlan:
         }
         if self.resolver != self.core_address:
             raise CloudDenied("Resolver must run on the core address")
-        for address in (self.core_address, self.resolver):
-            if (
-                not any(address in private for private in PRIVATE_NETWORKS)
-                or address not in self.core_cidr
-                or address in reserved
-            ):
-                raise CloudDenied(
-                    "Core address and resolver must use usable private core addresses"
-                )
+        if (
+            not any(self.core_address in private for private in PRIVATE_NETWORKS)
+            or self.core_address not in self.core_cidr
+            or self.core_address in reserved
+        ):
+            raise CloudDenied(
+                "Core address and resolver must use usable private core addresses"
+            )
         if type(self.gateway_port) is not int or not 1024 <= self.gateway_port <= 65535:
             raise CloudDenied("Invalid gateway port")
 
@@ -217,6 +214,17 @@ def _work_directories(root: Path) -> list[Path]:
         ) from None
 
 
+def _mirrors_have_content(root: Path) -> bool:
+    try:
+        return next((root / MIRRORS).iterdir(), None) is not None
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise CloudDenied(
+            "Core mirror storage must be an owner-only directory"
+        ) from None
+
+
 def _has_durable_state(root: Path) -> bool:
     database = root / DATABASE
     try:
@@ -232,10 +240,13 @@ def _has_durable_state(root: Path) -> bool:
     except CloudDenied:
         return True
     try:
-        return next((root / MIRRORS).iterdir(), None) is not None
-    except FileNotFoundError:
-        return False
+        if next(root.glob(f".{GATEWAY}-backup-*"), None) is not None:
+            return True
     except OSError:
+        return True
+    try:
+        return _mirrors_have_content(root)
+    except CloudDenied:
         return True
 
 
@@ -276,17 +287,8 @@ def _check_database(root: Path) -> None:
     for path in work_directories:
         if not private_directory_for_write(path):
             raise CloudDenied("Core artifact storage must be an owner-only directory")
-    if missing:
-        try:
-            mirrored = next((root / MIRRORS).iterdir(), None) is not None
-        except FileNotFoundError:
-            mirrored = False
-        except OSError:
-            raise CloudDenied(
-                "Core mirror storage must be an owner-only directory"
-            ) from None
-        if work_directories or mirrored:
-            raise CloudDenied("Core database is missing from existing core storage")
+    if missing and (work_directories or _mirrors_have_content(root)):
+        raise CloudDenied("Core database is missing from existing core storage")
 
 
 @dataclass(frozen=True)
@@ -375,6 +377,22 @@ def _url_text(url: object, error: str) -> str:
     return url
 
 
+def _https_parts(url: object, error: str) -> tuple[str, SplitResult]:
+    checked = _url_text(url, error)
+    try:
+        parts = urlsplit(checked)
+    except ValueError:
+        raise CloudDenied(error) from None
+    if (
+        parts.scheme != "https"
+        or parts.username is not None
+        or parts.password is not None
+        or "#" in checked
+    ):
+        raise CloudDenied(error)
+    return checked, parts
+
+
 class CloudPolicy:
     """Only approved names, downloads and pinned model requests are allowed."""
 
@@ -428,17 +446,9 @@ class CloudPolicy:
         self.verify_pin(pin)
         if type(method) is not str or method != "POST":
             raise CloudDenied("Only an approved model POST is allowed")
-        checked = _url_text(url, "Invalid model URL")
-        try:
-            parts = urlsplit(checked)
-        except ValueError:
-            raise CloudDenied("Invalid model URL") from None
+        checked, parts = _https_parts(url, "Invalid model URL")
         if (
-            parts.scheme != "https"
-            or parts.username is not None
-            or parts.password is not None
-            or parts.query
-            or "#" in checked
+            parts.query
             or parts.netloc
             != f"{self.network.core_address}:{self.network.gateway_port}"
         ):
@@ -456,19 +466,14 @@ class CloudPolicy:
     def registry_request(self, method: str, url: str) -> str:
         if type(method) is not str or method not in ("GET", "HEAD"):
             raise CloudDenied("Only registry downloads are allowed")
-        checked = _url_text(url, "Invalid registry URL")
+        checked, parts = _https_parts(url, "Invalid registry URL")
         try:
-            parts = urlsplit(checked)
             port = parts.port
         except ValueError:
             raise CloudDenied("Invalid registry URL") from None
         hostname = parts.hostname
         if (
-            parts.scheme != "https"
-            or hostname is None
-            or parts.username is not None
-            or parts.password is not None
-            or "#" in checked
+            hostname is None
             or hostname not in self.registries
             or parts.netloc not in (hostname, f"{hostname}:443")
             or port not in (None, 443)

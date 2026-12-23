@@ -1,6 +1,7 @@
 """Persistent gateway TLS identity shared by cloud storage and live checks."""
 
 import fcntl
+import logging
 import os
 import secrets
 import stat
@@ -15,12 +16,10 @@ from tempfile import mkdtemp
 from time import time
 
 from outpost.features.openssl import OpenSslError, run_openssl
-from outpost.private import (
-    private_directory_for_write,
-    private_read,
-)
+from outpost.private import private_directory_for_write, private_read
 
 _MAX_IDENTITY_BYTES = 1 << 20
+_log = logging.getLogger(__name__)
 
 
 class IdentityDenied(Exception):
@@ -54,7 +53,21 @@ def _identity_file(path: Path) -> bytes:
         ) from None
 
 
-def load_gateway_identity(folder: Path) -> GatewayIdentity:
+def _certificate_time(cert_bytes: bytes, field: str) -> float:
+    flag = "-startdate" if field == "notBefore" else "-enddate"
+    raw = _openssl(
+        ["x509", "-noout", flag],
+        data=cert_bytes,
+        error="Invalid gateway identity",
+    )
+    try:
+        value = raw.decode("ascii").strip().removeprefix(f"{field}=")
+        return cert_time_to_seconds(value)
+    except (UnicodeDecodeError, ValueError):
+        raise IdentityDenied("Invalid gateway identity") from None
+
+
+def _load_identity(folder: Path) -> GatewayIdentity:
     if not private_directory_for_write(folder):
         raise IdentityDenied("Gateway identity directory must be owner-only")
     cert, key = folder / "cert", folder / "key"
@@ -77,31 +90,15 @@ def load_gateway_identity(folder: Path) -> GatewayIdentity:
     )
     if not cert_public or cert_public != key_public:
         raise IdentityDenied("Invalid gateway identity")
-    _openssl(
-        ["x509", "-noout", "-checkend", "0"],
-        data=cert_bytes,
-        error="Gateway identity certificate expired",
-    )
-    start = (
-        _openssl(
-            ["x509", "-noout", "-startdate"],
-            data=cert_bytes,
-            error="Invalid gateway identity",
-        )
-        .decode("ascii")
-        .strip()
-        .removeprefix("notBefore=")
-    )
-    try:
-        not_before = cert_time_to_seconds(start)
-    except ValueError:
-        raise IdentityDenied("Invalid gateway identity") from None
-    if not_before > time():
+    now = time()
+    if _certificate_time(cert_bytes, "notBefore") > now:
         raise IdentityDenied("Gateway identity certificate is not yet valid")
+    if _certificate_time(cert_bytes, "notAfter") <= now:
+        raise IdentityDenied("Gateway identity certificate expired")
     return GatewayIdentity(cert, key, sha256(der).hexdigest())
 
 
-def _generate_identity(folder: Path, *, days: int = 365) -> None:
+def _generate_identity(folder: Path, *, days: int) -> None:
     cert, key = folder / "cert", folder / "key"
     _openssl(
         [
@@ -130,19 +127,24 @@ def _generate_identity(folder: Path, *, days: int = 365) -> None:
 
 
 @contextmanager
-def _locked_parent(parent: Path) -> Generator[None]:
+def _locked_parent(parent: Path, *, exclusive: bool = True) -> Generator[None]:
     try:
         fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         raise IdentityDenied("Could not lock gateway identity directory") from None
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         except OSError:
             raise IdentityDenied("Could not lock gateway identity directory") from None
         yield
     finally:
         os.close(fd)
+
+
+def load_gateway_identity(folder: Path) -> GatewayIdentity:
+    with _locked_parent(folder.parent, exclusive=False):
+        return _load_identity(folder)
 
 
 def _missing(path: Path) -> bool:
@@ -171,17 +173,15 @@ def _clean_stale(parent: Path, prefix: str) -> None:
             raise IdentityDenied("Could not clean stale gateway identity") from None
 
 
-def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
-    """Create one new TLS identity at a fresh owner-only directory."""
+@contextmanager
+def _staged_identity(folder: Path, *, days: int) -> Generator[tuple[Path, str]]:
     if type(days) is not int or not 1 <= days <= 3650:
         raise IdentityDenied("Invalid identity lifetime")
     parent = folder.parent
     if not private_directory_for_write(parent):
         raise IdentityDenied("Gateway identity parent must be owner-only")
-    prefix = f".{folder.name}-"
+    prefix = f".{folder.name}-tmp-"
     with _locked_parent(parent):
-        if not _missing(folder):
-            raise IdentityDenied("Gateway identity already exists")
         _clean_stale(parent, prefix)
         try:
             temporary = Path(mkdtemp(dir=parent, prefix=prefix))
@@ -189,56 +189,45 @@ def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity
             raise IdentityDenied("Could not create gateway identity") from None
         try:
             _generate_identity(temporary, days=days)
-            validated = load_gateway_identity(temporary)
-            try:
-                temporary.rename(folder)
-            except OSError:
-                raise IdentityDenied("Could not create gateway identity") from None
-            return GatewayIdentity(folder / "cert", folder / "key", validated.pin)
+            validated = _load_identity(temporary)
+            yield temporary, validated.pin
         finally:
             if temporary.exists():
                 rmtree(temporary, ignore_errors=True)
+
+
+def create_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
+    """Create one new TLS identity at a fresh owner-only directory."""
+    with _staged_identity(folder, days=days) as (temporary, pin):
+        if not _missing(folder):
+            raise IdentityDenied("Gateway identity already exists")
+        try:
+            temporary.rename(folder)
+        except OSError:
+            raise IdentityDenied("Could not create gateway identity") from None
+        return GatewayIdentity(folder / "cert", folder / "key", pin)
 
 
 def rotate_gateway_identity(folder: Path, *, days: int = 365) -> GatewayIdentity:
     """Explicitly replace an existing identity and return its new pin."""
-    if type(days) is not int or not 1 <= days <= 3650:
-        raise IdentityDenied("Invalid identity lifetime")
-    parent = folder.parent
-    if not private_directory_for_write(parent):
-        raise IdentityDenied("Gateway identity parent must be owner-only")
-    prefix = f".{folder.name}-"
-    with _locked_parent(parent):
+    with _staged_identity(folder, days=days) as (temporary, pin):
         if _missing(folder):
             raise IdentityDenied("Gateway identity is missing")
-        _clean_stale(parent, prefix)
+        backup = folder.parent / f".{folder.name}-backup-{secrets.token_hex(4)}"
         try:
-            temporary = Path(mkdtemp(dir=parent, prefix=prefix))
+            folder.rename(backup)
         except OSError:
-            raise IdentityDenied("Could not create gateway identity") from None
-        backup = parent / f".{folder.name}-old-{secrets.token_hex(4)}"
+            raise IdentityDenied("Could not rotate gateway identity") from None
         try:
-            _generate_identity(temporary, days=days)
-            validated = load_gateway_identity(temporary)
+            temporary.rename(folder)
+        except OSError:
             try:
-                folder.rename(backup)
+                backup.rename(folder)
             except OSError:
-                raise IdentityDenied("Could not rotate gateway identity") from None
-            try:
-                temporary.rename(folder)
-            except OSError:
-                try:
-                    backup.rename(folder)
-                except OSError:
-                    raise IdentityDenied("Could not restore gateway identity") from None
-                raise IdentityDenied("Could not rotate gateway identity") from None
-            try:
-                rmtree(backup)
-            except OSError:
-                raise IdentityDenied(
-                    "Could not clean previous gateway identity"
-                ) from None
-            return GatewayIdentity(folder / "cert", folder / "key", validated.pin)
-        finally:
-            if temporary.exists():
-                rmtree(temporary, ignore_errors=True)
+                raise IdentityDenied("Could not restore gateway identity") from None
+            raise IdentityDenied("Could not rotate gateway identity") from None
+        try:
+            rmtree(backup)
+        except OSError:
+            _log.warning("Could not remove previous gateway identity")
+        return GatewayIdentity(folder / "cert", folder / "key", pin)

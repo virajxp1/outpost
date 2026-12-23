@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from io import BytesIO
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from shutil import rmtree
-from tempfile import TemporaryDirectory
 from threading import Barrier
 from typing import Any, cast
 
@@ -17,6 +16,7 @@ import pytest
 from support import example_bundle
 
 from outpost.adapters.git import git
+from outpost.features import identity as identity_module
 from outpost.features.identity import IdentityDenied
 from outpost.features.registry import (
     MAX_DOWNLOAD_BYTES,
@@ -72,41 +72,6 @@ def policy(
         ),
         storage.identity,
     )
-
-
-def write_cert(storage: CoreStorage, *, not_before: str, not_after: str) -> None:
-    with TemporaryDirectory() as folder:
-        cert = Path(folder) / "cert"
-        key = Path(folder) / "key"
-        subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "365",
-                "-not_before",
-                not_before,
-                "-not_after",
-                not_after,
-                "-subj",
-                "/CN=outpost",
-                "-keyout",
-                str(key),
-                "-out",
-                str(cert),
-            ],
-            check=True,
-            capture_output=True,
-            timeout=30,
-        )
-        storage.identity.cert.write_bytes(cert.read_bytes())
-        storage.identity.key.write_bytes(key.read_bytes())
-        storage.identity.cert.chmod(0o600)
-        storage.identity.key.chmod(0o600)
 
 
 # CLOUD-1
@@ -479,6 +444,7 @@ def test_storage_refuses_unsafe_or_damaged_identity(tmp_path: Path) -> None:
         CoreStorage.open(link)
     public = tmp_path / "public"
     public.mkdir(mode=0o755)
+    public.chmod(0o755)
     with pytest.raises(CloudDenied):
         CoreStorage.open(public)
 
@@ -560,6 +526,14 @@ def test_storage_refuses_missing_durable_state(tmp_path: Path) -> None:
     with pytest.raises(CloudDenied):
         CoreStorage.open(missing_db)
 
+    backup_root = tmp_path / "backup"
+    storage = CoreStorage.open(backup_root)
+    backup = backup_root / ".gateway-backup-old"
+    storage.gateway.rename(backup)
+    with pytest.raises(CloudDenied):
+        CoreStorage.open(backup_root)
+    assert backup.is_dir()
+
 
 # CLOUD-5
 def test_identity_creation_is_atomic(tmp_path: Path) -> None:
@@ -575,7 +549,7 @@ def test_identity_creation_is_atomic(tmp_path: Path) -> None:
     with pytest.raises(IdentityDenied):
         create_gateway_identity(existing, days=1)
     assert list(existing.iterdir()) == []
-    stale = parent / ".fresh-stale"
+    stale = parent / ".fresh-tmp-stale"
     stale.mkdir(mode=0o700)
     (stale / "key").write_text("stale")
     fresh = create_gateway_identity(parent / "fresh", days=1)
@@ -593,22 +567,28 @@ def test_private_read_refuses_negative_limit(tmp_path: Path) -> None:
 
 
 # CLOUD-5
-def test_identity_validity_and_rotation(tmp_path: Path) -> None:
+def test_identity_validity_and_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = identity_module.time
     expired_root = tmp_path / "expired"
-    expired = CoreStorage.open(expired_root)
-    write_cert(expired, not_before="20200101000000Z", not_after="20200102000000Z")
+    CoreStorage.open(expired_root)
+    future_root = tmp_path / "future"
+    CoreStorage.open(future_root)
+    rotation_root = tmp_path / "rotation"
+    rotatable = CoreStorage.open(rotation_root)
+    base = time.time()
+    monkeypatch.setattr(identity_module, "time", lambda: base + 366 * 86400)
     with pytest.raises(CloudDenied):
         CoreStorage.open(expired_root)
-    rotated = expired.rotate_identity(days=1)
-    assert rotated.identity.pin != expired.identity.pin
-    assert CoreStorage.open(expired_root).identity.pin == rotated.identity.pin
-    assert not list(expired_root.glob(".gateway-*"))
-
-    future_root = tmp_path / "future"
-    future = CoreStorage.open(future_root)
-    write_cert(future, not_before="20990101000000Z", not_after="20990102000000Z")
+    monkeypatch.setattr(identity_module, "time", lambda: base - 86400)
     with pytest.raises(CloudDenied):
         CoreStorage.open(future_root)
+    monkeypatch.setattr(identity_module, "time", original)
+    rotated = rotatable.rotate_identity(days=1)
+    assert rotated.identity.pin != rotatable.identity.pin
+    assert CoreStorage.open(rotation_root).identity.pin == rotated.identity.pin
+    assert not list(rotation_root.glob(".gateway-*"))
 
 
 # CLOUD-5
