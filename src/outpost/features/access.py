@@ -17,17 +17,17 @@ from secrets import compare_digest
 from threading import RLock
 from typing import Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from outpost.features.tasks import TaskEngine, TaskNotFound
 from outpost.kernel.compute import is_private_address
-from outpost.kernel.tasks import MAX_INT32, State, within
+from outpost.kernel.tasks import ACTIVE_STATES, MAX_INT32, within
 from outpost.kernel.validation import SESSION_ID
 
 SERVE_HEADERS_INFO = "https://tailscale.com/s/serve-headers"
 LOOPBACK = "127.0.0.1"
+MAX_ACTIVE_FORWARDS = 16
 _OWNER_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+@-]{0,253}")
-_ACTIVE = (State.STARTING, State.RUNNING)
 _PROTECTED_HEADERS = frozenset(
     {
         "tailscale-funnel-request",
@@ -68,6 +68,14 @@ def _port(value: object, label: str) -> int:
     if type(value) is not int or not 1 <= value <= 65535:
         raise AccessDenied(f"Invalid {label}")
     return value
+
+
+def _valid_session(number: object, session: object) -> bool:
+    return (
+        within(number, 1, MAX_INT32)
+        and type(session) is str
+        and SESSION_ID.fullmatch(session) is not None
+    )
 
 
 def _loopback(peer: object) -> bool:
@@ -172,10 +180,7 @@ class TailscaleServe:
         self.https_port = _port(https_port, "HTTPS port")
 
     def spec(self, owner_port: int) -> ServeSpec:
-        return ServeSpec(
-            owner_port=_port(owner_port, "owner port"),
-            https_port=self.https_port,
-        )
+        return ServeSpec(owner_port=owner_port, https_port=self.https_port)
 
     def enable(self, owner_port: int, transport: ServeTransport) -> ServeSpec:
         spec = self.spec(owner_port)
@@ -244,12 +249,24 @@ class AccessKind(StrEnum):
     PORT = "port"
 
 
+def _channel_error(kind: AccessKind, port: object) -> str | None:
+    if kind == AccessKind.PORT:
+        if port is None:
+            return "port forwarding requires a port"
+        if type(port) is not int or not 1 <= port <= 65535:
+            return "Invalid forwarded port"
+        return None
+    if port is not None:
+        return "port is only allowed for port forwarding"
+    return None
+
+
 class AccessRequest(BaseModel):
     """One scoped live-session channel request from the owner."""
 
     model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
     kind: AccessKind
-    port: int | None = Field(default=None, ge=1, le=65535)
+    port: int | None = None
 
     @field_validator("kind", mode="before")
     @classmethod
@@ -263,11 +280,9 @@ class AccessRequest(BaseModel):
 
     @model_validator(mode="after")
     def scoped_port(self) -> "AccessRequest":
-        if self.kind == AccessKind.PORT:
-            if self.port is None:
-                raise ValueError("port forwarding requires a port")
-        elif self.port is not None:
-            raise ValueError("port is only allowed for port forwarding")
+        error = _channel_error(self.kind, self.port)
+        if error is not None:
+            raise ValueError(error)
         return self
 
 
@@ -282,24 +297,25 @@ class JumpTarget:
     port: int | None = None
 
     def __post_init__(self) -> None:
-        if not within(self.number, 1, MAX_INT32):
-            raise AccessDenied("Invalid task number")
-        if type(self.session) is not str or SESSION_ID.fullmatch(self.session) is None:
-            raise AccessDenied("Invalid session")
+        if not _valid_session(self.number, self.session):
+            raise AccessDenied("Invalid task or session")
         if type(self.kind) is not AccessKind:
             raise AccessDenied("Invalid access kind")
-        if type(self.address) is not str or not is_private_address(self.address):
+        if type(self.address) is not str or not is_private_address(
+            self.address, allow_loopback=False
+        ):
             raise AccessDenied("Session target must be private")
-        if self.kind == AccessKind.PORT:
-            _port(self.port, "forwarded port")
-        elif self.port is not None:
-            raise AccessDenied("Unscoped forwarded port")
+        error = _channel_error(self.kind, self.port)
+        if error is not None:
+            raise AccessDenied(error)
 
 
 class JumpTransport(Protocol):
     """Open and close one jump-host connection. Tests inject a fake."""
 
-    def open(self, target: JumpTarget) -> str: ...
+    def open(self, target: JumpTarget) -> str:
+        """Open one channel and return a new unique connection identifier."""
+        ...
 
     def close(self, connection: str) -> None: ...
 
@@ -316,18 +332,13 @@ class JumpHost:
         self._transport = transport
 
     def open(self, number: int, session: str, request: AccessRequest) -> str:
-        if (
-            not within(number, 1, MAX_INT32)
-            or type(session) is not str
-            or SESSION_ID.fullmatch(session) is None
-            or type(request) is not AccessRequest
-        ):
+        if not _valid_session(number, session) or type(request) is not AccessRequest:
             raise AccessDenied("Invalid session access request")
         try:
             address = self._resolve(session)
         except Exception:
             raise AccessDenied("Session target unavailable") from None
-        if type(address) is not str or not is_private_address(address):
+        if type(address) is not str:
             raise AccessDenied("Session target must be private")
         target = JumpTarget(
             number=number,
@@ -375,19 +386,46 @@ class PrivateAccess:
         engine: TaskEngine | None = None,
         https_port: int = 443,
     ) -> None:
-        # The owner boundary and Serve route share one validated login.
         self.boundary = OwnerBoundary(owner_login)
         self.serve = TailscaleServe(owner_login, https_port=https_port)
         self._jump = jump
         self._engine = engine
         self._lock = RLock()
         self._active: dict[str, _Active] = {}
+        self._pending: set[str] = set()
+        self._closing: set[str] = set()
+        self._serve_transport: ServeTransport | None = None
 
     def bind(self, engine: TaskEngine) -> None:
         with self._lock:
             if self._engine is not None and self._engine is not engine:
                 raise ValueError("Access is already bound to another core")
             self._engine = engine
+
+    def enable_serve(self, owner_port: int, transport: ServeTransport) -> ServeSpec:
+        with self._lock:
+            if self._serve_transport is not None:
+                raise AccessDenied("Serve route is already configured")
+        spec = self.serve.enable(owner_port, transport)
+        with self._lock:
+            self._serve_transport = transport
+        return spec
+
+    def close(self) -> None:
+        """Tear down every channel and remove the private Serve route."""
+        self.revoke_all()
+        with self._lock:
+            pending = list(self._pending)
+        for connection in pending:
+            self._attempt_close(connection)
+        with self._lock:
+            transport = self._serve_transport
+            self._serve_transport = None
+        if transport is not None:
+            try:
+                self.serve.disable(transport)
+            except Exception:
+                _log.warning("Tailscale Serve disable failed")
 
     def verify(self, headers: object, *, peer: str, surface: str = "owner") -> str:
         return self.boundary.verify(headers, peer=peer, surface=surface)
@@ -400,26 +438,35 @@ class PrivateAccess:
             task = engine.get(number)
         except TaskNotFound:
             return False
-        return task.state in _ACTIVE and task.session_id == session
+        return task.state in ACTIVE_STATES and task.session_id == session
 
-    def _pop(self, connection: str) -> _Active | None:
-        return self._active.pop(connection, None)
+    def _attempt_close(self, connection: str) -> None:
+        with self._lock:
+            if connection in self._closing:
+                return
+            self._closing.add(connection)
+        try:
+            self._jump.close(connection)
+        except Exception:
+            _log.warning("Jump-host cleanup failed; will retry")
+            with self._lock:
+                self._closing.discard(connection)
+                self._pending.add(connection)
+            return
+        with self._lock:
+            self._closing.discard(connection)
+            self._pending.discard(connection)
 
-    def _close(self, connection: str) -> None:
-        self._jump.close(connection)
-
-    def _close_many(self, connections: list[str]) -> None:
-        failure: Exception | None = None
+    def _retire(self, predicate: Callable[[_Active], bool]) -> None:
+        with self._lock:
+            connections: list[str] = []
+            for connection, active in list(self._active.items()):
+                if predicate(active):
+                    self._active.pop(connection)
+                    self._pending.add(connection)
+                    connections.append(connection)
         for connection in connections:
-            try:
-                self._close(connection)
-            except Exception as error:
-                if failure is None:
-                    failure = error
-                else:
-                    failure.add_note(f"Additional jump-host cleanup failure: {error}")
-        if failure is not None:
-            raise failure
+            self._attempt_close(connection)
 
     def open(
         self,
@@ -432,30 +479,36 @@ class PrivateAccess:
         surface: str = "owner",
     ) -> AccessGrant:
         owner = self.verify(headers, peer=peer, surface=surface)
-        if type(request) is not AccessRequest or not within(number, 1, MAX_INT32):
-            raise AccessDenied("Invalid session access request")
-        if type(session) is not str or SESSION_ID.fullmatch(session) is None:
+        if type(request) is not AccessRequest or not _valid_session(number, session):
             raise AccessDenied("Invalid session access request")
         with self._lock:
+            if len(self._active) >= MAX_ACTIVE_FORWARDS:
+                raise AccessDenied("Too many active forwards")
+        if not self._live(number, session):
+            raise AccessDenied("Session is not active")
+        connection = self._jump.open(number, session, request)
+        reason: str | None = None
+        with self._lock:
             if not self._live(number, session):
-                raise AccessDenied("Session is not active")
-            connection = self._jump.open(number, session, request)
-            if connection in self._active:
-                self._pop(connection)
-                try:
-                    self._close(connection)
-                except Exception:
-                    _log.warning("Jump-host duplicate cleanup failed")
-                raise AccessDenied("Duplicate jump-host connection")
-            self._active[connection] = _Active(
-                connection=connection,
-                owner=owner,
-                number=number,
-                session=session,
-                kind=request.kind,
-                port=request.port,
-            )
-            return AccessGrant(connection, request.kind, request.port)
+                reason = "Session is not active"
+            elif connection in self._active or connection in self._pending:
+                self._active.pop(connection, None)
+                reason = "Duplicate jump-host connection"
+            elif len(self._active) >= MAX_ACTIVE_FORWARDS:
+                reason = "Too many active forwards"
+            else:
+                self._active[connection] = _Active(
+                    connection=connection,
+                    owner=owner,
+                    number=number,
+                    session=session,
+                    kind=request.kind,
+                    port=request.port,
+                )
+                return AccessGrant(connection, request.kind, request.port)
+            self._pending.add(connection)
+        self._attempt_close(connection)
+        raise AccessDenied(reason or "Access denied")
 
     def _checked(
         self,
@@ -471,28 +524,24 @@ class PrivateAccess:
         if (
             type(connection) is not str
             or not connection
-            or type(session) is not str
-            or SESSION_ID.fullmatch(session) is None
-            or not within(number, 1, MAX_INT32)
+            or not _valid_session(number, session)
         ):
             raise AccessDenied("Connection is not active")
-        active = self._active.get(connection)
-        if (
-            active is None
-            or active.owner != owner
-            or active.number != number
-            or active.session != session
-        ):
-            raise AccessDenied("Connection is not active")
-        if not self._live(number, session):
-            removed = self._pop(connection)
-            if removed is not None:
-                try:
-                    self._close(connection)
-                except Exception:
-                    _log.warning("Jump-host cleanup failed for a closed session")
-            raise AccessDenied("Session is not active")
-        return active
+        with self._lock:
+            active = self._active.get(connection)
+            if (
+                active is None
+                or active.owner != owner
+                or active.number != number
+                or active.session != session
+            ):
+                raise AccessDenied("Connection is not active")
+            if self._live(number, session):
+                return active
+            self._active.pop(connection, None)
+            self._pending.add(connection)
+        self._attempt_close(connection)
+        raise AccessDenied("Session is not active")
 
     def check(
         self,
@@ -504,15 +553,14 @@ class PrivateAccess:
         connection: str,
         surface: str = "owner",
     ) -> None:
-        with self._lock:
-            self._checked(
-                headers,
-                peer=peer,
-                number=number,
-                session=session,
-                connection=connection,
-                surface=surface,
-            )
+        self._checked(
+            headers,
+            peer=peer,
+            number=number,
+            session=session,
+            connection=connection,
+            surface=surface,
+        )
 
     def disconnect(
         self,
@@ -524,51 +572,38 @@ class PrivateAccess:
         connection: str,
         surface: str = "owner",
     ) -> None:
+        self._checked(
+            headers,
+            peer=peer,
+            number=number,
+            session=session,
+            connection=connection,
+            surface=surface,
+        )
         with self._lock:
-            self._checked(
-                headers,
-                peer=peer,
-                number=number,
-                session=session,
-                connection=connection,
-                surface=surface,
-            )
-            removed = self._pop(connection)
+            removed = self._active.pop(connection, None)
             if removed is None:
                 raise AccessDenied("Connection is not active")
-            self._close(connection)
-
-    def _revoke(self, predicate: Callable[[_Active], bool]) -> None:
-        with self._lock:
-            connections = [
-                connection
-                for connection, active in self._active.items()
-                if predicate(active)
-            ]
-            for connection in connections:
-                self._pop(connection)
-            self._close_many(connections)
+            self._pending.add(connection)
+        self._attempt_close(connection)
 
     def revoke_task(self, number: int) -> None:
-        self._revoke(lambda active: active.number == number)
-
-    def revoke_session(self, session: str) -> None:
-        self._revoke(lambda active: active.session == session)
+        self._retire(lambda active: active.number == number)
 
     def revoke_all(self) -> None:
-        self._revoke(lambda _: True)
+        self._retire(lambda _: True)
 
     def reap(self) -> None:
         with self._lock:
-            connections = [
-                connection
-                for connection, active in self._active.items()
-                if not self._live(active.number, active.session)
-            ]
-            for connection in connections:
-                self._pop(connection)
-            self._close_many(connections)
+            pending = list(self._pending)
+        for connection in pending:
+            self._attempt_close(connection)
+        self._retire(lambda active: not self._live(active.number, active.session))
 
     def active_connections(self) -> tuple[str, ...]:
         with self._lock:
             return tuple(self._active)
+
+    def pending_closures(self) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(self._pending)

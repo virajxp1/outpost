@@ -17,6 +17,7 @@ from outpost.features import handoff, sessions
 from outpost.features.retries import Retries
 from outpost.features.sessions import SessionDenied
 from outpost.kernel.tasks import (
+    ACTIVE_STATES,
     MAX_INT32,
     MAX_ROWID,
     Signal,
@@ -56,7 +57,7 @@ def _get(db: Session, number: int) -> Task:
     return task
 
 
-_ACTIVE = (State.STARTING, State.RUNNING)
+_ACTIVE = ACTIVE_STATES
 _CONTACT = (Signal.HEARTBEAT, Signal.READY)
 _TARGET = {
     Signal.READY: State.RUNNING,

@@ -98,6 +98,10 @@ def _surface() -> FastAPI:
     async def denied(request: Request, exc: Exception) -> Response:
         return Response(status_code=401)
 
+    @app.exception_handler(AccessDenied)
+    async def access_denied(request: Request, exc: Exception) -> Response:
+        return Response(status_code=403)
+
     @app.exception_handler(RepositoryDenied)
     @app.exception_handler(ModelRefused)
     async def refused(request: Request, exc: Exception) -> Response:
@@ -171,7 +175,11 @@ class _AccessRunner(Runner):
         self._access = access
 
     def tick(self) -> None:
+        self._access.reap()
         try:
+            if self._access.active_connections():
+                self.engine.sweep()
+                self._access.reap()
             super().tick()
         finally:
             self._access.reap()
@@ -281,17 +289,14 @@ def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
             )
         except ValidationError:
             raise HTTPException(422) from None
-        try:
-            grant = await run_in_threadpool(
-                access.open,
-                request.headers,
-                peer=_peer(request),
-                number=number,
-                session=session,
-                request=payload,
-            )
-        except AccessDenied:
-            raise HTTPException(403) from None
+        grant = await run_in_threadpool(
+            access.open,
+            request.headers,
+            peer=_peer(request),
+            number=number,
+            session=session,
+            request=payload,
+        )
         return {
             "connection": grant.connection,
             "kind": grant.kind.value,
@@ -303,16 +308,13 @@ def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
         number: int, session: str, connection: str, request: Request
     ) -> dict[str, bool]:
         _owner_only(request, key)
-        try:
-            access.check(
-                request.headers,
-                peer=_peer(request),
-                number=number,
-                session=session,
-                connection=connection,
-            )
-        except AccessDenied:
-            raise HTTPException(403) from None
+        access.check(
+            request.headers,
+            peer=_peer(request),
+            number=number,
+            session=session,
+            connection=connection,
+        )
         return {"connected": True}
 
     @app.delete(
@@ -323,16 +325,13 @@ def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
         number: int, session: str, connection: str, request: Request
     ) -> Response:
         _owner_only(request, key)
-        try:
-            access.disconnect(
-                request.headers,
-                peer=_peer(request),
-                number=number,
-                session=session,
-                connection=connection,
-            )
-        except AccessDenied:
-            raise HTTPException(403) from None
+        access.disconnect(
+            request.headers,
+            peer=_peer(request),
+            number=number,
+            session=session,
+            connection=connection,
+        )
         return Response(status_code=204)
 
 
@@ -381,6 +380,10 @@ def _worker_posts(
     prefix: str,
     access: PrivateAccess | None = None,
 ) -> None:
+    async def reap() -> None:
+        if access is not None:
+            await run_in_threadpool(access.reap)
+
     @app.post(prefix + "{action}")
     async def dispatch(
         number: int, session: str, action: str, request: Request
@@ -414,6 +417,8 @@ def _worker_posts(
                         max_bytes=MAX_BASE_BYTES,
                         max_commits=MAX_COMMITS,
                     )
+                    if action == "result":
+                        await reap()
                     return {"state": task.state}
             data = await _body(request, limits[action])
             if action == "model":
@@ -427,6 +432,6 @@ def _worker_posts(
                 engine.worker_contact, *args, Signal[action.upper()]
             )
             return {"state": state}
-        finally:
-            if access is not None:
-                access.reap()
+        except (SessionDenied, TaskConflict):
+            await reap()
+            raise

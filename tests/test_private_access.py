@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+from http.client import HTTPConnection
 from pathlib import Path
+from threading import Event
 from typing import cast
 
 import pytest
@@ -12,12 +15,14 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from support import core as support_core
 from support import proposal
+from test_listeners import identity
 from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake
 
 from outpost.adapters.git import git
 from outpost.app import Core
 from outpost.features.access import (
+    MAX_ACTIVE_FORWARDS,
     SERVE_HEADERS_INFO,
     AccessDenied,
     AccessKind,
@@ -30,6 +35,7 @@ from outpost.features.access import (
     TailscaleServe,
 )
 from outpost.kernel.tasks import Signal, State, TaskRequest
+from outpost.service import run_core
 
 OWNER = "owner@example.com"
 OWNER_SECRET = "synthetic-owner-secret-0123456789"
@@ -62,16 +68,27 @@ class ServeFake:
 class JumpFake:
     def __init__(self) -> None:
         self.opened: list[JumpTarget] = []
+        self.close_attempts: list[str] = []
         self.closed: list[str] = []
         self.fail = False
+        self.fail_close = False
+        self.reuse = False
+        self.before_return: Callable[[], object] | None = None
 
     def open(self, target: JumpTarget) -> str:
         if self.fail:
             raise OSError("jump host unavailable")
         self.opened.append(target)
+        if self.before_return is not None:
+            self.before_return()
+        if self.reuse:
+            return "forward-reused"
         return f"forward-{len(self.opened)}"
 
     def close(self, connection: str) -> None:
+        self.close_attempts.append(connection)
+        if self.fail_close:
+            raise OSError("jump close failed")
         self.closed.append(connection)
 
 
@@ -182,6 +199,7 @@ def test_tailscale_serve_refuses_invalid_owner_and_listener() -> None:
 def test_owner_boundary_accepts_only_configured_owner() -> None:
     boundary = OwnerBoundary(OWNER)
     assert boundary.verify(TAILSCALE, peer=PEER, surface="owner") == OWNER
+    assert boundary.verify(TAILSCALE, peer="::1", surface="owner") == OWNER
     headers = {
         "tailscale-user-login": OWNER,
         "tailscale-headers-info": SERVE_HEADERS_INFO,
@@ -252,12 +270,11 @@ def test_owner_boundary_rejects_untrusted_identity_headers(
 
 
 # ACCESS-3
-@pytest.mark.parametrize("peer", ["10.42.0.2", "203.0.113.5", "::1", "testclient", ""])
+@pytest.mark.parametrize("peer", ["10.42.0.2", "203.0.113.5", "testclient", ""])
 def test_owner_boundary_rejects_non_loopback_peer_and_worker_surface(peer: str) -> None:
     boundary = OwnerBoundary(OWNER)
-    if peer not in (PEER, "::1"):
-        with pytest.raises(AccessDenied):
-            boundary.verify(TAILSCALE, peer=peer, surface="owner")
+    with pytest.raises(AccessDenied):
+        boundary.verify(TAILSCALE, peer=peer, surface="owner")
     with pytest.raises(AccessDenied):
         boundary.verify(TAILSCALE, peer=PEER, surface="worker")
 
@@ -389,7 +406,7 @@ def test_cancel_closes_all_active_forwards_and_denies_reconnections(
 
 # ACCESS-5
 @pytest.mark.usefixtures("validation_cli")
-def test_session_closure_on_worker_result_or_timeout_closes_forwards(
+def test_session_closure_on_worker_result_or_cancel_closes_forwards(
     tmp_path: Path,
 ) -> None:
     core, owner, backend, transport, access, session, bundle = live_core(
@@ -410,7 +427,7 @@ def test_session_closure_on_worker_result_or_timeout_closes_forwards(
     assert access.active_connections() == ()
     assert owner.get(f"{path}/{connection}").status_code == 403
 
-    core2, owner2, _, transport2, access2, session2, _ = live_core(tmp_path / "timeout")
+    core2, owner2, _, transport2, access2, session2, _ = live_core(tmp_path / "cancel")
     path2 = f"/tasks/1/sessions/{session2}/access"
     connection2 = cast(
         str, owner2.post(path2, json={"kind": "shell"}).json()["connection"]
@@ -473,6 +490,137 @@ def test_access_request_validates_kind_and_scoped_port() -> None:
     ):
         with pytest.raises(ValidationError):
             AccessRequest.model_validate(value)
+
+
+# ACCESS-4
+@pytest.mark.usefixtures("validation_cli")
+def test_loopback_target_and_forward_limit_are_refused(tmp_path: Path) -> None:
+    _, owner, _, transport, _, session, _ = live_core(
+        tmp_path / "loopback", address="127.0.0.1"
+    )
+    path = f"/tasks/1/sessions/{session}/access"
+    assert owner.post(path, json={"kind": "agent"}).status_code == 403
+    assert transport.opened == []
+
+    _, owner, _, transport, access, session, _ = live_core(tmp_path / "limit")
+    path = f"/tasks/1/sessions/{session}/access"
+    for index in range(MAX_ACTIVE_FORWARDS):
+        reply = owner.post(path, json={"kind": "agent"})
+        assert reply.status_code == 201, index
+    assert len(access.active_connections()) == MAX_ACTIVE_FORWARDS
+    assert owner.post(path, json={"kind": "agent"}).status_code == 403
+    assert len(access.active_connections()) == MAX_ACTIVE_FORWARDS
+    assert len(transport.opened) == MAX_ACTIVE_FORWARDS
+
+
+# ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_open_closes_grant_if_session_closes_during_jump_connect(
+    tmp_path: Path,
+) -> None:
+    core, owner, _, transport, access, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    transport.before_return = lambda: core.runner.engine.cancel(1)
+    assert owner.post(path, json={"kind": "agent"}).status_code == 403
+    assert access.active_connections() == ()
+    assert transport.closed == ["forward-1"]
+    assert transport.close_attempts == ["forward-1"]
+
+
+# ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_duplicate_jump_connection_fails_closed(tmp_path: Path) -> None:
+    _, owner, _, transport, access, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    transport.reuse = True
+    first = cast(str, owner.post(path, json={"kind": "agent"}).json()["connection"])
+    assert first == "forward-reused"
+    assert owner.get(f"{path}/{first}").status_code == 200
+    assert owner.post(path, json={"kind": "shell"}).status_code == 403
+    assert access.active_connections() == ()
+    assert transport.closed == ["forward-reused"]
+    assert owner.get(f"{path}/{first}").status_code == 403
+
+
+# ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_cleanup_failure_is_retried_and_close_disables_serve(tmp_path: Path) -> None:
+    _, owner, _, transport, access, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    connection = cast(
+        str, owner.post(path, json={"kind": "agent"}).json()["connection"]
+    )
+    transport.fail_close = True
+    assert owner.post("/tasks/1/cancel").status_code == 200
+    assert access.active_connections() == ()
+    assert access.pending_closures() == (connection,)
+    assert transport.closed == []
+    assert transport.close_attempts == [connection]
+    assert owner.get(f"{path}/{connection}").status_code == 403
+    transport.fail_close = False
+    access.reap()
+    assert transport.closed == [connection]
+    assert access.pending_closures() == ()
+
+    _, owner2, _, transport2, access2, session2, _ = live_core(tmp_path / "close")
+    path2 = f"/tasks/1/sessions/{session2}/access"
+    live = cast(str, owner2.post(path2, json={"kind": "shell"}).json()["connection"])
+    serve_transport = ServeFake()
+    assert access2.enable_serve(18500, serve_transport).owner_port == 18500
+    assert serve_transport.enabled[0].arguments[-1] == "http://127.0.0.1:18500"
+    access2.close()
+    access2.close()
+    assert transport2.closed == [live]
+    assert access2.active_connections() == ()
+    assert serve_transport.disabled == 1
+
+
+# ACCESS-1 ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_run_core_uses_private_access_and_closes_on_stop(tmp_path: Path) -> None:
+    serve_transport = ServeFake()
+    access, _ = private_access()
+    assert access.enable_serve(18500, serve_transport).owner_port == 18500
+    support_core(tmp_path / "queue", 1)
+    cert, key, _ = identity(tmp_path)
+    stop = Event()
+    started = Future[tuple[int, int]]()
+    with ThreadPoolExecutor() as pool:
+        job = pool.submit(
+            run_core,
+            tmp_path / "queue",
+            SecretStr(OWNER_SECRET),
+            POLICY,
+            Fixture().app(),
+            Fake(),
+            {},
+            address=PEER,
+            cert=cert,
+            key=key,
+            stop=stop,
+            owner_port=0,
+            worker_port=0,
+            started=started,
+            access=access,
+        )
+        try:
+            owner_port, _ = started.result(timeout=5)
+            client = HTTPConnection(PEER, owner_port, timeout=3)
+            headers = {"Authorization": "Bearer " + OWNER_SECRET}
+            client.request("GET", "/tasks/1", headers=headers)
+            reply = client.getresponse()
+            assert reply.status == 403
+            reply.read()
+            headers.update(TAILSCALE)
+            client.request("GET", "/tasks/1", headers=headers)
+            reply = client.getresponse()
+            assert reply.status == 404
+            reply.read()
+            client.close()
+        finally:
+            stop.set()
+            job.result(timeout=10)
+    assert serve_transport.disabled == 1
 
 
 # ACCESS-5

@@ -195,15 +195,23 @@ tailscale serve status
 ```
 
 Serve injects `Tailscale-User-Login` and `Tailscale-Headers-Info` after
-removing any client-supplied copies. Configure the same owner login in the core
-access policy; the owner boundary accepts identity only from loopback for that
+removing any client-supplied copies. The cloud launcher must construct
+`PrivateAccess(owner_login, JumpHost(...))` with that same owner login, enable
+its Serve route for the loopback owner port through an injected Serve
+transport, and pass the object as `access=` to [run_core](../../src/outpost/service.py);
+`run_core` closes active jump channels and disables the Serve route on stop.
+The owner boundary accepts identity only from loopback for the configured
 login, rejects Funnel and untrusted identity headers, and keeps the owner
 bearer secret as a second check. Live agent, shell and single-port forwarding
-requests go through the core jump host to the session's private worker address
-and are torn down when the session closes. Do not expose the worker listener
-through Serve or allow non-owner tailnet access. Offline checks are in
-[the access spec](../spec/access.md); the phase 2 cloud canary must still prove
-the actual private route and refusals on a real VM.
+requests go through the core jump host to the session's private RFC 1918
+worker address and are torn down when the session closes. The local
+`outpost serve --live` path does not enable `PrivateAccess`. This repository
+keeps the Serve and jump-host transports injected and fake until the phase 2
+cloud canary supplies and verifies real ones; do not treat these checks as a
+live route. Do not expose the worker listener through Serve or allow non-owner
+tailnet access. Offline checks are in [the access spec](../spec/access.md); the
+phase 2 cloud canary must still prove the actual private route and refusals on
+a real VM.
 
 Worker VMs belong to `outpost-workers`, have tag `outpost-worker`, no external
 IP and no service account. Launch them with the core's private address and
