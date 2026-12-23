@@ -109,6 +109,8 @@ SPLIT = [
         [chunk({"content": "I will edit it."}), *SPLIT, *end("tool_calls")],
         [chunk(EMPTY | {"reasoning": None, "refusal": None}), *SPLIT]
         + end("tool_calls"),
+        [chunk(EMPTY | {"reasoning": "", "reasoning_details": []}), *SPLIT]
+        + end("tool_calls"),
         [part.replace(ID, ID + "-20261007") for part in [*SPLIT, *end("tool_calls")]],
         [part.replace(ID, ID + "-2026-10-07") for part in [*SPLIT, *end("tool_calls")]],
         [*SPLIT, chunk(EMPTY, "tool_calls"), chunk({}, usage=USAGE, choices=[]), DONE],
@@ -177,8 +179,8 @@ SPLIT = [
         ],
     ],
     ids=(
-        "whole split comment text nulls dated dashed openai null-end repeated-id "
-        "crlf cr deferred-name name-before-id"
+        "whole split comment text nulls empties dated dashed openai null-end "
+        "repeated-id crlf cr deferred-name name-before-id"
     ).split(),
 )
 def test_tool_call_shapes(events: list[str]) -> None:
@@ -208,6 +210,7 @@ def test_split_text() -> None:
         [*SPLIT, *end("stop")],
         [*SPLIT, *end("length")],
         [chunk(EMPTY | {"reasoning": "hidden"}), *SPLIT, *end("tool_calls")],
+        [chunk(EMPTY | {"reasoning_details": [{}]}), *SPLIT, *end("tool_calls")],
         [chunk(EMPTY | {"foo": False}), *SPLIT, *end("tool_calls")],
         [chunk({"audio": {"data": "x"}}), *SPLIT, *end("tool_calls")],
         [

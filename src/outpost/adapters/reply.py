@@ -122,7 +122,7 @@ class _Reply:
         delta = choice.delta
         calls = delta.tool_calls or []
         if delta.role not in (None, "assistant") or any(
-            value is not None for value in (delta.model_extra or {}).values()
+            value not in (None, "", []) for value in (delta.model_extra or {}).values()
         ):
             raise ValueError("unsupported delta")
         if self.finish is not None and (
