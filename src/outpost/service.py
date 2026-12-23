@@ -40,8 +40,8 @@ def run_core(
 ) -> None:
     """Take the queue before restart recovery and keep it until both ports close."""
     lock = nullcontext() if locked else core_lock(path)
-    with startup(started), lock:
-        try:
+    try:
+        with startup(started), lock:
             core = Core(
                 path,
                 owner_token,
@@ -64,6 +64,6 @@ def run_core(
                 worker_port,
                 started,
             )
-        finally:
-            if access is not None:
-                access.close()
+    finally:
+        if access is not None:
+            access.close()

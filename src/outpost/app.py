@@ -177,9 +177,10 @@ class _AccessRunner(Runner):
     def tick(self) -> None:
         self._access.reap()
         try:
-            if self._access.active_connections():
-                self.engine.sweep()
-                self._access.reap()
+            with self._lock:
+                if self._access.active_connections():
+                    self.engine.sweep()
+                    self._access.reap()
             super().tick()
         finally:
             self._access.reap()
@@ -271,10 +272,19 @@ def _trusted_boundary(app: FastAPI, access: PrivateAccess) -> None:
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         try:
-            access.verify(request.headers, peer=_peer(request), surface="owner")
+            request.state.owner = access.verify(
+                request.headers, peer=_peer(request), surface="owner"
+            )
         except AccessDenied:
             return Response(status_code=403)
         return await call_next(request)
+
+
+def _request_owner(request: Request) -> object:
+    owner: object = getattr(request.state, "owner", None)
+    if type(owner) is not str:
+        raise AccessDenied("Missing owner identity")
+    return owner
 
 
 def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
@@ -290,9 +300,8 @@ def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
         except ValidationError:
             raise HTTPException(422) from None
         grant = await run_in_threadpool(
-            access.open,
-            request.headers,
-            peer=_peer(request),
+            access.open_verified,
+            _request_owner(request),
             number=number,
             session=session,
             request=payload,
@@ -308,9 +317,8 @@ def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
         number: int, session: str, connection: str, request: Request
     ) -> dict[str, bool]:
         _owner_only(request, key)
-        access.check(
-            request.headers,
-            peer=_peer(request),
+        access.check_verified(
+            _request_owner(request),
             number=number,
             session=session,
             connection=connection,
@@ -325,9 +333,8 @@ def _access_routes(app: FastAPI, key: str, access: PrivateAccess) -> None:
         number: int, session: str, connection: str, request: Request
     ) -> Response:
         _owner_only(request, key)
-        access.disconnect(
-            request.headers,
-            peer=_peer(request),
+        access.disconnect_verified(
+            _request_owner(request),
             number=number,
             session=session,
             connection=connection,
@@ -432,6 +439,6 @@ def _worker_posts(
                 engine.worker_contact, *args, Signal[action.upper()]
             )
             return {"state": state}
-        except (SessionDenied, TaskConflict):
+        except (SessionDenied, TaskConflict, ModelRefused):
             await reap()
             raise

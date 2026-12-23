@@ -7,7 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from typing import cast
 
 import pytest
@@ -21,6 +21,7 @@ from test_runner import Fake
 
 from outpost.adapters.git import git
 from outpost.app import Core
+from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.access import (
     MAX_ACTIVE_FORWARDS,
     SERVE_HEADERS_INFO,
@@ -56,12 +57,17 @@ TASK = dict(
 class ServeFake:
     def __init__(self) -> None:
         self.enabled: list[ServeSpec] = []
+        self.disable_attempts = 0
         self.disabled = 0
+        self.fail_disable = False
 
     def enable(self, spec: ServeSpec) -> None:
         self.enabled.append(spec)
 
     def disable(self) -> None:
+        self.disable_attempts += 1
+        if self.fail_disable:
+            raise OSError("serve disable failed")
         self.disabled += 1
 
 
@@ -73,6 +79,7 @@ class JumpFake:
         self.fail = False
         self.fail_close = False
         self.reuse = False
+        self.bad_id: str | None = None
         self.before_return: Callable[[], object] | None = None
 
     def open(self, target: JumpTarget) -> str:
@@ -81,6 +88,8 @@ class JumpFake:
         self.opened.append(target)
         if self.before_return is not None:
             self.before_return()
+        if self.bad_id is not None:
+            return self.bad_id
         if self.reuse:
             return "forward-reused"
         return f"forward-{len(self.opened)}"
@@ -448,6 +457,7 @@ def test_owner_can_disconnect_one_forward_and_worker_privileges_stay_separate(
     first = cast(str, owner.post(path, json={"kind": "agent"}).json()["connection"])
     second = cast(str, owner.post(path, json={"kind": "shell"}).json()["connection"])
     assert owner.delete(f"{path}/{first}").status_code == 204
+    assert owner.delete(f"{path}/{first}").status_code == 204
     assert transport.closed == [first]
     assert owner.get(f"{path}/{first}").status_code == 403
     assert owner.get(f"{path}/{second}").status_code == 200
@@ -572,6 +582,152 @@ def test_cleanup_failure_is_retried_and_close_disables_serve(tmp_path: Path) -> 
     access2.close()
     assert transport2.closed == [live]
     assert access2.active_connections() == ()
+    assert serve_transport.disabled == 1
+
+
+# ACCESS-4
+def test_forward_limit_reserves_slots_during_connect(tmp_path: Path) -> None:
+    engine = support_core(tmp_path / "queue", 1)
+    engine.submit(
+        TaskRequest(
+            repository=REPO,
+            prompt="limited access",
+            budget_cents=10,
+            time_limit_seconds=120,
+        )
+    )
+    claimed = engine.claim(managed=True)
+    assert claimed is not None and claimed.session_id is not None
+    session = claimed.session_id
+    gate = Event()
+    full = Event()
+    opened: list[str] = []
+    guard = Lock()
+
+    class BlockingJump:
+        def open(self, target: JumpTarget) -> str:
+            with guard:
+                opened.append(target.session)
+                index = len(opened)
+                if index == MAX_ACTIVE_FORWARDS:
+                    full.set()
+            assert gate.wait(5)
+            return f"blocked-{index}"
+
+        def close(self, connection: str) -> None:
+            return None
+
+    access = PrivateAccess(
+        OWNER,
+        JumpHost(lambda _: "10.42.1.5", BlockingJump()),
+        engine=engine,
+    )
+    request = AccessRequest(kind=AccessKind.AGENT)
+    with ThreadPoolExecutor(max_workers=MAX_ACTIVE_FORWARDS) as pool:
+        futures = [
+            pool.submit(
+                access.open,
+                TAILSCALE,
+                peer=PEER,
+                number=1,
+                session=session,
+                request=request,
+            )
+            for _ in range(MAX_ACTIVE_FORWARDS)
+        ]
+        try:
+            assert full.wait(5)
+            with pytest.raises(AccessDenied):
+                access.open(
+                    TAILSCALE,
+                    peer=PEER,
+                    number=1,
+                    session=session,
+                    request=request,
+                )
+            assert len(opened) == MAX_ACTIVE_FORWARDS
+        finally:
+            gate.set()
+        for future in futures:
+            assert future.result(timeout=5).kind is AccessKind.AGENT
+    assert len(access.active_connections()) == MAX_ACTIVE_FORWARDS
+    access.close()
+    assert access.active_connections() == ()
+
+
+# ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_open_racing_close_and_invalid_connection_are_cleaned_up(
+    tmp_path: Path,
+) -> None:
+    _, owner, _, transport, access, session, _ = live_core(tmp_path / "close-race")
+    path = f"/tasks/1/sessions/{session}/access"
+    transport.before_return = access.close
+    assert owner.post(path, json={"kind": "agent"}).status_code == 403
+    assert access.active_connections() == ()
+    assert transport.closed == ["forward-1"]
+    assert access.pending_closures() == ()
+    with pytest.raises(AccessDenied):
+        access.enable_serve(18500, ServeFake())
+
+    _, owner2, _, transport2, access2, session2, _ = live_core(tmp_path / "bad-id")
+    path2 = f"/tasks/1/sessions/{session2}/access"
+    transport2.bad_id = "x" * 257
+    assert owner2.post(path2, json={"kind": "shell"}).status_code == 403
+    assert transport2.closed == ["x" * 257]
+    assert access2.active_connections() == ()
+
+
+# ACCESS-1 ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_close_retries_pending_cleanup_and_serve_disable(tmp_path: Path) -> None:
+    _, owner, _, transport, access, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    connection = cast(
+        str, owner.post(path, json={"kind": "agent"}).json()["connection"]
+    )
+    serve_transport = ServeFake()
+    assert access.enable_serve(18500, serve_transport).owner_port == 18500
+    transport.fail_close = True
+    serve_transport.fail_disable = True
+    access.close()
+    assert access.active_connections() == ()
+    assert access.pending_closures() == (connection,)
+    assert serve_transport.disabled == 0
+    assert serve_transport.disable_attempts == 1
+    assert owner.post(path, json={"kind": "agent"}).status_code == 403
+    with pytest.raises(AccessDenied):
+        access.enable_serve(18501, ServeFake())
+    transport.fail_close = False
+    serve_transport.fail_disable = False
+    access.close()
+    assert transport.closed == [connection]
+    assert access.pending_closures() == ()
+    assert serve_transport.disabled == 1
+
+
+# ACCESS-1 ACCESS-5
+@pytest.mark.usefixtures("validation_cli")
+def test_run_core_closes_access_when_queue_lock_is_held(tmp_path: Path) -> None:
+    serve_transport = ServeFake()
+    access, _ = private_access()
+    assert access.enable_serve(18500, serve_transport).owner_port == 18500
+    with core_lock(tmp_path / "queue"), pytest.raises(CoreRunning):
+        run_core(
+            tmp_path / "queue",
+            SecretStr(OWNER_SECRET),
+            POLICY,
+            Fixture().app(),
+            Fake(),
+            {},
+            address=PEER,
+            cert=tmp_path / "cert",
+            key=tmp_path / "key",
+            stop=Event(),
+            owner_port=0,
+            worker_port=0,
+            access=access,
+        )
     assert serve_transport.disabled == 1
 
 

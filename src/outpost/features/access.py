@@ -349,6 +349,11 @@ class JumpHost:
         )
         connection = self._transport.open(target)
         if type(connection) is not str or not 1 <= len(connection) <= 256:
+            if type(connection) is str:
+                try:
+                    self._transport.close(connection)
+                except Exception:
+                    _log.warning("Invalid jump-host connection cleanup failed")
             raise AccessDenied("Invalid jump-host connection")
         return connection
 
@@ -394,41 +399,70 @@ class PrivateAccess:
         self._active: dict[str, _Active] = {}
         self._pending: set[str] = set()
         self._closing: set[str] = set()
+        self._opening = 0
+        self._closed = False
         self._serve_transport: ServeTransport | None = None
 
     def bind(self, engine: TaskEngine) -> None:
         with self._lock:
+            if self._closed:
+                raise AccessDenied("Access is closed")
             if self._engine is not None and self._engine is not engine:
                 raise ValueError("Access is already bound to another core")
             self._engine = engine
 
     def enable_serve(self, owner_port: int, transport: ServeTransport) -> ServeSpec:
         with self._lock:
+            if self._closed:
+                raise AccessDenied("Access is closed")
             if self._serve_transport is not None:
                 raise AccessDenied("Serve route is already configured")
-        spec = self.serve.enable(owner_port, transport)
-        with self._lock:
+            spec = self.serve.enable(owner_port, transport)
             self._serve_transport = transport
-        return spec
+            return spec
 
     def close(self) -> None:
-        """Tear down every channel and remove the private Serve route."""
-        self.revoke_all()
+        """Tear down every channel and remove the private Serve route.
+
+        Retrying close after a transport failure retries the remaining closes
+        and Serve disable. New opens and Serve routes are refused once closed.
+        """
         with self._lock:
-            pending = list(self._pending)
-        for connection in pending:
-            self._attempt_close(connection)
-        with self._lock:
-            transport = self._serve_transport
-            self._serve_transport = None
-        if transport is not None:
-            try:
-                self.serve.disable(transport)
-            except Exception:
-                _log.warning("Tailscale Serve disable failed")
+            self._closed = True
+        try:
+            self.revoke_all()
+        finally:
+            with self._lock:
+                pending = list(self._pending)
+            for connection in pending:
+                self._attempt_close(connection)
+            with self._lock:
+                transport = self._serve_transport
+            if transport is not None:
+                try:
+                    self.serve.disable(transport)
+                except Exception:
+                    _log.warning("Tailscale Serve disable failed; will retry")
+                else:
+                    with self._lock:
+                        if self._serve_transport is transport:
+                            self._serve_transport = None
 
     def verify(self, headers: object, *, peer: str, surface: str = "owner") -> str:
         return self.boundary.verify(headers, peer=peer, surface=surface)
+
+    def _verified_owner(self, owner: object) -> str:
+        if type(owner) is not str:
+            raise AccessDenied("Missing owner identity")
+        try:
+            matches = compare_digest(
+                owner.encode("ascii"), self.boundary.owner_login.encode("ascii")
+            )
+        except UnicodeError:
+            matches = False
+        if not matches:
+            raise AccessDenied("Wrong owner identity")
+        return self.boundary.owner_login
 
     def _live(self, number: int, session: str) -> bool:
         engine = self._engine
@@ -479,23 +513,52 @@ class PrivateAccess:
         surface: str = "owner",
     ) -> AccessGrant:
         owner = self.verify(headers, peer=peer, surface=surface)
+        return self._open(owner, number=number, session=session, request=request)
+
+    def open_verified(
+        self,
+        owner: object,
+        *,
+        number: int,
+        session: str,
+        request: AccessRequest,
+    ) -> AccessGrant:
+        return self._open(
+            self._verified_owner(owner),
+            number=number,
+            session=session,
+            request=request,
+        )
+
+    def _open(
+        self, owner: str, *, number: int, session: str, request: AccessRequest
+    ) -> AccessGrant:
         if type(request) is not AccessRequest or not _valid_session(number, session):
             raise AccessDenied("Invalid session access request")
         with self._lock:
-            if len(self._active) >= MAX_ACTIVE_FORWARDS:
+            if self._closed:
+                raise AccessDenied("Access is closed")
+            if not self._live(number, session):
+                raise AccessDenied("Session is not active")
+            if len(self._active) + self._opening >= MAX_ACTIVE_FORWARDS:
                 raise AccessDenied("Too many active forwards")
-        if not self._live(number, session):
-            raise AccessDenied("Session is not active")
-        connection = self._jump.open(number, session, request)
+            self._opening += 1
+        try:
+            connection = self._jump.open(number, session, request)
+        except BaseException:
+            with self._lock:
+                self._opening -= 1
+            raise
         reason: str | None = None
         with self._lock:
-            if not self._live(number, session):
+            self._opening -= 1
+            if self._closed:
+                reason = "Access is closed"
+            elif not self._live(number, session):
                 reason = "Session is not active"
             elif connection in self._active or connection in self._pending:
                 self._active.pop(connection, None)
                 reason = "Duplicate jump-host connection"
-            elif len(self._active) >= MAX_ACTIVE_FORWARDS:
-                reason = "Too many active forwards"
             else:
                 self._active[connection] = _Active(
                     connection=connection,
@@ -510,17 +573,7 @@ class PrivateAccess:
         self._attempt_close(connection)
         raise AccessDenied(reason or "Access denied")
 
-    def _checked(
-        self,
-        headers: object,
-        *,
-        peer: str,
-        number: int,
-        session: str,
-        connection: str,
-        surface: str,
-    ) -> _Active:
-        owner = self.verify(headers, peer=peer, surface=surface)
+    def _check(self, owner: str, *, number: int, session: str, connection: str) -> None:
         if (
             type(connection) is not str
             or not connection
@@ -537,7 +590,7 @@ class PrivateAccess:
             ):
                 raise AccessDenied("Connection is not active")
             if self._live(number, session):
-                return active
+                return
             self._active.pop(connection, None)
             self._pending.add(connection)
         self._attempt_close(connection)
@@ -553,13 +606,17 @@ class PrivateAccess:
         connection: str,
         surface: str = "owner",
     ) -> None:
-        self._checked(
-            headers,
-            peer=peer,
+        owner = self.verify(headers, peer=peer, surface=surface)
+        self._check(owner, number=number, session=session, connection=connection)
+
+    def check_verified(
+        self, owner: object, *, number: int, session: str, connection: str
+    ) -> None:
+        self._check(
+            self._verified_owner(owner),
             number=number,
             session=session,
             connection=connection,
-            surface=surface,
         )
 
     def disconnect(
@@ -572,18 +629,39 @@ class PrivateAccess:
         connection: str,
         surface: str = "owner",
     ) -> None:
-        self._checked(
-            headers,
-            peer=peer,
+        owner = self.verify(headers, peer=peer, surface=surface)
+        self._disconnect(owner, number=number, session=session, connection=connection)
+
+    def disconnect_verified(
+        self, owner: object, *, number: int, session: str, connection: str
+    ) -> None:
+        self._disconnect(
+            self._verified_owner(owner),
             number=number,
             session=session,
             connection=connection,
-            surface=surface,
         )
+
+    def _disconnect(
+        self, owner: str, *, number: int, session: str, connection: str
+    ) -> None:
+        if (
+            type(connection) is not str
+            or not connection
+            or not _valid_session(number, session)
+        ):
+            raise AccessDenied("Connection is not active")
         with self._lock:
-            removed = self._active.pop(connection, None)
-            if removed is None:
+            active = self._active.get(connection)
+            if active is None:
+                return
+            if (
+                active.owner != owner
+                or active.number != number
+                or active.session != session
+            ):
                 raise AccessDenied("Connection is not active")
+            self._active.pop(connection, None)
             self._pending.add(connection)
         self._attempt_close(connection)
 
