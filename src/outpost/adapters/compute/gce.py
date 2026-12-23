@@ -237,9 +237,7 @@ class Gce:
     def _session_id(self, value: str) -> str:
         return checked_session_id(value, GceError)
 
-    def _owned(
-        self, session_id: str | None = None, *, check_addresses: bool = True
-    ) -> list[Machine]:
+    def _rows(self) -> list[Mapping[str, object]]:
         try:
             listed: object = self._transport.list_instances(
                 self._policy.project, self._policy.zone
@@ -250,11 +248,22 @@ class Gce:
             raise GceError("instance listing failed") from None
         if not isinstance(listed, Sequence) or isinstance(listed, str):
             raise GceError("malformed instance list")
-        machines: list[Machine] = []
+        rows: list[Mapping[str, object]] = []
         for raw in cast(Sequence[object], listed):
             if not isinstance(raw, Mapping):
                 raise GceError("malformed instance list")
-            row = cast(Mapping[str, object], raw)
+            rows.append(cast(Mapping[str, object], raw))
+        return rows
+
+    def _owned_from_rows(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        session_id: str | None = None,
+        *,
+        check_addresses: bool = True,
+    ) -> list[Machine]:
+        machines: list[Machine] = []
+        for row in rows:
             machine = _machine_from_row(row, self._policy, check_address=False)
             if machine is None:
                 continue
@@ -264,6 +273,13 @@ class Gce:
                 machine = replace(machine, private_address=_private_address(row))
             machines.append(machine)
         return sort_machines(machines)
+
+    def _owned(
+        self, session_id: str | None = None, *, check_addresses: bool = True
+    ) -> list[Machine]:
+        return self._owned_from_rows(
+            self._rows(), session_id, check_addresses=check_addresses
+        )
 
     def _body(self, session_id: str, name: str) -> dict[str, object]:
         policy = self._policy
@@ -300,15 +316,33 @@ class Gce:
         }
 
     def _recover_create(self, session: str) -> Machine:
+        policy = self._policy
+        rows = self._rows()
         found = existing_machine(
-            self._owned(session),
-            self._policy.installation_id,
+            self._owned_from_rows(rows, session, check_addresses=False),
+            policy.installation_id,
             session,
             GceError,
         )
-        if found is not None:
-            return found
-        raise GceError("instance creation failed") from None
+        if found is None:
+            raise GceError("instance creation failed") from None
+        try:
+            checked = existing_machine(
+                self._owned_from_rows(rows, session),
+                policy.installation_id,
+                session,
+                GceError,
+            )
+        except GceError as error:
+            failure = self._discard(found.name)
+            if failure is not None:
+                raise GceError(
+                    f"{error}; instance cleanup failed ({failure})"
+                ) from None
+            raise
+        if checked is None:
+            raise GceError("instance creation failed") from None
+        return checked
 
     def _discard(self, name: str) -> str | None:
         try:

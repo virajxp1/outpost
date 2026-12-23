@@ -676,10 +676,13 @@ def test_gce_ambiguous_create_rejects_public_instance() -> None:
     cloud = FakeGceCloud()
     cloud.ambiguous_next = True
     cloud.public_reply = True
-    adapter = Gce(make_policy(), cloud)
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
     with pytest.raises(ComputeError, match="public address"):
         adapter.create(SESSION)
-    assert cloud.deletes == []
+    name = machine_name(INSTALLATION, SESSION)
+    assert cloud.deletes == [(policy.project, policy.zone, name)]
+    assert cloud.names() == set()
 
 
 # COMPUTE-3
