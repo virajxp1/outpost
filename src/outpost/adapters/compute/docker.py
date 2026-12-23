@@ -15,14 +15,24 @@ from outpost.kernel.compute import (
     INSTALLATION_LABEL,
     ComputeError,
     Machine,
+    checked_session_id,
     labels_for,
     machine_name,
     parse_machine_labels,
     require_deadline_seconds,
     require_installation_id,
-    require_session_id,
+    sort_machines,
+    unique_machine,
 )
 
+HARDENED_FLAGS = (
+    "--network=none",
+    "--read-only",
+    "--cap-drop=ALL",
+    "--security-opt=no-new-privileges",
+    "--user=65534:65534",
+    "--log-driver=none",
+)
 ALPINE = (
     "alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
 )
@@ -115,10 +125,7 @@ def local_host(*, timeout: float = 15) -> str:
 
 
 def _session_id(session_id: str) -> str:
-    try:
-        return require_session_id(session_id)
-    except ComputeError:
-        raise DockerError("invalid session ID") from None
+    return checked_session_id(session_id, DockerError)
 
 
 def _session_label(session_id: str) -> str:
@@ -191,36 +198,48 @@ class Docker:
             for key, value in labels_for(self._installation_id, session_id).items()
         )
 
+    def _machine(
+        self,
+        name: str,
+        container_id: str,
+        session: str,
+        labels: dict[str, str],
+    ) -> Machine:
+        return Machine(
+            name=name,
+            id=container_id,
+            installation_id=self._installation_id,
+            session_id=session,
+            labels=labels,
+        )
+
     def _machines(self, session_id: str | None = None) -> list[Machine]:
-        ids = self._list((f"{INSTALLATION_LABEL}={self._installation_id}",))
+        filter_value = f"{INSTALLATION_LABEL}={self._installation_id}"
+        ids = self._list((filter_value,))
         machines: list[Machine] = []
         for container_id in ids:
-            name, raw_labels = self._inspect(container_id)
+            try:
+                name, raw_labels = self._inspect(container_id)
+            except DockerError:
+                # An --rm container can reach its deadline between ps and inspect.
+                if container_id in self._list((filter_value,)):
+                    raise
+                continue
             owned = parse_machine_labels(raw_labels, self._installation_id)
             if owned is None:
                 continue
             session, labels = owned
             if session_id is not None and session != session_id:
                 continue
-            machines.append(
-                Machine(
-                    name=name,
-                    id=container_id,
-                    installation_id=self._installation_id,
-                    session_id=session,
-                    labels=labels,
-                )
-            )
-        return sorted(machines, key=lambda item: (item.name, item.session_id))
+            machines.append(self._machine(name, container_id, session, labels))
+        return sort_machines(machines)
 
     def create(self, session_id: str) -> Machine:
         """Create or return the session's isolated container idempotently."""
         session = _session_id(session_id)
-        existing = self._machines(session)
-        if len(existing) > 1:
-            raise DockerError("duplicate compute resources")
-        if existing:
-            return existing[0]
+        existing = unique_machine(self._machines(session), DockerError)
+        if existing is not None:
+            return existing
         labels = labels_for(self._installation_id, session)
         name = machine_name(self._installation_id, session)
         try:
@@ -230,13 +249,8 @@ class Docker:
                 "--rm",
                 "--pull=never",
                 f"--name={name}",
-                *(f"--label={key}={value}" for key, value in labels.items()),
-                "--network=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--user=65534:65534",
-                "--log-driver=none",
+                *(f"--label={label}" for label in self._labels(session)),
+                *HARDENED_FLAGS,
                 "--pids-limit=16",
                 "--memory=32m",
                 "--cpus=0.25",
@@ -245,21 +259,13 @@ class Docker:
                 str(self._deadline_seconds),
             )
         except DockerError:
-            found = self._machines(session)
-            if len(found) == 1:
-                return found[0]
-            if len(found) > 1:
-                raise DockerError("duplicate compute resources") from None
+            found = unique_machine(self._machines(session), DockerError)
+            if found is not None:
+                return found
             raise
         if not re.fullmatch("[0-9a-f]{64}", container_id):
             raise DockerError("invalid Docker container ID")
-        return Machine(
-            name=name,
-            id=container_id,
-            installation_id=self._installation_id,
-            session_id=session,
-            labels=labels,
-        )
+        return self._machine(name, container_id, session, labels)
 
     def list(self, session_id: str | None = None) -> list[Machine]:
         session = _session_id(session_id) if session_id is not None else None
@@ -328,12 +334,7 @@ class Docker:
                 "--rm",
                 "--pull=never",
                 *(f"--label={label}" for label in labels),
-                "--network=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--user=65534:65534",
-                "--log-driver=none",
+                *HARDENED_FLAGS,
                 *options,
             )
             if not re.fullmatch("[0-9a-f]{64}", cid):

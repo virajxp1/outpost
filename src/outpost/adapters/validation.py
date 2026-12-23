@@ -14,7 +14,12 @@ from typing import BinaryIO
 from uuid import uuid4
 
 from outpost.adapters import git
-from outpost.adapters.compute.docker import CODE_IMAGE, DockerError, local_host
+from outpost.adapters.compute.docker import (
+    CODE_IMAGE,
+    HARDENED_FLAGS,
+    DockerError,
+    local_host,
+)
 from outpost.adapters.git import BundleError
 
 WALL_SECONDS = 30
@@ -145,12 +150,7 @@ def run_validation(
                 "--interactive",
                 "--rm",
                 "--pull=never",
-                "--network=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--user=65534:65534",
-                "--log-driver=none",
+                *HARDENED_FLAGS,
                 "--pids-limit=16",
                 "--memory=256m",
                 "--memory-swap=256m",

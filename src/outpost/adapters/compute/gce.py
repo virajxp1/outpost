@@ -9,38 +9,56 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Protocol, cast
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
 
 from outpost.kernel.compute import (
     WORKER_RUNTIME,
     ComputeError,
     Machine,
     WorkerBootstrap,
+    checked_session_id,
     is_private_address,
     labels_for,
     machine_name,
     parse_machine_labels,
     require_deadline_seconds,
     require_installation_id,
-    require_session_id,
+    sort_machines,
+    unique_machine,
 )
 
-_PROJECT = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
-_ZONE = re.compile(r"[a-z]+-[a-z]+[0-9]+-[a-z]")
-_INSTANCE = re.compile(r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?")
+_PROJECT_ID = r"[a-z][a-z0-9-]{4,28}[a-z0-9]"
+_PROJECT = re.compile(_PROJECT_ID)
+_ZONE_ID = r"[a-z]+-[a-z]+[0-9]+-[a-z]"
+_ZONE = re.compile(_ZONE_ID)
+_REGION_ID = r"[a-z]+-[a-z]+[0-9]+"
+_NAME_ID = r"[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?"
+_INSTANCE = re.compile(_NAME_ID)
+_IMAGE = re.compile(
+    rf"projects/(?P<project>{_PROJECT_ID})/global/images/(?P<name>{_NAME_ID})"
+)
+_NETWORK = re.compile(
+    rf"projects/(?P<project>{_PROJECT_ID})/global/networks/(?P<name>{_NAME_ID})"
+)
+_SUBNET = re.compile(
+    rf"projects/(?P<project>{_PROJECT_ID})/regions/"
+    rf"(?P<region>{_REGION_ID})/subnetworks/(?P<name>{_NAME_ID})"
+)
 
 
 class GceError(ComputeError):
     """Compute Engine could not create, list, delete or bootstrap the VM."""
 
 
-def _identifier(value: str, field: str, *, limit: int = 1024) -> str:
-    if (
-        not value
-        or len(value) > limit
-        or value.strip() != value
-        or any(char.isspace() or ord(char) < 32 for char in value)
-    ):
+class AmbiguousCreate(ComputeError):
+    """The create call failed without a definite provider answer."""
+
+
+def _reference(
+    value: str, pattern: re.Pattern[str], field: str, project: object
+) -> str:
+    match = pattern.fullmatch(value)
+    if match is None or match.group("project") != project:
         raise ValueError(f"invalid {field}")
     return value
 
@@ -81,10 +99,27 @@ class GcePolicy(BaseModel):
             raise ValueError("invalid zone")
         return value
 
-    @field_validator("image", "network", "subnet", "machine_type")
+    @field_validator("image")
     @classmethod
-    def resource(cls, value: str) -> str:
-        return _identifier(value, "resource")
+    def image_ref(cls, value: str, info: ValidationInfo) -> str:
+        return _reference(value, _IMAGE, "pinned image", info.data.get("project"))
+
+    @field_validator("network")
+    @classmethod
+    def network_ref(cls, value: str, info: ValidationInfo) -> str:
+        return _reference(value, _NETWORK, "network", info.data.get("project"))
+
+    @field_validator("subnet")
+    @classmethod
+    def subnet_ref(cls, value: str, info: ValidationInfo) -> str:
+        return _reference(value, _SUBNET, "subnet", info.data.get("project"))
+
+    @field_validator("machine_type")
+    @classmethod
+    def machine_type_name(cls, value: str) -> str:
+        if _INSTANCE.fullmatch(value) is None:
+            raise ValueError("invalid machine type")
+        return value
 
     @field_validator("deadline_seconds")
     @classmethod
@@ -101,9 +136,11 @@ class GceTransport(Protocol):
     def insert_instance(
         self, project: str, zone: str, name: str, body: Mapping[str, object]
     ) -> object:
-        """Create the instance, returning its resource.
+        """Create the instance and return its resource.
 
-        A lost reply may still create it.
+        Raise AmbiguousCreate when the request may have created the instance,
+        such as after a lost reply or timeout. Any other exception means the
+        instance was not created.
         """
         ...
 
@@ -112,7 +149,10 @@ class GceTransport(Protocol):
         ...
 
     def delete_instance(self, project: str, zone: str, name: str) -> None:
-        """Delete the named instance. Absence is not an error."""
+        """Delete the named instance and confirm it is gone before returning.
+
+        Absence is not an error. Raise if deletion cannot be confirmed.
+        """
         ...
 
     def bootstrap(self, machine: Machine, runtime: str, payload: bytes) -> None:
@@ -123,15 +163,13 @@ class GceTransport(Protocol):
         ...
 
 
-def _private_address(row: Mapping[str, object]) -> str | None:
+def _private_address(row: Mapping[str, object]) -> str:
     interfaces = row.get("networkInterfaces")
-    if interfaces is None:
-        return None
     if not isinstance(interfaces, list):
         raise GceError("malformed network interfaces")
     items = cast(list[object], interfaces)
     if len(items) != 1:
-        raise GceError("unexpected network interfaces")
+        raise GceError("malformed network interfaces")
     raw_interface = items[0]
     if not isinstance(raw_interface, Mapping):
         raise GceError("malformed network interfaces")
@@ -139,13 +177,28 @@ def _private_address(row: Mapping[str, object]) -> str | None:
     if interface.get("accessConfigs") or interface.get("ipv6AccessConfigs"):
         raise GceError("instance exposes a public address")
     raw_ip = interface.get("networkIP")
-    if raw_ip is None:
-        return None
     if not isinstance(raw_ip, str):
         raise GceError("malformed network address")
     if not is_private_address(raw_ip, allow_loopback=False):
         raise GceError("instance address is not private")
     return raw_ip
+
+
+def _make_machine(
+    policy: GcePolicy,
+    name: str,
+    session_id: str,
+    labels: dict[str, str],
+    private_address: str | None,
+) -> Machine:
+    return Machine(
+        name=name,
+        id=name,
+        installation_id=policy.installation_id,
+        session_id=session_id,
+        labels=labels,
+        private_address=private_address,
+    )
 
 
 def _machine_from_row(
@@ -163,13 +216,12 @@ def _machine_from_row(
     name = row.get("name")
     if not isinstance(name, str) or _INSTANCE.fullmatch(name) is None or len(name) > 63:
         raise GceError("malformed instance name")
-    return Machine(
-        name=name,
-        id=name,
-        installation_id=policy.installation_id,
-        session_id=session_id,
-        labels=labels,
-        private_address=_private_address(row) if check_address else None,
+    return _make_machine(
+        policy,
+        name,
+        session_id,
+        labels,
+        _private_address(row) if check_address else None,
     )
 
 
@@ -181,10 +233,7 @@ class Gce:
         self._transport = transport
 
     def _session_id(self, value: str) -> str:
-        try:
-            return require_session_id(value)
-        except ComputeError:
-            raise GceError("invalid session ID") from None
+        return checked_session_id(value, GceError)
 
     def _owned(
         self, session_id: str | None = None, *, check_addresses: bool = True
@@ -212,7 +261,7 @@ class Gce:
             if check_addresses:
                 machine = replace(machine, private_address=_private_address(row))
             machines.append(machine)
-        return sorted(machines, key=lambda item: (item.name, item.session_id))
+        return sort_machines(machines)
 
     def _body(self, session_id: str, name: str) -> dict[str, object]:
         policy = self._policy
@@ -249,23 +298,19 @@ class Gce:
         }
 
     def _recover_create(self, session: str) -> Machine:
-        try:
-            found = self._owned(session)
-        except GceError:
-            found = []
-        if len(found) > 1:
-            raise GceError("duplicate compute resources")
-        if found:
-            return found[0]
-        raise GceError("instance creation failed")
+        found = unique_machine(self._owned(session), GceError)
+        if found is not None:
+            return found
+        raise GceError("instance creation failed") from None
 
-    def _discard(self, name: str) -> None:
+    def _discard(self, name: str) -> str | None:
         try:
             self._transport.delete_instance(
                 self._policy.project, self._policy.zone, name
             )
-        except Exception:
-            pass
+        except Exception as error:
+            return type(error).__name__
+        return None
 
     def _reply_machine(
         self,
@@ -286,23 +331,13 @@ class Gce:
         )
         if owned is None or owned[0] != session or owned[1] != expected:
             raise GceError("unexpected instance labels")
-        private_address = _private_address(reply)
-        return Machine(
-            name=name,
-            id=name,
-            installation_id=policy.installation_id,
-            session_id=session,
-            labels=expected,
-            private_address=private_address,
-        )
+        return _make_machine(policy, name, session, expected, _private_address(reply))
 
     def create(self, session_id: str) -> Machine:
         session = self._session_id(session_id)
-        existing = self._owned(session)
-        if len(existing) > 1:
-            raise GceError("duplicate compute resources")
-        if existing:
-            return existing[0]
+        existing = unique_machine(self._owned(session), GceError)
+        if existing is not None:
+            return existing
         policy = self._policy
         name = machine_name(policy.installation_id, session)
         expected = labels_for(policy.installation_id, session)
@@ -311,16 +346,22 @@ class Gce:
             reply: object = self._transport.insert_instance(
                 policy.project, policy.zone, name, body
             )
-        except Exception:
+        except AmbiguousCreate:
             return self._recover_create(session)
+        except Exception:
+            raise GceError("instance creation failed") from None
         try:
             if not isinstance(reply, Mapping):
                 raise GceError("malformed instance reply")
             return self._reply_machine(
                 cast(Mapping[str, object], reply), session, name, expected
             )
-        except GceError:
-            self._discard(name)
+        except GceError as error:
+            failure = self._discard(name)
+            if failure is not None:
+                raise GceError(
+                    f"{error}; instance cleanup failed ({failure})"
+                ) from None
             raise
 
     def list(self, session_id: str | None = None) -> list[Machine]:
@@ -350,11 +391,11 @@ class Gce:
         failures: list[str] = []
         try:
             revoke(job.number, job.session_id)
-        except BaseException as error:
+        except Exception as error:
             failures.append(f"revocation failed ({type(error).__name__})")
         try:
             self.delete(job.session_id)
-        except BaseException as error:
+        except Exception as error:
             failures.append(f"instance removal failed ({type(error).__name__})")
         if failures:
             return GceError("bootstrap cleanup incomplete: " + "; ".join(failures))
@@ -370,15 +411,17 @@ class Gce:
             raise GceError("instance is not owned by this installation")
         if machine.session_id != job.session_id:
             raise GceError("bootstrap session mismatch")
+        if machine.name != machine_name(self._policy.installation_id, job.session_id):
+            raise GceError("unexpected instance name")
         try:
-            current = self._owned(job.session_id)
-            if len(current) != 1 or current[0].name != machine.name:
+            current = unique_machine(self._owned(job.session_id), GceError)
+            if current is None or current.name != machine.name:
                 raise GceError("instance is not available")
-            self._transport.bootstrap(current[0], WORKER_RUNTIME, job.encode())
+            self._transport.bootstrap(current, WORKER_RUNTIME, job.encode())
         except BaseException as error:
             failure = self._failed_bootstrap(job, revoke)
+            if not isinstance(error, Exception):
+                raise
             if failure is not None:
                 raise failure from None
-            if isinstance(error, Exception):
-                raise GceError("worker bootstrap failed") from None
-            raise
+            raise GceError("worker bootstrap failed") from None

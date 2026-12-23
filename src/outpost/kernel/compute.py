@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
@@ -38,6 +38,14 @@ def require_session_id(value: object) -> str:
     if not isinstance(value, str) or _SESSION.fullmatch(value) is None:
         raise ComputeError("invalid session ID")
     return value
+
+
+def checked_session_id(value: object, error: type[ComputeError]) -> str:
+    """Validate a session ID and raise the adapter's error class on failure."""
+    try:
+        return require_session_id(value)
+    except ComputeError:
+        raise error("invalid session ID") from None
 
 
 def require_deadline_seconds(value: int) -> int:
@@ -100,6 +108,20 @@ class Machine:
     session_id: str
     labels: Mapping[str, str]
     private_address: str | None = None
+
+
+def unique_machine(
+    machines: Iterable[Machine], error: type[ComputeError]
+) -> Machine | None:
+    """Return the session's one existing machine, refusing duplicates."""
+    found = list(machines)
+    if len(found) > 1:
+        raise error("duplicate compute resources")
+    return found[0] if found else None
+
+
+def sort_machines(machines: Iterable[Machine]) -> list[Machine]:
+    return sorted(machines, key=lambda item: (item.name, item.session_id))
 
 
 @runtime_checkable

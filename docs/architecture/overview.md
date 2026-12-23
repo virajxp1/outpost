@@ -150,15 +150,17 @@ the single L11 worker job schema used by the worker process. The
 [GCE adapter](../../src/outpost/adapters/compute/gce.py) both run the same
 contract tests.
 
-The GCE adapter requires an explicit policy for a dedicated project, private
-network and subnet, pinned image and provider-enforced deletion deadline. It
-requests no public address and no attached service account. The cloud
-transport is injected for offline fake-cloud tests; no live GCP client,
-credentials or provisioning path exists yet. Bootstrap delivers the L11 job,
-including its one-session token and pinned core identity, only through the
-private transport channel. A failed bootstrap revokes access and removes the
-instance. Reconciliation, dedicated networking setup and live cloud proof
-remain later cloud work; see the [compute spec](../spec/compute.md).
+The GCE adapter requires an explicit policy for a dedicated project with
+project-scoped private network, subnet and pinned image, plus a
+provider-enforced deletion deadline. It requests no public address and no
+attached service account. The cloud transport is injected for offline
+fake-cloud tests; no live GCP client, credentials or provisioning path exists
+yet. Bootstrap delivers the L11 job, including its one-session token and
+pinned core identity, only through the private transport channel. A failed
+bootstrap revokes access and removes the instance, even after an ambiguous
+create or a public-address violation. Reconciliation, dedicated networking
+setup and live cloud proof remain later cloud work; see the
+[compute spec](../spec/compute.md).
 
 ## Worker contact
 

@@ -5,6 +5,7 @@ import json
 import subprocess
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Protocol, cast
@@ -14,7 +15,7 @@ from fastapi import FastAPI, Request
 from pydantic import SecretStr, ValidationError
 
 from outpost.adapters.compute.docker import Docker
-from outpost.adapters.compute.gce import Gce, GcePolicy
+from outpost.adapters.compute.gce import AmbiguousCreate, Gce, GcePolicy
 from outpost.features.tasks import SessionDenied, TaskEngine
 from outpost.kernel.compute import (
     INSTALLATION_LABEL,
@@ -81,6 +82,7 @@ class FakeDockerCloud:
         self.containers: dict[str, dict[str, object]] = {}
         self.pending: list[tuple[int, str, dict[str, str]]] = []
         self.ambiguous_next = False
+        self.disappear_before_inspect = False
         self.ps_calls = 0
 
     def seed(self, name: str, labels: dict[str, str]) -> None:
@@ -99,6 +101,21 @@ class FakeDockerCloud:
         self.pending = [item for item in self.pending if self.ps_calls < item[0]]
         for _, delayed_name, delayed_labels in ready:
             self.seed(delayed_name, delayed_labels)
+
+    def _inspect(
+        self, args: list[str], rest: list[str]
+    ) -> subprocess.CompletedProcess[bytes]:
+        assert rest[:2] == ["--format", "{{.Name}}\t{{json .Config.Labels}}"]
+        cid = rest[2]
+        if self.disappear_before_inspect:
+            self.disappear_before_inspect = False
+            self.containers.pop(cid, None)
+        info = self.containers.get(cid)
+        if info is None:
+            raise subprocess.CalledProcessError(1, args, stderr=b"missing")
+        labels = json.dumps(info["labels"]).encode()
+        output = f"/{info['name']}\t".encode() + labels
+        return subprocess.CompletedProcess(args, 0, output)
 
     def run(
         self, args: list[str], **kwargs: object
@@ -145,14 +162,7 @@ class FakeDockerCloud:
             ]
             return subprocess.CompletedProcess(args, 0, "\n".join(sorted(ids)).encode())
         if operation == "inspect":
-            assert rest[:2] == ["--format", "{{.Name}}\t{{json .Config.Labels}}"]
-            cid = rest[2]
-            info = self.containers.get(cid)
-            if info is None:
-                raise subprocess.CalledProcessError(1, args, stderr=b"missing")
-            labels = json.dumps(info["labels"]).encode()
-            output = f"/{info['name']}\t".encode() + labels
-            return subprocess.CompletedProcess(args, 0, output)
+            return self._inspect(args, rest)
         if operation == "rm":
             self.containers.pop(rest[-1], None)
             return subprocess.CompletedProcess(args, 0, rest[-1].encode())
@@ -170,8 +180,12 @@ class FakeGceCloud:
         self.inserts: list[tuple[str, str, str, dict[str, object]]] = []
         self.deletes: list[tuple[str, str, str]] = []
         self.bootstrap_calls: list[tuple[Machine, str, bytes]] = []
+        self.list_calls = 0
         self.ambiguous_next = False
-        self.fail_bootstrap: Exception | None = None
+        self.fail_bootstrap: BaseException | None = None
+        self.fail_delete: Exception | None = None
+        self.fail_insert: Exception | None = None
+        self.leave_after_delete = False
         self.public_reply = False
         self.omit_labels_reply = False
 
@@ -184,14 +198,16 @@ class FakeGceCloud:
         *,
         network_ip: str | None = "10.0.0.5",
         public: bool = False,
+        interfaces: bool = True,
     ) -> None:
         row: dict[str, object] = {"name": name, "labels": dict(labels)}
-        interface: dict[str, object] = {}
-        if network_ip is not None:
-            interface["networkIP"] = network_ip
-        if public:
-            interface["accessConfigs"] = [{"natIP": "34.1.2.3"}]
-        row["networkInterfaces"] = [interface]
+        if interfaces:
+            interface: dict[str, object] = {}
+            if network_ip is not None:
+                interface["networkIP"] = network_ip
+            if public:
+                interface["accessConfigs"] = [{"natIP": "34.1.2.3"}]
+            row["networkInterfaces"] = [interface]
         self.instances[(project, zone, name)] = row
 
     def names(self) -> set[str]:
@@ -200,6 +216,10 @@ class FakeGceCloud:
     def insert_instance(
         self, project: str, zone: str, name: str, body: Mapping[str, object]
     ) -> dict[str, object]:
+        if self.fail_insert is not None:
+            error = self.fail_insert
+            self.fail_insert = None
+            raise error
         stored = dict(body)
         self.inserts.append((project, zone, name, stored))
         if (project, zone, name) in self.instances:
@@ -222,10 +242,11 @@ class FakeGceCloud:
         self.instances[(project, zone, name)] = row
         if self.ambiguous_next:
             self.ambiguous_next = False
-            raise OSError("lost create reply")
+            raise AmbiguousCreate("lost create reply")
         return row
 
     def list_instances(self, project: str, zone: str) -> list[dict[str, object]]:
+        self.list_calls += 1
         return [
             row
             for (row_project, row_zone, _), row in self.instances.items()
@@ -234,7 +255,12 @@ class FakeGceCloud:
 
     def delete_instance(self, project: str, zone: str, name: str) -> None:
         self.deletes.append((project, zone, name))
-        self.instances.pop((project, zone, name), None)
+        if self.fail_delete is not None:
+            error = self.fail_delete
+            self.fail_delete = None
+            raise error
+        if not self.leave_after_delete:
+            self.instances.pop((project, zone, name), None)
 
     def bootstrap(self, machine: Machine, runtime: str, payload: bytes) -> None:
         self.bootstrap_calls.append((machine, runtime, payload))
@@ -448,6 +474,18 @@ def test_docker_delete_waits_for_ambiguous_create_to_materialize(
     assert service.raw_names() == set()
 
 
+# COMPUTE-1 COMPUTE-2
+def test_docker_list_skips_container_removed_before_inspect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = DockerHarness(monkeypatch)
+    machine = service.adapter.create(SESSION)
+    service.cloud.disappear_before_inspect = True
+    assert service.adapter.list() == []
+    assert service.raw_names() == set()
+    assert service.adapter.create(SESSION).name == machine.name
+
+
 # COMPUTE-2
 @pytest.mark.parametrize(
     ("installation_id", "deadline_seconds"),
@@ -516,6 +554,11 @@ def test_gce_refuses_incomplete_policy(field: str) -> None:
         {"deadline_seconds": MAX_DEADLINE_SECONDS + 1},
         {"deadline_seconds": "28800"},
         {"service_account": "default"},
+        {"image": "projects/outpost-test-123/global/images/outpost-worker?x=1"},
+        {"network": "projects/other-project-123/global/networks/private"},
+        {"network": "projects/outpost-test-123/global/networks/../evil"},
+        {"subnet": "projects/outpost-test-123/regions/us-central1/subnetworks/p#x"},
+        {"machine_type": "e2-medium#x"},
     ],
 )
 def test_gce_refuses_invalid_policy(changes: dict[str, object]) -> None:
@@ -618,6 +661,67 @@ def test_gce_rejects_public_address_in_create_reply() -> None:
 
 
 # COMPUTE-3
+def test_gce_ambiguous_create_rejects_public_instance() -> None:
+    cloud = FakeGceCloud()
+    cloud.ambiguous_next = True
+    cloud.public_reply = True
+    adapter = Gce(make_policy(), cloud)
+    with pytest.raises(ComputeError, match="public address"):
+        adapter.create(SESSION)
+    assert cloud.deletes == []
+
+
+# COMPUTE-3
+def test_gce_create_transport_error_is_not_ambiguous() -> None:
+    cloud = FakeGceCloud()
+    cloud.fail_insert = RuntimeError("quota " + TOKEN)
+    adapter = Gce(make_policy(), cloud)
+    with pytest.raises(ComputeError) as error:
+        adapter.create(SESSION)
+    assert "instance creation failed" in str(error.value)
+    assert "quota" not in str(error.value)
+    assert TOKEN not in str(error.value)
+    assert cloud.list_calls == 1
+    assert cloud.inserts == []
+
+
+# COMPUTE-3
+def test_gce_create_cleanup_failure_is_reported() -> None:
+    cloud = FakeGceCloud()
+    cloud.omit_labels_reply = True
+    cloud.fail_delete = RuntimeError("private " + TOKEN)
+    adapter = Gce(make_policy(), cloud)
+    with pytest.raises(ComputeError) as error:
+        adapter.create(SESSION)
+    assert "cleanup failed" in str(error.value)
+    assert "RuntimeError" in str(error.value)
+    assert TOKEN not in str(error.value)
+    assert len(cloud.deletes) == 1
+
+
+# COMPUTE-3
+@pytest.mark.parametrize(
+    ("network_ip", "interfaces"),
+    [(None, True), ("10.0.0.5", False)],
+)
+def test_gce_rejects_missing_network_interface(
+    network_ip: str | None, interfaces: bool
+) -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    cloud.seed(
+        policy.project,
+        policy.zone,
+        "missing-network",
+        {INSTALLATION_LABEL: INSTALLATION, SESSION_LABEL: SESSION},
+        network_ip=network_ip,
+        interfaces=interfaces,
+    )
+    with pytest.raises(ComputeError):
+        Gce(policy, cloud).list()
+
+
+# COMPUTE-3
 def test_gce_rejects_create_reply_without_contract_labels() -> None:
     cloud = FakeGceCloud()
     cloud.omit_labels_reply = True
@@ -649,6 +753,18 @@ def test_gce_delete_removes_owned_instance_with_public_address() -> None:
     adapter.delete(SESSION)
     assert cloud.deletes == [(policy.project, policy.zone, name)]
     assert adapter.list() == []
+
+
+# COMPUTE-3
+def test_gce_delete_rejects_unconfirmed_removal() -> None:
+    cloud = FakeGceCloud()
+    policy = make_policy()
+    adapter = Gce(policy, cloud)
+    adapter.create(SESSION)
+    cloud.leave_after_delete = True
+    with pytest.raises(ComputeError, match="could not be confirmed"):
+        adapter.delete(SESSION)
+    assert adapter.list(SESSION)
 
 
 # COMPUTE-3
@@ -895,3 +1011,39 @@ def test_bootstrap_rejects_mismatched_session_and_public_address() -> None:
     assert machine.name in cloud.names()
     with pytest.raises(ValidationError):
         make_job(address="8.8.8.8")
+
+
+# COMPUTE-4
+def test_bootstrap_forged_name_has_no_side_effects() -> None:
+    cloud = FakeGceCloud()
+    adapter = Gce(make_policy(), cloud)
+    machine = adapter.create(SESSION)
+    forged = replace(machine, name="other-instance")
+    revoked: list[tuple[int, str]] = []
+    with pytest.raises(ComputeError):
+        adapter.bootstrap(
+            forged,
+            make_job(),
+            lambda number, session: revoked.append((number, session)),
+        )
+    assert revoked == []
+    assert cloud.bootstrap_calls == []
+    assert machine.name in cloud.names()
+
+
+# COMPUTE-4
+def test_bootstrap_cancellation_cleans_up_and_reraises() -> None:
+    cloud = FakeGceCloud()
+    adapter = Gce(make_policy(), cloud)
+    machine = adapter.create(SESSION)
+    cloud.fail_bootstrap = KeyboardInterrupt()
+    revoked: list[tuple[int, str]] = []
+    with pytest.raises(KeyboardInterrupt):
+        adapter.bootstrap(
+            machine,
+            make_job(),
+            lambda number, session: revoked.append((number, session)),
+        )
+    assert revoked == [(1, SESSION)]
+    assert cloud.deletes == [(make_policy().project, make_policy().zone, machine.name)]
+    assert adapter.list() == []
