@@ -28,12 +28,8 @@ from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
 from outpost.kernel.validation import SHA1_PATTERN, TASK_REF, slug_text
 
-Published = Mapping[str, str | tuple[str, str]]
+Published = Mapping[str, tuple[str, ...]]
 _NONE: Published = MappingProxyType({})
-
-
-def _tips(published: str | tuple[str, ...]) -> tuple[str, ...]:
-    return (published,) if isinstance(published, str) else published
 
 
 def _name(value: str) -> bool:
@@ -208,9 +204,9 @@ class _Review(_Preflight):
         reviewed = self.recorded.refs
         ours = {
             name: current[name]
-            for name, tip in published.items()
+            for name, tips in published.items()
             if name in current
-            and current[name].sha in _tips(tip)
+            and current[name].sha in tips
             and (name not in reviewed or reviewed[name].sha != current[name].sha)
         }
         expected = self.recorded.model_copy(update={"refs": {**reviewed, **ours}})
@@ -355,8 +351,7 @@ class RepositoryPolicy:
         """The caller owns the returned mirror under a trusted core directory."""
         if continuation:
             branch_ref, tip = continuation
-            known = published.get(branch_ref, ())
-            if owner != self.owner or tip not in _tips(known):
+            if owner != self.owner or tip not in published.get(branch_ref, ()):
                 raise RepositoryDenied("Unrecognized continuation")
             _, head, _ = self.publication_head(
                 app, repository, branch_ref, final=True, published=published
@@ -374,7 +369,10 @@ class RepositoryPolicy:
             or len(data) > MAX_BASE_BYTES
             or not data.startswith(header + b"PACK")
         ):
-            raise InstallationStop("GATE-3: expected only the approved branch")
+            if continuation:
+                # Anyone with access may move a task branch during the transfer.
+                raise RepositoryDenied("Continuation branch transfer refused")
+            raise InstallationStop("GATE-3: expected only the reviewed default branch")
 
         path = Path(mkdtemp(dir=root))
         try:

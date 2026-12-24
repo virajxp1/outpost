@@ -210,8 +210,8 @@ def _check_locked(root, config, repository, path, accept_limits):
         if _last(path) >= number and not isinstance(failure, CoreRunning):
             engine = TaskEngine(path, create=False)
             refs = {
-                ref: tip
-                for ref, tip in engine.published(repository).items()
+                ref: tips[-1]
+                for ref, tips in engine.published(repository).items()
                 if int(ref.rsplit("/", 1)[1]) >= number
             }
             try:

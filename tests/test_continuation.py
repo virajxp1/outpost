@@ -1,6 +1,7 @@
 """CONT-1 CONT-2 PUB-8. Real Git histories and private queue, offline transport."""
 
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -13,7 +14,7 @@ from support import Clock, accept, example_bundle
 from test_bundles import bundle, commit, git
 from test_core_api import TASK, wired
 from test_publication import REF, REPO, Backend, Remote
-from test_repositories import POLICY
+from test_repositories import BRANCH, POLICY
 from test_runner import Fake
 
 from outpost.adapters.github import Target
@@ -137,7 +138,7 @@ def check_refusals(engine: TaskEngine, remote: Remote) -> None:
     for missing in (True, False):
         if not missing:
             remote.move("d" * 40)
-        reason = "Branch no longer exists" if missing else "Branch moved"
+        reason = "Branch does not exist" if missing else "Branch is not at"
         with pytest.raises(TaskConflict, match=reason):
             engine.continue_task(3, request(4), context="note")
         assert engine.last_number() == 3
@@ -366,7 +367,7 @@ def test_changed_branch_backs_off(
     calls = len(remote.calls)
     runner.tick()
     assert len(remote.calls) == calls and engine.get(2).state == State.QUEUED
-    assert "Task 2 is waiting: Branch moved" in caplog.text
+    assert "Task 2 is waiting: Branch is not at" in caplog.text
     remote.move(tip)
     clock.now += 300
     runner.tick()
@@ -408,15 +409,22 @@ def test_refusal_reasons(tmp_path: Path) -> None:
         assert reply.status_code == 409 and core.runner.engine.last_number() == 1
         return reply.json()["detail"]
 
-    assert "Branch no longer exists" in reason()
+    assert "Branch does not exist" in reason()
     remote.move("e" * 40)
-    assert "Branch moved" in reason()
+    assert "Branch is not at this task's accepted result" in reason()
     remote.move(str(tip["sha"]))
     draft = remote.pulls[0]
     for change in (replace(draft, open=False), replace(draft, draft=False)):
         remote.pulls[0] = change
-        assert "Draft was closed, marked ready or changed" in reason()
+        assert "Draft does not match" in reason()
     remote.pulls[0] = draft
+    default = f"refs/heads/{BRANCH}"
+    saved = deepcopy(remote.evidence)
+    for snapshot in remote.snapshots():
+        snapshot.update(tip="d" * 40, reviewed_revision="d" * 40)
+        cast(dict[str, dict[str, object]], snapshot["refs"])[default]["sha"] = "d" * 40
+    assert "Default branch moved" in reason()
+    remote.evidence = saved
     reply = owner.post(CONTINUE, json=dict(FOLLOW, context="  "))
     assert reply.status_code == 422
     remote.move("e" * 40, "refs/heads/other")
@@ -436,3 +444,49 @@ def test_late_branch_listing_after_success(tmp_path: Path) -> None:
     # An old listing refuses a continuation but does not stop the installation.
     assert owner.post("/tasks/2/continue", json=FOLLOW).status_code == 409
     assert owner.post("/tasks", json=TASK).status_code == 201
+
+
+# CONT-2
+def test_continue_pushed_failure(tmp_path: Path) -> None:
+    core, backend, owner, remote = finished(tmp_path)
+    engine = core.runner.engine
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 201
+    data = follow_up(tmp_path)
+    ship(core, backend, data)
+    remote.lag = True
+    core.runner.tick()
+    # The push landed, then the owner touched the draft before it was confirmed.
+    tip = str(remote.refs()[REF]["sha"])
+    draft = replace(remote.pulls[0], tip=tip)
+    remote.pulls[0] = replace(draft, draft=False)
+    core.runner.tick()
+    assert engine.get(2).state == State.FAILED
+    remote.pulls[0] = draft
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 409
+    assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {"number": 3}
+    core.runner.tick()
+    assert backend.launches[-1][0].base == tip
+    assert engine.get(3).expected_draft == engine.get(1).draft_url
+
+
+# CONT-3
+def test_move_during_transfer_is_no_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, backend, owner, remote = finished(tmp_path)
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 201
+    core.runner.tick()
+    job, secret = backend.launches[-1]
+    fetch = remote.fetch
+
+    def moved(token: SecretStr, repository: str, branch: str) -> bytes:
+        data = fetch(token, repository, branch)
+        return data.replace(job.base.encode(), b"e" * 40, 1)
+
+    monkeypatch.setattr(remote, "fetch", moved)
+    url = f"/tasks/2/{job.session_id}/base"
+    headers = {"Authorization": "Bearer " + secret.get_secret_value()}
+    worker = TestClient(core.worker)
+    assert worker.get(url, headers=headers).status_code == 403
+    monkeypatch.setattr(remote, "fetch", fetch)
+    assert worker.get(url, headers=headers).status_code == 200

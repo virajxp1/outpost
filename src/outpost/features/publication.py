@@ -33,44 +33,30 @@ class Publisher:
     installation: Installation
 
     def continuation_base(self, number: int) -> str:
+        """Return the verified tip to continue from. Explain a refusal to the owner."""
         task = self.engine.get(number)
-        work = (
-            self.engine.accepted_work(number)
-            if task.state == State.SUCCEEDED
-            else self.engine.checkpoint(number)
-            if task.recovered and task.recovery_digest
-            else None
-        )
+        work = None
+        # A failed delivery may still have pushed the accepted result.
+        if task.state in (State.SUCCEEDED, State.FAILED):
+            work = self.engine.accepted_work(number)
+        elif task.recovered and task.recovery_digest:
+            work = self.engine.checkpoint(number)
         if not work:
             raise TaskConflict("No published branch. Submit a new task.")
-        job = work.assignment
         try:
             with self.installation.access() as app:
-                base, head, pulls = self.policy.publication_head(
-                    app,
-                    job.repository,
-                    job.ref,
-                    final=True,
-                    published=self.engine.published(job.repository),
-                )
-                if head is None:
-                    raise TaskConflict("Branch no longer exists. Submit a new task.")
-                if head != work.tip:
-                    raise TaskConflict("Branch moved since the last accepted result")
-                if base.sha != self.engine.get(job.root).base:
-                    raise TaskConflict("Default branch moved. Submit a new task.")
-                target = Target(
-                    job.repository, base.branch, base.sha, job.ref, head, work.tip
-                )
-                if not _same_draft(
-                    target, pulls, task.draft_url or task.expected_draft
-                ):
-                    raise TaskConflict("Draft was closed, marked ready or changed")
-                return work.tip
+                target, pulls = self._read(app, work, final=True)
         except (InspectionUnavailable, TransportFault):
             raise OSError("Inspection unavailable") from None
         except RepositoryDenied as error:
             raise TaskConflict(str(error)) from None
+        if target.head is None:
+            raise TaskConflict("Branch does not exist. Submit a new task.")
+        if target.head != work.tip:
+            raise TaskConflict("Branch is not at this task's accepted result")
+        if not _same_draft(target, pulls, task.draft_url or task.expected_draft):
+            raise TaskConflict("Draft does not match the one from this task")
+        return work.tip
 
     def publish(self, work: Work) -> str | None:
         """Runner commits the outcome through finish_publication."""
@@ -138,8 +124,8 @@ class Publisher:
         retries.clear(number)
         return url
 
-    def _observe(
-        self, app: GitHubApp, work: Work, final: bool
+    def _read(
+        self, app: GitHubApp, work: Work, *, final: bool
     ) -> tuple[Target, tuple[Pull, ...]]:
         job = work.assignment
         base, head, pulls = self.policy.publication_head(
@@ -150,8 +136,15 @@ class Publisher:
             published=self.engine.published(job.repository),
         )
         if base.sha != self.engine.get(job.root).base:
-            raise RepositoryDenied("Default branch conflict")
+            raise RepositoryDenied("Default branch moved since the original task")
         target = Target(job.repository, base.branch, base.sha, job.ref, head, work.tip)
+        return target, pulls
+
+    def _observe(
+        self, app: GitHubApp, work: Work, final: bool
+    ) -> tuple[Target, tuple[Pull, ...]]:
+        target, pulls = self._read(app, work, final=final)
+        job, head = work.assignment, target.head
         if job.continued:
             if head not in (job.base, work.tip):
                 raise RepositoryDenied("Missing or changed continuation branch")

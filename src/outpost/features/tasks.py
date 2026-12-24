@@ -198,6 +198,10 @@ def _on_day(at: float) -> ColumnElement[bool]:
     return col(Reservation.day) == _day(at)
 
 
+def _day_spent(db: Session, budget: int, now: float) -> bool:
+    return _total_cents(db, _on_day(now)) >= budget
+
+
 def _daily_budget(db: Session) -> int | None:
     """Read inside each transaction so every process sees the owner's change."""
     return db.connection().exec_driver_sql("SELECT daily_cents FROM budget").scalar()
@@ -321,8 +325,7 @@ class TaskEngine:
             )
             if parent_number is not None:
                 parent = _get(db, parent_number)
-                budget = _daily_budget(db)
-                if not budget or _total_cents(db, _on_day(self._clock())) >= budget:
+                if _day_spent(db, _daily_budget(db) or 0, self._clock()):
                     raise TaskConflict("No daily budget remaining")
                 root = parent.root_number or parent.number
                 _require_latest(db, root, parent.number)
@@ -378,10 +381,7 @@ class TaskEngine:
         occupied = col(Task.state).in_(ACTIVE_STATES)
         occupied |= col(Task.managed) & ~col(Task.cleaned)
         active = select(func.count()).select_from(Task).where(occupied)
-        if (
-            db.exec(active).one() >= self._capacity
-            or _total_cents(db, _on_day(now)) >= budget
-        ):
+        if db.exec(active).one() >= self._capacity or _day_spent(db, budget, now):
             return None
         return db.exec(
             select(Task)
@@ -1034,7 +1034,7 @@ class TaskEngine:
                 and self._work(db, task, final=True) is not None
             ]
 
-    def published(self, repository: str) -> dict[str, str | tuple[str, str]]:
+    def published(self, repository: str) -> dict[str, tuple[str, ...]]:
         """Map each ref to the tips the core may have pushed there.
 
         A continuation keeps its parent's tip too, because its push may be
@@ -1057,7 +1057,7 @@ class TaskEngine:
             return {
                 assigned.ref: (assigned.base, artifact.tip)
                 if task.parent_number
-                else artifact.tip
+                else (artifact.tip,)
                 for task, artifact in rows
                 if (assigned := handoff.assignment(task)) is not None
                 and assigned.repository == repository
