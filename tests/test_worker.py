@@ -12,6 +12,23 @@ from outpost.adapters.compute.devcontainer import Snapshot
 from outpost.worker import main
 
 
+def _verify_result(
+    calls: list[str],
+    labels: list[bytes],
+    proposal: MagicMock,
+    worker: MagicMock,
+    server: MagicMock,
+) -> None:
+    assert "result" in calls
+    assert labels == [b"checkout", b"editing", b"testing"]
+    assert calls.index("checkpoint") < calls.index("result")
+    assert proposal.call_args.args[2] == b"right\n"
+    # The tested tree holds the committed answer and the base test.
+    tested = Snapshot.of({"answer.txt": b"right\n", "test.sh": b"test"})
+    assert worker.run.call_args.kwargs["data"] == tested.tar()
+    server.assert_called_once_with(worker, ("answer.txt",))
+
+
 # WORKER-2 WORKER-4 OWNER-2
 @pytest.mark.parametrize("failure", ["none", "heartbeat", "checkpoint", "test"])
 def test_session(failure: str) -> None:
@@ -87,14 +104,7 @@ def test_session(failure: str) -> None:
 
         if failure == "none":
             execute()
-            assert "result" in calls
-            assert labels == [b"checkout", b"editing", b"testing"]
-            assert calls.index("checkpoint") < calls.index("result")
-            assert proposal.call_args.args[2] == b"right\n"
-            # The tested tree holds the committed answer and the base test.
-            tested = Snapshot.of({"answer.txt": b"right\n", "test.sh": b"test"})
-            assert worker.run.call_args.kwargs["data"] == tested.tar()
-            server.assert_called_once_with(worker, ("answer.txt",))
+            _verify_result(calls, labels, proposal, worker, server)
         else:
             with pytest.raises(OSError):
                 execute()
