@@ -86,7 +86,7 @@ operations use offline fixtures. They do not push to a remote.
 
 ## Owner updates
 
-| ID | Behavior | Evidence |
+| ID | Behavior | Verification |
 | --- | --- | --- |
 | OWNER-1 | Only the authenticated owner can GET `/tasks/{number}/events?after=0`. Replay events in increasing global sequence strictly after the supplied cursor, including after restart. Return spent_cents from the same ledger snapshot, including outstanding reservations. | [test_replay](../../tests/test_owner_events.py) |
 | OWNER-2 | Accept session-authenticated worker log posts up to 1024 bytes. Store only the first 32 per task. Preserve exact labels installing, editing, building and testing. Replace everything else with [redacted]. Treat labels as untrusted reports without lifecycle or routing authority. | [test_replay](../../tests/test_owner_events.py) |
