@@ -7,6 +7,7 @@ from time import sleep
 from unittest.mock import MagicMock, patch
 
 import pytest
+from support_chat import TRACE
 
 from outpost.adapters.compute.devcontainer import Snapshot
 from outpost.adapters.compute.docker import DockerError
@@ -77,7 +78,7 @@ def test_session(failure: str) -> None:
             assert progress == ["request"]
             pulse.clear()
             assert pulse.wait(2) and progress == ["request"]
-            return json.dumps({"text": "stream"}).encode()
+            return json.dumps({"text": TRACE["calls"][0]["response"]}).encode()
         if action in ("checkpoint", "result"):
             assert body == b"bundle"
         return _file_reply(action, body, calls)
@@ -99,7 +100,7 @@ def test_session(failure: str) -> None:
         ) -> str:
             assert (prompt, sources) == ("repair", ("answer.txt",))
             assert calls[-1] == "ready" and not progress
-            assert model(b"chat") == b"stream"
+            assert model(b"chat") == TRACE["calls"][0]["response"].encode()
             if failure == "heartbeat":
                 assert killed.wait(2)
                 raise PermissionError

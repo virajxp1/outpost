@@ -58,6 +58,15 @@ def live_chat(body: bytes, model: str) -> bytes:
     recorded = json.dumps(chat.get("tools"), sort_keys=True).encode()
     if chat.get("model") != MODEL or hashlib.sha256(recorded).hexdigest() != _RECORDED:
         raise ValueError("Unexpected OpenCode request")
+    messages: list[dict[str, Any]] = chat.get("messages", [])
+    for previous, current in zip(messages, messages[1:], strict=False):
+        match previous:
+            case {"tool_calls": [{"function": {"name": "shell"}}]} if (
+                current.get("content") != "PASS"
+            ):
+                raise ValueError("Unexpected shell output")
+            case _:
+                pass
     chat.update(model=model, tools=json.loads(TOOLS))
     data = json.dumps(chat, allow_nan=False, ensure_ascii=False).encode()
     if len(data) > MAX_REQUEST:

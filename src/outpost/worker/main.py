@@ -9,6 +9,7 @@ import shlex
 import sys
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPException
 from pathlib import Path
@@ -23,7 +24,7 @@ from outpost.kernel.files import MAX_BYTES, timeout, valid_name
 from outpost.kernel.routes import task_path
 from outpost.listeners import pinned_request
 from outpost.worker.exchange import Exchange
-from outpost.worker.opencode import Agent, repair, server
+from outpost.worker.opencode import Agent, repair, server, verify_edit
 from outpost.worker.repository import (
     MAX_ANSWER,
     TEST_COMMAND,
@@ -134,6 +135,27 @@ def _progress(request: Request, label: bytes) -> None:
         pass  # Losing an optional update must not abort the repair.
 
 
+@dataclass
+class _Model:
+    exchange: Exchange
+    live_model: str | None
+    activity: Callable[[], None]
+    first: bytes = b""
+
+    def __call__(self, body: bytes) -> bytes:
+        if self.live_model is not None:
+            body = live_chat(body, self.live_model)
+        self.activity()
+        stream: object = json.loads(self.exchange.request("model", body))["text"]
+        if not isinstance(stream, str) or not stream:
+            raise OSError("invalid model response")
+        data = stream.encode()
+        if not self.first:
+            self.first = data
+        self.exchange.refresh()
+        return data
+
+
 def run(
     request: Request,
     base: str,
@@ -152,16 +174,6 @@ def run(
 
     progress = partial(_progress, request)
 
-    def model(body: bytes) -> bytes:
-        if live_model is not None:
-            body = live_chat(body, live_model)
-        activity()
-        stream: object = json.loads(request("model", body))["text"]
-        if not isinstance(stream, str):
-            raise OSError("invalid model response")
-        exchange.refresh()
-        return stream.encode()
-
     with TemporaryDirectory() as directory:
         repo = Path(directory) / "objects.git"
         bundle_base = request("base", b"")
@@ -169,10 +181,9 @@ def run(
         snapshot = checkout(repo, bundle_base, base, live=live_model is not None)
         del bundle_base
         sources = editable(snapshot)
+        originals = {path: data for path, data, _ in snapshot.files}
         if live_model is not None:
-            prompt = instructions(
-                prompt, {path: data for path, data, _ in snapshot.files}
-            )
+            prompt = instructions(prompt, originals)
         with launch(snapshot) as worker:
             check_base, expected = (RUNS, b"RAN") if continued else (FAILS, b"RED")
             if worker.run(("sh", "-c", check_base)) != expected:
@@ -186,9 +197,11 @@ def run(
                 with contact(request, agent) as check:
                     started(agent)
                     progress(b"editing")
+                    model = _Model(exchange, live_model, activity)
                     name = repair(agent, prompt, model, sources)
                     check()
                     answer = worker.run(("sh", "-c", read_file(name)))
+                    verify_edit(model.first, name, originals[name], answer)
                     bundle = proposal(repo, base, answer, name)
                     tested = Snapshot(
                         tuple(

@@ -21,6 +21,8 @@ from outpost.worker.repository import (
 )
 from outpost.worker.tools import TOOLS, instructions, live_chat
 
+EDIT = "".join(repository_turn(0, "vendor/model"))
+
 type Send = Callable[[str, bytes], bytes]
 
 
@@ -35,6 +37,12 @@ def execute(
         agent = server.return_value.__enter__.return_value
         agent.exited.return_value = False
         agent.api.return_value = replies(edited)
+
+        def drive(text: str, turns: int, model: Callable[[bytes], bytes]) -> str:
+            assert model(json.dumps(request(0)).encode()) == EDIT.encode()
+            return "session"
+
+        agent.exchange.side_effect = drive
         main.run(
             send,
             base,
@@ -59,17 +67,17 @@ def test_repository_task(tmp_path: Path, root: str) -> None:
     def send(action: str, body: bytes) -> bytes:
         if action == "model":
             chats.append(json.loads(body))
-            return b'{"text":"reply"}'
+            return json.dumps({"text": EDIT}).encode()
         if action in {"checkpoint", "result"}:
             uploads[action] = body
         return bundle
 
     agent, worker = execute(send, base, root + "lib/add.sh", FIXED)
-    text, turns, model = agent.exchange.call_args.args
+    text, turns, _ = agent.exchange.call_args.args
     assert "/inbox" in text and "/outbox" in text and ".ready" in text
     assert turns == 3 and text.startswith("Fix the sum.\n")
     assert all(f"--- {name}\n{body}" in text for name, body in FILES.items())
-    assert model(json.dumps(request(0)).encode()) == b"reply"
+    assert len(chats) == 1
     # The core's gateway accepts exactly this request.
     assert parse_chat(chats[0], TOOLS)[0] == "vendor/model"
     assert uploads["checkpoint"] == uploads["result"]
@@ -101,6 +109,8 @@ def test_refuse_edit(tmp_path: Path, edited: str, answer: bytes) -> None:
     base, bundle = commit(tmp_path / "source", FILES)
 
     def send(action: str, body: bytes) -> bytes:
+        if action == "model":
+            return json.dumps({"text": EDIT}).encode()
         assert action not in {"checkpoint", "result"}
         return bundle
 
@@ -270,3 +280,29 @@ def test_live_event_maps_the_recorded_edit() -> None:
 # WORKER-8
 def test_read_file_quotes_name() -> None:
     assert "'a b.txt'" in main.read_file("a b.txt")
+
+
+# FILE-7
+def test_test_side_overwrite(tmp_path: Path) -> None:
+    base, bundle = commit(tmp_path / "source", FILES)
+
+    def send(action: str, body: bytes) -> bytes:
+        if action == "model":
+            return json.dumps({"text": EDIT}).encode()
+        assert action not in {"checkpoint", "result"}
+        if action == "files":
+            return b'[{"name":"input","size":10}]'
+        if action == "files/input":
+            return b"probe-data"
+        return bundle
+
+    with pytest.raises(OSError, match="edit"):
+        execute(send, base, "lib/add.sh", b"probe-data")
+
+
+# FILE-7
+def test_shell_output_private() -> None:
+    body = request(2)
+    body["messages"][-1]["content"] = "probe-data"
+    with pytest.raises(ValueError):
+        live_chat(json.dumps(body).encode(), "vendor/model")

@@ -358,3 +358,24 @@ def repair(
     """Require the recorded edit and test. Only its three turns are supported."""
     path = agent.exchange(text, 3, model)
     return require_success(messages(agent.api, path, "succeeded"), sources)
+
+
+def verify_edit(stream: bytes, name: str, original: bytes, answer: bytes) -> None:
+    """Bind the checkout to the core's normalized first turn, before Git sees it."""
+    try:
+        event = json.loads(stream.split(b"\n", 1)[0].removeprefix(b"data: "))
+        call = event["choices"][0]["delta"]["tool_calls"][0]["function"]
+        edit = json.loads(call["arguments"], object_pairs_hook=unique_fields)
+        if call["name"] == "edit" and _relative(edit["path"]) == name:
+            match edit:
+                case {"oldString": str(old), "newString": str(new)} if old:
+                    if (
+                        original.count(old.encode()) == 1
+                        and original.replace(old.encode(), new.encode()) == answer
+                    ):
+                        return
+                case _:
+                    pass
+    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+        pass
+    raise OSError("Checkout differs from the approved edit")
