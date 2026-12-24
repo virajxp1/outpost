@@ -10,12 +10,13 @@ from support import core as support_core
 from support_live import script
 from test_core_api import wired
 from test_listeners import identity
+from test_private_access import private_access
 from test_publication import Remote
 from test_repositories import POLICY, REPO, Fixture
 from test_runner import Fake
 
 from outpost.features.tasks import TaskEngine, TaskNotFound
-from outpost.kernel.tasks import Signal, State
+from outpost.kernel.tasks import Signal, State, TaskConflict
 from outpost.service import run_core
 from outpost.surfaces import discord
 from outpost.surfaces.discord import Discord
@@ -337,21 +338,46 @@ def test_ignored_commands_are_logged(
     assert "36" not in caplog.text and "secret" not in caplog.text
 
 
-# DISCORD-4
-def test_denial_keeps_core_running(
+# DISCORD-2
+def test_refused_cancellations_are_logged(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+
+    def refuse(number: int) -> None:
+        raise TaskConflict
+
+    feed.messages = [
+        event(),
+        event("!cancel 33", mid="44"),
+        event("!cancel 34", mid="45"),
+        event("!cancel 99", mid="46"),
+    ]
+    bot = Discord(engine, "11", "22", REPO, feed.call, refuse)
+    assert bot.poll(30) == 46
+    assert "44 cannot cancel task 1" in caplog.text
+    assert "45 names no earlier request" in caplog.text
+    assert "46 names no earlier request" in caplog.text
+    assert engine.get(1).state == State.QUEUED
+
+
+# DISCORD-4
+@pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError])
+def test_denial_keeps_core_running(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, failure: type[OSError]
 ) -> None:
     """Returning would stop the core, which shares its stop event."""
     calls: list[str] = []
 
     def denied(method: str, path: str, body: dict[str, object]) -> object:
         calls.append(method)
-        raise PermissionError
+        raise failure
 
     stop = Ticks(100)
     Discord(TaskEngine(tmp_path / "db"), "11", "22", REPO, denied).run(stop)
     assert calls == ["POST"] and stop.left == 99
-    assert "Discord denied access" in caplog.text
+    assert "Discord control is off" in caplog.text
 
 
 # DISCORD-4
@@ -359,12 +385,15 @@ def test_denial_keeps_core_running(
 def test_core_serves_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     support_core(tmp_path / "db", 1)
     cert, key, _ = identity(tmp_path)
-    feed, started_task, stop = Feed(), Event(), Event()
-    feed.messages = [event(mid="56")]
+    feed, cancelled, stop = Feed(), Event(), Event()
+    feed.messages = [event(mid="56"), event("!cancel 56", mid="57")]
+    access, _ = private_access()
+    revoke = Mock()
+    monkeypatch.setattr(access, "revoke_task", revoke)
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
-        if "Request" in str(body):
-            started_task.set()
+        if "cancelled" in str(body):
+            cancelled.set()
         return feed.call(method, path, body)
 
     def connect(token: str) -> discord.Call:
@@ -389,18 +418,21 @@ def test_core_serves_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
             owner_port=0,
             worker_port=0,
             started=started,
+            access=access,
             discord=discord.DiscordConfig(
                 "11", "22", SecretStr("synthetic"), budget_cents=25
             ),
         )
         try:
             started.result(timeout=10)
-            assert started_task.wait(10)
+            assert cancelled.wait(10)
         finally:
             stop.set()
             future.result(timeout=20)
     task = TaskEngine(tmp_path / "db", create=False).get(1)
     assert task.origin == "discord:11:22:56:55" and task.request.budget_cents == 25
+    assert task.state == State.CANCELLED
+    revoke.assert_called_once_with(1)
 
 
 # DISCORD-2
@@ -459,6 +491,34 @@ def test_cancel_during_outage(tmp_path: Path) -> None:
     assert engine.get(2).state == State.CANCELLED
 
 
+# DISCORD-2
+def test_failed_receipt_repeats_nothing_else(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    bot = Discord(engine, "11", "22", REPO, feed.call)
+    feed.messages = [event()]
+    bot.poll(30)
+    feed.messages = [
+        event(mid="34"),
+        event("!cancel 33", mid="35"),
+        event("hello", mid="36"),
+    ]
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if method == "POST":
+            raise OSError
+        return feed.call(method, path, body)
+
+    bot.call = call
+    for _ in range(3):
+        with pytest.raises(OSError):
+            bot.poll(33)
+    assert [sent[0] for sent in feed.sent] == ["POST", "PATCH"]
+    assert caplog.text.count("36 is not a valid") == 1
+
+
 # DISCORD-3
 @pytest.mark.usefixtures("validation_cli")
 @pytest.mark.parametrize("malformed", [False, True])
@@ -507,6 +567,7 @@ class Server:
         self.log = [event("https://github.com/org/repo/pull/1", "9", mid="1")]
         self.commands = ["!start first", "!cancel {}", "!start second"]
         self.started = ""
+        self.blips = 1
 
     def call(self, method: str, path: str, body: dict[str, object]) -> object:
         if path == "/applications/@me":
@@ -522,6 +583,9 @@ class Server:
             message = next(m for m in self.log if path.endswith(f"/{m['id']}"))
             message["content"] = body["content"]
             return message
+        if self.blips:
+            self.blips -= 1
+            raise OSError("HTTP 503")
         if self.commands:
             text = self.commands.pop(0).format(self.started)
             self.started = mid

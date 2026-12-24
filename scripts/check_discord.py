@@ -67,7 +67,12 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     cancelled = False
     while monotonic() < deadline:
         sleep(3)
-        after = bot.poll(after)
+        try:
+            after = bot.poll(after)
+        except (PermissionError, FileNotFoundError):
+            raise
+        except OSError as error:
+            print(f"{error}. Retrying")
         routes = engine.inbox.routes(bot.prefix)
         if not cancelled and routes and engine.get(1).state == State.CANCELLED:
             cancelled = True
@@ -108,8 +113,10 @@ def main(args: list[str] | None = None) -> None:
         require_private(call, channel, (app, owner))
         with TemporaryDirectory() as tmp:
             exercise(Path(tmp), owner, channel, call)
-    except OSError as error:
+    except (PermissionError, FileNotFoundError) as error:
         raise SystemExit(f"FAIL {error}. Check the token and bot access") from None
+    except OSError as error:
+        raise SystemExit(f"FAIL {error}. Run the check again") from None
 
 
 if __name__ == "__main__":

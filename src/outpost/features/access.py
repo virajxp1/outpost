@@ -22,6 +22,7 @@ from typing import Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
+from outpost.db.queue import Task
 from outpost.features.tasks import TaskEngine, TaskNotFound
 from outpost.kernel.compute import is_private_address
 from outpost.kernel.tasks import ACTIVE_STATES, MAX_INT32, within
@@ -818,3 +819,11 @@ class PrivateAccess:
     def pending_closures(self) -> tuple[str, ...]:
         with self._lock:
             return tuple(self._pending)
+
+
+def cancel_task(engine: TaskEngine, access: PrivateAccess | None, number: int) -> Task:
+    """Every owner surface must also close the task's live connections."""
+    task = engine.cancel(number)
+    if access is not None:
+        access.revoke_task(number)
+    return task

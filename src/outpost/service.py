@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from concurrent.futures import Future
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from threading import Event
 
@@ -12,7 +13,7 @@ from outpost.adapters.github import GitHubApp
 from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
 from outpost.db.lock import core_lock
-from outpost.features.access import AccessCleanupError, PrivateAccess
+from outpost.features.access import AccessCleanupError, PrivateAccess, cancel_task
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.gateway import Route
 from outpost.features.repositories import RepositoryPolicy
@@ -74,7 +75,7 @@ def run_core(
                     discord.channel,
                     policy.repository,
                     transport(discord.token.get_secret_value()),
-                    access.revoke_task if access else None,
+                    partial(cancel_task, core.runner.engine, access),
                     time_limit_seconds=discord.time_limit_seconds,
                     budget_cents=discord.budget_cents,
                 )

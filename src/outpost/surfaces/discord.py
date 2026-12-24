@@ -102,7 +102,7 @@ class Discord:
         channel: str,
         repository: str,
         call: Call,
-        revoke: Callable[[int], None] | None = None,
+        cancel: Callable[[int], object] | None = None,
         *,
         time_limit_seconds: int = 120,
         budget_cents: int = 10,
@@ -118,12 +118,13 @@ class Discord:
             budget_cents=budget_cents,
         )
         self.call = call
-        self.revoke = revoke
+        self.cancel = cancel or engine.cancel
         self.prefix = f"discord:{owner}:{channel}:"
         self.path = f"/channels/{channel}/messages"
         self.missing: set[int] = set()
         self.marker = uuid4().hex[:25]  # Discord's nonce limit.
         self.stop = Event()
+        self.finished: set[str] = set()
 
     def run(self, stop: Event) -> None:
         self.stop = stop
@@ -135,6 +136,8 @@ class Discord:
                     after = self.poll(after)
                 except PermissionError:
                     raise
+                except FileNotFoundError:
+                    raise PermissionError("channel not found") from None
                 except OSError as error:
                     logging.warning("Discord poll failed, retrying: %s", error)
                 try:
@@ -144,9 +147,9 @@ class Discord:
                 except OSError as error:
                     logging.warning("Discord delivery failed, retrying: %s", error)
                 stop.wait(5)
-        except PermissionError:
+        except PermissionError as error:
             # Returning would stop the core and its running tasks with it.
-            logging.error("Discord denied access. Control is off until core restart")
+            logging.error("Discord control is off until core restart: %s", error)
             stop.wait()
 
     def _listen(self) -> int:
@@ -168,45 +171,53 @@ class Discord:
             )
         )
 
+    def _page(self, after: int) -> list[Message]:
+        try:
+            page = TypeAdapter(list[Message]).validate_python(
+                self.call("GET", f"{self.path}?after={after}&limit=100", {})
+            )
+        except ValueError:
+            raise OSError("invalid Discord message page") from None
+        return sorted(page, key=lambda m: int(m.id))
+
     def poll(self, after: int) -> int:
         # On a failed write the caller retains its cursor. Still scan for
-        # cancellations, including those beyond the first page of retries.
+        # cancellations, including those beyond the first page of retries. Do not
+        # repeat messages that a previous attempt finished.
         failure = None
         while True:
-            try:
-                page = TypeAdapter(list[Message]).validate_python(
-                    self.call("GET", f"{self.path}?after={after}&limit=100", {})
-                )
-            except ValueError:
-                raise OSError("invalid Discord message page") from None
+            page = self._page(after)
             before = after
-            for message in sorted(page, key=lambda m: int(m.id)):
+            for message in page:
                 if self.stop.is_set():
                     return after
                 if int(message.id) <= after or message.channel_id != self.channel:
                     continue
                 try:
-                    self._handle(message)
+                    if message.id not in self.finished and self._handle(message):
+                        self.finished.add(message.id)
                 except PermissionError:
                     raise
                 except OSError as error:
                     failure = error
                 after = int(message.id)
             if failure is None:
+                self.finished.clear()
                 return after
             if len(page) < 100 or before == after:
                 raise failure
 
-    def _handle(self, m: Message) -> None:
+    def _handle(self, m: Message) -> bool:
+        """Return False when an earlier start may still be waiting for a retry."""
         if m.author.id != self.owner or m.author.bot or m.webhook_id is not None:
-            return
+            return True
         cancel = re.fullmatch(r"!cancel ([1-9][0-9]{0,19})", m.content)
         prompt = m.content[7:].strip() if m.content.startswith("!start ") else ""
         original = (
             m.type == 0 and m.edited_timestamp is None and m.message_reference is None
         )
         if original and cancel:
-            self._cancel(cancel[1], int(m.id))
+            return self._cancel(cancel[1], m.id)
         elif original and 0 < len(prompt) <= 1500:
             self._start(m.id, prompt)
         elif not m.content:
@@ -215,21 +226,26 @@ class Discord:
             )
         else:
             logging.warning("Discord message %s is not a valid command", m.id)
+        return True
 
-    def _cancel(self, start: str, event: int) -> None:
-        if int(start) >= event:
-            return
-        for number, origin in self.engine.inbox.routes(f"{self.prefix}{start}:"):
+    def _cancel(self, start: str, event: str) -> bool:
+        routes = self.engine.inbox.routes(f"{self.prefix}{start}:")
+        if not routes or int(start) >= int(event):
+            logging.warning("Discord message %s names no earlier request", event)
+            return False
+        for number, origin in routes:
             try:
-                self.engine.cancel(number)
+                self.cancel(number)
             except TaskConflict:
-                return
-            if self.revoke:
-                self.revoke(number)
+                logging.warning(
+                    "Discord message %s cannot cancel task %d", event, number
+                )
+                continue
             try:
                 self._edit(origin, f"Request {start} · cancelled")
             except FileNotFoundError:
                 logging.warning("Missing Discord receipt for task %d", number)
+        return True
 
     def _write(self, method: str, path: str, **body: object) -> str:
         body["allowed_mentions"] = {"parse": []}

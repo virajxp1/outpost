@@ -24,6 +24,7 @@ from outpost.features.access import (
     AccessDenied,
     AccessRequest,
     PrivateAccess,
+    cancel_task,
     claims_identity,
 )
 from outpost.features.bundles import (
@@ -462,10 +463,7 @@ def _owner_routes(
     @app.post("/tasks/{number:int}/cancel")
     def cancel(number: int, request: Request) -> TaskView:
         _owner_only(request, key)
-        view = engine.cancel(number).view
-        if access is not None:
-            access.revoke_task(number)
-        return view
+        return cancel_task(engine, access, number).view
 
     if access is not None:
         _access_routes(app, key, access, engine)
