@@ -358,3 +358,26 @@ def test_ambiguous_listing() -> None:
 
     with pytest.raises(ValueError):
         listing(b'[{"name":"../x","name":"safe","size":1}]')
+
+
+# FILE-7
+def test_overlapping_stage(tmp_path: Path) -> None:
+    from outpost.adapters.compute import devcontainer
+
+    worker = devcontainer.Worker("host", "container")
+
+    def execute(command: list[str], data: bytes) -> bytes:
+        args = command[command.index("container") + 1 :]
+        args = [arg.replace("/inbox", str(tmp_path)) for arg in args]
+        if args[-2] == "first":
+            # Simulate a second exec while the first is stopped at chmod.
+            args.append(args[2])
+            args[2] = args[2].replace(
+                "chmod 444", 'printf other | sh -c "$3" stage second 5 && chmod 444'
+            )
+        return subprocess.run(args, input=data, check=True, capture_output=True).stdout
+
+    with patch.object(devcontainer, "_exec", side_effect=execute):
+        worker.stage("first", b"hello")
+        assert (tmp_path / "first").read_bytes() == b"hello"
+        assert (tmp_path / "second").read_bytes() == b"other"

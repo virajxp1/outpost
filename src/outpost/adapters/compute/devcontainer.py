@@ -297,11 +297,17 @@ class Worker:
     def stage(self, name: str, data: bytes) -> None:
         if not files.valid_name(name) or len(data) > files.MAX_BYTES:
             raise ValueError
-        script = (
-            "umask 077; rm -f /inbox/.partial && cat > /inbox/.partial && "
-            '[ "$(wc -c < /inbox/.partial)" -eq "$2" ] && '
-            'chmod 444 /inbox/.partial && mv /inbox/.partial "/inbox/$1"'
-        )
+        # A timed-out Docker exec can outlive its client. Never share
+        # temporary names or replace a file published by an earlier attempt.
+        script = """
+umask 077
+dir=$(mktemp -d /inbox/.stage.XXXXXX) || exit 1
+trap 'rm -f "$dir/data"; rmdir "$dir"' EXIT
+cat > "$dir/data" &&
+[ "$(wc -c < "$dir/data")" -eq "$2" ] &&
+chmod 444 "$dir/data" &&
+(ln "$dir/data" "/inbox/$1" || cmp -s "$dir/data" "/inbox/$1")
+"""
         self._admin(("sh", "-c", script, "stage", name, str(len(data))), data)
 
     def freeze_outputs(self) -> bytes:
