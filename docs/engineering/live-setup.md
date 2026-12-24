@@ -112,6 +112,11 @@ Run this only after both checks above pass.
    }
    ```
 
+   To change how long [task files](../spec/files.md) stay or how much space
+   they use, add
+   `"files": {"retention_days": 7, "total_bytes": 67108864}`. These are the
+   defaults.
+
 3. Delete `handoff.json` and
    [record it again](test-repository.md#check-the-settings-with-a-script).
    The core refuses a record over an hour old.

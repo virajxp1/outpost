@@ -13,6 +13,7 @@ from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
 from outpost.db.lock import core_lock
 from outpost.features.access import AccessCleanupError, PrivateAccess
+from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.gateway import Route
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute
@@ -27,6 +28,7 @@ def run_core(
     compute: Compute,
     routes: Mapping[str, Route],
     *,
+    file_limits: FileLimits = DEFAULT_LIMITS,
     chat_routes: Mapping[str, OpenRouter] | None = None,
     access: PrivateAccess | None = None,
     address: str,
@@ -49,6 +51,7 @@ def run_core(
                 github,
                 compute,
                 routes,
+                file_limits=file_limits,
                 chat_routes=chat_routes,
                 access=access,
             )

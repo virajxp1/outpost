@@ -1022,3 +1022,26 @@ def test_direct_access_checks_revocation_and_single_engine_binding(
         )
     assert empty_transport.opened == []
     assert empty.serve.spec(9000).target_host == "127.0.0.1"
+
+
+# ACCESS-5 FILE-3
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+def test_file_denial_closes_forward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    core, owner, backend, transport, access, session, _ = live_core(tmp_path)
+    path = f"/tasks/1/sessions/{session}/access"
+    assert owner.post(path, json={"kind": "agent"}).is_success
+    engine = core.runner.engine
+    contact = engine.get(1).last_contact
+    assert contact is not None
+    monkeypatch.setattr(engine, "_clock", lambda: contact + 61)
+    worker = TestClient(core.worker)
+    worker.headers["Authorization"] = (
+        "Bearer " + backend.launches[0][1].get_secret_value()
+    )
+    result = worker.request(method, f"/tasks/1/{session}/files/x")
+    assert result.status_code == 401
+    assert engine.get(1).state == State.LOST
+    assert access.active_connections() == ()
+    assert transport.closed == ["forward-1"]

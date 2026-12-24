@@ -32,6 +32,7 @@ from outpost.adapters.github_live import installation, refuse_outpost
 from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
 from outpost.db.lock import CoreRunning, core_lock
+from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.identity import IdentityDenied, create_gateway_identity
 from outpost.features.installation import stop_marker
 from outpost.features.local import LocalCompute
@@ -82,6 +83,7 @@ class Settings(BaseModel):
     input_price: Amount
     output_price: Amount
     daily_cents: Amount
+    files: FileLimits = DEFAULT_LIMITS
 
     @field_validator("model")
     @classmethod
@@ -270,6 +272,7 @@ def _start_core(
     stop: Event,
     started: Future[tuple[int, int]],
     model: str,
+    files: FileLimits,
 ) -> Future[None]:
     core: Future[None] = Future()
 
@@ -284,6 +287,7 @@ def _start_core(
                 github,
                 backend,
                 {},
+                file_limits=files,
                 chat_routes={model: route},
                 address=_LOCAL,
                 cert=cert,
@@ -351,6 +355,7 @@ def _run_locked(
                 stop,
                 started,
                 config.model,
+                config.files,
             )
             try:
                 try:

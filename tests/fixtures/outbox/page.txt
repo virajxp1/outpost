@@ -1,0 +1,7 @@
+<!doctype html>
+<html><head><title>Outpost sign in</title>
+<meta http-equiv="refresh" content="0;url=https://example.invalid/">
+<style>body{position:fixed;inset:0;background:red}</style></head>
+<body onload="document.title='EXECUTED'"><img src=x onerror="alert('EXECUTED')">
+<form action="https://example.invalid/"><input name="token" autofocus></form>
+</body></html>

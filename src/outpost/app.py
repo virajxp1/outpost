@@ -32,6 +32,7 @@ from outpost.features.bundles import (
     BundleError,
     export_base,
 )
+from outpost.features.files import DEFAULT_LIMITS, FileLimits, Files
 from outpost.features.gateway import Gateway, ModelRefused, Route
 from outpost.features.handoff import Assignment, Work
 from outpost.features.installation import Installation
@@ -49,6 +50,7 @@ from outpost.kernel.tasks import (
     TaskRequest,
     TaskView,
 )
+from outpost.surfaces.files import file_routes
 
 RECEIVE_SECONDS = 30
 _JSON_LIMIT = 65536
@@ -88,7 +90,7 @@ async def _body(request: Request, limit: int) -> bytes:
         return data.getvalue()
 
 
-def _surface() -> FastAPI:
+def _surface(access: PrivateAccess | None = None) -> FastAPI:
     app = FastAPI(openapi_url=None, redirect_slashes=False)
 
     @app.middleware("http")
@@ -104,6 +106,8 @@ def _surface() -> FastAPI:
 
     @app.exception_handler(SessionDenied)
     async def denied(request: Request, exc: Exception) -> Response:
+        if access is not None:
+            await run_in_threadpool(access.reap)
         return Response(status_code=401)
 
     @app.exception_handler(AccessDenied)
@@ -198,13 +202,14 @@ class Core:
         compute: Compute,
         routes: Mapping[str, Route],
         *,
+        file_limits: FileLimits = DEFAULT_LIMITS,
         chat_routes: Mapping[str, OpenRouter] | None = None,
         access: PrivateAccess | None = None,
     ) -> None:
         key = owner_key(owner_token)
         path = path.resolve()
         self.owner = _surface()
-        self.worker = _surface()
+        self.worker = _surface(access)
         _worker_identity_guard(self.worker)
 
         installation = Installation(path, github)
@@ -220,49 +225,57 @@ class Core:
         self.access = access
         self.publisher = Publisher(engine, policy, installation)
         backend = _Backend(compute, self.publisher)
+        files = Files(engine, file_limits)
+
+        def sweep() -> None:
+            if access is not None:
+                access.reap()
+            files.reap()
+
         self.runner = Runner(
             engine,
             backend,
-            after_sweep=access.reap if access is not None else None,
+            after_sweep=sweep,
         )
         gateway = Gateway(engine, routes, chat_routes=chat_routes)
 
         _owner_routes(self.owner, engine, key, approve, access)
 
+        file_routes(
+            self.owner,
+            "/tasks/{number:int}/files",
+            files,
+            _body,
+            lambda request: _owner_only(request, key),
+        )
+        file_routes(self.worker, TASK_PREFIX + "files", files, _body, _bearer)
         prefix = TASK_PREFIX
 
         @self.worker.get(prefix + "base")
         def base(number: int, session: str, request: Request) -> Response:
-            try:
-                token = _bearer(request)
-                engine.check_worker(number, session, token)
-                assigned = engine.assignment(number)
-                if assigned is None or assigned.repository != policy.repository:
-                    raise SessionDenied
-                with TemporaryDirectory(dir=path.parent) as root:
-                    with installation.access() as app:
-                        mirror = policy.prepare(
-                            app,
-                            policy.owner,
-                            assigned.repository,
-                            Path(root),
-                            engine.published(assigned.repository),
-                        )
-                    if mirror.base.sha != assigned.base:
-                        raise RepositoryDenied
-                    data = export_base(
-                        mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES
+            token = _bearer(request)
+            engine.check_worker(number, session, token)
+            assigned = engine.assignment(number)
+            if assigned is None or assigned.repository != policy.repository:
+                raise SessionDenied
+            with TemporaryDirectory(dir=path.parent) as root:
+                with installation.access() as app:
+                    mirror = policy.prepare(
+                        app,
+                        policy.owner,
+                        assigned.repository,
+                        Path(root),
+                        engine.published(assigned.repository),
                     )
-                engine.check_worker(number, session, token)
-                return Response(
-                    data,
-                    media_type="application/octet-stream",
-                    headers={"Cache-Control": "no-store"},
-                )
-            except SessionDenied:
-                if access is not None:
-                    access.reap()
-                raise
+                if mirror.base.sha != assigned.base:
+                    raise RepositoryDenied
+                data = export_base(mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES)
+            engine.check_worker(number, session, token)
+            return Response(
+                data,
+                media_type="application/octet-stream",
+                headers={"Cache-Control": "no-store"},
+            )
 
         _worker_posts(self.worker, engine, gateway, prefix, access)
 
@@ -507,6 +520,6 @@ def _worker_posts(
                 engine.worker_contact, *args, Signal[action.upper()]
             )
             return {"state": state}
-        except (SessionDenied, TaskConflict, ModelRefused):
+        except (TaskConflict, ModelRefused):
             await reap()
             raise
