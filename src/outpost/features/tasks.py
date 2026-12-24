@@ -29,6 +29,7 @@ from outpost.features import delivery, events, handoff, sessions
 from outpost.features.retries import Retries
 from outpost.features.sessions import SessionDenied
 from outpost.kernel.compute import (
+    MAX_DEADLINE_SECONDS,
     ComputeError,
     machine_name,
     require_installation_id,
@@ -115,7 +116,7 @@ def _due(task: Task, now: float) -> State | None:
         task.state,
         now,
         task.claimed_at,
-        task.request.time_limit_seconds,
+        task.request.time_limit_seconds + task.extra_seconds,
         task.last_contact,
         task.restarted_at,
         task.startup_grace,
@@ -291,7 +292,11 @@ class TaskEngine:
             _get(db, number)
             return db.exec(
                 select(Event)
-                .where(Event.number == number, col(Event.log).is_(None))
+                .where(
+                    Event.number == number,
+                    col(Event.log).is_(None),
+                    col(Event.added_seconds).is_(None),
+                )
                 .order_by(col(Event.sequence))
             ).all()
 
@@ -334,7 +339,13 @@ class TaskEngine:
             .limit(1)
         ).first()
 
-    def claim(self, *, probe: bool = False, managed: bool = False) -> Task | None:
+    def claim(
+        self,
+        *,
+        probe: bool = False,
+        managed: bool = False,
+        deadline_seconds: int | None = None,
+    ) -> Task | None:
         """Resolve a fresh base outside the lock. Never transfer it to another job."""
         with self._queue.write() as db:
             candidate = self._candidate(db, self._clock())
@@ -367,8 +378,36 @@ class TaskEngine:
             ):
                 return None
             task.managed = managed
+            if managed and within(deadline_seconds, 1, MAX_DEADLINE_SECONDS):
+                task.deadline_seconds = deadline_seconds
             task.base = base
             return _transition(db, task, State.STARTING, now)
+
+    def extend(self, number: int, seconds: int) -> Task:
+        """Keep the original request and machine deadline fixed across restarts."""
+        if not within(seconds, 1, MAX_INT32):
+            raise ValueError("invalid extension")
+        with self._queue.write() as db:
+            task = _get(db, number)
+            now = self._clock()
+            if (
+                task.state not in ACTIVE_STATES
+                or not _report_floor(task, include_contact=True) <= now
+            ):
+                raise TaskConflict("no active task at this time")
+            if not _expire_due(db, task, now):
+                total = task.request.time_limit_seconds + task.extra_seconds + seconds
+                if task.deadline_seconds is None or total > task.deadline_seconds:
+                    raise TaskConflict("machine deadline unavailable or exceeded")
+                task.extra_seconds += seconds
+                db.add(
+                    Event(
+                        number=number, state=task.state, at=now, added_seconds=seconds
+                    )
+                )
+                return task
+        # Commit timeout and revocation before reporting the conflict.
+        raise TaskConflict("task timed out")
 
     def cancel(self, number: int) -> Task:
         with self._queue.write() as db:

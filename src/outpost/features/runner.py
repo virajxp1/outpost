@@ -18,6 +18,9 @@ _log = logging.getLogger(__name__)
 class Compute(Protocol):
     """Use session ID as idempotency key. Raise OSError for retryable I/O."""
 
+    @property
+    def deadline_seconds(self) -> int | None: ...
+
     def launch(
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
     ) -> None:
@@ -114,7 +117,10 @@ class Runner:
                     self.engine.heartbeat()
                     task: Task | None = None
                     try:
-                        task = self.engine.claim(managed=True)
+                        task = self.engine.claim(
+                            managed=True,
+                            deadline_seconds=self.backend.deadline_seconds,
+                        )
                     except OSError:
                         _log.warning("Admission unavailable, retrying next tick")
                     if task is not None:

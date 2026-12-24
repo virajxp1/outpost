@@ -101,6 +101,10 @@ class CloudCompute:
         )
         self._revoke = _idempotent_revoke(engine)
 
+    @property
+    def deadline_seconds(self) -> int | None:
+        return self._adapter.deadline_seconds
+
     def _job(
         self,
         number: int,

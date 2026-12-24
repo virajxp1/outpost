@@ -187,6 +187,25 @@ def status(
 
 
 @app.command()
+def extend(
+    number: int,
+    seconds: Annotated[int, typer.Option(min=1, max=MAX_INT32)],
+    db: LocalDatabase = None,
+    core: CoreUrl = None,
+    token_file: TokenFile = None,
+) -> None:
+    """Add seconds to an active task within its machine lifetime."""
+    client = _client(db, core, token_file)
+    if client is None:
+        assert db is not None
+        with _open(db) as engine:
+            _show(engine.extend(number, seconds).view)
+        return
+    with _service():
+        _show(client.extend(number, seconds))
+
+
+@app.command()
 def cancel(
     number: int,
     db: LocalDatabase = None,

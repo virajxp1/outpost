@@ -146,6 +146,9 @@ def require_images() -> None:
             raise DockerError(f"Start Docker and pull {image}") from None
 
 
+DEVCONTAINER_SECONDS = 1800
+
+
 class Docker:
     def __init__(
         self,
@@ -160,6 +163,10 @@ class Docker:
             raise DockerError("invalid compute policy") from None
         self._host = local_host()
         self._active: dict[str, str] = {}
+
+    @property
+    def deadline_seconds(self) -> int:
+        return self._deadline_seconds
 
     @property
     def installation_id(self) -> str:
@@ -328,7 +335,7 @@ class Docker:
             *((agent,) if opencode else ()),
             "--entrypoint=/bin/sleep",
             ALPINE,
-            "1800",
+            str(DEVCONTAINER_SECONDS),
         )
 
     def remove_devcontainer(self, session_id: str, *, uncertain: bool) -> None:

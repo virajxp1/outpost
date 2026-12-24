@@ -50,6 +50,11 @@ class TaskRequest(BaseModel):
     budget_cents: int = Field(gt=0, le=MAX_INT32)
 
 
+class Extension(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    seconds: int = Field(gt=0, le=MAX_INT32)
+
+
 class State(StrEnum):
     QUEUED = "QUEUED"
     STARTING = "STARTING"
