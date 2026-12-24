@@ -68,7 +68,7 @@ def transport(token: str) -> Call:
             if response.status != 200:
                 raise OSError(f"Discord HTTP {response.status}")
             return json.loads(response.read())
-        except HTTPException:
+        except (HTTPException, ValueError, OverflowError, RecursionError):
             raise OSError("Discord connection failed") from None
         finally:
             connection.close()
@@ -128,9 +128,12 @@ class Discord:
         # cancellations, including those beyond the first page of retries.
         failure = None
         while True:
-            page = TypeAdapter(list[Message]).validate_python(
-                self.call("GET", f"{self.path}?after={after}&limit=100", {})
-            )
+            try:
+                page = TypeAdapter(list[Message]).validate_python(
+                    self.call("GET", f"{self.path}?after={after}&limit=100", {})
+                )
+            except ValueError:
+                raise OSError("invalid Discord message page") from None
             before = after
             for message in sorted(page, key=lambda m: int(m.id)):
                 if int(message.id) <= after or message.channel_id != self.channel:
@@ -178,7 +181,10 @@ class Discord:
 
     def _write(self, method: str, path: str, **body: object) -> str:
         body["allowed_mentions"] = {"parse": []}
-        receipt = Written.model_validate(self.call(method, path, body))
+        try:
+            receipt = Written.model_validate(self.call(method, path, body))
+        except ValueError:
+            raise OSError("invalid Discord receipt") from None
         if receipt.content != body["content"]:
             raise OSError("unexpected Discord response")
         if receipt.channel_id != self.channel:

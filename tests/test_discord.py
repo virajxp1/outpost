@@ -217,7 +217,8 @@ def test_cancel_during_outage(tmp_path: Path) -> None:
 
 # DISCORD-3
 @pytest.mark.usefixtures("validation_cli")
-def test_independent_edits(tmp_path: Path) -> None:
+@pytest.mark.parametrize("malformed", [False, True])
+def test_independent_edits(tmp_path: Path, malformed: bool) -> None:
     from support import core
 
     from outpost.kernel.tasks import Signal
@@ -227,6 +228,8 @@ def test_independent_edits(tmp_path: Path) -> None:
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
         if path.endswith("/55"):
+            if malformed:
+                return {}
             raise OSError("HTTP 400")
         if method == "POST" and body["nonce"] == "33":
             return feed.call(method, path, body)
