@@ -90,7 +90,7 @@ async def _body(request: Request, limit: int) -> bytes:
         return data.getvalue()
 
 
-def _surface() -> FastAPI:
+def _surface(access: PrivateAccess | None = None) -> FastAPI:
     app = FastAPI(openapi_url=None, redirect_slashes=False)
 
     @app.middleware("http")
@@ -106,6 +106,8 @@ def _surface() -> FastAPI:
 
     @app.exception_handler(SessionDenied)
     async def denied(request: Request, exc: Exception) -> Response:
+        if access is not None:
+            await run_in_threadpool(access.reap)
         return Response(status_code=401)
 
     @app.exception_handler(AccessDenied)
@@ -207,7 +209,7 @@ class Core:
         key = owner_key(owner_token)
         path = path.resolve()
         self.owner = _surface()
-        self.worker = _surface()
+        self.worker = _surface(access)
         _worker_identity_guard(self.worker)
 
         installation = Installation(path, github)
@@ -251,36 +253,29 @@ class Core:
 
         @self.worker.get(prefix + "base")
         def base(number: int, session: str, request: Request) -> Response:
-            try:
-                token = _bearer(request)
-                engine.check_worker(number, session, token)
-                assigned = engine.assignment(number)
-                if assigned is None or assigned.repository != policy.repository:
-                    raise SessionDenied
-                with TemporaryDirectory(dir=path.parent) as root:
-                    with installation.access() as app:
-                        mirror = policy.prepare(
-                            app,
-                            policy.owner,
-                            assigned.repository,
-                            Path(root),
-                            engine.published(assigned.repository),
-                        )
-                    if mirror.base.sha != assigned.base:
-                        raise RepositoryDenied
-                    data = export_base(
-                        mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES
+            token = _bearer(request)
+            engine.check_worker(number, session, token)
+            assigned = engine.assignment(number)
+            if assigned is None or assigned.repository != policy.repository:
+                raise SessionDenied
+            with TemporaryDirectory(dir=path.parent) as root:
+                with installation.access() as app:
+                    mirror = policy.prepare(
+                        app,
+                        policy.owner,
+                        assigned.repository,
+                        Path(root),
+                        engine.published(assigned.repository),
                     )
-                engine.check_worker(number, session, token)
-                return Response(
-                    data,
-                    media_type="application/octet-stream",
-                    headers={"Cache-Control": "no-store"},
-                )
-            except SessionDenied:
-                if access is not None:
-                    access.reap()
-                raise
+                if mirror.base.sha != assigned.base:
+                    raise RepositoryDenied
+                data = export_base(mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES)
+            engine.check_worker(number, session, token)
+            return Response(
+                data,
+                media_type="application/octet-stream",
+                headers={"Cache-Control": "no-store"},
+            )
 
         _worker_posts(self.worker, engine, gateway, prefix, access)
 
@@ -525,6 +520,6 @@ def _worker_posts(
                 engine.worker_contact, *args, Signal[action.upper()]
             )
             return {"state": state}
-        except (SessionDenied, TaskConflict, ModelRefused):
+        except (TaskConflict, ModelRefused):
             await reap()
             raise
