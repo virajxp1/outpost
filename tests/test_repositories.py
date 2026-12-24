@@ -494,13 +494,21 @@ def test_settings_drift() -> None:
 
 
 # PUB-4
-def test_published_ref_keeps_its_review() -> None:
+@pytest.mark.parametrize("pending", [False, True])
+def test_published_ref_keeps_its_review(pending: bool) -> None:
     remote = Fixture()
     ref, tip = "refs/heads/outpost/1", "d" * 40
     for snapshot in remote.snapshots():
         cast(dict[str, object], snapshot["refs"])[ref] = {"sha": tip, "workflows": []}
-    assert POLICY.check(remote.app(), OWNER, REPO, {ref: tip}).branch == BRANCH
+    assert (
+        POLICY.check(
+            remote.app(), OWNER, REPO, {ref: (tip, "e" * 40) if pending else tip}
+        ).branch
+        == BRANCH
+    )
     workflow = {"events": ["push"], "permissions": "read", "jobs": ["read"]}
     _put(remote.snapshots()[-1], ["refs", ref, "workflows"], [workflow])
     with pytest.raises(RepositoryDenied, match="handoff drift"):
-        POLICY.check(remote.app(), OWNER, REPO, {ref: tip})
+        POLICY.check(
+            remote.app(), OWNER, REPO, {ref: (tip, "e" * 40) if pending else tip}
+        )

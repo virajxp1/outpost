@@ -24,6 +24,9 @@ class Task(SQLModel, table=True):
     claimed_at: float | None = None
     last_contact: float | None = None
     restarted_at: float | None = None
+    parent_number: int | None = None
+    root_number: int | None = None
+    expected_draft: str | None = None
     origin: str | None = None
     delivery_id: str | None = None
     delivered: bool = False
@@ -135,7 +138,7 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
+    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
@@ -224,7 +227,6 @@ def _migrate_owner(connection: sa.Connection, op: Operations, version: int) -> N
         )
         op.add_column("event", sa.Column("added_seconds", sa.Integer))
         connection.exec_driver_sql("PRAGMA user_version = 10")
-
     if version < 11:
         connection.exec_driver_sql("""
             CREATE TABLE transfer (
@@ -234,6 +236,24 @@ def _migrate_owner(connection: sa.Connection, op: Operations, version: int) -> N
             )
         """)
         connection.exec_driver_sql("PRAGMA user_version = 11")
+    _migrate_continuation(connection, op, version)
+
+
+def _migrate_continuation(
+    connection: sa.Connection, op: Operations, version: int
+) -> None:
+    if version >= 12:
+        return
+    for name in ("parent_number", "root_number"):
+        op.add_column("task", sa.Column(name, sa.Integer))
+    op.add_column("task", sa.Column("expected_draft", sa.String))
+    # The root names the assigned branch, so TASK-11 covers it too.
+    connection.exec_driver_sql("""
+        CREATE TRIGGER immutable_continuation
+        BEFORE UPDATE OF parent_number, root_number, expected_draft ON task
+        BEGIN SELECT RAISE(ABORT, 'immutable continuation'); END
+    """)
+    connection.exec_driver_sql("PRAGMA user_version = 12")
 
 
 def _migrate_runner(connection: sa.Connection, op: Operations, version: int) -> None:

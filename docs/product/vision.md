@@ -68,5 +68,3 @@ locally with Docker. Cloud isolation and phone controls come later.
 
 - Which disposable repository, model and spending limits should the owner
   approve for the first live run?
-- If a task ends before a branch exists, should a follow-up start at the
-  original base or be unavailable?

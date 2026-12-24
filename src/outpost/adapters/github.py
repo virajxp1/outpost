@@ -131,6 +131,7 @@ class Target:
     ref: str
     head: str | None
     tip: str
+    draft: Pull | None = None
 
 
 @dataclass(frozen=True)
@@ -149,7 +150,7 @@ class PublicationTransport(Protocol):
         ...
 
     def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
-        """Require unchanged protection, default and head, and no matching pull.
+        """Require unchanged protection, default, head and expected pulls.
 
         With bytes, fast-forward only the target ref. Otherwise create one
         draft using fixed text. Raise OSError on races or ambiguous writes,

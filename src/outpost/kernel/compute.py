@@ -231,6 +231,7 @@ class WorkerBootstrap(WorkerTarget):
     token: SecretStr
     base: str = Field(pattern=SHA1_PATTERN)
     prompt: str = Field(min_length=1, repr=False)
+    continued: bool = False
 
     @classmethod
     def for_target(
@@ -242,6 +243,7 @@ class WorkerBootstrap(WorkerTarget):
         token: SecretStr,
         base: str,
         prompt: str,
+        continued: bool = False,
     ) -> "WorkerBootstrap":
         data: object = target.model_dump() | {
             "number": number,
@@ -249,6 +251,7 @@ class WorkerBootstrap(WorkerTarget):
             "token": token,
             "base": base,
             "prompt": prompt,
+            "continued": continued,
         }
         return cls.model_validate(data)
 

@@ -10,7 +10,7 @@ from secrets import compare_digest
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from pydantic import SecretStr, ValidationError
+from pydantic import Field, SecretStr, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
@@ -219,7 +219,12 @@ class Core:
                 published = engine.published(task.repository)
                 return policy.check(app, policy.owner, task.repository, published).sha
 
-        engine = TaskEngine(path, capacity=1, admit=_admission(approve))
+        def continuation_base(number: int) -> str:
+            return self.publisher.continuation_base(number)
+
+        engine = TaskEngine(
+            path, capacity=1, admit=_admission(approve), continue_base=continuation_base
+        )
         if access is not None:
             access.bind(engine)
         self.access = access
@@ -266,6 +271,9 @@ class Core:
                         assigned.repository,
                         Path(root),
                         engine.published(assigned.repository),
+                        continuation=(assigned.ref, assigned.base)
+                        if assigned.continued
+                        else None,
                     )
                 if mirror.base.sha != assigned.base:
                     raise RepositoryDenied
@@ -402,6 +410,28 @@ def _event_routes(app: FastAPI, engine: TaskEngine, key: str) -> None:
         return Response(status_code=204)
 
 
+def _continuation_route(app: FastAPI, engine: TaskEngine, key: str) -> None:
+    @app.post("/tasks/{number:int}/continue", status_code=201)
+    async def continue_task(number: int, request: Request) -> dict[str, int]:
+        _owner_only(request, key)
+        try:
+            body = _Continuation.model_validate_json(await _body(request, _JSON_LIMIT))
+            task = TaskRequest.model_validate(body.model_dump(exclude={"context"}))
+        except ValidationError:
+            raise HTTPException(422) from None
+        try:
+            queued = await run_in_threadpool(
+                engine.continue_task, number, task, context=body.context, origin="owner"
+            )
+        except TaskConflict as error:
+            raise HTTPException(409, str(error)) from None
+        return {"number": queued.number}
+
+
+class _Continuation(TaskRequest):
+    context: str = Field(min_length=1, repr=False)
+
+
 def _owner_routes(
     app: FastAPI,
     engine: TaskEngine,
@@ -439,6 +469,8 @@ def _owner_routes(
 
     if access is not None:
         _access_routes(app, key, access, engine)
+
+    _continuation_route(app, engine, key)
 
     @app.post("/tasks", status_code=201)
     async def submit(request: Request) -> dict[str, int]:

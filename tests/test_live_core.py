@@ -509,7 +509,9 @@ def test_cleanup_spares_absent_ref(
 ) -> None:
     original = TaskEngine.published
 
-    def published(self: TaskEngine, repository: str) -> dict[str, str]:
+    def published(
+        self: TaskEngine, repository: str
+    ) -> dict[str, str | tuple[str, str]]:
         return original(self, repository) | {"refs/heads/outpost/99": "c" * 40}
 
     with (

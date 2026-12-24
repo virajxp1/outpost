@@ -112,6 +112,7 @@ class CloudCompute:
         token: SecretStr,
         base: str,
         prompt: str,
+        continued: bool,
     ) -> WorkerBootstrap:
         return WorkerBootstrap.for_target(
             self._target,
@@ -120,6 +121,7 @@ class CloudCompute:
             token=token,
             base=base,
             prompt=prompt,
+            continued=continued,
         )
 
     def _fatal_conflict(self, number: int, session_id: str) -> bool:
@@ -139,6 +141,7 @@ class CloudCompute:
             token,
             assignment.base,
             request.prompt,
+            assignment.continued,
         )
         try:
             self._engine.record_launch_intent(

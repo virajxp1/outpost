@@ -483,3 +483,33 @@ def test_git_keeps_token_private(tmp_path: Path) -> None:
     assert environment["GIT_CONFIG_NOSYSTEM"] == "1" and "SSH_AUTH_SOCK" not in str(
         environment
     )
+
+
+# PUB-8
+def test_advance_draft(remote: tuple[GitHub, str, bytes], app: GitHubApp) -> None:
+    from dataclasses import replace
+
+    github, tip, data = remote
+    app.snapshot(REPO, REF)
+    app.apply(target(github, tip, None), data)
+    app.snapshot(REPO, REF)
+    app.apply(target(github, tip, tip), None)
+    (draft,) = app.snapshot(REPO, REF).pulls
+    git(
+        github.source,
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "followup",
+    )
+    new = git(github.source, "rev-parse", "HEAD").decode().strip()
+    data = git(
+        github.source, "bundle", "create", "--version=2", "-", "refs/heads/result"
+    ).replace(b"refs/heads/result", REF.encode(), 1)
+    app.apply(replace(target(github, new, tip), draft=draft), data)
+    assert git(github.source, "rev-parse", REF).decode().strip() == new
+    assert len(github.pulls) == 1

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from threading import Event, Thread
@@ -542,6 +543,19 @@ def test_gce_create_waits_for_delayed_list_visibility(
     assert machine.name == name
     assert len(cloud.inserts) == 1
     assert cloud.list_calls - initial_lists >= 4
+
+
+# COMPUTE-4 WORKER-4
+def test_continuation_reaches_cloud_worker(tmp_path: Path, clock: Clock) -> None:
+    cloud = FakeGceCloud()
+    harness = Harness(tmp_path / "q", clock, cloud)
+    harness.submit()
+    task = harness.engine.claim(managed=True)
+    job = harness.engine.assignment(1)
+    assert task and job
+    token = harness.engine.issue_token(1, job.session_id)
+    harness.compute.launch(replace(job, root_number=7), task.request, token)
+    assert json.loads(cloud.bootstrap_calls[-1][2])["continued"] is True
 
 
 # COMPUTE-5

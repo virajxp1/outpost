@@ -33,6 +33,8 @@ from outpost.worker.tools import instructions, live_chat
 INTERVAL = 5.0
 type Request = Callable[[str, bytes], bytes]
 FAILS = f'{TEST_COMMAND} >/dev/null; if [ "$?" = 1 ]; then printf RED; fi'
+# A continued base may already pass, but its test must still run.
+RUNS = f'{TEST_COMMAND} >/dev/null; if [ "$?" -le 1 ]; then printf RAN; fi'
 # Test the committed files in a fresh directory, not the agent's working copy.
 _TEST = f'cd "$(mktemp -d -p "$PWD")" && tar -xf - && {TEST_COMMAND}'
 # The core validates uploads in a container and waits for the model provider.
@@ -111,6 +113,7 @@ def run(
     *,
     launch: Launch,
     live_model: str | None = None,
+    continued: bool = False,
     started: Callable[[Agent], None] = lambda _: None,
     activity: Callable[[], None],
 ) -> None:
@@ -148,7 +151,8 @@ def run(
             files = {path: data for path, data, _ in snapshot.files}
             prompt = instructions(prompt, files)
         with launch(snapshot) as worker:
-            if worker.run(("sh", "-c", FAILS)) != b"RED":
+            check_base, expected = (RUNS, b"RAN") if continued else (FAILS, b"RED")
+            if worker.run(("sh", "-c", check_base)) != expected:
                 raise OSError("expected failing test")
             with server(worker, sources) as agent:
                 request("ready", b"")
@@ -182,6 +186,7 @@ def main() -> None:
             job.base,
             job.prompt,
             live_model=job.live_model,
+            continued=job.continued,
             launch=partial(launch, opencode=True, session_id=job.session_id),
             activity=lambda: None,
         )

@@ -28,7 +28,12 @@ from outpost.adapters.github import RepositoryDenied as RepositoryDenied
 from outpost.features.bundles import MAX_BASE_BYTES
 from outpost.kernel.validation import SHA1_PATTERN, TASK_REF, slug_text
 
-_NONE: Mapping[str, str] = MappingProxyType({})
+Published = Mapping[str, str | tuple[str, str]]
+_NONE: Published = MappingProxyType({})
+
+
+def _tips(published: str | tuple[str, ...]) -> tuple[str, ...]:
+    return (published,) if isinstance(published, str) else published
 
 
 def _name(value: str) -> bool:
@@ -190,7 +195,10 @@ class _Review(_Preflight):
     credential_type: Literal["installation"]
 
     def expected(
-        self, ref: str | None, final: bool, published: Mapping[str, str]
+        self,
+        ref: str | None,
+        final: bool,
+        published: Published,
     ) -> tuple[_Snapshot, str | None]:
         """Only the assigned branch and exact published tips may differ.
 
@@ -202,8 +210,8 @@ class _Review(_Preflight):
             name: current[name]
             for name, tip in published.items()
             if name in current
-            and current[name].sha == tip
-            and (name not in reviewed or reviewed[name].sha != tip)
+            and current[name].sha in _tips(tip)
+            and (name not in reviewed or reviewed[name].sha != current[name].sha)
         }
         expected = self.recorded.model_copy(update={"refs": {**reviewed, **ours}})
         head = None
@@ -217,7 +225,8 @@ class _Review(_Preflight):
                 raise RepositoryDenied("Cannot publish to default")
             if ref in current:
                 head = current[ref].sha
-                expected.refs[ref] = current[ref]
+                if ref not in reviewed or reviewed[ref].sha != head:
+                    expected.refs[ref] = current[ref]
         return expected, head
 
 
@@ -266,11 +275,11 @@ class RepositoryPolicy:
         app: GitHubApp,
         owner: str,
         repository: str,
-        published: Mapping[str, str] = _NONE,
+        published: Published = _NONE,
     ) -> Base:
         """Recheck all evidence without transferring history or admitting work.
 
-        `published` maps each ref the core may have pushed to its exact tip.
+        `published` maps each Outpost ref to the exact tips Outpost may have pushed.
         """
         return self._review(app, owner, repository, None, False, published)[0]
 
@@ -281,7 +290,7 @@ class RepositoryPolicy:
         ref: str,
         *,
         final: bool,
-        published: Mapping[str, str],
+        published: Published,
     ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """The publisher must prove the returned task head against its bundle."""
         if not TASK_REF.fullmatch(ref):
@@ -295,7 +304,7 @@ class RepositoryPolicy:
         repository: str,
         ref: str | None,
         final: bool,
-        published: Mapping[str, str],
+        published: Published,
     ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """Read the default and ref inventory from the same gated snapshot."""
         if owner != self.owner or repository != self.repository:
@@ -339,10 +348,24 @@ class RepositoryPolicy:
         owner: str,
         repository: str,
         root: Path,
-        published: Mapping[str, str] = _NONE,
+        published: Published = _NONE,
+        *,
+        continuation: tuple[str, str] | None = None,
     ) -> Mirror:
         """The caller owns the returned mirror under a trusted core directory."""
-        base = self.check(app, owner, repository, published)
+        if continuation:
+            branch_ref, tip = continuation
+            known = published.get(branch_ref, ())
+            if owner != self.owner or tip not in _tips(known):
+                raise RepositoryDenied("Unrecognized continuation")
+            _, head, _ = self.publication_head(
+                app, repository, branch_ref, final=True, published=published
+            )
+            if head != tip:
+                raise RepositoryDenied("Missing or changed continuation branch")
+            base = Base(repository, branch_ref.removeprefix("refs/heads/"), tip)
+        else:
+            base = self.check(app, owner, repository, published)
         data = app.fetch(base.repository, base.branch)
         ref = f"refs/heads/{base.branch}"
         header = f"# v2 git bundle\n{base.sha} {ref}\n\n".encode()
@@ -351,7 +374,7 @@ class RepositoryPolicy:
             or len(data) > MAX_BASE_BYTES
             or not data.startswith(header + b"PACK")
         ):
-            raise InstallationStop("GATE-3: expected only the reviewed default branch")
+            raise InstallationStop("GATE-3: expected only the approved branch")
 
         path = Path(mkdtemp(dir=root))
         try:

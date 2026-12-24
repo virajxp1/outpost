@@ -14,7 +14,8 @@ starts one short-lived container for a synthetic task.
 The [offline Git handoff](../spec/bundles.md) checks
 proposals in separate bare repositories. The
 [repository check](../spec/repositories.md) admits only the gated test
-repository and mirrors its default branch privately. The
+repository and privately mirrors its default branch or a continued task
+branch. The
 [validator](../../src/outpost/adapters/validation.py) spools a bounded upload
 privately and runs Git in a disposable, resource-limited container with no
 host mounts. Base export uses a separate container with read-only access
