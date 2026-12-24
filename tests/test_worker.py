@@ -326,3 +326,34 @@ def test_output_changed(tmp_path: Path) -> None:
         pytest.raises(DockerError),
     ):
         devcontainer.Worker("host", "container").output("output")
+
+
+# FILE-8
+@pytest.mark.parametrize("timeout", [True, False])
+def test_output_deadline(timeout: bool) -> None:
+    worker = MagicMock()
+    worker.freeze_outputs.return_value = b"./a.ready\0./b.ready\0"
+    worker.output.return_value = b"x"
+    request = MagicMock()
+    labels: list[bytes] = []
+    clock = MagicMock(return_value=0)
+
+    def send(action: str, data: bytes) -> bytes:
+        if timeout:
+            raise TimeoutError
+        clock.return_value = 31
+        return b""
+
+    request.side_effect = send
+    with patch("outpost.worker.exchange.monotonic", clock, create=True):
+        Exchange(worker, request, labels.append).collect()
+    request.assert_called_once_with("put/a", b"x")
+    assert labels == [b"file transfer incomplete"]
+
+
+# FILE-7
+def test_ambiguous_listing() -> None:
+    from outpost.kernel.files import listing
+
+    with pytest.raises(ValueError):
+        listing(b'[{"name":"../x","name":"safe","size":1}]')

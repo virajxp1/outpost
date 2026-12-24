@@ -230,7 +230,7 @@ def parse(snapshot: Snapshot) -> Devcontainer:
 
 def _exec(command: list[str], data: bytes) -> bytes:
     """Bound even a noisy or stalled repository command on the host."""
-    deadline = monotonic() + 60
+    deadline = monotonic() + files.timeout(60)
     try:
         with TemporaryFile() as upload, client_environment() as env:
             upload.write(data)

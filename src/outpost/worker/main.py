@@ -19,7 +19,7 @@ from time import monotonic
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
 from outpost.features.bundles import MAX_BASE_BYTES
 from outpost.kernel.compute import WorkerBootstrap
-from outpost.kernel.files import MAX_BYTES, valid_name
+from outpost.kernel.files import MAX_BYTES, timeout, valid_name
 from outpost.kernel.routes import task_path
 from outpost.listeners import pinned_request
 from outpost.worker.exchange import Exchange
@@ -73,7 +73,7 @@ class Job(WorkerBootstrap):
                 task_path(self.number, self.session_id, action),
                 self.token.get_secret_value(),
                 body,
-                timeout=_SECONDS.get(action, 30),
+                timeout=timeout(_SECONDS.get(action, 5 if action == "log" else 30)),
                 limit=limit,
             )
         except HTTPException:
