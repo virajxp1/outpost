@@ -10,11 +10,15 @@ from outpost.kernel.tasks import FINAL, TaskConflict
 
 _MARKS = ",".join("?" for _ in FINAL)
 MAX_BYTES = 1 << 20
+MAX_FILES = 4096
+# One direction of one task. A hostile worker must not fill the shared store.
+MAX_TASK_BYTES = 16 << 20
+MAX_TASK_FILES = 256
 type Worker = tuple[str, str] | None
 
 
 class Full(Exception):
-    pass
+    """The store or the task's share of it has no room."""
 
 
 class FileLimits(BaseModel):
@@ -80,13 +84,16 @@ class Files:
                 raise TaskConflict("task ended")
             self._expire(db, now)
             conn = db.connection()
-            count, size = conn.exec_driver_sql(
-                "SELECT count(*),coalesce(sum(length(data)),0) FROM transfer"
+            used = "SELECT count(*),coalesce(sum(length(data)),0) FROM transfer"
+            count, size = conn.exec_driver_sql(used).one()
+            share, share_size = conn.exec_driver_sql(
+                f"{used} WHERE number=? AND outbox=?", (number, worker is not None)
             ).one()
             if (
-                count >= 4096
-                or len(data) > MAX_BYTES
+                count >= MAX_FILES
                 or size + len(data) > self.limits.total_bytes
+                or share >= MAX_TASK_FILES
+                or share_size + len(data) > MAX_TASK_BYTES
             ):
                 raise Full
             result = conn.exec_driver_sql(

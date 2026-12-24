@@ -1,10 +1,24 @@
+import asyncio
+import sqlite3
+from collections.abc import Mapping
+from contextlib import closing
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
+from starlette.types import Message, Scope
 from test_core_api import TASK, wired
 from test_publication import Remote
 
+from outpost.features import files
+
 ROOT = "/tasks/1/files"
+MIB = 1 << 20
+
+
+def stored(path: Path) -> int:
+    with closing(sqlite3.connect(path)) as db:
+        return int(db.execute("SELECT count(*) FROM transfer").fetchone()[0])
 
 
 def clients(path: Path) -> tuple[TestClient, TestClient, str]:
@@ -16,6 +30,14 @@ def clients(path: Path) -> tuple[TestClient, TestClient, str]:
     worker = TestClient(core.worker)
     worker.headers["Authorization"] = "Bearer " + secret.get_secret_value()
     return owner, worker, f"/tasks/1/{job.session_id}/files"
+
+
+def inert(headers: Mapping[str, str]) -> None:
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["cache-control"] == "no-store"
+    assert headers["content-security-policy"] == (
+        "default-src 'none'; sandbox; frame-ancestors 'none'"
+    )
 
 
 # FILE-1 FILE-2
@@ -35,15 +57,19 @@ def test_exchange(tmp_path: Path) -> None:
         body = fixture.read_bytes()
         name = "/" + fixture.name
         assert worker.put(route + name, content=body).is_success
-        for suffix, mime in [("", "application/octet-stream"), ("/text", "text/plain")]:
+        for suffix, mime in [
+            ("", "application/octet-stream"),
+            ("/text", "text/plain; charset=utf-8"),
+        ]:
             response = owner.get(ROOT + name + suffix)
             assert response.content == body
             headers = response.headers
-            assert headers["content-type"].split(";")[0] == mime
-            assert headers["x-content-type-options"] == "nosniff"
-            assert "default-src 'none'" in headers["content-security-policy"]
-            if not suffix:
-                assert headers["content-disposition"].startswith("attachment")
+            assert headers["content-type"] == mime
+            assert headers["content-disposition"] == (
+                "inline" if suffix else 'attachment; filename="download.bin"'
+            )
+            inert(headers)
+    inert(owner.get(ROOT).headers)
 
 
 # FILE-3
@@ -83,6 +109,68 @@ def test_atomic(tmp_path: Path) -> None:
     assert owner.get(ROOT + "/x").content == worker.get(route + "/x").content == b"ok"
 
 
+# FILE-3 FILE-4
+@pytest.mark.parametrize(
+    ("event", "status"), [("disconnect", 400), ("stall", 408), ("revoke", 401)]
+)
+def test_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str, status: int
+) -> None:
+    owner, worker, route = clients(tmp_path / "db")
+    monkeypatch.setattr("outpost.app.RECEIVE_SECONDS", 0.05 if event == "stall" else 30)
+    scope: Scope = dict(
+        type="http",
+        method="PUT",
+        path=route + "/x",
+        query_string=b"",
+        headers=[
+            (b"authorization", worker.headers["Authorization"].encode()),
+            (b"content-length", b"8"),
+        ],
+    )
+    sent: list[Message] = []
+    first = True
+
+    async def receive() -> Message:
+        nonlocal first
+        if first:
+            first = False
+            return dict(type="http.request", body=b"part", more_body=True)
+        if event == "revoke":
+            cancelled = await asyncio.to_thread(owner.post, "/tasks/1/cancel")
+            assert cancelled.is_success
+            return dict(type="http.request", body=b"done", more_body=False)
+        if event == "stall":
+            await asyncio.sleep(5)
+        return dict(type="http.disconnect")
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def upload() -> None:
+        await worker.app(scope, receive, send)
+
+    asyncio.run(upload())
+    assert sent[0]["status"] == status
+    assert owner.get(ROOT).json() == [] and stored(tmp_path / "db") == 0
+
+
+# FILE-6
+def test_task_share(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, worker, route = clients(tmp_path / "db")
+    for index in range(16):
+        assert worker.put(f"{route}/{index}", content=b"x" * MIB).is_success
+    assert worker.put(route + "/more", content=b"x").status_code == 507
+    # A worker that fills its share blocks neither its owner nor another task.
+    monkeypatch.setattr(files, "MAX_TASK_FILES", 1)
+    for root in (ROOT, "/tasks/2/files"):
+        assert owner.put(root + "/x", content=b"").is_success
+        assert owner.put(root + "/y", content=b"").status_code == 507
+    monkeypatch.setattr(files, "MAX_FILES", 18)
+    monkeypatch.setattr(files, "MAX_TASK_FILES", 2)
+    assert owner.put(ROOT + "/y", content=b"").status_code == 507
+
+
 # FILE-5
 def test_retention(tmp_path: Path) -> None:
     from pydantic import SecretStr
@@ -111,20 +199,20 @@ def test_retention(tmp_path: Path) -> None:
         return TestClient(core.owner, headers=dict(owner.headers))
 
     client = reopen(7)
-    assert client.put("/tasks/2/files/x", content=b"x").status_code == 413
+    assert client.put("/tasks/2/files/x", content=b"x").status_code == 507
     client = reopen(0)
     assert client.get(ROOT + "/x").status_code == 404
     assert client.put("/tasks/2/files/x", content=b"abc").is_success
 
 
 # FILE-5
-def test_default_week(tmp_path: Path) -> None:
-    import sqlite3
-    from contextlib import closing
+@pytest.mark.parametrize("sweep", [True, False])
+def test_default_week(tmp_path: Path, sweep: bool) -> None:
     from time import time
 
     path = tmp_path / "db"
     owner, worker, route = clients(path)
+    core, _, _ = wired(path, Remote())
     assert worker.put(route + "/x", content=b"data").is_success
     assert owner.post("/tasks/1/cancel").is_success
     with closing(sqlite3.connect(path)) as db:
@@ -134,5 +222,9 @@ def test_default_week(tmp_path: Path) -> None:
                 (time() - days * 86400,),
             )
             db.commit()
-            assert owner.get(ROOT + "/x").status_code == status
-        assert db.execute("SELECT count(*) FROM transfer").fetchone() == (0,)
+            if sweep:
+                core.runner.tick()
+                assert stored(path) == (status == 200)
+            else:
+                assert owner.get(ROOT + "/x").status_code == status
+    assert stored(path) == 0

@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from pydantic import ValidationError
 from support_chat import request
 from support_live import KEY, MODEL, GitHub, live_folder, rehearsal, script
 from support_worker import FIXED, replies
@@ -617,3 +618,7 @@ def test_file_limits(folder: Path) -> None:
     path.write_text(json.dumps(settings))
     assert live.load(folder).files.retention_days == 2
     assert live.load(folder).files.total_bytes == 123
+    for bad in ({"retention_days": -1}, {"total_bytes": "1"}, {"days": 1}):
+        path.write_text(json.dumps(settings | {"files": bad}))
+        with pytest.raises(ValidationError):
+            live.load(folder)

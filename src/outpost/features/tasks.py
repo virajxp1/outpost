@@ -510,14 +510,8 @@ class TaskEngine:
 
     def check_worker(self, number: int, session_id: str, token: str) -> None:
         """Check access at this instant. Mutations must verify it again."""
-        with self._queue.write() as db:
-            task = _worker_session(db, number, session_id, token)
-            now = self._clock()
-            due = _due(task, now)
-            if due is None:
-                return
-            _transition(db, task, due, now)
-        raise SessionDenied
+        with self.file_access(number, (session_id, token)):
+            pass
 
     def reserve_for_worker(
         self, number: int, session_id: str, token: str, cents: int

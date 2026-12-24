@@ -8,6 +8,12 @@ from starlette.concurrency import run_in_threadpool
 
 from outpost.features.files import MAX_BYTES, Files, Full, Worker
 
+_INERT = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox; frame-ancestors 'none'",
+}
+
 
 def _length(request: Request) -> int:
     lengths = request.headers.getlist("content-length")
@@ -44,7 +50,7 @@ def file_routes(
     def listing(
         number: int, request: Request, response: Response
     ) -> list[dict[str, str | int]]:
-        response.headers["Cache-Control"] = "no-store"
+        response.headers.update(_INERT)
         return files.listing(number, authorize(request))
 
     @app.put(root + "/{name}")
@@ -59,7 +65,7 @@ def file_routes(
         try:
             await run_in_threadpool(files.put, number, worker, name, data)
         except Full:
-            raise HTTPException(413) from None
+            raise HTTPException(507) from None
         return Response(status_code=201)
 
     @app.get(root + "/{name}")
@@ -74,10 +80,6 @@ def file_routes(
                 "Content-Disposition": "inline"
                 if preview
                 else 'attachment; filename="download.bin"',
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": (
-                    "default-src 'none'; sandbox; frame-ancestors 'none'"
-                ),
-            },
+            }
+            | _INERT,
         )

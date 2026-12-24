@@ -155,6 +155,10 @@ Schema 9 adds origin and delivery fields to tasks and optional worker log
 labels to events. Legacy tasks have no destination. The successful task row
 is the inbox item. Its stable ID lets consumers deduplicate retries before
 acknowledging. External sends require an idempotent recipient.
+Schema 11 adds a table of [task files](../spec/files.md). The names are row
+keys, so no upload can reach a filesystem path. Keeping the bytes in SQLite
+lets one transaction check access, quota and cancellation with the write.
+Small caps keep the database and its backups bounded.
 Stop writers before upgrading. Use SQLite backup to save the database,
 restore it to a separate path and check integrity and balances there before
 rollout. To roll back before serving new work, restore that backup with the
