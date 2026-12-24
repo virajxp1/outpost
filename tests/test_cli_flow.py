@@ -448,7 +448,7 @@ def test_draft_from_local_core(
     assert SECRET not in caplog.text and PROMPT not in caplog.text
 
 
-# CLI-10 API-5
+# CLI-10 API-5 TASK-19
 @pytest.mark.usefixtures("validation_cli")
 def test_cancel_before_claim_and_while_shipping(running: Running) -> None:
     with running.serve() as core:
@@ -458,6 +458,7 @@ def test_cancel_before_claim_and_while_shipping(running: Running) -> None:
 
         assert run(*SUBMIT)[0] == 0
         running.until(1, State.STARTING)
+        assert run("extend", "1", "--seconds", "20")[:2] == (0, f"1 STARTING {REPO}\n")
         assert run(*SUBMIT)[1] == f"2 QUEUED {REPO}\n"  # Task 1 holds the only slot.
         for _ in range(2):
             assert run("cancel", "2")[:2] == (0, f"2 CANCELLED {REPO}\n")

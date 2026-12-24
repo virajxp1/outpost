@@ -120,8 +120,18 @@ CREATE TABLE coreliveness (
 """
 
 
+_V9 = """
+PRAGMA user_version = 9;
+ALTER TABLE task ADD COLUMN origin VARCHAR;
+ALTER TABLE task ADD COLUMN delivery_id VARCHAR;
+ALTER TABLE task ADD COLUMN delivered BOOLEAN DEFAULT 0 NOT NULL;
+ALTER TABLE event ADD COLUMN log VARCHAR;
+INSERT INTO event(number,state,at,log) VALUES(1,'STARTING',0,'testing');
+"""
+
+
 def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None:
-    assert 1 <= version <= 8 and (not shipping or version >= 2)
+    assert 1 <= version <= 9 and (not shipping or version >= 2)
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript(_V1)
         db.execute(
@@ -132,7 +142,7 @@ def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None
             "INSERT INTO event VALUES "
             "(1,1,'QUEUED',0.0),(2,1,'STARTING',0.0),(3,2,'QUEUED',0.0)"
         )
-        for additions in (_V2, _V3, _V4, _V5, _V6, _V7, _V8)[: version - 1]:
+        for additions in (_V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9)[: version - 1]:
             db.executescript(additions)
         if shipping:
             db.executescript("""

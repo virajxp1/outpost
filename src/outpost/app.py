@@ -43,6 +43,7 @@ from outpost.kernel.owner import owner_key
 from outpost.kernel.routes import TASK_PREFIX
 from outpost.kernel.tasks import (
     ACTIVE_STATES,
+    Extension,
     Signal,
     TaskConflict,
     TaskRequest,
@@ -147,6 +148,10 @@ class _Backend:
 
     compute: Compute
     publisher: Publisher
+
+    @property
+    def deadline_seconds(self) -> int | None:
+        return self.compute.deadline_seconds
 
     def launch(
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
@@ -400,6 +405,16 @@ def _owner_routes(
         return engine.get(number).view
 
     _event_routes(app, engine, key)
+
+    @app.post("/tasks/{number:int}/extend")
+    async def extend(number: int, request: Request) -> TaskView:
+        _owner_only(request, key)
+        try:
+            change = Extension.model_validate_json(await _body(request, _JSON_LIMIT))
+        except ValidationError:
+            raise HTTPException(422) from None
+        task = await run_in_threadpool(engine.extend, number, change.seconds)
+        return task.view
 
     @app.post("/tasks/{number:int}/cancel")
     def cancel(number: int, request: Request) -> TaskView:

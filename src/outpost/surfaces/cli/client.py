@@ -8,7 +8,14 @@ from time import monotonic, sleep
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from outpost.kernel.owner import owner_key
-from outpost.kernel.tasks import FINAL, MAX_ROWID, State, TaskRequest, TaskView
+from outpost.kernel.tasks import (
+    FINAL,
+    MAX_ROWID,
+    Extension,
+    State,
+    TaskRequest,
+    TaskView,
+)
 from outpost.private import private_read
 
 _URL = re.compile(r"http://127\.0\.0\.1:([0-9]{1,5})/?")
@@ -88,8 +95,8 @@ class Client:
             raise ServiceError("Unexpected reply from the core.")
         return data
 
-    def _view(self, method: str, path: str, number: int) -> TaskView:
-        data = self._call(method, path)
+    def _view(self, method: str, path: str, number: int, body: str = "") -> TaskView:
+        data = self._call(method, path, body)
         try:
             view = TaskView.model_validate_json(data)
         except ValidationError:
@@ -120,6 +127,19 @@ class Client:
 
     def status(self, number: int) -> TaskView:
         return self._view("GET", f"/tasks/{number}", number)
+
+    def extend(self, number: int, seconds: int) -> TaskView:
+        try:
+            return self._view(
+                "POST",
+                f"/tasks/{number}/extend",
+                number,
+                Extension(seconds=seconds).model_dump_json(),
+            )
+        except Unavailable:
+            raise Unavailable(
+                "Extension outcome unknown. Check task events before retrying."
+            ) from None
 
     def cancel(self, number: int) -> TaskView:
         try:

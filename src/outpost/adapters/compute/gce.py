@@ -238,6 +238,10 @@ class Gce:
         self._transport = transport
 
     @property
+    def deadline_seconds(self) -> int:
+        return self._policy.deadline_seconds
+
+    @property
     def installation_id(self) -> str:
         return self._policy.installation_id
 

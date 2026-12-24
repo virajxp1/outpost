@@ -178,6 +178,9 @@ class ComputeAdapter(Protocol):
     """Create, list and delete one machine per session idempotently."""
 
     @property
+    def deadline_seconds(self) -> int: ...
+
+    @property
     def installation_id(self) -> str: ...
 
     def create(self, session_id: str) -> Machine:

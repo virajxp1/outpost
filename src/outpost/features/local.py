@@ -11,7 +11,7 @@ from tempfile import TemporaryFile, gettempdir
 
 from pydantic import SecretStr
 
-from outpost.adapters.compute.docker import Docker, DockerError
+from outpost.adapters.compute.docker import DEVCONTAINER_SECONDS, Docker, DockerError
 from outpost.features.handoff import Assignment
 from outpost.kernel.compute import no_confirmed_costs
 from outpost.kernel.tasks import TaskRequest
@@ -35,6 +35,8 @@ def _scratch(session_id: str) -> Path:
 
 class LocalCompute:
     """A restarted core can remove containers by session ID but cannot kill workers."""
+
+    deadline_seconds = DEVCONTAINER_SECONDS
 
     def __init__(
         self,
