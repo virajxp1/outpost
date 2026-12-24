@@ -192,3 +192,57 @@ def test_racing_receipts(tmp_path: Path) -> None:
     assert engine.get(1).origin == "discord:11:22:33:55"
     with pytest.raises(TaskNotFound):
         engine.get(2)
+
+
+# DISCORD-2
+def test_cancel_during_outage(tmp_path: Path) -> None:
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    bot = Discord(engine, "11", "22", REPO, feed.call)
+    feed.messages = [event()]
+    bot.poll(30)
+    feed.messages = [
+        event(mid="34"),
+        event("!cancel 33", mid="35"),
+        event("!cancel 34", mid="36"),
+    ]
+    feed.fail = True
+    with pytest.raises(OSError):
+        bot.poll(33)
+    assert engine.get(1).state == State.CANCELLED
+    feed.fail = False
+    assert bot.poll(33) == 36
+    assert engine.get(2).state == State.CANCELLED
+
+
+# DISCORD-3
+@pytest.mark.usefixtures("validation_cli")
+def test_independent_edits(tmp_path: Path) -> None:
+    from support import core
+
+    from outpost.kernel.tasks import Signal
+
+    engine = core(tmp_path / "db", 1)
+    feed = Feed()
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if path.endswith("/55"):
+            raise OSError("HTTP 400")
+        if method == "POST" and body["nonce"] == "33":
+            return feed.call(method, path, body)
+        if method == "GET":
+            return [event(), event(mid="34")]
+        return {"id": "56", "channel_id": "22", "content": body["content"]}
+
+    bot = Discord(engine, "11", "22", REPO, call)
+    bot.poll(30)
+    for number in (1, 2):
+        task = engine.claim()
+        assert task and task.session_id
+        engine.signal(number, task.session_id, Signal.READY)
+        accept(engine, number, task.session_id)
+        engine.finish_publication(number, f"https://github.com/{REPO}/pull/{number}")
+    with pytest.raises(OSError):
+        bot.deliver()
+    assert not engine.get(1).delivered
+    assert engine.get(2).delivered

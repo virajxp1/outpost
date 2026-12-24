@@ -124,14 +124,28 @@ class Discord:
             stop.wait(5)
 
     def poll(self, after: int) -> int:
-        page = self.call("GET", f"{self.path}?after={after}&limit=100", {})
-        for message in sorted(
-            TypeAdapter(list[Message]).validate_python(page), key=lambda m: int(m.id)
-        ):
-            if int(message.id) > after and message.channel_id == self.channel:
-                self._handle(message)
+        # On a failed write the caller retains its cursor. Still scan for
+        # cancellations, including those beyond the first page of retries.
+        failure = None
+        while True:
+            page = TypeAdapter(list[Message]).validate_python(
+                self.call("GET", f"{self.path}?after={after}&limit=100", {})
+            )
+            before = after
+            for message in sorted(page, key=lambda m: int(m.id)):
+                if int(message.id) <= after or message.channel_id != self.channel:
+                    continue
+                try:
+                    self._handle(message)
+                except PermissionError:
+                    raise
+                except OSError as error:
+                    failure = error
                 after = int(message.id)
-        return after
+            if failure is None:
+                return after
+            if len(page) < 100 or before == after:
+                raise failure
 
     def _handle(self, m: Message) -> None:
         if (
@@ -191,6 +205,7 @@ class Discord:
         self.engine.submit(request, origin=prefix + receipt, unique_prefix=prefix)
 
     def deliver(self) -> None:
+        failure = None
         inbox = self.engine.inbox
         for number, origin in inbox.routes(self.prefix, pending_only=True):
             item = inbox.pending(number, origin)
@@ -201,8 +216,15 @@ class Discord:
                     result = self._write(
                         "PATCH", f"{self.path}/{receipt}", content=item["draft_url"]
                     )
+                except PermissionError:
+                    raise
                 except FileNotFoundError:
                     logging.warning("Missing Discord receipt for task %d", number)
                     continue
+                except OSError as error:
+                    failure = error
+                    continue
                 if result == receipt:
                     inbox.ack(number, origin, item["id"])
+        if failure:
+            raise failure
