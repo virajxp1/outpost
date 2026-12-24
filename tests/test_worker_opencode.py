@@ -245,3 +245,9 @@ def test_requires_tool_success(exit_code: object) -> None:
         require_success(rows)
     with pytest.raises(OSError):
         require_success([rows[0], rows[1], rows[-1]])
+
+
+# FILE-7
+def test_file_instructions() -> None:
+    system = str(opencode.config()["agents"])
+    assert "/inbox" in system and "/outbox" in system and ".ready" in system

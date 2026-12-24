@@ -98,7 +98,7 @@ class Service:
 
 
 @contextmanager
-def serving(service: Service) -> Generator[str]:
+def serving(service: Service, *, truncate: bool = False) -> Generator[str]:
     class Handler(BaseHTTPRequestHandler):
         def reply(self) -> None:
             size = int(self.headers.get("content-length", 0))
@@ -120,9 +120,9 @@ def serving(service: Service) -> Generator[str]:
             self.send_header("Location", "http://127.0.0.1:1/")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            self.wfile.write(data[:-1] if truncate else data)
 
-        do_GET = do_POST = reply
+        do_GET = do_POST = do_PUT = reply
 
         def log_message(self, format: str, *args: object) -> None:
             pass
@@ -564,3 +564,98 @@ def test_service_mode_needs_no_core_extra(token: Path, tmp_path: Path) -> None:
             env=os.environ | {"PYTHONPATH": str(tmp_path)},
         )
     assert result.stdout == f"1 SUCCEEDED {REPO} {URL}\n"
+
+
+# CLI-15
+def test_file_commands(token: Path, tmp_path: Path) -> None:
+    source = tmp_path.resolve() / "sample.bin"
+    target = source.with_name("copy")
+    data = bytes(range(256)) * 4096
+    source.write_bytes(data)
+    service = Service(
+        (201, b""), (200, [{"name": source.name, "size": len(data)}]), (200, data)
+    )
+    with serving(service) as core:
+        assert invoke(core, token, "send", "1", str(source)) == (0, "", "")
+        assert service.requests == [
+            ("PUT", "/tasks/1/files/sample.bin", f"Bearer {SECRET}", data)
+        ]
+        assert invoke(core, token, "files", "1") == (0, "sample.bin 1048576\n", "")
+        assert invoke(core, token, "fetch", "1", source.name, str(target)) == (
+            0,
+            "",
+            "",
+        )
+        assert target.read_bytes() == data and target.stat().st_mode & 0o077 == 0
+        target.write_bytes(b"original")
+        assert invoke(core, token, "fetch", "1", source.name, str(target))[0] == 1
+        assert target.read_bytes() == b"original"
+
+
+# CLI-16
+def test_file_refusal(token: Path, tmp_path: Path) -> None:
+    path = tmp_path.resolve() / "original"
+    path.write_bytes(b"x" * (1 + (1 << 20)))
+    link = path.with_name("link")
+    small = path.with_name("small")
+    small.write_bytes(b"x")
+    link.symlink_to(small)
+    hard = path.with_name("hard")
+    hard.hardlink_to(small)
+    clean = path.with_name("clean")
+    clean.write_bytes(b"safe")
+    parent = path.with_name("alias")
+    parent.symlink_to(path.parent)
+    service = Service(
+        (200, [{"name": "bad\x1b[6n", "size": 1}]),
+        None,
+        (200, path.read_bytes()),
+        (200, b"bad"),
+    )
+    with serving(service) as core:
+        for source in (path, link, hard, parent / clean.name):
+            assert invoke(core, token, "send", "1", str(source))[0] == 1
+        assert invoke(core, token, "fetch", "1", "../x", str(path))[0] != 0
+        assert not service.requests
+        code, out, err = invoke(core, token, "files", "1")
+        assert code == 1 and not out and "bad" not in err
+        for target in (
+            path.with_name("lost"),
+            path.with_name("huge"),
+            link,
+            parent / "unsafe",
+        ):
+            assert invoke(core, token, "fetch", "1", "x", str(target))[0] == 1
+            assert target.is_symlink() or not target.exists()
+        assert path.stat().st_size == 1 + (1 << 20)
+        assert small.read_bytes() == b"x"
+
+
+# CLI-16
+def test_send_failure(token: Path, tmp_path: Path) -> None:
+    source = tmp_path.resolve() / "sample"
+    source.write_bytes(b"")
+    service = Service(None, (409, b""), (507, b""))
+    with serving(service) as core:
+        for message in ("unknown", "exists", "quota"):
+            code, out, err = invoke(core, token, "send", "1", str(source))
+            assert code == 1 and not out and message in err
+    assert len(service.requests) == 3
+
+
+# CLI-16
+def test_interrupted_fetch(token: Path, tmp_path: Path) -> None:
+    target = tmp_path.resolve() / "missing"
+    with serving(Service((200, b"abc")), truncate=True) as core:
+        code, out, err = invoke(core, token, "fetch", "1", "x", str(target))
+        assert code == 1 and not out and "Incomplete" in err
+        assert not target.exists()
+
+
+# CLI-16
+def test_send_owner_token(token: Path) -> None:
+    service = Service((201, b""))
+    with serving(service) as core:
+        code, out, err = invoke(core, token, "send", "1", str(token))
+        assert code == 1 and not out and "owner token" in err
+    assert not service.requests

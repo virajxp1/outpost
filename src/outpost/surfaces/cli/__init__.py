@@ -15,6 +15,7 @@ import typer
 from pydantic import ValidationError
 
 from outpost.kernel.tasks import MAX_INT32, State, TaskConflict, TaskRequest, TaskView
+from outpost.surfaces.cli import files as local_files
 from outpost.surfaces.cli.client import Client, ServiceError, read_token
 
 if TYPE_CHECKING:
@@ -221,6 +222,51 @@ def cancel(
         return
     with _service():
         _show(client.cancel(number))
+
+
+def _remote(core: str, token_file: Path) -> Client:
+    client = _client(None, core, token_file)
+    assert client is not None
+    return client
+
+
+RequiredCore = Annotated[
+    str, typer.Option("--core", help="Running core at http://127.0.0.1:PORT.")
+]
+RequiredToken = Annotated[
+    Path, typer.Option("--token-file", help="Private owner token file.")
+]
+
+
+@app.command()
+def send(
+    number: int, path: Path, core: RequiredCore, token_file: RequiredToken
+) -> None:
+    """Send a regular file under its basename."""
+    client = _remote(core, token_file)
+    with _service():
+        client.send(number, path.name, local_files.read(path))
+
+
+@app.command()
+def files(number: int, core: RequiredCore, token_file: RequiredToken) -> None:
+    """List incoming names and byte counts."""
+    with _service():
+        for name, size in _remote(core, token_file).files(number).items():
+            typer.echo(f"{name} {size}")
+
+
+@app.command()
+def fetch(
+    number: int,
+    name: str,
+    destination: Path,
+    core: RequiredCore,
+    token_file: RequiredToken,
+) -> None:
+    """Download an incoming file to a new local path."""
+    with _service():
+        local_files.save(destination, _remote(core, token_file).fetch(number, name))
 
 
 @app.command()

@@ -20,6 +20,7 @@ from outpost.adapters.compute.docker import (
     DockerError,
     client_environment,
 )
+from outpost.kernel import files
 
 MAX_FILES = 2000
 MAX_BYTES = 32 << 20
@@ -271,7 +272,7 @@ class Worker:
     container_id: str
     active: bool = True
 
-    def _command(self, command: tuple[str, ...]) -> list[str]:
+    def _command(self, command: tuple[str, ...], *, admin: bool = False) -> list[str]:
         if not self.active:
             raise DockerError("inactive session")
         return [
@@ -280,14 +281,51 @@ class Worker:
             self.host,
             "exec",
             "-i",
-            "-w",
-            "/workspace",
+            *(("--user=0:0", "-w", "/") if admin else ("-w", "/workspace")),
             self.container_id,
             *command,
         ]
 
     def run(self, command: tuple[str, ...], *, data: bytes = b"") -> bytes:
         return _exec(self._command(command), data)
+
+    def _admin(self, args: tuple[str, ...], data: bytes = b"") -> bytes:
+        # Only fixed commands on root-owned tmpfs mounts, outside the checkout.
+        return _exec(self._command(args, admin=True), data)
+
+    def stage(self, name: str, data: bytes) -> None:
+        if not files.valid_name(name) or len(data) > files.MAX_BYTES:
+            raise ValueError
+        script = (
+            "umask 077; rm -f /inbox/.partial && cat > /inbox/.partial && "
+            '[ "$(wc -c < /inbox/.partial)" -eq "$2" ] && '
+            'chmod 444 /inbox/.partial && mv /inbox/.partial "/inbox/$1"'
+        )
+        self._admin(("sh", "-c", script, "stage", name, str(len(data))), data)
+
+    def freeze_outputs(self) -> bytes:
+        # Remove directory write access before checking any entry, preventing
+        # replacement by a link between validation and open.
+        return self._admin(
+            (
+                "sh",
+                "-c",
+                "chmod 755 /outbox && cd /outbox && "
+                "find . -mindepth 1 -maxdepth 1 -print0",
+            )
+        )
+
+    def output(self, name: str) -> bytes:
+        if not files.valid_name(name):
+            raise ValueError
+        script = (
+            'f=$1; [ ! -L "$f" ] && [ -f "$f" ] || exit 1; '
+            'set -- $(ls -nd "$f"); [ "$2" = 1 ] && '
+            f'[ "$5" -le {files.MAX_BYTES} ] || exit 1; '
+            f'head -c {files.MAX_BYTES + 1} "$f" && '
+            '[ "$(wc -c < "$f")" -eq "$5" ]'
+        )
+        return self.run(("sh", "-c", script, "output", f"/outbox/{name}.ready"))
 
     @contextmanager
     def stream(self, command: tuple[str, ...]) -> Generator[subprocess.Popen[bytes]]:

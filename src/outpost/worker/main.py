@@ -17,9 +17,12 @@ from threading import Event, Thread
 from time import monotonic
 
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
+from outpost.features.bundles import MAX_BASE_BYTES
 from outpost.kernel.compute import WorkerBootstrap
+from outpost.kernel.files import MAX_BYTES, valid_name
 from outpost.kernel.routes import task_path
 from outpost.listeners import pinned_request
+from outpost.worker.exchange import Exchange
 from outpost.worker.opencode import Agent, repair, server
 from outpost.worker.repository import (
     MAX_ANSWER,
@@ -52,20 +55,36 @@ class Job(WorkerBootstrap):
     """Worker-side request binding for the shared private launch input."""
 
     def request(self, action: str, body: bytes) -> bytes:
+        method = "GET" if action in ("base", "files") else "POST"
+        limit = 65536 if action == "files" else MAX_BASE_BYTES
+        if action.startswith(("files/", "put/")):
+            operation, _, name = action.partition("/")
+            if not valid_name(name) or len(body) > MAX_BYTES:
+                raise OSError("invalid file transfer")
+            action = f"files/{name}"
+            method = "PUT" if operation == "put" else "GET"
+            limit = MAX_BYTES if method == "GET" else 65536
         try:
             status, reply = pinned_request(
                 self.address,
                 self.port,
                 self.pin,
-                "GET" if action == "base" else "POST",
+                method,
                 task_path(self.number, self.session_id, action),
                 self.token.get_secret_value(),
                 body,
                 timeout=_SECONDS.get(action, 30),
+                limit=limit,
             )
         except HTTPException:
             raise OSError("invalid core reply") from None
-        if status != 200:
+        if action == "files" or action.startswith("files/"):
+            if status in (401, 403):
+                raise PermissionError("file access denied")
+            if status != (201 if method == "PUT" else 200):
+                # A lost PUT response can mean the name is already committed.
+                raise OSError(f"file transfer failed ({status})")
+        elif status != 200:
             raise (PermissionError if status < 500 else OSError)(action)
         return reply
 
@@ -106,6 +125,15 @@ def contact(request: Request, agent: Agent) -> Generator[Callable[[], None]]:
         thread.join()
 
 
+def _progress(request: Request, label: bytes) -> None:
+    try:
+        request("log", label)
+    except PermissionError:
+        raise
+    except OSError:
+        pass  # Losing an optional update must not abort the repair.
+
+
 def run(
     request: Request,
     base: str,
@@ -122,13 +150,7 @@ def run(
     It raises PermissionError on denial and another OSError on lost transport.
     """
 
-    def progress(label: bytes) -> None:
-        try:
-            request("log", label)
-        except PermissionError:
-            raise
-        except OSError:
-            pass  # Losing an optional update must not abort the repair.
+    progress = partial(_progress, request)
 
     def model(body: bytes) -> bytes:
         if live_model is not None:
@@ -137,25 +159,28 @@ def run(
         stream: object = json.loads(request("model", body))["text"]
         if not isinstance(stream, str):
             raise OSError("invalid model response")
+        exchange.refresh()
         return stream.encode()
 
     with TemporaryDirectory() as directory:
         repo = Path(directory) / "objects.git"
-        live = live_model is not None
         bundle_base = request("base", b"")
         progress(b"checkout")
-        snapshot = checkout(repo, bundle_base, base, live=live)
+        snapshot = checkout(repo, bundle_base, base, live=live_model is not None)
         del bundle_base
         sources = editable(snapshot)
-        if live:
-            files = {path: data for path, data, _ in snapshot.files}
-            prompt = instructions(prompt, files)
+        if live_model is not None:
+            prompt = instructions(
+                prompt, {path: data for path, data, _ in snapshot.files}
+            )
         with launch(snapshot) as worker:
             check_base, expected = (RUNS, b"RAN") if continued else (FAILS, b"RED")
             if worker.run(("sh", "-c", check_base)) != expected:
                 raise OSError(
                     "test did not run" if continued else "expected failing test"
                 )
+            exchange = Exchange(worker, request, progress)
+            exchange.refresh()
             with server(worker, sources) as agent:
                 request("ready", b"")
                 with contact(request, agent) as check:
@@ -176,6 +201,8 @@ def run(
                         raise OSError("test failed")
                     check()
                     request("checkpoint", bundle)
+                    check()
+                    exchange.collect()
                     check()
                     request("result", bundle)
 

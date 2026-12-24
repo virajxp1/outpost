@@ -7,6 +7,7 @@ from time import monotonic, sleep
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from outpost.kernel.files import MAX_BYTES, listing, valid_name
 from outpost.kernel.owner import owner_key
 from outpost.kernel.tasks import (
     FINAL,
@@ -69,31 +70,86 @@ class Client:
         self._port = int(match[1])
         self._token = token
 
-    def _call(self, method: str, path: str, body: str = "") -> bytes:
+    def _call(
+        self, method: str, path: str, body: str | bytes = "", *, limit: int = _MAX_REPLY
+    ) -> bytes:
         # http.client ignores proxy settings and never follows a redirect.
         client = HTTPConnection("127.0.0.1", self._port, timeout=_REQUEST_SECONDS)
         try:
             client.request(
                 method,
                 path,
-                body.encode(),
+                body.encode() if isinstance(body, str) else body,
                 {"Authorization": f"Bearer {self._token.get_secret_value()}"},
             )
             reply = client.getresponse()
-            data = reply.read(_MAX_REPLY + 1)
+            length = reply.length
+            data = reply.read(limit + 1)
+            if reply.status in (200, 201) and (
+                len(data) > limit or (length is not None and length != len(data))
+            ):
+                raise ServiceError("Unexpected reply. Incomplete or oversized body.")
         except (OSError, HTTPException):
             raise Unavailable("The core is unavailable.") from None
         finally:
             client.close()
         if reply.status == 503:
             raise Unavailable("The core is unavailable.")
+        if "/files" in path:
+            self._check_file_reply(method, reply.status, length)
         if reply.status == 409:
             raise Conflict("The task state forbids this.")
         if reply.status in _REFUSED:
             raise ServiceError(_REFUSED[reply.status])
-        if reply.status not in (200, 201) or len(data) > _MAX_REPLY:
+        if reply.status not in (200, 201):
             raise ServiceError("Unexpected reply from the core.")
         return data
+
+    @staticmethod
+    def _check_file_reply(method: str, status: int, length: int | None) -> None:
+        refused = {
+            400: "Invalid file request.",
+            404: "Task or file not found.",
+            409: "File already exists or task no longer accepts files.",
+            413: "File exceeds 1 MiB.",
+            507: "File storage quota reached.",
+        }
+        if status in refused:
+            raise ServiceError(refused[status])
+        if 200 <= status < 300 and (
+            status != (201 if method == "PUT" else 200) or length is None
+        ):
+            raise ServiceError("Unexpected file reply.")
+
+    @staticmethod
+    def _file_path(number: int, name: str) -> str:
+        if not valid_name(name):
+            raise ServiceError(
+                "Invalid file name. Use 1–96 ASCII letters, digits, dots, "
+                "underscores or hyphens, starting with a letter or digit."
+            )
+        return f"/tasks/{number}/files/{name}"
+
+    def send(self, number: int, name: str, data: bytes) -> None:
+        if self._token.get_secret_value().encode() in data:
+            raise ServiceError("Refusing to upload the owner token.")
+        if len(data) > MAX_BYTES:
+            raise ServiceError("File exceeds 1 MiB.")
+        try:
+            self._call("PUT", self._file_path(number, name), data)
+        except Unavailable:
+            raise Unavailable(
+                "Upload outcome unknown. Retrying cannot overwrite an existing file."
+            ) from None
+
+    def files(self, number: int) -> dict[str, int]:
+        try:
+            return listing(self._call("GET", f"/tasks/{number}/files"))
+        except (ValueError, RecursionError):
+            raise ServiceError("Invalid file list.") from None
+
+    def fetch(self, number: int, name: str) -> bytes:
+        return self._call("GET", self._file_path(number, name), limit=MAX_BYTES)
 
     def _view(self, method: str, path: str, number: int, body: str = "") -> TaskView:
         data = self._call(method, path, body)

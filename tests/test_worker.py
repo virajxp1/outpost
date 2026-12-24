@@ -10,6 +10,7 @@ import pytest
 
 from outpost.adapters.compute.devcontainer import Snapshot
 from outpost.worker import main
+from outpost.worker.exchange import Exchange
 
 
 def _capture_logs(request: main.Request, labels: list[bytes]) -> main.Request:
@@ -30,7 +31,11 @@ def _verify_result(
     server: MagicMock,
 ) -> None:
     assert "result" in calls
-    assert labels == [b"checkout", b"editing", b"testing"]
+    worker.stage.assert_called_once_with("late", b"\xff\x00")
+    assert calls.count("put/report") == 1
+    assert calls.index("put/report") < calls.index("result")
+
+    assert labels == [b"checkout", b"editing", b"testing", b"file transfer incomplete"]
     assert calls.index("checkpoint") < calls.index("result")
     assert proposal.call_args.args[2] == b"right\n"
     # The tested tree holds the committed answer and the base test.
@@ -39,7 +44,18 @@ def _verify_result(
     server.assert_called_once_with(worker, ("answer.txt",))
 
 
-# WORKER-2 WORKER-4 OWNER-2
+def _file_reply(action: str, body: bytes, calls: list[str]) -> bytes:
+    if action == "files":
+        return b"[]" if calls.count("files") == 1 else b'[{"name":"late","size":2}]'
+    if action == "files/late":
+        return b"\xff\x00"
+    if action == "put/report":
+        assert body == b"binary"
+        raise OSError("ambiguous")
+    return b"base"
+
+
+# FILE-7 WORKER-2 WORKER-4 OWNER-2
 @pytest.mark.parametrize("failure", ["none", "heartbeat", "checkpoint", "test"])
 def test_session(failure: str) -> None:
     calls: list[str] = []
@@ -63,7 +79,7 @@ def test_session(failure: str) -> None:
             return json.dumps({"text": "stream"}).encode()
         if action in ("checkpoint", "result"):
             assert body == b"bundle"
-        return b"base"
+        return _file_reply(action, body, calls)
 
     with (
         patch.object(main, "checkout", return_value=base) as checkout,
@@ -94,6 +110,8 @@ def test_session(failure: str) -> None:
             **{"kill.side_effect": killed.set, "exited.return_value": False}
         )
         worker = launch.return_value.__enter__.return_value
+        worker.freeze_outputs.return_value = b"report.ready\0"
+        worker.output.return_value = b"binary"
         worker.run.side_effect = [
             b"RED",
             b"right\n",
@@ -116,7 +134,7 @@ def test_session(failure: str) -> None:
             with pytest.raises(OSError):
                 execute()
             assert "result" not in calls
-        assert calls[:2] == ["base", "ready"]
+        assert calls[:3] == ["base", "files", "ready"]
         assert "heartbeat" in calls
         checkout.assert_called_once()
         launch.return_value.__exit__.assert_called_once()
@@ -195,3 +213,87 @@ def test_read_answer(tmp_path: Path, kind: str) -> None:
     )
     assert (result.returncode == 0) == (kind in ("file", "large"))
     assert len(result.stdout) == {"file": 5, "large": 4097}.get(kind, 0)
+
+
+# FILE-8
+@pytest.mark.parametrize("kind", ["regular", "linked", "hardlink", "oversize", "fifo"])
+def test_completed_output(tmp_path: Path, kind: str) -> None:
+    import os
+
+    from outpost.adapters.compute.devcontainer import Worker
+
+    path = tmp_path / "report.ready"
+    other = tmp_path / "other"
+    other.write_bytes(b"private")
+    if kind == "linked":
+        path.symlink_to(other)
+    elif kind == "hardlink":
+        path.hardlink_to(other)
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.write_bytes(b"x" * ((1 << 20) + 1) if kind == "oversize" else b"\xff\0")
+    worker = Worker("host", "id")
+    with patch.object(Worker, "run") as run:
+        worker.output("report")
+    args = run.call_args.args[0]
+    result = subprocess.run(
+        [arg.replace("/outbox", str(tmp_path)) for arg in args],
+        capture_output=True,
+        timeout=2,
+    )
+    assert (result.returncode == 0) == (kind == "regular")
+    assert result.stdout == (b"\xff\0" if kind == "regular" else b"")
+
+
+# FILE-7 FILE-8
+def test_files_independent() -> None:
+    worker = MagicMock()
+    worker.freeze_outputs.return_value = b"./unfinished\0./../bad.ready\0./ok.ready\0"
+    worker.output.return_value = b"\xff"
+    request = MagicMock()
+    request.side_effect = [
+        b'[{"name":"short","size":2},{"name":"ok","size":1}]',
+        b"x",
+        b"\xff",
+        b"",
+    ]
+    labels: list[bytes] = []
+    exchange = Exchange(worker, request, labels.append)
+    exchange.refresh()
+    worker.stage.assert_called_once_with("ok", b"\xff")
+    exchange.collect()
+    worker.output.assert_called_once_with("ok")
+    request.assert_called_with("put/ok", b"\xff")
+    assert labels == [b"file transfer incomplete"] * 2
+
+
+# FILE-7 FILE-8
+def test_exchange_mounts(tmp_path: Path) -> None:
+    from outpost.adapters.compute import devcontainer
+
+    inbox = tmp_path / "inbox"
+    outbox = tmp_path / "outbox"
+    inbox.mkdir()
+    outbox.mkdir()
+    payload = bytes(range(256)) * 4096
+    worker = devcontainer.Worker("host", "container")
+
+    def execute(command: list[str], data: bytes) -> bytes:
+        args = command[command.index("container") + 1 :]
+        if "--user=0:0" in command:
+            assert command[command.index("-w") + 1] == "/"
+        else:
+            assert not data
+        args = [
+            arg.replace("/inbox", str(inbox)).replace("/outbox", str(outbox))
+            for arg in args
+        ]
+        return subprocess.run(args, input=data, check=True, capture_output=True).stdout
+
+    with patch.object(devcontainer, "_exec", side_effect=execute):
+        worker.stage("input", payload)
+        assert (inbox / "input").stat().st_mode & 0o777 == 0o444
+        (outbox / "output.ready").write_bytes((inbox / "input").read_bytes())
+        assert worker.freeze_outputs() == b"./output.ready\0"
+        assert worker.output("output") == payload

@@ -156,3 +156,11 @@ def test_budget_errors(tmp_path: Path) -> None:
     assert run_task(path, "budget", "--set-cents", str(2**31 - 1)).returncode == 0
     assert TaskEngine(path).daily_budget() == 2**31 - 1
     assert path.stat().st_mode & 0o077 == 0
+
+
+# CLI-15
+def test_files_require_core(tmp_path: Path) -> None:
+    for args in (["send", "1", "x"], ["files", "1"], ["fetch", "1", "x", "y"]):
+        result = CliRunner().invoke(app, args + ["--db", str(tmp_path / "db")])
+        assert result.exit_code == 2
+    assert not (tmp_path / "db").exists()

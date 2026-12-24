@@ -30,6 +30,7 @@ def execute(
     launch = MagicMock()
     worker = launch.return_value.__enter__.return_value
     worker.run.side_effect = [b"RAN" if continued else b"RED", answer, b"PASS"]
+    worker.freeze_outputs.return_value = b""
     with patch.object(main, "server") as server:
         agent = server.return_value.__enter__.return_value
         agent.exited.return_value = False
@@ -47,7 +48,7 @@ def execute(
     return agent, worker
 
 
-# WORKER-8
+# FILE-7 WORKER-8
 @pytest.mark.parametrize("root", ["", "./", "/workspace/"])
 def test_repository_task(tmp_path: Path, root: str) -> None:
     source = tmp_path / "source"
@@ -65,6 +66,7 @@ def test_repository_task(tmp_path: Path, root: str) -> None:
 
     agent, worker = execute(send, base, root + "lib/add.sh", FIXED)
     text, turns, model = agent.exchange.call_args.args
+    assert "/inbox" in text and "/outbox" in text and ".ready" in text
     assert turns == 3 and text.startswith("Fix the sum.\n")
     assert all(f"--- {name}\n{body}" in text for name, body in FILES.items())
     assert model(json.dumps(request(0)).encode()) == b"reply"

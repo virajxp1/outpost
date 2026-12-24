@@ -36,7 +36,6 @@ from test_runner import Fake  # noqa: E402
 from test_worker_repository import fixture  # noqa: E402
 
 
-
 class Unpublished(Fixture):
     """Keep accepted work in SHIPPING. This check never publishes."""
 
@@ -85,7 +84,7 @@ class Local(Fake):
         )
 
 
-def inspect_agent(agent):
+def inspect_agent(agent, scenario):
     """The agent must be the pinned Linux build in a container without a network."""
     worker = agent.worker
     details = json.loads(
@@ -101,6 +100,19 @@ def inspect_agent(agent):
     environment = worker.run(("cat", f"/proc/{agent.pid}/environ"))
     assert b"OUTPOST" not in environment and b"TOKEN" not in environment
     print(f"agent: PID {agent.pid} in container {worker.container_id[:12]}, no network")
+
+    if scenario == "live":
+        # Exercise the agent's own UID and filesystem permissions.
+        assert agent.worker.run(("cat", "/inbox/input.bin")) == PAYLOAD
+        agent.worker.run(
+            (
+                "sh",
+                "-ec",
+                "test ! -w /inbox && test ! -w /inbox/input.bin || exit 1; "
+                "cp /inbox/input.bin /outbox/partial; "
+                "mv /outbox/partial /outbox/output.bin.ready",
+            )
+        )
 
 
 def kill_in_container(agent):
@@ -135,6 +147,7 @@ async def cancel_transfer(core, path, auth, data):
 
 
 LIVE_MODEL = "synthetic/live"
+PAYLOAD = bytes(range(256)) * 300
 
 
 def expected(scenario, record, error):
@@ -144,6 +157,16 @@ def expected(scenario, record, error):
     return denied and str(error) == {"refuse": "model", "cancel": "cancelled"}.get(
         scenario
     )
+
+
+def transfer(client, path, action, data):
+    if action.startswith("put/"):
+        return client.put(
+            path + "files/" + action.removeprefix("put/"), content=data
+        ), 201
+    if action.split("/")[0] in {"base", "files"}:
+        return client.get(path + action), 200
+    return client.post(path + action, content=data), 200
 
 
 def drive(core, backend, prompt, scenario, record):
@@ -156,10 +179,8 @@ def drive(core, backend, prompt, scenario, record):
     def request(action, data):
         if action == "result" and scenario == "cancel":
             asyncio.run(cancel_transfer(core, path + action, auth, data))
-        response = client.request(
-            "GET" if action == "base" else "POST", path + action, content=data
-        )
-        if response.status_code != 200:
+        response, expected_status = transfer(client, path, action, data)
+        if response.status_code != expected_status:
             record.refused.append((action, response.status_code))
             denied = response.status_code < 500
             raise (PermissionError if denied else OSError)(action)
@@ -168,7 +189,7 @@ def drive(core, backend, prompt, scenario, record):
         return response.content
 
     def started(agent):
-        inspect_agent(agent)
+        inspect_agent(agent, scenario)
         record.agents.append(agent)
 
     try:
@@ -234,6 +255,9 @@ def check(root, backend, scenario):
         time_limit_seconds=300,
     )
     engine.submit(task)
+    owner = TestClient(core.owner, headers={"Authorization": "Bearer " + "a" * 32})
+    if scenario == "live":
+        assert owner.put("/tasks/1/files/input.bin", content=PAYLOAD).status_code == 201
     core.runner.tick()
     job, contact = drive(core, backend, task.prompt, scenario, record)
     assert len(record.agents) == 1
@@ -253,6 +277,9 @@ def check(root, backend, scenario):
         "cancel": State.CANCELLED,
     }[scenario]
     assert engine.get(1).state == expected
+    if scenario == "live":
+        assert owner.get("/tasks/1/files/output.bin").content == PAYLOAD
+        print("files: read-only input and byte-identical binary output")
     assert contact() == 401
     verify_result(scenario, engine, source, job, record, backend)
     if scenario != "kill":
