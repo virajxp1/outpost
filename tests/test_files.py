@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from starlette.types import Message, Scope
-from test_core_api import TASK, wired
+from test_core_api import TASK, shipping, wired
 from test_publication import Remote
 
 from outpost.features import files
@@ -227,4 +227,13 @@ def test_default_week(tmp_path: Path, sweep: bool) -> None:
                 assert stored(path) == (status == 200)
             else:
                 assert owner.get(ROOT + "/x").status_code == status
+    assert stored(path) == 0
+
+
+# FILE-5
+@pytest.mark.usefixtures("validation_cli")
+def test_shipping_rejects_upload(tmp_path: Path) -> None:
+    path = tmp_path / "db"
+    _, owner = shipping(path, Remote())
+    assert owner.put(ROOT + "/late", content=b"x").status_code == 409
     assert stored(path) == 0
