@@ -279,6 +279,64 @@ def test_start_during_outage(tmp_path: Path) -> None:
     assert engine.get(1).origin == "discord:11:22:56:55"
 
 
+# DISCORD-2
+def test_lost_marker_response(tmp_path: Path) -> None:
+    """Commands sent after the marker the owner sees must still count."""
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    markers: dict[object, str] = {}
+    lost = [True]
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if method == "GET":
+            after = int(path.split("after=")[1].split("&")[0])
+            return [event(mid="56")] if after < 56 else []
+        if "listening" not in str(body["content"]):
+            return feed.call(method, path, body)
+        assert body["enforce_nonce"] and 0 < len(str(body["nonce"])) <= 25
+        mid = markers.setdefault(body["nonce"], "57" if markers else "55")
+        if lost:
+            lost.pop()
+            raise OSError
+        return {"id": mid, "channel_id": "22", "content": body["content"]}
+
+    Discord(engine, "11", "22", REPO, call).run(Ticks(2))
+    assert engine.get(1).origin == "discord:11:22:56:55"
+
+
+# DISCORD-4
+def test_stop_between_commands(tmp_path: Path) -> None:
+    feed, stop = Feed(), Event()
+    feed.messages = [event(mid=str(mid)) for mid in range(56, 60)]
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if "Request" in str(body):
+            stop.set()
+        return feed.call(method, path, body)
+
+    engine = TaskEngine(tmp_path / "db")
+    Discord(engine, "11", "22", REPO, call).run(stop)
+    assert engine.last_number() == 1
+
+
+# DISCORD-2
+def test_ignored_commands_are_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    feed = Feed()
+    feed.messages = [
+        event("", mid="33"),
+        event("!start " + "secret" * 300, mid="34"),
+        dict(event(mid="35"), edited_timestamp="now"),
+        event("!start other", author="12", mid="36"),
+    ]
+    engine = TaskEngine(tmp_path / "db")
+    assert Discord(engine, "11", "22", REPO, feed.call).poll(30) == 36
+    assert "33 has no text. Check Message Content Intent" in caplog.text
+    assert "34 is not a valid" in caplog.text and "35 is not a valid" in caplog.text
+    assert "36" not in caplog.text and "secret" not in caplog.text
+
+
 # DISCORD-4
 def test_denial_keeps_core_running(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
@@ -301,12 +359,12 @@ def test_denial_keeps_core_running(
 def test_core_serves_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     support_core(tmp_path / "db", 1)
     cert, key, _ = identity(tmp_path)
-    feed, polled, stop = Feed(), Event(), Event()
+    feed, started_task, stop = Feed(), Event(), Event()
     feed.messages = [event(mid="56")]
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
-        if method == "GET":
-            polled.set()
+        if "Request" in str(body):
+            started_task.set()
         return feed.call(method, path, body)
 
     def connect(token: str) -> discord.Call:
@@ -337,7 +395,7 @@ def test_core_serves_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         )
         try:
             started.result(timeout=10)
-            assert polled.wait(10)
+            assert started_task.wait(10)
         finally:
             stop.set()
             future.result(timeout=20)
@@ -349,16 +407,14 @@ def test_core_serves_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
 def test_session(tmp_path: Path) -> None:
     engine = TaskEngine(tmp_path / "db")
     feed = Feed()
-    stop = Event()
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
         if method == "GET":
             assert "after=55" in path
-            stop.set()
             return [event(mid="56"), event()]
         return feed.call(method, path, body)
 
-    Discord(engine, "11", "22", REPO, call).run(stop)
+    Discord(engine, "11", "22", REPO, call).run(Ticks(1))
     assert engine.get(1).origin == "discord:11:22:56:55"
     with pytest.raises(TaskNotFound):
         engine.get(2)
@@ -511,4 +567,18 @@ def test_live_check_refuses_public_channel(change: dict[str, str]) -> None:
     server = Server()
     server.hidden |= change
     with pytest.raises(SystemExit, match="private"):
-        script("check_discord").require_private(server.call, "22")
+        script("check_discord").require_private(server.call, "22", ("9", "11"))
+
+
+# DISCORD-5
+def test_live_check_confirms_other_viewers(monkeypatch: pytest.MonkeyPatch) -> None:
+    check, server = script("check_discord"), Server()
+    bot = {"id": "9", "type": 1, "allow": "1024", "deny": "0"}
+    server.channel["permission_overwrites"] = [server.hidden, bot]
+    ask = Mock(return_value="n")
+    monkeypatch.setattr("builtins.input", ask)
+    check.require_private(server.call, "22", ("9", "11"))
+    ask.assert_not_called()
+    server.channel["permission_overwrites"] = [server.hidden, dict(bot, id="8")]
+    with pytest.raises(SystemExit, match="everyone else"):
+        check.require_private(server.call, "22", ("9", "11"))

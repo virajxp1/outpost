@@ -9,6 +9,7 @@ from http.client import HTTPException, HTTPSConnection
 from threading import Event
 from time import monotonic
 from typing import Annotated
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter
 
@@ -121,8 +122,11 @@ class Discord:
         self.prefix = f"discord:{owner}:{channel}:"
         self.path = f"/channels/{channel}/messages"
         self.missing: set[int] = set()
+        self.marker = uuid4().hex[:25]  # Discord's nonce limit.
+        self.stop = Event()
 
     def run(self, stop: Event) -> None:
+        self.stop = stop
         after = 0
         try:
             while not stop.is_set():
@@ -152,7 +156,17 @@ class Discord:
             f"Outpost listening · {limits.time_limit_seconds} seconds"
             f" / {limits.budget_cents} cents per task"
         )
-        return int(self._write("POST", self.path, content=text))
+        # If the first response is lost, a retry must return the marker the owner
+        # already sees. A second one would skip commands sent between them.
+        return int(
+            self._write(
+                "POST",
+                self.path,
+                content=text,
+                nonce=self.marker,
+                enforce_nonce=True,
+            )
+        )
 
     def poll(self, after: int) -> int:
         # On a failed write the caller retains its cursor. Still scan for
@@ -167,6 +181,8 @@ class Discord:
                 raise OSError("invalid Discord message page") from None
             before = after
             for message in sorted(page, key=lambda m: int(m.id)):
+                if self.stop.is_set():
+                    return after
                 if int(message.id) <= after or message.channel_id != self.channel:
                     continue
                 try:
@@ -182,22 +198,23 @@ class Discord:
                 raise failure
 
     def _handle(self, m: Message) -> None:
-        if (
-            m.author.id != self.owner
-            or m.author.bot
-            or m.webhook_id is not None
-            or m.type != 0
-            or m.edited_timestamp is not None
-            or m.message_reference is not None
-        ):
+        if m.author.id != self.owner or m.author.bot or m.webhook_id is not None:
             return
         cancel = re.fullmatch(r"!cancel ([1-9][0-9]{0,19})", m.content)
-        if cancel:
+        prompt = m.content[7:].strip() if m.content.startswith("!start ") else ""
+        original = (
+            m.type == 0 and m.edited_timestamp is None and m.message_reference is None
+        )
+        if original and cancel:
             self._cancel(cancel[1], int(m.id))
-        elif m.content.startswith("!start "):
-            prompt = m.content[7:].strip()
-            if 0 < len(prompt) <= 1500:
-                self._start(m.id, prompt)
+        elif original and 0 < len(prompt) <= 1500:
+            self._start(m.id, prompt)
+        elif not m.content:
+            logging.warning(
+                "Discord message %s has no text. Check Message Content Intent", m.id
+            )
+        else:
+            logging.warning("Discord message %s is not a valid command", m.id)
 
     def _cancel(self, start: str, event: int) -> None:
         if int(start) >= event:
@@ -251,6 +268,8 @@ class Discord:
         inbox = self.engine.inbox
         for number, origin in inbox.routes(self.prefix, pending_only=True):
             item = inbox.pending(number, origin)
+            if self.stop.is_set():
+                return
             if not item or number in self.missing:
                 continue
             try:

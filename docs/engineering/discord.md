@@ -29,7 +29,8 @@ to Discord. It uses a temporary queue, synthetic Git work and a fake validator.
 4. Open the invite link it prints and add the bot to your server. Add the bot
    to the private channel. The link asks only for View Channel, Send Messages
    and Read Message History.
-5. Enter the channel ID. The script refuses a channel that everyone can view.
+5. Enter the channel ID. The script refuses a channel that
+   everyone can view and asks about any other role or member with access.
 6. Within five minutes send `!start first`. Copy `!cancel NUMBER` from the
    receipt into a new message.
 7. When the terminal confirms the cancellation, send `!start second`. Expect
@@ -55,6 +56,13 @@ as new messages. Discord can see them, so keep secrets out of prompts.
 - **Receipts.** A receipt identifies the request before it is queued. Only the
   receipt bound at submission can receive the result. Discord checks nonces for
   only a few minutes, so a crash can leave an orphan receipt.
+- **Results.** The link replaces the receipt text. An edit is safe to retry and
+  keeps one link per task, but Discord may not notify you, so check the channel.
+- **Other outcomes.** Only success and `!cancel` change a receipt. For a task that
+  failed, expired or was cancelled elsewhere, use `outpost status NUMBER`. A
+  repository that fails its policy check gets a receipt and stays queued.
+- **Ignored messages.** The core logs the ID of each owner message that is not a
+  valid command. An empty message usually means Message Content Intent is off.
 - **Deleted receipts.** The result stays pending. Read the link with
   `outpost status NUMBER`.
 - **Denied access.** The core logs `Discord denied access` and keeps running

@@ -31,15 +31,21 @@ def require_content(call) -> tuple[str, str]:
     return app["id"], app["owner"]["id"]
 
 
-def require_private(call, channel: str) -> None:
+def require_private(call, channel: str, known: tuple[str, str]) -> None:
     found = call("GET", f"/channels/{channel}", {})
     # The @everyone role shares its ID with the server.
+    rules = found.get("permission_overwrites", [])
     hidden = any(
         rule["id"] == found.get("guild_id") and int(rule["deny"]) & VIEW
-        for rule in found.get("permission_overwrites", [])
+        for rule in rules
     )
     if found["type"] != 0 or not hidden:
         raise SystemExit("Choose a private text channel that denies @everyone access")
+    others = [r["id"] for r in rules if int(r["allow"]) & VIEW and r["id"] not in known]
+    if others:
+        print("These role or member IDs can also view the channel:", *others)
+        if input("Do they cover only you and the bot? [y/N] ").lower() != "y":
+            raise SystemExit("Remove everyone else from the private channel first")
 
 
 def exercise(folder: Path, owner: str, channel: str, call) -> None:
@@ -99,7 +105,7 @@ def main(args: list[str] | None = None) -> None:
             f"authorize?client_id={app}&scope=bot&permissions={PERMISSIONS}"
         )
         channel = input("Approved private test channel ID: ").strip()
-        require_private(call, channel)
+        require_private(call, channel, (app, owner))
         with TemporaryDirectory() as tmp:
             exercise(Path(tmp), owner, channel, call)
     except OSError as error:
