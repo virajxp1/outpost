@@ -75,6 +75,8 @@ def run_core(
                     policy.repository,
                     transport(discord.token.get_secret_value()),
                     access.revoke_task if access else None,
+                    time_limit_seconds=discord.time_limit_seconds,
+                    budget_cents=discord.budget_cents,
                 )
                 if discord
                 else None,

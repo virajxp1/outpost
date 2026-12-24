@@ -11,6 +11,36 @@ from time import monotonic, sleep
 from outpost.kernel.tasks import Signal, State
 from outpost.surfaces.discord import Discord, transport
 
+VIEW = 1 << 10
+PERMISSIONS = VIEW | 1 << 11 | 1 << 16  # View, send and read history.
+CONTENT, CONTENT_LIMITED = 1 << 18, 1 << 19
+
+
+def require_content(call) -> tuple[str, str]:
+    """Return the application and owner IDs once the bot can read commands."""
+    app = call("GET", "/applications/@me", {})
+    flags = app.get("flags", 0)
+    if not flags & (CONTENT | CONTENT_LIMITED):
+        if input("Enable Message Content Intent for this bot? [y/N] ").lower() != "y":
+            raise SystemExit("The bot cannot read commands without that intent")
+        app = call("PATCH", "/applications/@me", {"flags": flags | CONTENT_LIMITED})
+        if not app.get("flags", 0) & CONTENT_LIMITED:
+            raise SystemExit("Enable Message Content Intent on the portal's Bot page")
+    if app.get("team") or not app.get("owner"):
+        return app["id"], input("Your Discord user ID: ").strip()
+    return app["id"], app["owner"]["id"]
+
+
+def require_private(call, channel: str) -> None:
+    found = call("GET", f"/channels/{channel}", {})
+    # The @everyone role shares its ID with the server.
+    hidden = any(
+        rule["id"] == found.get("guild_id") and int(rule["deny"]) & VIEW
+        for rule in found.get("permission_overwrites", [])
+    )
+    if found["type"] != 0 or not hidden:
+        raise SystemExit("Choose a private text channel that denies @everyone access")
+
 
 def exercise(folder: Path, owner: str, channel: str, call) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
@@ -23,7 +53,7 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     os.environ.update(PATH=f"{folder}:{os.environ['PATH']}", DOCKER_HOST="unix:///fake")
     engine = core(folder / "tasks.db", 1)
     bot = Discord(engine, owner, channel, "org/repo", call)
-    after = int(
+    marker = after = int(
         bot._write("POST", bot.path, content="Discord test · synthetic draft only")
     )
     print("Send !start first, then send the !cancel command shown on its receipt.")
@@ -49,18 +79,32 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     engine.finish_publication(2, url)
     bot.deliver()
     bot.deliver()
-    page = call("GET", bot.path + "?limit=100", {})
+    # Earlier runs leave their messages, so look only after this run's marker.
+    page = call("GET", f"{bot.path}?after={marker}&limit=100", {})
     matches = [m["id"] for m in page if m["content"] == url]
     if not engine.get(2).delivered or matches != [task.origin.split(":")[-1]]:
         raise SystemExit("Expected exactly one matching draft on the second receipt")
-    print("Cancellation and one synthetic draft verified")
+    print("PASS cancellation and one synthetic draft")
+
+
+def main(args: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", required=True)
+    parser.parse_args(args)
+    call = transport(getpass("Bot token: "))
+    try:
+        app, owner = require_content(call)
+        print(
+            "If the bot is not in your server yet, open https://discord.com/oauth2/"
+            f"authorize?client_id={app}&scope=bot&permissions={PERMISSIONS}"
+        )
+        channel = input("Approved private test channel ID: ").strip()
+        require_private(call, channel)
+        with TemporaryDirectory() as tmp:
+            exercise(Path(tmp), owner, channel, call)
+    except OSError as error:
+        raise SystemExit(f"FAIL {error}. Check the token and bot access") from None
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true", required=True)
-    parser.parse_args()
-    owner = input("Discord owner user ID: ").strip()
-    channel = input("Approved private test channel ID: ").strip()
-    with TemporaryDirectory() as tmp:
-        exercise(Path(tmp), owner, channel, transport(getpass("Bot token: ")))
+    main()

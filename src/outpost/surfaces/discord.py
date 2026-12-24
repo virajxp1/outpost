@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPSConnection
 from threading import Event
-from time import sleep
+from time import monotonic
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter
@@ -45,7 +45,13 @@ class Message(Receipt):
 
 
 def transport(token: str) -> Call:
+    ready = 0.0
+
     def call(method: str, path: str, body: dict[str, object]) -> object:
+        nonlocal ready
+        # Refuse locally instead of sleeping, so the core can still shut down.
+        if monotonic() < ready:
+            raise OSError("Discord rate limit in effect")
         connection = HTTPSConnection("discord.com", timeout=10)
         try:
             connection.request(
@@ -64,7 +70,9 @@ def transport(token: str) -> Call:
             if response.status == 404:
                 raise FileNotFoundError("Discord message unavailable")
             if response.status == 429:
-                sleep(max(1, float(response.getheader("Retry-After", "5"))))
+                delay = max(1, float(response.getheader("Retry-After", "5")))
+                ready = monotonic() + delay
+                raise OSError("Discord rate limit in effect")
             if response.status != 200:
                 raise OSError(f"Discord HTTP {response.status}")
             return json.loads(response.read())
@@ -81,6 +89,8 @@ class DiscordConfig:
     owner: str
     channel: str
     token: SecretStr
+    time_limit_seconds: int = 120
+    budget_cents: int = 10
 
 
 class Discord:
@@ -92,36 +102,57 @@ class Discord:
         repository: str,
         call: Call,
         revoke: Callable[[int], None] | None = None,
+        *,
+        time_limit_seconds: int = 120,
+        budget_cents: int = 10,
     ) -> None:
         self.engine = engine
         self.owner = TypeAdapter(ID).validate_python(owner)
         self.channel = TypeAdapter(ID).validate_python(channel)
-        self.repository = repository
+        # Validate the limits at startup, before any command arrives.
+        self.template = TaskRequest(
+            repository=repository,
+            prompt="template",
+            time_limit_seconds=time_limit_seconds,
+            budget_cents=budget_cents,
+        )
         self.call = call
         self.revoke = revoke
         self.prefix = f"discord:{owner}:{channel}:"
         self.path = f"/channels/{channel}/messages"
+        self.missing: set[int] = set()
 
     def run(self, stop: Event) -> None:
-        after = int(
-            self._write(
-                "POST",
-                self.path,
-                content="Outpost listening · 120 seconds / 10 cents per task",
-            )
-        )
-        while not stop.is_set():
-            for operation in ("poll", "deliver"):
+        after = 0
+        try:
+            while not stop.is_set():
                 try:
-                    if operation == "poll":
-                        after = self.poll(after)
-                    else:
-                        self.deliver()
+                    after = after or self._listen()
+                    after = self.poll(after)
                 except PermissionError:
                     raise
-                except OSError:
-                    logging.warning("Discord %s failed, retrying", operation)
-            stop.wait(5)
+                except OSError as error:
+                    logging.warning("Discord poll failed, retrying: %s", error)
+                try:
+                    self.deliver()
+                except PermissionError:
+                    raise
+                except OSError as error:
+                    logging.warning("Discord delivery failed, retrying: %s", error)
+                stop.wait(5)
+        except PermissionError:
+            # Returning would stop the core and its running tasks with it.
+            logging.error("Discord denied access. Control is off until core restart")
+            stop.wait()
+
+    def _listen(self) -> int:
+        """Only messages after this marker are commands."""
+        limits = self.template
+        text = (
+            f"Outpost listening · {limits.time_limit_seconds} seconds"
+            f" / {limits.budget_cents} cents per task"
+        )
+        return int(self._write("POST", self.path, content=text))
 
     def poll(self, after: int) -> int:
         # On a failed write the caller retains its cursor. Still scan for
@@ -171,13 +202,17 @@ class Discord:
     def _cancel(self, start: str, event: int) -> None:
         if int(start) >= event:
             return
-        for number, _ in self.engine.inbox.routes(f"{self.prefix}{start}:"):
+        for number, origin in self.engine.inbox.routes(f"{self.prefix}{start}:"):
             try:
                 self.engine.cancel(number)
             except TaskConflict:
                 return
             if self.revoke:
                 self.revoke(number)
+            try:
+                self._edit(origin, f"Request {start} · cancelled")
+            except FileNotFoundError:
+                logging.warning("Missing Discord receipt for task %d", number)
 
     def _write(self, method: str, path: str, **body: object) -> str:
         body["allowed_mentions"] = {"parse": []}
@@ -191,16 +226,17 @@ class Discord:
             raise OSError("unexpected Discord channel")
         return receipt.id
 
+    def _edit(self, origin: str, content: str) -> None:
+        """Replace the one receipt named by the trusted origin."""
+        receipt = origin.rpartition(":")[2]
+        if self._write("PATCH", f"{self.path}/{receipt}", content=content) != receipt:
+            raise OSError("unexpected Discord receipt")
+
     def _start(self, start: str, prompt: str) -> None:
         prefix = f"{self.prefix}{start}:"
         if self.engine.inbox.routes(prefix):
             return
-        request = TaskRequest(
-            repository=self.repository,
-            prompt=prompt,
-            time_limit_seconds=120,
-            budget_cents=10,
-        )
+        request = self.template.model_copy(update={"prompt": prompt})
         receipt = self._write(
             "POST",
             self.path,
@@ -215,22 +251,20 @@ class Discord:
         inbox = self.engine.inbox
         for number, origin in inbox.routes(self.prefix, pending_only=True):
             item = inbox.pending(number, origin)
-            if item:
-                receipt = TypeAdapter(ID).validate_python(origin.split(":")[-1])
+            if not item or number in self.missing:
+                continue
+            try:
                 # Each immutable delivery ID owns exactly one editable message.
-                try:
-                    result = self._write(
-                        "PATCH", f"{self.path}/{receipt}", content=item["draft_url"]
-                    )
-                except PermissionError:
-                    raise
-                except FileNotFoundError:
-                    logging.warning("Missing Discord receipt for task %d", number)
-                    continue
-                except OSError as error:
-                    failure = error
-                    continue
-                if result == receipt:
-                    inbox.ack(number, origin, item["id"])
+                self._edit(origin, item["draft_url"])
+            except PermissionError:
+                raise
+            except FileNotFoundError:
+                # A deleted message never returns. Leave the item for the owner.
+                self.missing.add(number)
+                logging.warning("Missing Discord receipt for task %d", number)
+            except OSError as error:
+                failure = error
+            else:
+                inbox.ack(number, origin, item["id"])
         if failure:
             raise failure

@@ -103,7 +103,7 @@ def serve(
     started: Future[tuple[int, int]] | None = None,
     discord: QueueLoop | None = None,
 ) -> None:
-    """Bind both endpoints before dispatch. Stop all three if any exits."""
+    """Bind both endpoints before dispatch. Stop every loop if any exits."""
     with startup(started):
         address = _private(address)
         if not cert.is_file() or not key.is_file():

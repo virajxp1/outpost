@@ -1,13 +1,23 @@
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+from unittest.mock import Mock
 
 import pytest
+from pydantic import SecretStr
 from support import accept
+from support import core as support_core
+from support_live import script
 from test_core_api import wired
+from test_listeners import identity
 from test_publication import Remote
-from test_repositories import REPO
+from test_repositories import POLICY, REPO, Fixture
+from test_runner import Fake
 
 from outpost.features.tasks import TaskEngine, TaskNotFound
-from outpost.kernel.tasks import State
+from outpost.kernel.tasks import Signal, State
+from outpost.service import run_core
+from outpost.surfaces import discord
 from outpost.surfaces.discord import Discord
 
 
@@ -80,6 +90,45 @@ def test_controls(tmp_path: Path) -> None:
     bot.poll(33)
     assert engine.get(1).state == State.CANCELLED
     assert len(engine.history(1)) == 2
+    # The owner sees the outcome on the receipt that offered the command.
+    assert feed.sent[-1][:2] == ("PATCH", "/channels/22/messages/55")
+    assert feed.sent[-1][2]["content"] == "Request 33 · cancelled"
+
+
+# DISCORD-2
+def test_cancel_without_receipt(tmp_path: Path) -> None:
+    """A deleted receipt must not hold back the commands after it."""
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    feed.messages = [event(), event("!cancel 33", mid="44")]
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if method == "PATCH":
+            raise FileNotFoundError
+        return feed.call(method, path, body)
+
+    assert Discord(engine, "11", "22", REPO, call).poll(30) == 44
+    assert engine.get(1).state == State.CANCELLED
+
+
+# DISCORD-2
+def test_configured_limits(tmp_path: Path) -> None:
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    feed.messages = [event()]
+    Discord(
+        engine,
+        "11",
+        "22",
+        REPO,
+        feed.call,
+        time_limit_seconds=1800,
+        budget_cents=250,
+    ).poll(30)
+    request = engine.get(1).request
+    assert (request.time_limit_seconds, request.budget_cents) == (1800, 250)
+    with pytest.raises(ValueError):
+        Discord(engine, "11", "22", REPO, feed.call, budget_cents=0)
 
 
 # DISCORD-3
@@ -99,10 +148,16 @@ def test_result(tmp_path: Path) -> None:
     Discord(engine, "11", "23", REPO, feed.call).deliver()
     Discord(engine, "12", "22", REPO, feed.call).deliver()
 
+    lost: list[str] = []
+
     def missing(method: str, path: str, body: dict[str, object]) -> object:
+        lost.append(path)
         raise FileNotFoundError
 
-    Discord(engine, "11", "22", REPO, missing).deliver()
+    orphan = Discord(engine, "11", "22", REPO, missing)
+    orphan.deliver()
+    orphan.deliver()
+    assert len(lost) == 1  # A deleted message never comes back.
     assert not engine.get(1).delivered
 
     def stale(method: str, path: str, body: dict[str, object]) -> object:
@@ -125,29 +180,41 @@ def test_result(tmp_path: Path) -> None:
     assert data["content"] == engine.get(1).draft_url
 
 
+class Wire:
+    """Replace the HTTPS connection and count the requests that reach it."""
+
+    def __init__(self, status: int, **headers: str) -> None:
+        self.status, self.headers = status, headers
+        self.requests = 0
+
+    def __call__(self, host: str, timeout: int) -> "Wire":
+        assert host == "discord.com"
+        return self
+
+    def request(
+        self, method: str, path: str, data: bytes | None, headers: dict[str, str]
+    ) -> None:
+        assert headers["Authorization"] == "Bot synthetic"
+        assert path.startswith("/api/v10/channels/22/messages")
+        self.requests += 1
+
+    def getresponse(self) -> "Wire":
+        return self
+
+    def getheader(self, name: str, default: str) -> str:
+        return self.headers.get(name.replace("-", "_"), default)
+
+    def read(self) -> bytes:
+        return b"[]"
+
+    def close(self) -> None:
+        pass
+
+
 # DISCORD-1
-def test_auth(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    from outpost.surfaces import discord
-
-    class Denied:
-        status = 401
-
-    class Connection:
-        def __init__(self, host: str, timeout: int) -> None:
-            assert host == "discord.com"
-
-        def request(
-            self, method: str, path: str, data: bytes | None, headers: dict[str, str]
-        ) -> None:
-            assert headers["Authorization"] == "Bot synthetic"
-
-        def getresponse(self) -> Denied:
-            return Denied()
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(discord, "HTTPSConnection", Connection)
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int) -> None:
+    monkeypatch.setattr(discord, "HTTPSConnection", Wire(status))
     engine = TaskEngine(tmp_path / "db")
     with pytest.raises(PermissionError):
         Discord(engine, "11", "22", REPO, discord.transport("synthetic")).poll(30)
@@ -155,10 +222,131 @@ def test_auth(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         engine.get(1)
 
 
+# DISCORD-1
+@pytest.mark.parametrize("status", [302, 500])
+def test_unexpected_status(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    wire = Wire(status)
+    monkeypatch.setattr(discord, "HTTPSConnection", wire)
+    with pytest.raises(OSError, match=str(status)):
+        discord.transport("synthetic")("GET", "/channels/22/messages", {})
+    assert wire.requests == 1
+
+
+# DISCORD-4
+def test_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [100.0]
+    wire = Wire(429, Retry_After="65")
+    monkeypatch.setattr(discord, "HTTPSConnection", wire)
+    monkeypatch.setattr(discord, "monotonic", lambda: now[0])
+    call = discord.transport("synthetic")
+    # Neither call sleeps, so the core can still shut down.
+    for _ in range(2):
+        with pytest.raises(OSError, match="rate limit"):
+            call("GET", "/channels/22/messages", {})
+    assert wire.requests == 1
+    wire.status = 200
+    now[0] += 65
+    assert call("GET", "/channels/22/messages", {}) == []
+
+
+class Ticks(Event):
+    """Stop after a fixed number of waits, without waiting."""
+
+    def __init__(self, count: int) -> None:
+        super().__init__()
+        self.left = count
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.left -= 1
+        if self.left <= 0 or timeout is None:
+            self.set()
+        return self.is_set()
+
+
+# DISCORD-4
+def test_start_during_outage(tmp_path: Path) -> None:
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    feed.fail = True
+
+    class Recovering(Ticks):
+        def wait(self, timeout: float | None = None) -> bool:
+            feed.fail = False
+            feed.messages = [event(mid="56")]
+            return super().wait(timeout)
+
+    Discord(engine, "11", "22", REPO, feed.call).run(Recovering(2))
+    assert engine.get(1).origin == "discord:11:22:56:55"
+
+
+# DISCORD-4
+def test_denial_keeps_core_running(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Returning would stop the core, which shares its stop event."""
+    calls: list[str] = []
+
+    def denied(method: str, path: str, body: dict[str, object]) -> object:
+        calls.append(method)
+        raise PermissionError
+
+    stop = Ticks(100)
+    Discord(TaskEngine(tmp_path / "db"), "11", "22", REPO, denied).run(stop)
+    assert calls == ["POST"] and stop.left == 99
+    assert "Discord denied access" in caplog.text
+
+
+# DISCORD-4
+@pytest.mark.usefixtures("validation_cli")
+def test_core_serves_discord(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    support_core(tmp_path / "db", 1)
+    cert, key, _ = identity(tmp_path)
+    feed, polled, stop = Feed(), Event(), Event()
+    feed.messages = [event(mid="56")]
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if method == "GET":
+            polled.set()
+        return feed.call(method, path, body)
+
+    def connect(token: str) -> discord.Call:
+        assert token == "synthetic"
+        return call
+
+    monkeypatch.setattr("outpost.service.transport", connect)
+    started = Future[tuple[int, int]]()
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(
+            run_core,
+            tmp_path / "db",
+            SecretStr("synthetic-owner-secret-" + "x" * 32),
+            POLICY,
+            Fixture().app(),
+            Fake(),
+            {},
+            address="127.0.0.1",
+            cert=cert,
+            key=key,
+            stop=stop,
+            owner_port=0,
+            worker_port=0,
+            started=started,
+            discord=discord.DiscordConfig(
+                "11", "22", SecretStr("synthetic"), budget_cents=25
+            ),
+        )
+        try:
+            started.result(timeout=10)
+            assert polled.wait(10)
+        finally:
+            stop.set()
+            future.result(timeout=20)
+    task = TaskEngine(tmp_path / "db", create=False).get(1)
+    assert task.origin == "discord:11:22:56:55" and task.request.budget_cents == 25
+
+
 # DISCORD-2
 def test_session(tmp_path: Path) -> None:
-    from threading import Event
-
     engine = TaskEngine(tmp_path / "db")
     feed = Feed()
     stop = Event()
@@ -219,11 +407,7 @@ def test_cancel_during_outage(tmp_path: Path) -> None:
 @pytest.mark.usefixtures("validation_cli")
 @pytest.mark.parametrize("malformed", [False, True])
 def test_independent_edits(tmp_path: Path, malformed: bool) -> None:
-    from support import core
-
-    from outpost.kernel.tasks import Signal
-
-    engine = core(tmp_path / "db", 1)
+    engine = support_core(tmp_path / "db", 1)
     feed = Feed()
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
@@ -249,3 +433,82 @@ def test_independent_edits(tmp_path: Path, malformed: bool) -> None:
         bot.deliver()
     assert not engine.get(1).delivered
     assert engine.get(2).delivered
+
+
+class Server:
+    """A private channel whose owner answers each prompt of the live check."""
+
+    def __init__(self) -> None:
+        self.app: dict[str, object] = {"id": "9", "owner": {"id": "11"}, "flags": 1}
+        self.hidden = {"id": "7", "type": 0, "allow": "0", "deny": "1024"}
+        self.channel: dict[str, object] = {
+            "id": "22",
+            "type": 0,
+            "guild_id": "7",
+            "permission_overwrites": [self.hidden],
+        }
+        # An earlier run left its draft behind.
+        self.log = [event("https://github.com/org/repo/pull/1", "9", mid="1")]
+        self.commands = ["!start first", "!cancel {}", "!start second"]
+        self.started = ""
+
+    def call(self, method: str, path: str, body: dict[str, object]) -> object:
+        if path == "/applications/@me":
+            self.app |= body
+            return self.app
+        if path == "/channels/22":
+            return self.channel
+        mid = str(len(self.log) + 1)
+        if method == "POST":
+            self.log.append(event(str(body["content"]), "9", mid=mid))
+            return self.log[-1]
+        if method == "PATCH":
+            message = next(m for m in self.log if path.endswith(f"/{m['id']}"))
+            message["content"] = body["content"]
+            return message
+        if self.commands:
+            text = self.commands.pop(0).format(self.started)
+            self.started = mid
+            self.log.append(event(text, mid=mid))
+        after = int(path.split("after=")[1].split("&")[0])
+        return [m for m in self.log if int(str(m["id"])) > after]
+
+
+# DISCORD-5
+@pytest.mark.usefixtures("validation_cli")
+def test_live_check(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check, server = script("check_discord"), Server()
+    answers = iter(["y", "22"])
+    monkeypatch.setattr(check, "transport", Mock(return_value=server.call))
+    monkeypatch.setattr(check, "getpass", Mock(return_value="synthetic"))
+    monkeypatch.setattr("builtins.input", Mock(side_effect=answers))
+    monkeypatch.setattr(check, "sleep", Mock())
+    check.main(["--live"])
+    assert server.app["flags"] == 1 | 1 << 19
+    printed = capsys.readouterr().out
+    assert "client_id=9&scope=bot&permissions=68608" in printed
+    assert "PASS" in printed
+
+
+# DISCORD-5
+def test_live_check_needs_approval(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    check = script("check_discord")
+    asked = Mock()
+    monkeypatch.setattr(check, "getpass", asked)
+    with pytest.raises(SystemExit) as stopped:
+        check.main([])
+    assert stopped.value.code == 2 and "--live" in capsys.readouterr().err
+    asked.assert_not_called()
+
+
+# DISCORD-5
+@pytest.mark.parametrize("change", [{"deny": "0"}, {"id": "8"}])
+def test_live_check_refuses_public_channel(change: dict[str, str]) -> None:
+    server = Server()
+    server.hidden |= change
+    with pytest.raises(SystemExit, match="private"):
+        script("check_discord").require_private(server.call, "22")
