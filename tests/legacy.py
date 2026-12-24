@@ -105,8 +105,23 @@ ALTER TABLE task ADD COLUMN recovery_digest VARCHAR;
 """
 
 
+_V8 = """
+PRAGMA user_version = 8;
+ALTER TABLE task ADD COLUMN startup_grace FLOAT DEFAULT '0' NOT NULL;
+CREATE TABLE launchintent (
+    session_id VARCHAR NOT NULL PRIMARY KEY, number INTEGER NOT NULL UNIQUE,
+    installation_id VARCHAR NOT NULL, machine_name VARCHAR,
+    acknowledged BOOLEAN DEFAULT 0 NOT NULL, FOREIGN KEY(number) REFERENCES task(number)
+);
+CREATE TABLE coreliveness (
+    id INTEGER NOT NULL PRIMARY KEY, alive_at FLOAT NOT NULL,
+    serving BOOLEAN DEFAULT 0 NOT NULL, boot_started_at FLOAT
+);
+"""
+
+
 def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None:
-    assert 1 <= version <= 7 and (not shipping or version >= 2)
+    assert 1 <= version <= 8 and (not shipping or version >= 2)
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript(_V1)
         db.execute(
@@ -117,7 +132,7 @@ def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None
             "INSERT INTO event VALUES "
             "(1,1,'QUEUED',0.0),(2,1,'STARTING',0.0),(3,2,'QUEUED',0.0)"
         )
-        for additions in (_V2, _V3, _V4, _V5, _V6, _V7)[: version - 1]:
+        for additions in (_V2, _V3, _V4, _V5, _V6, _V7, _V8)[: version - 1]:
             db.executescript(additions)
         if shipping:
             db.executescript("""

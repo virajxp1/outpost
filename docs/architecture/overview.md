@@ -151,6 +151,10 @@ Schema 7 pins the verified checkpoint digest before scheduling recovery.
 Schema 8 adds durable creation intent for cloud sessions, core liveness and
 startup outage grace without altering existing work, sessions or charges.
 Retries can deliver that same work after the collection deadline.
+Schema 9 adds origin and delivery fields to tasks and optional worker log
+labels to events. Legacy tasks have no destination. The successful task row
+is the inbox item. Its stable ID lets consumers deduplicate retries before
+acknowledging. External sends require an idempotent recipient.
 Stop writers before upgrading. Use SQLite backup to save the database,
 restore it to a separate path and check integrity and balances there before
 rollout. To roll back before serving new work, restore that backup with the

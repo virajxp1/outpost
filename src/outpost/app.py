@@ -360,6 +360,30 @@ def _access_routes(
         return Response(status_code=204)
 
 
+def _event_routes(app: FastAPI, engine: TaskEngine, key: str) -> None:
+    @app.get("/tasks/{number:int}/events")
+    def updates(number: int, request: Request, after: int = 0) -> dict[str, object]:
+        _owner_only(request, key)
+        if not 0 <= after < 2**63:
+            raise HTTPException(422)
+        rows, spent = engine.updates(number, after)
+        return {"events": [row.model_dump() for row in rows], "spent_cents": spent}
+
+    @app.get("/tasks/{number:int}/delivery")
+    def pending(number: int, request: Request) -> dict[str, str]:
+        _owner_only(request, key)
+        if number < 2**63 and (item := engine.inbox.pending(number, "owner")):
+            return item
+        raise TaskNotFound
+
+    @app.post("/tasks/{number:int}/delivery/{item}")
+    def acknowledge(number: int, item: str, request: Request) -> Response:
+        _owner_only(request, key)
+        if number >= 2**63 or not engine.inbox.ack(number, "owner", item):
+            raise TaskNotFound
+        return Response(status_code=204)
+
+
 def _owner_routes(
     app: FastAPI,
     engine: TaskEngine,
@@ -374,6 +398,8 @@ def _owner_routes(
     def status(number: int, request: Request) -> TaskView:
         _owner_only(request, key)
         return engine.get(number).view
+
+    _event_routes(app, engine, key)
 
     @app.post("/tasks/{number:int}/cancel")
     def cancel(number: int, request: Request) -> TaskView:
@@ -394,8 +420,15 @@ def _owner_routes(
         except ValidationError:
             raise HTTPException(422) from None
         await run_in_threadpool(approve, task)
-        queued = await run_in_threadpool(engine.submit, task)
+        queued = await run_in_threadpool(engine.submit, task, origin="owner")
         return {"number": queued.number}
+
+
+def _model_payload(data: bytes) -> object:
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        raise HTTPException(422) from None
 
 
 def _worker_posts(
@@ -415,6 +448,7 @@ def _worker_posts(
     ) -> dict[str, str]:
         try:
             limits = {
+                "log": 1024,
                 "ready": 0,
                 "heartbeat": 0,
                 "model": _JSON_LIMIT,
@@ -446,11 +480,12 @@ def _worker_posts(
                         await reap()
                     return {"state": task.state}
             data = await _body(request, limits[action])
+            if action == "log":
+                return {
+                    "state": await run_in_threadpool(engine.worker_log, *args, data)
+                }
             if action == "model":
-                try:
-                    payload: object = json.loads(data)
-                except (ValueError, RecursionError):
-                    raise HTTPException(422) from None
+                payload = _model_payload(data)
                 text = await run_in_threadpool(gateway.complete, *args, payload)
                 return {"text": text}
             state = await run_in_threadpool(

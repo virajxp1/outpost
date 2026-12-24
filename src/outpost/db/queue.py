@@ -22,6 +22,9 @@ class Task(SQLModel, table=True):
     claimed_at: float | None = None
     last_contact: float | None = None
     restarted_at: float | None = None
+    origin: str | None = None
+    delivery_id: str | None = None
+    delivered: bool = False
     draft_url: str | None = None
     base: str | None = None
     probe: bool = False
@@ -59,6 +62,7 @@ class Event(SQLModel, table=True):
     number: int = Field(foreign_key="task.number")
     state: State
     at: float
+    log: str | None = None
 
 
 class Credential(SQLModel, table=True):
@@ -128,7 +132,7 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5, 6, 7, 8):
+    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5, 6, 7, 8, 9):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
@@ -194,6 +198,17 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA user_version = 5")
         version = 5
     _migrate_runner(connection, op, version)
+    if version < 9:
+        for name in ("origin", "delivery_id"):
+            op.add_column("task", sa.Column(name, sa.String))
+        op.add_column(
+            "task",
+            sa.Column(
+                "delivered", sa.Boolean, nullable=False, server_default=sa.false()
+            ),
+        )
+        op.add_column("event", sa.Column("log", sa.String))
+        connection.exec_driver_sql("PRAGMA user_version = 9")
 
 
 def _migrate_runner(connection: sa.Connection, op: Operations, version: int) -> None:
