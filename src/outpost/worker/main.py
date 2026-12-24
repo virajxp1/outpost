@@ -119,6 +119,14 @@ def run(
     It raises PermissionError on denial and another OSError on lost transport.
     """
 
+    def progress(label: bytes) -> None:
+        try:
+            request("log", label)
+        except PermissionError:
+            raise
+        except OSError:
+            pass  # Losing an optional update must not abort the repair.
+
     def model(body: bytes) -> bytes:
         if live_model is not None:
             body = live_chat(body, live_model)
@@ -131,7 +139,10 @@ def run(
     with TemporaryDirectory() as directory:
         repo = Path(directory) / "objects.git"
         live = live_model is not None
-        snapshot = checkout(repo, request("base", b""), base, live=live)
+        bundle_base = request("base", b"")
+        progress(b"checkout")
+        snapshot = checkout(repo, bundle_base, base, live=live)
+        del bundle_base
         sources = editable(snapshot)
         if live:
             files = {path: data for path, data, _ in snapshot.files}
@@ -143,6 +154,7 @@ def run(
                 request("ready", b"")
                 with contact(request, agent) as check:
                     started(agent)
+                    progress(b"editing")
                     name = repair(agent, prompt, model, sources)
                     check()
                     answer = worker.run(("sh", "-c", read_file(name)))
@@ -153,6 +165,7 @@ def run(
                             for path, data, executable in snapshot.files
                         )
                     )
+                    progress(b"testing")
                     if worker.run(("sh", "-c", _TEST), data=tested.tar()) != b"PASS":
                         raise OSError("test failed")
                     check()

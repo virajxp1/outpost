@@ -12,16 +12,20 @@ from outpost.adapters.compute.devcontainer import Snapshot
 from outpost.worker import main
 
 
-# WORKER-2 WORKER-4
+# WORKER-2 WORKER-4 OWNER-2
 @pytest.mark.parametrize("failure", ["none", "heartbeat", "checkpoint", "test"])
 def test_session(failure: str) -> None:
     calls: list[str] = []
+    labels: list[bytes] = []
     progress: list[str] = []
     pulse = Event()
     killed = Event()
     base = Snapshot.of({"answer.txt": b"wrong\n", "test.sh": b"test"})
 
     def request(action: str, body: bytes) -> bytes:
+        if action == "log":
+            labels.append(body)
+            return b""
         calls.append(action)
         if action == "heartbeat":
             pulse.set()
@@ -84,6 +88,7 @@ def test_session(failure: str) -> None:
         if failure == "none":
             execute()
             assert "result" in calls
+            assert labels == [b"checkout", b"editing", b"testing"]
             assert calls.index("checkpoint") < calls.index("result")
             assert proposal.call_args.args[2] == b"right\n"
             # The tested tree holds the committed answer and the base test.
@@ -131,8 +136,12 @@ def test_contact_stops_with_agent() -> None:
 # WORKER-4
 def test_requires_failing_test() -> None:
     calls: list[str] = []
+    labels: list[bytes] = []
 
     def request(action: str, body: bytes) -> bytes:
+        if action == "log":
+            labels.append(body)
+            return b""
         calls.append(action)
         return b""
 
@@ -145,6 +154,7 @@ def test_requires_failing_test() -> None:
     ):
         main.run(request, "sha", "repair", launch=launch, activity=lambda: None)
     assert calls == ["base"]
+    assert labels == [b"checkout"]
     server.assert_not_called()
 
 
