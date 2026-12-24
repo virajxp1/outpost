@@ -1,5 +1,6 @@
 """Run a bounded repository snapshot in a disposable local devcontainer."""
 
+import hashlib
 import io
 import json
 import os
@@ -318,14 +319,24 @@ class Worker:
     def output(self, name: str) -> bytes:
         if not files.valid_name(name):
             raise ValueError
+        path = f"/outbox/{name}.ready"
+        # A writer can retain an open fd across the directory lock. Verify
+        # both snapshots against the actual bytes received, including length.
         script = (
             'f=$1; [ ! -L "$f" ] && [ -f "$f" ] || exit 1; '
             'set -- $(ls -nd "$f"); [ "$2" = 1 ] && '
             f'[ "$5" -le {files.MAX_BYTES} ] || exit 1; '
-            f'head -c {files.MAX_BYTES + 1} "$f" && '
-            '[ "$(wc -c < "$f")" -eq "$5" ]'
+            'printf "%s " "$5"; '
+            f'head -c {files.MAX_BYTES + 1} "$f" | sha256sum'
         )
-        return self.run(("sh", "-c", script, "output", f"/outbox/{name}.ready"))
+        check = ("sh", "-c", script, "output", path)
+        before = self.run(check).split()
+        data = self.run(("head", "-c", str(files.MAX_BYTES + 1), path))
+        after = self.run(check).split()
+        expected = [str(len(data)).encode(), hashlib.sha256(data).hexdigest().encode()]
+        if before != after or before[:2] != expected:
+            raise DockerError("output changed during collection")
+        return data
 
     @contextmanager
     def stream(self, command: tuple[str, ...]) -> Generator[subprocess.Popen[bytes]]:

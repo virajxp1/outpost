@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from outpost.adapters.compute.devcontainer import Snapshot
+from outpost.adapters.compute.docker import DockerError
 from outpost.worker import main
 from outpost.worker.exchange import Exchange
 
@@ -234,16 +235,23 @@ def test_completed_output(tmp_path: Path, kind: str) -> None:
     else:
         path.write_bytes(b"x" * ((1 << 20) + 1) if kind == "oversize" else b"\xff\0")
     worker = Worker("host", "id")
-    with patch.object(Worker, "run") as run:
-        worker.output("report")
-    args = run.call_args.args[0]
-    result = subprocess.run(
-        [arg.replace("/outbox", str(tmp_path)) for arg in args],
-        capture_output=True,
-        timeout=2,
-    )
-    assert (result.returncode == 0) == (kind == "regular")
-    assert result.stdout == (b"\xff\0" if kind == "regular" else b"")
+
+    def execute(args: tuple[str, ...]) -> bytes:
+        result = subprocess.run(
+            [arg.replace("/outbox", str(tmp_path)) for arg in args],
+            capture_output=True,
+            timeout=2,
+        )
+        if result.returncode:
+            raise DockerError("invalid output")
+        return result.stdout
+
+    with patch.object(Worker, "run", side_effect=execute):
+        if kind == "regular":
+            assert worker.output("report") == b"\xff\0"
+        else:
+            with pytest.raises(DockerError):
+                worker.output("report")
 
 
 # FILE-7 FILE-8
@@ -297,3 +305,24 @@ def test_exchange_mounts(tmp_path: Path) -> None:
         (outbox / "output.ready").write_bytes((inbox / "input").read_bytes())
         assert worker.freeze_outputs() == b"./output.ready\0"
         assert worker.output("output") == payload
+
+
+# FILE-8
+def test_output_changed(tmp_path: Path) -> None:
+    from outpost.adapters.compute import devcontainer
+
+    path = tmp_path / "output.ready"
+    path.write_bytes(b"first")
+
+    def execute(command: list[str], data: bytes) -> bytes:
+        args = command[command.index("container") + 1 :]
+        args = [arg.replace("/outbox", str(tmp_path)) for arg in args]
+        result = subprocess.run(args, input=data, check=True, capture_output=True)
+        path.write_bytes(b"other")
+        return result.stdout
+
+    with (
+        patch.object(devcontainer, "_exec", side_effect=execute),
+        pytest.raises(DockerError),
+    ):
+        devcontainer.Worker("host", "container").output("output")

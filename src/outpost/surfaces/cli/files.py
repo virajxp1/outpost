@@ -50,13 +50,38 @@ def read(path: Path) -> bytes:
         ) from None
 
 
+@contextmanager
+def _staging(parent: int) -> Generator[int]:
+    # A shared directory can allow renaming someone else's temporary file.
+    # Keep the source of the publication link inside a pinned private directory.
+    name = ".outpost-" + token_hex(16)
+    os.mkdir(name, 0o700, dir_fd=parent)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise OSError
+        try:
+            yield fd
+        finally:
+            try:
+                if os.path.samestat(
+                    info, os.stat(name, dir_fd=parent, follow_symlinks=False)
+                ):
+                    os.rmdir(name, dir_fd=parent)
+            except OSError:
+                pass  # A concurrent rename can leave an empty private directory.
+    finally:
+        os.close(fd)
+
+
 def save(path: Path, data: bytes) -> None:
     """Publish a complete file with a single no-clobber hard link."""
     try:
-        with _parent(path) as directory:
-            temp = ".outpost-" + token_hex(16)
+        with _parent(path) as directory, _staging(directory) as staging:
+            temp = "data"
             flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-            fd = os.open(temp, flags, 0o600, dir_fd=directory)
+            fd = os.open(temp, flags, 0o600, dir_fd=staging)
             try:
                 with os.fdopen(fd, "wb") as output:
                     output.write(data)
@@ -65,12 +90,12 @@ def save(path: Path, data: bytes) -> None:
                 os.link(
                     temp,
                     path.name,
-                    src_dir_fd=directory,
+                    src_dir_fd=staging,
                     dst_dir_fd=directory,
                     follow_symlinks=False,
                 )
             finally:
-                os.unlink(temp, dir_fd=directory)
+                os.unlink(temp, dir_fd=staging)
     except FileExistsError:
         raise ServiceError("Destination already exists.") from None
     except OSError:

@@ -121,8 +121,9 @@ class Client:
         ):
             raise ServiceError("Unexpected file reply.")
 
-    @staticmethod
-    def _file_path(number: int, name: str) -> str:
+    def _file_path(self, number: int, name: str) -> str:
+        if self._token.get_secret_value() in name:
+            raise ServiceError("Refusing a name containing the owner token.")
         if not valid_name(name):
             raise ServiceError(
                 "Invalid file name. Use 1–96 ASCII letters, digits, dots, "
@@ -144,7 +145,10 @@ class Client:
 
     def files(self, number: int) -> dict[str, int]:
         try:
-            return listing(self._call("GET", f"/tasks/{number}/files"))
+            entries = listing(self._call("GET", f"/tasks/{number}/files"))
+            for name in entries:
+                self._file_path(number, name)
+            return entries
         except (ValueError, RecursionError):
             raise ServiceError("Invalid file list.") from None
 

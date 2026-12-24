@@ -590,6 +590,7 @@ def test_file_commands(token: Path, tmp_path: Path) -> None:
         target.write_bytes(b"original")
         assert invoke(core, token, "fetch", "1", source.name, str(target))[0] == 1
         assert target.read_bytes() == b"original"
+        assert not list(target.parent.glob(".outpost-*"))
 
 
 # CLI-16
@@ -659,3 +660,35 @@ def test_send_owner_token(token: Path) -> None:
         code, out, err = invoke(core, token, "send", "1", str(token))
         assert code == 1 and not out and "owner token" in err
     assert not service.requests
+
+
+# CLI-16
+def test_token_names(token: Path, tmp_path: Path) -> None:
+    source = tmp_path.resolve() / SECRET
+    source.write_bytes(b"safe")
+    with serving(Service((201, b""))) as core:
+        assert invoke(core, token, "send", "1", str(source))[0] == 1
+    with serving(Service((200, [{"name": SECRET, "size": 1}]))) as core:
+        code, out, err = invoke(core, token, "files", "1")
+        assert code == 1 and SECRET not in out + err
+
+
+# CLI-16
+def test_download_swap(tmp_path: Path) -> None:
+    from outpost.surfaces.cli.files import save
+
+    target = tmp_path / "download"
+
+    def swap(fd: int) -> None:
+        for item in tmp_path.iterdir():
+            if item.is_file():
+                item.unlink()
+                item.symlink_to("substitute")
+
+    with patch.object(os, "fsync", side_effect=swap):
+        try:
+            save(target, b"data")
+        except client.ServiceError:
+            assert not target.is_symlink() and not target.exists()
+        else:
+            assert not target.is_symlink() and target.read_bytes() == b"data"
