@@ -135,7 +135,7 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10):
+    elif app_id != 0x4F555450 or version not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
@@ -224,6 +224,16 @@ def _migrate_owner(connection: sa.Connection, op: Operations, version: int) -> N
         )
         op.add_column("event", sa.Column("added_seconds", sa.Integer))
         connection.exec_driver_sql("PRAGMA user_version = 10")
+
+    if version < 11:
+        connection.exec_driver_sql("""
+            CREATE TABLE transfer (
+                id INTEGER PRIMARY KEY, number INTEGER NOT NULL REFERENCES task(number),
+                outbox BOOLEAN NOT NULL, name TEXT NOT NULL, data BLOB NOT NULL,
+                UNIQUE(number, outbox, name)
+            )
+        """)
+        connection.exec_driver_sql("PRAGMA user_version = 11")
 
 
 def _migrate_runner(connection: sa.Connection, op: Operations, version: int) -> None:

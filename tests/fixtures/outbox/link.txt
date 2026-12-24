@@ -1,0 +1,1 @@
+[open](javascript:alert(1)) <iframe srcdoc="<script>alert(1)</script>"></iframe>

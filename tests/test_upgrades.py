@@ -20,7 +20,7 @@ def _copy_database(source: Path, target: Path) -> None:
         db.backup(copy)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
 def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None:
     path = tmp_path / "tasks.db"
     legacy_database(path, version)
@@ -33,7 +33,7 @@ def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None
     engine = TaskEngine(path, create=False, clock=clock)
     active = engine.get(1)
     assert active.deadline_seconds is None and active.extra_seconds == 0
-    if version == 9:
+    if version >= 9:
         assert engine.updates(1, 3)[0][0].log == "testing"
     with pytest.raises(TaskConflict):
         engine.extend(1, 1)
@@ -79,7 +79,7 @@ def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None
         assert list(db.iterdump()) == original
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert db.execute("PRAGMA user_version").fetchone() == (10,)
+        assert db.execute("PRAGMA user_version").fetchone() == (11,)
         assert db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' "
             "AND name IN ('launchintent', 'coreliveness') ORDER BY name"

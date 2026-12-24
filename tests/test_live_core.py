@@ -607,3 +607,13 @@ def test_serve_command(folder: Path) -> None:
     assert result.exit_code == 0
     token = folder.resolve() / live.OWNER_TOKEN
     assert result.stdout == f"--core http://127.0.0.1:1 --token-file {token}\n"
+
+
+# FILE-5
+def test_file_limits(folder: Path) -> None:
+    path = folder / "live.json"
+    settings = json.loads(path.read_text())
+    settings["files"] = {"retention_days": 2, "total_bytes": 123}
+    path.write_text(json.dumps(settings))
+    assert live.load(folder).files.retention_days == 2
+    assert live.load(folder).files.total_bytes == 123

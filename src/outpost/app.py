@@ -32,6 +32,7 @@ from outpost.features.bundles import (
     BundleError,
     export_base,
 )
+from outpost.features.files import DEFAULT_LIMITS, FileLimits, Files
 from outpost.features.gateway import Gateway, ModelRefused, Route
 from outpost.features.handoff import Assignment, Work
 from outpost.features.installation import Installation
@@ -49,6 +50,7 @@ from outpost.kernel.tasks import (
     TaskRequest,
     TaskView,
 )
+from outpost.surfaces.files import file_routes
 
 RECEIVE_SECONDS = 30
 _JSON_LIMIT = 65536
@@ -198,6 +200,7 @@ class Core:
         compute: Compute,
         routes: Mapping[str, Route],
         *,
+        file_limits: FileLimits = DEFAULT_LIMITS,
         chat_routes: Mapping[str, OpenRouter] | None = None,
         access: PrivateAccess | None = None,
     ) -> None:
@@ -220,15 +223,30 @@ class Core:
         self.access = access
         self.publisher = Publisher(engine, policy, installation)
         backend = _Backend(compute, self.publisher)
+        files = Files(engine, file_limits)
+
+        def sweep() -> None:
+            if access is not None:
+                access.reap()
+            files.reap()
+
         self.runner = Runner(
             engine,
             backend,
-            after_sweep=access.reap if access is not None else None,
+            after_sweep=sweep,
         )
         gateway = Gateway(engine, routes, chat_routes=chat_routes)
 
         _owner_routes(self.owner, engine, key, approve, access)
 
+        file_routes(
+            self.owner,
+            "/tasks/{number:int}/files",
+            files,
+            _body,
+            lambda request: _owner_only(request, key),
+        )
+        file_routes(self.worker, TASK_PREFIX + "files", files, _body, _bearer)
         prefix = TASK_PREFIX
 
         @self.worker.get(prefix + "base")

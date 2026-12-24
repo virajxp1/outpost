@@ -491,6 +491,23 @@ class TaskEngine:
             task = _active_session(db, number, session_id)
             return _reserve(db, task, cents, budget, self._clock())
 
+    @contextmanager
+    def file_access(
+        self, number: int | None, worker: tuple[str, str] | None = None
+    ) -> Generator[tuple[Session, Task | None, float], None, None]:
+        """Serialize file access with cancellation, expiry and quota changes."""
+        with self._queue.write() as db:
+            now = self._clock()
+            if worker is None:
+                yield db, None if number is None else _get(db, number), now
+                return
+            assert number is not None
+            task = _worker_session(db, number, *worker)
+            if not _expire_due(db, task, now):
+                yield db, task, now
+                return
+        raise SessionDenied
+
     def check_worker(self, number: int, session_id: str, token: str) -> None:
         """Check access at this instant. Mutations must verify it again."""
         with self._queue.write() as db:
