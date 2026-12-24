@@ -18,6 +18,7 @@ from outpost.features.gateway import Route
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute
 from outpost.listeners import serve, startup
+from outpost.surfaces.discord import Discord, DiscordConfig, transport
 
 
 def run_core(
@@ -39,6 +40,7 @@ def run_core(
     worker_port: int,
     started: Future[tuple[int, int]] | None = None,
     locked: bool = False,
+    discord: DiscordConfig | None = None,
 ) -> None:
     """Take the queue before restart recovery and keep it until both ports close."""
     lock = nullcontext() if locked else core_lock(path)
@@ -66,6 +68,16 @@ def run_core(
                 owner_port,
                 worker_port,
                 started,
+                Discord(
+                    core.runner.engine,
+                    discord.owner,
+                    discord.channel,
+                    policy.repository,
+                    transport(discord.token.get_secret_value()),
+                    access.revoke_task if access else None,
+                )
+                if discord
+                else None,
             )
     except BaseException as error:
         if access is not None:

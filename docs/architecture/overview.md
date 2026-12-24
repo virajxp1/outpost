@@ -228,7 +228,10 @@ the task leaves the active states. Machine cleanup is a separate operation.
 1. **Owner to core.** Admit only the configured owner and repositories. On
    GCP, expose the owner listener through Tailscale Serve and reject missing
    or mismatched identity. The core chooses the task number, base SHA and
-   branch. Only the owner decides whether to merge.
+   branch. Only the owner decides whether to merge. Optional
+   [Discord control](../engineering/discord.md) uses outbound HTTPS inside
+   the same core lock. It binds a single Discord owner and channel to the
+   configured repository without exposing the owner listener.
 2. **Core to worker.** Keep task state, events, token hashes, reservations and
    settlements in SQLite. Store repository mirrors, bundles, file transfers,
    session exports and gateway identity on the core's persistent disk. The

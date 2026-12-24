@@ -33,8 +33,7 @@ core restart alone causes no task to become `LOST`.
 
 Show startup progress, logs and spend on the mobile control panel. Let the
 owner extend or cancel work, exchange files and continue on the same branch
-with a fresh budget. Support starting and cancelling tasks from Discord.
-Send the review link back to the originating channel.
+with a fresh budget.
 
 **Pass when** the owner can get a draft with the laptop closed, untrusted
 outbox text cannot execute in the browser and another Discord user cannot
