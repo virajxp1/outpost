@@ -25,7 +25,7 @@ from outpost.db.queue import (
     Reservation,
     Task,
 )
-from outpost.features import handoff, sessions
+from outpost.features import delivery, events, handoff, sessions
 from outpost.features.retries import Retries
 from outpost.features.sessions import SessionDenied
 from outpost.kernel.compute import (
@@ -142,7 +142,9 @@ def _transition(
     if state == State.STARTING:
         change = change.values(session_id=uuid4().hex, claimed_at=now)
     elif state == State.SUCCEEDED:
-        change = change.values(draft_url=draft_url)
+        change = change.values(
+            draft_url=draft_url, delivery_id=uuid4().hex if task.origin else None
+        )
     if db.exec(change.values(state=state)).rowcount != 1:
         raise TaskConflict("task changed")
     db.add(Event(number=task.number, state=state, at=now))
@@ -245,6 +247,7 @@ class TaskEngine:
     ) -> None:
         """With create=False, open only an existing Outpost database."""
         self._queue = Queue(path, capacity, create=create)
+        self.inbox = delivery.Inbox(self._queue)
         self._capacity = capacity
         self._clock = clock
         self._admit = admit
@@ -260,14 +263,19 @@ class TaskEngine:
     def assignment(self, number: int) -> handoff.Assignment | None:
         return handoff.assignment(self.get(number))
 
-    def submit(self, request: TaskRequest) -> Task:
-        return self._submit(request, probe=False)
+    def submit(self, request: TaskRequest, *, origin: str = "local") -> Task:
+        return self._submit(request, probe=False, origin=origin)
 
-    def _submit(self, request: TaskRequest, *, probe: bool) -> Task:
+    def _submit(
+        self, request: TaskRequest, *, probe: bool, origin: str | None = None
+    ) -> Task:
         request = TaskRequest.model_validate(request)
         with self._queue.write() as db:
             task = Task(
-                request_json=request.model_dump_json(), state=State.QUEUED, probe=probe
+                origin=origin,
+                request_json=request.model_dump_json(),
+                state=State.QUEUED,
+                probe=probe,
             )
             db.add(task)
             db.flush()
@@ -283,9 +291,27 @@ class TaskEngine:
             _get(db, number)
             return db.exec(
                 select(Event)
-                .where(Event.number == number)
+                .where(Event.number == number, col(Event.log).is_(None))
                 .order_by(col(Event.sequence))
             ).all()
+
+    def updates(self, number: int, after: int) -> tuple[list[Event], int]:
+        with self._queue.write() as db:
+            _get(db, number)
+            return events.replay(db, number, after), _total_cents(
+                db, col(Reservation.number) == number
+            )
+
+    def worker_log(
+        self, number: int, session_id: str, token: str, data: bytes
+    ) -> State:
+        with self._queue.write() as db:
+            task = _worker_session(db, number, session_id, token)
+            now = self._clock()
+            if not _expire_due(db, task, now):
+                events.record(db, task, now, data)
+                return task.state
+        raise SessionDenied
 
     def _candidate(self, db: Session, now: float) -> Task | None:
         if self._capacity is None:

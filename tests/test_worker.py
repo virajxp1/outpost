@@ -12,10 +12,38 @@ from outpost.adapters.compute.devcontainer import Snapshot
 from outpost.worker import main
 
 
-# WORKER-2 WORKER-4
+def _capture_logs(request: main.Request, labels: list[bytes]) -> main.Request:
+    def capture(action: str, body: bytes) -> bytes:
+        if action == "log":
+            labels.append(body)
+            return b""
+        return request(action, body)
+
+    return capture
+
+
+def _verify_result(
+    calls: list[str],
+    labels: list[bytes],
+    proposal: MagicMock,
+    worker: MagicMock,
+    server: MagicMock,
+) -> None:
+    assert "result" in calls
+    assert labels == [b"checkout", b"editing", b"testing"]
+    assert calls.index("checkpoint") < calls.index("result")
+    assert proposal.call_args.args[2] == b"right\n"
+    # The tested tree holds the committed answer and the base test.
+    tested = Snapshot.of({"answer.txt": b"right\n", "test.sh": b"test"})
+    assert worker.run.call_args.kwargs["data"] == tested.tar()
+    server.assert_called_once_with(worker, ("answer.txt",))
+
+
+# WORKER-2 WORKER-4 OWNER-2
 @pytest.mark.parametrize("failure", ["none", "heartbeat", "checkpoint", "test"])
 def test_session(failure: str) -> None:
     calls: list[str] = []
+    labels: list[bytes] = []
     progress: list[str] = []
     pulse = Event()
     killed = Event()
@@ -74,7 +102,7 @@ def test_session(failure: str) -> None:
 
         def execute() -> None:
             main.run(
-                request,
+                _capture_logs(request, labels),
                 "sha",
                 "repair",
                 launch=launch,
@@ -83,13 +111,7 @@ def test_session(failure: str) -> None:
 
         if failure == "none":
             execute()
-            assert "result" in calls
-            assert calls.index("checkpoint") < calls.index("result")
-            assert proposal.call_args.args[2] == b"right\n"
-            # The tested tree holds the committed answer and the base test.
-            tested = Snapshot.of({"answer.txt": b"right\n", "test.sh": b"test"})
-            assert worker.run.call_args.kwargs["data"] == tested.tar()
-            server.assert_called_once_with(worker, ("answer.txt",))
+            _verify_result(calls, labels, proposal, worker, server)
         else:
             with pytest.raises(OSError):
                 execute()
@@ -131,6 +153,7 @@ def test_contact_stops_with_agent() -> None:
 # WORKER-4
 def test_requires_failing_test() -> None:
     calls: list[str] = []
+    labels: list[bytes] = []
 
     def request(action: str, body: bytes) -> bytes:
         calls.append(action)
@@ -143,8 +166,15 @@ def test_requires_failing_test() -> None:
         patch.object(main, "server") as server,
         pytest.raises(OSError, match="failing"),
     ):
-        main.run(request, "sha", "repair", launch=launch, activity=lambda: None)
+        main.run(
+            _capture_logs(request, labels),
+            "sha",
+            "repair",
+            launch=launch,
+            activity=lambda: None,
+        )
     assert calls == ["base"]
+    assert labels == [b"checkout"]
     server.assert_not_called()
 
 
