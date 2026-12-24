@@ -65,6 +65,7 @@ the intended boundaries under `src/outpost/` as capabilities are added.
 | --- | --- |
 | `kernel/` | Shared Pydantic models, event types, worker messages, validation patterns, route shapes, the transition table and compute contract. No I/O or feature imports. |
 | `surfaces/cli/` | Owner commands. Use Typer when commands need dispatch. Leave decisions to the core. The client for a running core imports only `kernel/` and the stdlib-only [private helper](../../src/outpost/private.py). |
+| `surfaces/discord.py` | Optional outbound poller. Turn the configured owner's [Discord commands](../spec/discord.md) into task submissions and cancellations, and edit receipts with results. |
 | `app.py` and `features/` | One FastAPI process wires the owner API, task queue, sessions, gateway, files, events and spending ledger. The owner listener binds to loopback. The worker listener uses a separate private address. |
 | `db/` | SQLModel with SQLite and Alembic. One core owns persistent writes. Atomically reserve budget and compare task states so simultaneous requests cannot claim the same capacity. |
 | `adapters/compute/` | Docker and Compute Engine implement create, delete and list operations. Both run the same contract tests. |

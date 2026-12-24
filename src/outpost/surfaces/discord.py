@@ -20,6 +20,14 @@ Call = Callable[[str, str, dict[str, object]], object]
 ID = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,19}$")]
 
 
+class Denied(OSError):
+    """Discord refused the bot. A local PermissionError is only an outage."""
+
+
+class Missing(OSError):
+    """The channel or message does not exist."""
+
+
 class Receipt(BaseModel):
     model_config = ConfigDict(strict=True)
     id: ID
@@ -67,9 +75,9 @@ def transport(token: str) -> Call:
             )
             response = connection.getresponse()
             if response.status in (401, 403):
-                raise PermissionError("Discord authorization denied")
+                raise Denied("Discord authorization denied")
             if response.status == 404:
-                raise FileNotFoundError("Discord message unavailable")
+                raise Missing("Discord channel or message not found")
             if response.status == 429:
                 delay = max(1, float(response.getheader("Retry-After", "5")))
                 ready = monotonic() + delay
@@ -134,20 +142,16 @@ class Discord:
                 try:
                     after = after or self._listen()
                     after = self.poll(after)
-                except PermissionError:
+                except (Denied, Missing):
                     raise
-                except FileNotFoundError:
-                    raise PermissionError("channel not found") from None
                 except OSError as error:
                     logging.warning("Discord poll failed, retrying: %s", error)
                 try:
                     self.deliver()
-                except PermissionError:
-                    raise
                 except OSError as error:
                     logging.warning("Discord delivery failed, retrying: %s", error)
                 stop.wait(5)
-        except PermissionError as error:
+        except (Denied, Missing) as error:
             # Returning would stop the core and its running tasks with it.
             logging.error("Discord control is off until core restart: %s", error)
             stop.wait()
@@ -196,7 +200,7 @@ class Discord:
                 try:
                     if message.id not in self.finished and self._handle(message):
                         self.finished.add(message.id)
-                except PermissionError:
+                except Denied:
                     raise
                 except OSError as error:
                     failure = error
@@ -243,8 +247,8 @@ class Discord:
                 continue
             try:
                 self._edit(origin, f"Request {start} · cancelled")
-            except FileNotFoundError:
-                logging.warning("Missing Discord receipt for task %d", number)
+            except (Denied, Missing) as error:
+                logging.warning("No Discord receipt for task %d: %s", number, error)
         return True
 
     def _write(self, method: str, path: str, **body: object) -> str:
@@ -291,12 +295,11 @@ class Discord:
             try:
                 # Each immutable delivery ID owns exactly one editable message.
                 self._edit(origin, item["draft_url"])
-            except PermissionError:
-                raise
-            except FileNotFoundError:
-                # A deleted message never returns. Leave the item for the owner.
+            except (Denied, Missing) as error:
+                # A deleted message never returns and another bot cannot edit this
+                # one. Leave the item for the owner. Polling detects lost access.
                 self.missing.add(number)
-                logging.warning("Missing Discord receipt for task %d", number)
+                logging.warning("No Discord receipt for task %d: %s", number, error)
             except OSError as error:
                 failure = error
             else:

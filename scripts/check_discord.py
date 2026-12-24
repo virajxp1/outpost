@@ -8,12 +8,28 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
+from pydantic import TypeAdapter, ValidationError
+
 from outpost.kernel.tasks import Signal, State
-from outpost.surfaces.discord import Discord, transport
+from outpost.surfaces.discord import ID, Denied, Discord, Missing, transport
 
 VIEW = 1 << 10
 PERMISSIONS = VIEW | 1 << 11 | 1 << 16  # View, send and read history.
 CONTENT, CONTENT_LIMITED = 1 << 18, 1 << 19
+
+
+def patiently(action, *args):
+    """Retry outages for a minute, so a blip does not repeat the owner's steps."""
+    for left in reversed(range(20)):
+        try:
+            return action(*args)
+        except (Denied, Missing):
+            raise
+        except OSError as error:
+            if not left:
+                raise
+            print(f"{error}. Retrying")
+            sleep(3)
 
 
 def require_content(call) -> tuple[str, str]:
@@ -27,8 +43,15 @@ def require_content(call) -> tuple[str, str]:
         if not app.get("flags", 0) & CONTENT_LIMITED:
             raise SystemExit("Enable Message Content Intent on the portal's Bot page")
     if app.get("team") or not app.get("owner"):
-        return app["id"], input("Your Discord user ID: ").strip()
+        return app["id"], numeric(input("Your Discord user ID: "))
     return app["id"], app["owner"]["id"]
+
+
+def numeric(value: str) -> str:
+    try:
+        return TypeAdapter(ID).validate_python(value.strip())
+    except ValidationError:
+        raise SystemExit("FAIL Use the numeric ID, not a name") from None
 
 
 def require_private(call, channel: str, known: tuple[str, str]) -> None:
@@ -67,12 +90,7 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     cancelled = False
     while monotonic() < deadline:
         sleep(3)
-        try:
-            after = bot.poll(after)
-        except (PermissionError, FileNotFoundError):
-            raise
-        except OSError as error:
-            print(f"{error}. Retrying")
+        after = patiently(bot.poll, after)
         routes = engine.inbox.routes(bot.prefix)
         if not cancelled and routes and engine.get(1).state == State.CANCELLED:
             cancelled = True
@@ -88,10 +106,10 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     accept(engine, 2, task.session_id)
     url = "https://github.com/org/repo/pull/1"
     engine.finish_publication(2, url)
-    bot.deliver()
-    bot.deliver()
+    patiently(bot.deliver)
+    patiently(bot.deliver)
     # Earlier runs leave their messages, so look only after this run's marker.
-    page = call("GET", f"{bot.path}?after={marker}&limit=100", {})
+    page = patiently(call, "GET", f"{bot.path}?after={marker}&limit=100", {})
     matches = [m["id"] for m in page if m["content"] == url]
     if not engine.get(2).delivered or matches != [task.origin.split(":")[-1]]:
         raise SystemExit("Expected exactly one matching draft on the second receipt")
@@ -109,11 +127,11 @@ def main(args: list[str] | None = None) -> None:
             "If the bot is not in your server yet, open https://discord.com/oauth2/"
             f"authorize?client_id={app}&scope=bot&permissions={PERMISSIONS}"
         )
-        channel = input("Approved private test channel ID: ").strip()
+        channel = numeric(input("Approved private test channel ID: "))
         require_private(call, channel, (app, owner))
         with TemporaryDirectory() as tmp:
             exercise(Path(tmp), owner, channel, call)
-    except (PermissionError, FileNotFoundError) as error:
+    except (Denied, Missing) as error:
         raise SystemExit(f"FAIL {error}. Check the token and bot access") from None
     except OSError as error:
         raise SystemExit(f"FAIL {error}. Run the check again") from None

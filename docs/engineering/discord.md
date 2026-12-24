@@ -42,7 +42,8 @@ The messages stay in the channel. You can repeat the check without deleting them
 
 Pass `discord=DiscordConfig(owner_id, channel_id, SecretStr(bot_token))`
 to `outpost.service.run_core` using string IDs and
-`outpost.surfaces.discord.DiscordConfig`. This Python option defaults off.
+`outpost.surfaces.discord.DiscordConfig`. This Python option defaults off,
+and no launcher or CLI command sets it yet.
 Set `time_limit_seconds` and `budget_cents` there to change the limit for each
 Discord task. Keep credentials in the core process. Use one bot per queue. The
 listener shares the core lock, repository policy, dispatch checks and access
@@ -63,8 +64,8 @@ as new messages. Discord can see them, so keep secrets out of prompts.
   repository that fails its policy check gets a receipt and stays queued.
 - **Ignored messages.** The core logs the ID of each owner message that is not a
   valid command and of each cancellation it refuses. An empty message usually means Message Content Intent is off.
-- **Deleted receipts.** The result stays pending. Read the link with
-  `outpost status NUMBER`.
+- **Lost receipts.** If a receipt is deleted or you switch to another bot, the
+  result stays pending. Read the link with `outpost status NUMBER`.
 - **Denied access.** After a refused token, lost permission or deleted channel the
   core logs `Discord control is off` and keeps running without Discord. Fix the
   cause, then restart the core.

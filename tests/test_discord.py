@@ -68,6 +68,9 @@ def test_controls(tmp_path: Path) -> None:
         dict(event(mid="36"), webhook_id="1"),
         dict(event(mid="38"), author={"id": "11", "bot": True}),
         dict(event(mid="37"), edited_timestamp="now"),
+        dict(event(mid="39"), type=19, message_reference={"message_id": "1"}),
+        dict(event(mid="40"), type=19),
+        dict(event(mid="41"), message_reference={"type": 1}),
     ]
     bot.poll(30)
     with pytest.raises(TaskNotFound):
@@ -84,8 +87,10 @@ def test_controls(tmp_path: Path) -> None:
         dict(cancel, channel_id="23"),
         dict(cancel, id="46", author={"id": "12"}),
         event("!cancel 34", mid="45"),
+        event("!cancel 33", mid="32"),
+        event("!cancel 33", mid="33"),
     ]
-    bot.poll(33)
+    bot.poll(31)
     assert engine.get(1).state == State.QUEUED
     feed.messages = [cancel, cancel]
     bot.poll(33)
@@ -105,7 +110,7 @@ def test_cancel_without_receipt(tmp_path: Path) -> None:
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
         if method == "PATCH":
-            raise FileNotFoundError
+            raise discord.Missing
         return feed.call(method, path, body)
 
     assert Discord(engine, "11", "22", REPO, call).poll(30) == 44
@@ -149,24 +154,29 @@ def test_result(tmp_path: Path) -> None:
     Discord(engine, "11", "23", REPO, feed.call).deliver()
     Discord(engine, "12", "22", REPO, feed.call).deliver()
 
-    lost: list[str] = []
+    # A deleted message never comes back. Another bot cannot edit it.
+    for refusal in (discord.Missing, discord.Denied):
+        missing = Mock(side_effect=refusal)
+        orphan = Discord(engine, "11", "22", REPO, missing)
+        orphan.deliver()
+        orphan.deliver()
+        assert missing.call_count == 1
+        assert not engine.get(1).delivered
 
-    def missing(method: str, path: str, body: dict[str, object]) -> object:
-        lost.append(path)
-        raise FileNotFoundError
+    for change in ({"content": "unchanged"}, {"id": "56"}, {"channel_id": "23"}):
 
-    orphan = Discord(engine, "11", "22", REPO, missing)
-    orphan.deliver()
-    orphan.deliver()
-    assert len(lost) == 1  # A deleted message never comes back.
-    assert not engine.get(1).delivered
+        def stale(
+            method: str,
+            path: str,
+            body: dict[str, object],
+            change: dict[str, str] = change,
+        ) -> object:
+            reply = {"id": "55", "channel_id": "22", "content": body["content"]}
+            return reply | change
 
-    def stale(method: str, path: str, body: dict[str, object]) -> object:
-        return {"id": "55", "channel_id": "22", "content": "unchanged"}
-
-    with pytest.raises(OSError):
-        Discord(engine, "11", "22", REPO, stale).deliver()
-    assert not engine.get(1).delivered
+        with pytest.raises(OSError):
+            Discord(engine, "11", "22", REPO, stale).deliver()
+        assert not engine.get(1).delivered
     feed.fail = True
     with pytest.raises(OSError):
         Discord(engine, "11", "22", REPO, feed.call).deliver()
@@ -217,7 +227,7 @@ class Wire:
 def test_auth(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int) -> None:
     monkeypatch.setattr(discord, "HTTPSConnection", Wire(status))
     engine = TaskEngine(tmp_path / "db")
-    with pytest.raises(PermissionError):
+    with pytest.raises(discord.Denied):
         Discord(engine, "11", "22", REPO, discord.transport("synthetic")).poll(30)
     with pytest.raises(TaskNotFound):
         engine.get(1)
@@ -231,6 +241,16 @@ def test_unexpected_status(monkeypatch: pytest.MonkeyPatch, status: int) -> None
     with pytest.raises(OSError, match=str(status)):
         discord.transport("synthetic")("GET", "/channels/22/messages", {})
     assert wire.requests == 1
+
+
+# DISCORD-4
+def test_refused_connection_is_an_outage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The operating system may refuse a connection with PermissionError."""
+    wire = Mock(return_value=Mock(request=Mock(side_effect=PermissionError)))
+    monkeypatch.setattr(discord, "HTTPSConnection", wire)
+    with pytest.raises(OSError) as refused:
+        discord.transport("synthetic")("GET", "/channels/22/messages", {})
+    assert not isinstance(refused.value, discord.Denied)
 
 
 # DISCORD-4
@@ -363,7 +383,7 @@ def test_refused_cancellations_are_logged(
 
 
 # DISCORD-4
-@pytest.mark.parametrize("failure", [PermissionError, FileNotFoundError])
+@pytest.mark.parametrize("failure", [discord.Denied, discord.Missing])
 def test_denial_keeps_core_running(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, failure: type[OSError]
 ) -> None:
@@ -567,7 +587,7 @@ class Server:
         self.log = [event("https://github.com/org/repo/pull/1", "9", mid="1")]
         self.commands = ["!start first", "!cancel {}", "!start second"]
         self.started = ""
-        self.blips = 1
+        self.blips = {"GET": 1, "PATCH": 1}
 
     def call(self, method: str, path: str, body: dict[str, object]) -> object:
         if path == "/applications/@me":
@@ -575,6 +595,10 @@ class Server:
             return self.app
         if path == "/channels/22":
             return self.channel
+        # Fail once while waiting for commands and once while delivering.
+        if self.blips.get(method) and not (method == "PATCH" and self.commands):
+            self.blips[method] -= 1
+            raise OSError("HTTP 503")
         mid = str(len(self.log) + 1)
         if method == "POST":
             self.log.append(event(str(body["content"]), "9", mid=mid))
@@ -583,9 +607,6 @@ class Server:
             message = next(m for m in self.log if path.endswith(f"/{m['id']}"))
             message["content"] = body["content"]
             return message
-        if self.blips:
-            self.blips -= 1
-            raise OSError("HTTP 503")
         if self.commands:
             text = self.commands.pop(0).format(self.started)
             self.started = mid
@@ -609,7 +630,7 @@ def test_live_check(
     assert server.app["flags"] == 1 | 1 << 19
     printed = capsys.readouterr().out
     assert "client_id=9&scope=bot&permissions=68608" in printed
-    assert "PASS" in printed
+    assert "PASS" in printed and not any(server.blips.values())
 
 
 # DISCORD-5
@@ -646,3 +667,14 @@ def test_live_check_confirms_other_viewers(monkeypatch: pytest.MonkeyPatch) -> N
     server.channel["permission_overwrites"] = [server.hidden, dict(bot, id="8")]
     with pytest.raises(SystemExit, match="everyone else"):
         check.require_private(server.call, "22", ("9", "11"))
+
+
+# DISCORD-5
+def test_live_check_refuses_mistyped_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    check, server = script("check_discord"), Server()
+    server.app |= {"team": {}, "owner": {}, "flags": 1 << 18}
+    monkeypatch.setattr(check, "transport", Mock(return_value=server.call))
+    monkeypatch.setattr(check, "getpass", Mock(return_value="synthetic"))
+    monkeypatch.setattr("builtins.input", Mock(return_value="my name"))
+    with pytest.raises(SystemExit, match="FAIL Use the numeric"):
+        check.main(["--live"])
