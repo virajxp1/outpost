@@ -6,6 +6,10 @@ from contextlib import suppress
 from pathlib import Path
 
 
+class OversizedFile(PermissionError):
+    """The file holds more bytes than the caller expects."""
+
+
 def is_private_directory(info: os.stat_result, *, owner_write: bool = False) -> bool:
     return (
         stat.S_ISDIR(info.st_mode)
@@ -120,5 +124,5 @@ def private_read(path: Path, limit: int) -> bytes:
     with os.fdopen(fd, "rb") as file:
         data = file.read(limit + 1)
     if len(data) > limit:
-        raise PermissionError("Private file exceeds its size limit")
+        raise OversizedFile("Private file exceeds its size limit")
     return data

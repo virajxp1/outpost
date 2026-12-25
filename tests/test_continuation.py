@@ -1,7 +1,6 @@
 """CONT-1 CONT-2 PUB-8. Real Git histories and private queue, offline transport."""
 
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -14,7 +13,7 @@ from support import Clock, accept, example_bundle
 from test_bundles import bundle, commit, git
 from test_core_api import TASK, wired
 from test_publication import REF, REPO, Backend, Remote
-from test_repositories import BRANCH, POLICY
+from test_repositories import POLICY
 from test_runner import Fake, save_checkpoint
 
 from outpost.adapters.github import Target
@@ -426,13 +425,6 @@ def test_refusal_reasons(tmp_path: Path) -> None:
         remote.pulls[0] = change
         assert "Draft does not match" in reason()
     remote.pulls[0] = draft
-    default = f"refs/heads/{BRANCH}"
-    saved = deepcopy(remote.evidence)
-    for snapshot in remote.snapshots():
-        snapshot.update(tip="d" * 40, reviewed_revision="d" * 40)
-        cast(dict[str, dict[str, object]], snapshot["refs"])[default]["sha"] = "d" * 40
-    assert "Default branch moved" in reason()
-    remote.evidence = saved
     reply = owner.post(CONTINUE, json=dict(FOLLOW, context="  "))
     assert reply.status_code == 422
     remote.move("e" * 40, "refs/heads/other")

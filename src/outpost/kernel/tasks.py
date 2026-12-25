@@ -71,6 +71,10 @@ class TaskConflict(Exception):
     """The requested operation is incompatible with the current task."""
 
 
+class TaskRefused(TaskConflict):
+    """Waiting cannot help this task. Carries fixed core text for the owner."""
+
+
 def within(value: object, low: int, high: int) -> bool:
     """Accept only a real int (not bool) in the inclusive range."""
     return type(value) is int and low <= value <= high
@@ -78,7 +82,7 @@ def within(value: object, low: int, high: int) -> bool:
 
 _ACTIVE_EXITS = {State.FAILED, State.LOST, State.CANCELLED, State.EXPIRED}
 _NEXT = {
-    State.QUEUED: {State.STARTING, State.CANCELLED},
+    State.QUEUED: {State.STARTING, State.CANCELLED, State.FAILED},
     State.STARTING: {State.RUNNING} | _ACTIVE_EXITS,
     State.RUNNING: {State.SHIPPING} | _ACTIVE_EXITS,
     State.SHIPPING: {State.SUCCEEDED, State.FAILED},
@@ -107,6 +111,8 @@ class TaskView(BaseModel):
     state: State
     repository: Repository
     draft_url: str | None
+    # Why the core refused to start it. Printable, as it reaches a terminal.
+    reason: str | None = Field(default=None, pattern=r"^[ -~]{1,200}$")
 
     @model_validator(mode="after")
     def match_draft(self) -> Self:
@@ -119,6 +125,8 @@ class TaskView(BaseModel):
             )
         if not valid:
             raise ValueError("draft URL does not match the task")
+        if self.reason is not None and self.state != State.FAILED:
+            raise ValueError("only a failed task has a reason")
         return self
 
 

@@ -90,6 +90,8 @@ def _open(
 def _show(task: TaskView, *, err: bool = False) -> None:
     result = f" {task.draft_url}" if task.draft_url else ""
     typer.echo(f"{task.number} {task.state} {task.repository}{result}", err=err)
+    if task.reason:
+        typer.echo(f"Reason: {task.reason}", err=True)
 
 
 def _client(
@@ -177,7 +179,7 @@ def status(
     if client is None:
         assert db is not None
         with _open(db) as engine:
-            _show(engine.get(number).view)
+            _show(engine.view(number))
         return
     with _service():
         if wait:

@@ -14,6 +14,7 @@ from outpost.db.queue import Artifact, Task
 from outpost.features.bundles import validate_result
 from outpost.kernel.validation import SESSION_ID
 from outpost.private import (
+    OversizedFile,
     create_private_file,
     private_directory,
     private_read,
@@ -110,14 +111,22 @@ def stage(
 
 def read(directory: Path, assigned: Assignment, record: Artifact) -> Work | None:
     """Return the exact verified bytes, never a path for a later reopen."""
+    try:
+        return load(directory, assigned, record)
+    except OSError:
+        return None
+
+
+def load(directory: Path, assigned: Assignment, record: Artifact) -> Work | None:
+    """Return None only if the file is missing or damaged. Raise if unreadable."""
     if not SESSION_ID.fullmatch(record.key):
         return None
     path = directory / f"{record.key}.bundle"
     try:
         if not private_directory(directory):
-            return None
+            raise PermissionError("Expected a private artifact directory")
         data = private_read(path, record.size)
-    except OSError:
+    except (FileNotFoundError, OversizedFile):
         return None
     if len(data) != record.size:
         return None

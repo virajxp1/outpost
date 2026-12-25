@@ -17,13 +17,14 @@ from outpost.db.queue import Task
 from outpost.features.ancestry import verify
 from outpost.features.handoff import Work
 from outpost.features.installation import Installation, InstallationHalted
-from outpost.features.repositories import RepositoryPolicy
+from outpost.features.repositories import RepositoryNotAllowed, RepositoryPolicy
 from outpost.features.tasks import TaskEngine
-from outpost.kernel.tasks import FINAL, State, TaskConflict
+from outpost.kernel.tasks import FINAL, State, TaskConflict, TaskRefused
 
 # With the retry schedule this spans about 8.5 minutes, so a short outage that
 # surfaces as an unexpected type does not fail accepted work.
 _MAX_FAULTS = 10
+FOREIGN_REPOSITORY = "Repository is not the one this core serves"
 _log = logging.getLogger(__name__)
 
 
@@ -34,7 +35,10 @@ class Publisher:
     installation: Installation
 
     def continuation_base(self, number: int) -> tuple[str, str | None]:
-        """Return the verified tip and draft. Explain a refusal to the owner."""
+        """Return the verified tip and draft. Explain a refusal to the owner.
+
+        TaskRefused is final for this branch. Any other TaskConflict may pass.
+        """
         task = self.engine.get(number)
         work = self._finished_work(task)
         try:
@@ -42,14 +46,16 @@ class Publisher:
                 target, pulls = self._read(app, work, final=True)
         except (InspectionUnavailable, TransportFault):
             raise OSError("Inspection unavailable") from None
+        except RepositoryNotAllowed:
+            raise TaskRefused(FOREIGN_REPOSITORY) from None
         except RepositoryDenied as error:
             raise TaskConflict(str(error)) from None
         if target.head is None:
-            raise TaskConflict("Branch does not exist. Submit a new task.")
+            raise TaskRefused("Branch does not exist. Submit a new task.")
         if task.parent_number and target.head == work.assignment.base:
             raise _unpublished(task)
         if target.head != work.tip:
-            raise TaskConflict("Branch is not at this task's accepted result")
+            raise TaskRefused("Branch is not at this task's accepted result")
         # A failed delivery may have opened its draft without recording it.
         recorded = task.draft_url or task.expected_draft
         try:
@@ -57,19 +63,19 @@ class Publisher:
             if recorded and draft != recorded:
                 raise RepositoryDenied("Conflicting draft")
         except RepositoryDenied:
-            raise TaskConflict("Draft does not match the one from this task") from None
+            raise TaskRefused("Draft does not match the one from this task") from None
         return work.tip, draft
 
     def _finished_work(self, task: Task) -> Work:
+        work = None
+        # A failed delivery may still have pushed the accepted result.
+        if task.state in (State.SHIPPING, State.SUCCEEDED, State.FAILED):
+            work = self.engine.saved_work(task.number, final=True)
+        elif task.recovery_digest:
+            work = self.engine.saved_work(task.number, final=False)
         recovering = task.state in (State.LOST, State.EXPIRED) and not task.recovered
         if task.state not in FINAL or recovering:
             raise TaskConflict(f"Task {task.number} is not finished. Try again later.")
-        work = None
-        # A failed delivery may still have pushed the accepted result.
-        if task.state in (State.SUCCEEDED, State.FAILED):
-            work = self.engine.accepted_work(task.number)
-        elif task.recovery_digest:
-            work = self.engine.checkpoint(task.number)
         if not work:
             raise _unpublished(task)
         return work
@@ -151,8 +157,6 @@ class Publisher:
             final=final,
             published=self.engine.published(job.repository),
         )
-        if base.sha != self.engine.get(job.root).base:
-            raise RepositoryDenied("Default branch moved since the original task")
         target = Target(job.repository, base.branch, base.sha, job.ref, head, work.tip)
         return target, pulls
 
@@ -161,6 +165,9 @@ class Publisher:
     ) -> tuple[Target, tuple[Pull, ...]]:
         target, pulls = self._read(app, work, final=final)
         job, head = work.assignment, target.head
+        # A continuation builds on the task branch, so only a root needs this.
+        if not job.continued and target.base != job.base:
+            raise RepositoryDenied("Default branch moved since the original task")
         if job.continued:
             if head not in (job.base, work.tip):
                 raise RepositoryDenied("Missing or changed continuation branch")
@@ -214,10 +221,10 @@ def _report(number: int, error: RepositoryDenied | BundleError) -> None:
     _log.log(level, "Publication refused for task %d: %s", number, error)
 
 
-def _unpublished(task: Task) -> TaskConflict:
+def _unpublished(task: Task) -> TaskRefused:
     if parent := task.parent_number:
-        return TaskConflict(f"Nothing published. Continue task {parent} instead.")
-    return TaskConflict("No published branch. Submit a new task.")
+        return TaskRefused(f"Nothing published. Continue task {parent} instead.")
+    return TaskRefused("No published branch. Submit a new task.")
 
 
 def _same_draft(target: Target, pulls: tuple[Pull, ...], draft: str | None) -> bool:
