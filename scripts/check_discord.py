@@ -64,6 +64,7 @@ def require_private(call, channel: str, known: tuple[str, str]) -> None:
     )
     if found["type"] != 0 or not hidden:
         raise SystemExit("Choose a private text channel that denies @everyone access")
+    print("Administrators and the server owner can view every channel.")
     others = [r["id"] for r in rules if int(r["allow"]) & VIEW and r["id"] not in known]
     if others:
         print("These role or member IDs can also view the channel:", *others)
@@ -82,9 +83,7 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     os.environ.update(PATH=f"{folder}:{os.environ['PATH']}", DOCKER_HOST="unix:///fake")
     engine = core(folder / "tasks.db", 1)
     bot = Discord(engine, owner, channel, "org/repo", call)
-    marker = after = int(
-        bot._write("POST", bot.path, content="Discord test · synthetic draft only")
-    )
+    marker = after = patiently(bot.listen, " · test with a synthetic draft")
     print("Send !start first, then send the !cancel command shown on its receipt.")
     deadline = monotonic() + 300
     cancelled = False
@@ -120,7 +119,10 @@ def main(args: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", required=True)
     parser.parse_args(args)
-    call = transport(getpass("Bot token: "))
+    try:
+        call = transport(getpass("Bot token: "))
+    except ValueError as error:
+        raise SystemExit(f"FAIL {error}") from None
     try:
         app, owner = require_content(call)
         print(

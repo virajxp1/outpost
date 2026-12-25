@@ -17,6 +17,8 @@ from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import TaskConflict, TaskRequest
 
 Call = Callable[[str, str, dict[str, object]], object]
+DEFAULT_SECONDS = 120
+DEFAULT_CENTS = 10
 ID = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,19}$")]
 
 
@@ -54,6 +56,9 @@ class Message(Receipt):
 
 
 def transport(token: str) -> Call:
+    token = token.strip()
+    if not re.fullmatch(r"[!-~]+", token):
+        raise ValueError("invalid Discord bot token")
     ready = 0.0
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
@@ -98,8 +103,8 @@ class DiscordConfig:
     owner: str
     channel: str
     token: SecretStr
-    time_limit_seconds: int = 120
-    budget_cents: int = 10
+    time_limit_seconds: int = DEFAULT_SECONDS
+    budget_cents: int = DEFAULT_CENTS
 
 
 class Discord:
@@ -112,8 +117,8 @@ class Discord:
         call: Call,
         cancel: Callable[[int], object] | None = None,
         *,
-        time_limit_seconds: int = 120,
-        budget_cents: int = 10,
+        time_limit_seconds: int = DEFAULT_SECONDS,
+        budget_cents: int = DEFAULT_CENTS,
     ) -> None:
         self.engine = engine
         self.owner = TypeAdapter(ID).validate_python(owner)
@@ -141,7 +146,7 @@ class Discord:
         try:
             while not stop.is_set():
                 try:
-                    after = after or self._listen()
+                    after = after or self.listen()
                     after = self.poll(after)
                 except (Denied, Missing):
                     raise
@@ -157,24 +162,21 @@ class Discord:
             logging.error("Discord control is off until core restart: %s", error)
             stop.wait()
 
-    def _listen(self) -> int:
+    def listen(self, note: str = "") -> int:
         """Only messages after this marker are commands."""
         limits = self.template
         text = (
             f"Outpost listening · {limits.time_limit_seconds} seconds"
-            f" / {limits.budget_cents} cents per task"
+            f" / {limits.budget_cents} cents per task{note}"
         )
         # If the first response is lost, a retry must return the marker the owner
         # already sees. A second one would skip commands sent between them.
-        return int(
-            self._write(
-                "POST",
-                self.path,
-                content=text,
-                nonce=self.marker,
-                enforce_nonce=True,
-            )
+        marker = self._write(
+            "POST", self.path, content=text, nonce=self.marker, enforce_nonce=True
         )
+        # Without Read Message History a page is empty, but one message is denied.
+        self.call("GET", f"{self.path}/{marker}", {})
+        return int(marker)
 
     def _page(self, after: int) -> list[Message]:
         try:

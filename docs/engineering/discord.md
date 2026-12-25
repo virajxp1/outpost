@@ -30,7 +30,9 @@ to Discord. It uses a temporary queue, synthetic Git work and a fake validator.
    to the private channel. The link asks only for View Channel, Send Messages
    and Read Message History.
 5. Enter the channel ID. The script refuses a channel that
-   everyone can view and asks about any other role or member with access.
+   everyone can view and asks about any other role or member its permissions
+   let in. It cannot detect administrators or the server owner, who can view
+   every channel.
 6. Within five minutes send `!start first`. Copy `!cancel NUMBER` from the
    receipt into a new message.
 7. When the terminal confirms the cancellation, send `!start second`. Expect
@@ -68,7 +70,9 @@ as new messages. Discord can see them, so keep secrets out of prompts.
   result stays pending. Read the link with `outpost status NUMBER`.
 - **Denied access.** After a refused token, lost permission or deleted channel the
   core logs `Discord control is off` and keeps running without Discord. Fix the
-  cause, then restart the core.
+  cause, then restart the core. Losing only Read Message History while the core
+  runs is not logged, because Discord then returns an empty list. A restart
+  detects it.
 - **Rate limits.** The bot respects [Retry-After](https://docs.discord.com/developers/topics/rate-limits).
 - **Bursts.** Discord returns at most 100 messages per poll and does not document
   which ones when more are waiting. Keep the channel for commands only.

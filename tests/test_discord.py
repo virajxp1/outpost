@@ -309,6 +309,8 @@ def test_lost_marker_response(tmp_path: Path) -> None:
     lost = [True]
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
+        if path.endswith("/messages/55"):
+            return {}
         if method == "GET":
             after = int(path.split("after=")[1].split("&")[0])
             return [event(mid="56")] if after < 56 else []
@@ -323,6 +325,33 @@ def test_lost_marker_response(tmp_path: Path) -> None:
 
     Discord(engine, "11", "22", REPO, call).run(Ticks(2))
     assert engine.get(1).origin == "discord:11:22:56:55"
+
+
+# DISCORD-4
+def test_unreadable_history_is_a_denial(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Discord returns an empty page, not an error, without that permission."""
+    feed = Feed()
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if path.endswith("/messages/55"):
+            raise discord.Denied
+        return feed.call(method, path, body)
+
+    stop = Ticks(100)
+    Discord(TaskEngine(tmp_path / "db"), "11", "22", REPO, call).run(stop)
+    assert "Discord control is off" in caplog.text and stop.left == 99
+
+
+# DISCORD-4
+@pytest.mark.parametrize("token", ["", " ", "two words", "t\u00f6ken", "a\nb"])
+def test_malformed_token(monkeypatch: pytest.MonkeyPatch, token: str) -> None:
+    with pytest.raises(ValueError, match="bot token"):
+        discord.transport(token)
+    monkeypatch.setattr(discord, "HTTPSConnection", Wire(200))
+    call = discord.transport("synthetic\n")  # Files often end in a newline.
+    assert call("GET", "/channels/22/messages", {}) == []
 
 
 # DISCORD-4
@@ -463,6 +492,8 @@ def test_session(tmp_path: Path) -> None:
     feed = Feed()
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
+        if path.endswith("/messages/55"):
+            return {}
         if method == "GET":
             assert "after=55" in path
             return [event(mid="56"), event()]
@@ -628,6 +659,9 @@ class Server:
         if self.blips.get(method) and not (method == "PATCH" and self.commands):
             self.blips[method] -= 1
             raise OSError("HTTP 503")
+        if method == "GET" and "after=" not in path:
+            assert path == f"/channels/22/messages/{self.log[-1]['id']}"
+            return self.log[-1]
         mid = str(len(self.log) + 1)
         if method == "POST":
             self.log.append(event(str(body["content"]), "9", mid=mid))
