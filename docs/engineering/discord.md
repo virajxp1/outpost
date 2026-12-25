@@ -62,6 +62,7 @@ as new messages. Discord can see them, so keep secrets out of prompts.
   only a few minutes, so a crash can leave an orphan receipt.
 - **Results.** The link replaces the receipt text. An edit is safe to retry and
   keeps one link per task, but Discord may not notify you, so check the channel.
+  A task continued through the owner API delivers there, not to Discord.
 - **Other outcomes.** Only success and `!cancel` change a receipt. For a task that
   failed, expired or was cancelled elsewhere, use `outpost status NUMBER`. A
   repository that fails its policy check gets a receipt and stays queued.
