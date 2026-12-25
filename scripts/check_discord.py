@@ -39,9 +39,13 @@ def require_content(call) -> tuple[str, str]:
     if not flags & (CONTENT | CONTENT_LIMITED):
         if input("Enable Message Content Intent for this bot? [y/N] ").lower() != "y":
             raise SystemExit("The bot cannot read commands without that intent")
-        app = call("PATCH", "/applications/@me", {"flags": flags | CONTENT_LIMITED})
+        manual = "Enable Message Content Intent on the portal's Bot page"
+        try:
+            app = call("PATCH", "/applications/@me", {"flags": flags | CONTENT_LIMITED})
+        except OSError as error:
+            raise SystemExit(f"FAIL {error}. {manual}, then run again") from None
         if not app.get("flags", 0) & CONTENT_LIMITED:
-            raise SystemExit("Enable Message Content Intent on the portal's Bot page")
+            raise SystemExit(f"FAIL {manual}, then run again")
     if app.get("team") or not app.get("owner"):
         return app["id"], numeric(input("Your Discord user ID: "))
     return app["id"], app["owner"]["id"]

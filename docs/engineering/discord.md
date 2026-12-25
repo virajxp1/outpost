@@ -51,7 +51,8 @@ Discord task. Keep credentials in the core process. Use one bot per queue. The
 listener shares the core lock, repository policy, dispatch checks and access
 revocation.
 
-Wait for the listening marker after each startup. Messages sent before it are
+Wait for the listening marker after each startup. If you see two, only messages
+after the second count. Messages sent before it are
 skipped, so an old command cannot start spending after a restart. Send a
 cancellation again if the core restarted. Send [commands](../spec/discord.md)
 as new messages. Discord can see them, so keep secrets out of prompts.
@@ -65,7 +66,8 @@ as new messages. Discord can see them, so keep secrets out of prompts.
   failed, expired or was cancelled elsewhere, use `outpost status NUMBER`. A
   repository that fails its policy check gets a receipt and stays queued.
 - **Ignored messages.** The core logs the ID of each owner message that is not a
-  valid command and of each cancellation it refuses. An empty message usually means Message Content Intent is off.
+  valid command and of each cancellation it refuses. An
+  empty message usually means Message Content Intent is off.
 - **Lost receipts.** If a receipt is deleted or you switch to another bot, the
   result stays pending. Read the link with `outpost status NUMBER`.
 - **Denied access.** After a refused token, lost permission or deleted channel the

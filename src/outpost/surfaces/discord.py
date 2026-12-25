@@ -135,7 +135,8 @@ class Discord:
         self.prefix = f"discord:{owner}:{channel}:"
         self.path = f"/channels/{channel}/messages"
         self.missing: set[int] = set()
-        self.marker = uuid4().hex[:25]  # Discord's nonce limit.
+        self.nonce = uuid4().hex[:25]  # Discord's limit.
+        self.marker = ""
         self.stop = Event()
         self.denied = False
         self.finished: set[str] = set()
@@ -171,12 +172,12 @@ class Discord:
         )
         # If the first response is lost, a retry must return the marker the owner
         # already sees. A second one would skip commands sent between them.
-        marker = self._write(
-            "POST", self.path, content=text, nonce=self.marker, enforce_nonce=True
+        self.marker = self.marker or self._write(
+            "POST", self.path, content=text, nonce=self.nonce, enforce_nonce=True
         )
         # Without Read Message History a page is empty, but one message is denied.
-        self.call("GET", f"{self.path}/{marker}", {})
-        return int(marker)
+        self.call("GET", f"{self.path}/{self.marker}", {})
+        return int(self.marker)
 
     def _page(self, after: int) -> list[Message]:
         try:

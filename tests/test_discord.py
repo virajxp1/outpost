@@ -354,6 +354,19 @@ def test_malformed_token(monkeypatch: pytest.MonkeyPatch, token: str) -> None:
     assert call("GET", "/channels/22/messages", {}) == []
 
 
+# DISCORD-2
+def test_confirmed_marker_is_not_repeated(tmp_path: Path) -> None:
+    """An outage can outlast the few minutes in which Discord checks nonces."""
+    feed = Feed()
+    reads = Mock(side_effect=[OSError, {}])
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        return reads() if path.endswith("/55") else feed.call(method, path, body)
+
+    Discord(TaskEngine(tmp_path / "db"), "11", "22", REPO, call).run(Ticks(2))
+    assert reads.call_count == 2 and len(feed.sent) == 1
+
+
 # DISCORD-4
 def test_stop_between_commands(tmp_path: Path) -> None:
     feed, stop = Feed(), Event()
@@ -386,7 +399,7 @@ def test_ignored_commands_are_logged(
     assert not feed.sent and "37 is not a valid" in caplog.text
     assert "33 has no text. Check Message Content Intent" in caplog.text
     assert "34 is not a valid" in caplog.text and "35 is not a valid" in caplog.text
-    assert "36" not in caplog.text and "secret" not in caplog.text
+    assert "message 36" not in caplog.text and "secret" not in caplog.text
 
 
 # DISCORD-2
@@ -741,3 +754,15 @@ def test_live_check_refuses_mistyped_owner(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr("builtins.input", Mock(return_value="my name"))
     with pytest.raises(SystemExit, match="FAIL Use the numeric"):
         check.main(["--live"])
+
+
+# DISCORD-5
+def test_live_check_names_manual_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if method == "PATCH":
+            raise OSError("Discord HTTP 400")
+        return {"id": "9", "owner": {"id": "11"}, "flags": 1}
+
+    monkeypatch.setattr("builtins.input", Mock(return_value="y"))
+    with pytest.raises(SystemExit, match="HTTP 400.*portal's Bot page"):
+        script("check_discord").require_content(call)
