@@ -65,6 +65,7 @@ the intended boundaries under `src/outpost/` as capabilities are added.
 | --- | --- |
 | `kernel/` | Shared Pydantic models, event types, worker messages, validation patterns, route shapes, the transition table and compute contract. No I/O or feature imports. |
 | `surfaces/cli/` | Owner commands. Use Typer when commands need dispatch. Leave decisions to the core. The client for a running core imports only `kernel/` and the stdlib-only [private helper](../../src/outpost/private.py). |
+| `surfaces/discord.py` | Optional outbound poller. Turn the configured owner's [Discord commands](../spec/discord.md) into task submissions and cancellations, and edit receipts with results. |
 | `app.py` and `features/` | One FastAPI process wires the owner API, task queue, sessions, gateway, files, events and spending ledger. The owner listener binds to loopback. The worker listener uses a separate private address. |
 | `db/` | SQLModel with SQLite and Alembic. One core owns persistent writes. Atomically reserve budget and compare task states so simultaneous requests cannot claim the same capacity. |
 | `adapters/compute/` | Docker and Compute Engine implement create, delete and list operations. Both run the same contract tests. |
@@ -228,7 +229,10 @@ the task leaves the active states. Machine cleanup is a separate operation.
 1. **Owner to core.** Admit only the configured owner and repositories. On
    GCP, expose the owner listener through Tailscale Serve and reject missing
    or mismatched identity. The core chooses the task number, base SHA and
-   branch. Only the owner decides whether to merge.
+   branch. Only the owner decides whether to merge. Optional
+   [Discord control](../engineering/discord.md) uses outbound HTTPS inside
+   the same core lock. It binds a single Discord owner and channel to the
+   configured repository without exposing the owner listener.
 2. **Core to worker.** Keep task state, events, token hashes, reservations and
    settlements in SQLite. Store repository mirrors, bundles, file transfers,
    session exports and gateway identity on the core's persistent disk. The

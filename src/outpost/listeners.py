@@ -101,13 +101,14 @@ def serve(
     owner_port: int,
     worker_port: int,
     started: Future[tuple[int, int]] | None = None,
+    discord: QueueLoop | None = None,
 ) -> None:
-    """Bind both endpoints before dispatch. Stop all three if any exits."""
+    """Bind both endpoints before dispatch. Stop every loop if any exits."""
     with startup(started):
         address = _private(address)
         if not cert.is_file() or not key.is_file():
             raise ValueError("TLS certificate and key files required")
-        with socket() as local, socket() as private, ThreadPoolExecutor(3) as pool:
+        with socket() as local, socket() as private, ThreadPoolExecutor(4) as pool:
             local.bind(("127.0.0.1", owner_port))
             private.bind((address, worker_port))
             servers = [_server(owner), _server(worker, cert, key)]
@@ -126,6 +127,9 @@ def serve(
                             )
                         jobs.append(pool.submit(runner.run, stop))
                         jobs[-1].add_done_callback(lambda _: stop.set())
+                        if discord:
+                            jobs.append(pool.submit(discord.run, stop))
+                            jobs[-1].add_done_callback(lambda _: stop.set())
                         stop.wait()
                         break
             finally:

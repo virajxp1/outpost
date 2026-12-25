@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from concurrent.futures import Future
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from threading import Event
 
@@ -12,12 +13,13 @@ from outpost.adapters.github import GitHubApp
 from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
 from outpost.db.lock import core_lock
-from outpost.features.access import AccessCleanupError, PrivateAccess
+from outpost.features.access import AccessCleanupError, PrivateAccess, cancel_task
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.gateway import Route
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute
 from outpost.listeners import serve, startup
+from outpost.surfaces.discord import Discord, DiscordConfig, transport
 
 
 def run_core(
@@ -39,6 +41,7 @@ def run_core(
     worker_port: int,
     started: Future[tuple[int, int]] | None = None,
     locked: bool = False,
+    discord: DiscordConfig | None = None,
 ) -> None:
     """Take the queue before restart recovery and keep it until both ports close."""
     lock = nullcontext() if locked else core_lock(path)
@@ -66,6 +69,18 @@ def run_core(
                 owner_port,
                 worker_port,
                 started,
+                Discord(
+                    core.runner.engine,
+                    discord.owner,
+                    discord.channel,
+                    policy.repository,
+                    transport(discord.token.get_secret_value()),
+                    partial(cancel_task, core.runner.engine, access),
+                    time_limit_seconds=discord.time_limit_seconds,
+                    budget_cents=discord.budget_cents,
+                )
+                if discord
+                else None,
             )
     except BaseException as error:
         if access is not None:

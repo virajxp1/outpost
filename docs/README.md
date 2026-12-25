@@ -12,6 +12,7 @@
 | How do we gate the first GitHub connection? | [Test repository](engineering/test-repository.md) |
 | How do I run the first live checks? | [Live setup](engineering/live-setup.md) |
 | How do I set up and tear down the first cloud deployment? | [Cloud setup](engineering/cloud.md) |
+| How do I control tasks from Discord? | [Discord control](engineering/discord.md) |
 | What network and storage rules constrain the first cloud deployment? | [Cloud policy](spec/cloud.md) |
 
 Keep each fact in one place and link to it. Follow the

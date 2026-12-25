@@ -285,8 +285,16 @@ class TaskEngine:
     def assignment(self, number: int) -> handoff.Assignment | None:
         return handoff.assignment(self.get(number))
 
-    def submit(self, request: TaskRequest, *, origin: str = "local") -> Task:
-        return self._submit(request, probe=False, origin=origin)
+    def submit(
+        self,
+        request: TaskRequest,
+        *,
+        origin: str = "local",
+        unique_prefix: str | None = None,
+    ) -> Task:
+        return self._submit(
+            request, probe=False, origin=origin, unique_prefix=unique_prefix
+        )
 
     def continue_task(
         self, number: int, request: TaskRequest, *, context: str, origin: str = "local"
@@ -317,9 +325,20 @@ class TaskEngine:
         origin: str | None = None,
         parent_number: int | None = None,
         draft: str | None = None,
+        unique_prefix: str | None = None,
     ) -> Task:
         request = TaskRequest.model_validate(request)
         with self._queue.write() as db:
+            if unique_prefix:
+                if not origin or not origin.startswith(unique_prefix):
+                    raise ValueError("invalid origin")
+                existing = db.exec(
+                    select(Task).where(
+                        col(Task.origin).startswith(unique_prefix, autoescape=True)
+                    )
+                ).first()
+                if existing:
+                    return existing
             task = Task(
                 origin=origin,
                 request_json=request.model_dump_json(),
