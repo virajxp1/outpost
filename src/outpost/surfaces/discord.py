@@ -145,6 +145,7 @@ class Discord:
         self.prefix = f"discord:{owner}:{channel}:"
         self.path = f"/channels/{channel}/messages"
         self.bot = ""
+        self.searched: dict[str, int] = {}
         self.nonce = uuid4().hex[:25]  # Discord's limit.
         self.marker = ""
         self.stop = Event()
@@ -293,31 +294,32 @@ class Discord:
         receipt = self._post(f"Request {start} · !cancel {start}", nonce=start)
         self.engine.submit(request, origin=prefix + receipt, unique_prefix=prefix)
 
-    def _posted(self, receipt: str, content: str) -> bool:
+    def _posted(self, item: str, receipt: str, content: str) -> bool:
         """Search the channel for this reply. Discord forgets nonces in minutes."""
         if not self.bot:
             try:
                 self.bot = Author.model_validate(self.call("GET", "/users/@me", {})).id
             except ValueError:
                 raise OSError("invalid Discord bot user") from None
-        after = int(receipt)
+        after = self.searched.get(item, int(receipt))
         while page := self._page(after):
             if any(m.author.id == self.bot and m.content == content for m in page):
                 return True
             if len(page) < 100 or int(page[-1].id) <= after:
                 break
-            after = int(page[-1].id)
+            # Resume here if a rate limit interrupts a long search.
+            after = self.searched[item] = int(page[-1].id)
         return False
 
     def _reply(self, origin: str, item: Outcome) -> None:
-        """Send one new message, because Discord does not notify about edits."""
+        """Send one new message, because Discord documents no alert for edits."""
         start, receipt = origin.split(":")[-2:]
         if item.state == State.SUCCEEDED:
             reason = f"draft ready: {item.draft_url}"
         else:
             reason = REASONS[item.state]
         content = f"<@{self.owner}> Request {start} · {reason}"
-        if self._posted(receipt, content):
+        if self._posted(item.id, receipt, content):
             return
         self._post(
             content,
@@ -345,5 +347,6 @@ class Discord:
                 failure = error
             else:
                 inbox.ack(number, origin, item.id)
+                self.searched.pop(item.id, None)
         if failure:
             raise failure

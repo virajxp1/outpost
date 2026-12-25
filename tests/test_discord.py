@@ -250,6 +250,32 @@ def test_history_search(tmp_path: Path) -> None:
 
 # DISCORD-3
 @pytest.mark.usefixtures("validation_cli")
+def test_history_search_resumes(tmp_path: Path) -> None:
+    """A rate limit must not send every attempt back to the first page."""
+    feed = Feed()
+    engine = finished(tmp_path / "db", feed)
+    history = [event("chat", "12", mid=str(mid)) for mid in range(56, 656)]
+    reads = [0]
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if method != "GET" or "after=" not in path:
+            return feed.call(method, path, body)
+        reads[0] += 1
+        if reads[0] % 3 == 0:
+            raise OSError("Discord rate limit in effect")
+        after = int(path.split("after=")[1].split("&")[0])
+        return [m for m in history if int(str(m["id"])) > after][:100]
+
+    bot = Discord(engine, "11", "22", REPO, call)
+    for _ in range(3):
+        with pytest.raises(OSError):
+            bot.deliver()
+    bot.deliver()
+    assert engine.get(1).delivered and len(feed.replies) == 1
+
+
+# DISCORD-3
+@pytest.mark.usefixtures("validation_cli")
 def test_copied_reply_does_not_count(tmp_path: Path) -> None:
     feed = Feed()
     engine = finished(tmp_path / "db", feed)
@@ -855,8 +881,16 @@ def test_live_check(
 ) -> None:
     check, server = script("check_discord"), Server()
     connect = Mock(return_value=server.call)
+    answers = iter(["y", "22", "", notified])
+
+    def ask(prompt: str) -> str:
+        # Discord shows no notification while its app is open.
+        if "Lock" in prompt:
+            assert not any("draft ready" in str(m["content"]) for m in server.log)
+        return next(answers)
+
     monkeypatch.setattr(check, "transport", connect)
-    monkeypatch.setattr("builtins.input", Mock(side_effect=["y", "22", notified]))
+    monkeypatch.setattr("builtins.input", ask)
     monkeypatch.setattr(check, "sleep", Mock())
     folder = secret_folder(tmp_path)
     if notified == "n":

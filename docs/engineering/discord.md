@@ -48,10 +48,11 @@ temporary queue, synthetic Git work and a fake validator.
 6. Within five minutes send `!start first` from your phone. Copy
    `!cancel NUMBER` from the receipt into a new message. Expect a reply that
    says the request was cancelled.
-7. When the terminal confirms the cancellation, send `!start second` and lock the
-   phone. Expect one reply with a synthetic link.
-8. Say whether your phone showed both notifications. Expect `PASS` and the
-   `discord` setting for `live.json`.
+7. When the terminal confirms the cancellation, send `!start second`. Lock your
+   phone, then press Return in the terminal. Expect one reply with a synthetic
+   link.
+8. Say whether the locked phone showed a notification for that reply. Expect
+   `PASS` and the `discord` setting for `live.json`.
 
 The messages stay in the channel. You can repeat the check without deleting them.
 
@@ -84,10 +85,11 @@ them, so keep secrets out of prompts.
 - **Receipts.** A receipt identifies the request before it is queued. Discord
   checks nonces for only a few minutes, so a crash can leave an orphan receipt.
 - **Results.** Each task ends with one new reply that mentions you: the draft
-  link, or that it failed, expired, was lost or was cancelled. An edit would not
-  notify you. A mention does, unless your
+  link, or that it failed, expired, was lost or was cancelled. Discord does
+  not document that an edit notifies anyone. A mention does, unless your
   [own settings](https://docs.discord.com/developers/resources/message#allowed-mentions-object)
-  silence it. A task continued through the owner API delivers there instead.
+  silence it or the [Discord app is open](https://support.discord.com/hc/en-us/articles/218892547)
+  on that phone. A task continued through the owner API delivers there instead.
 - **Stopped core.** Nothing is sent while the core is off, including after its
   50 minutes. The next start with the same owner and channel sends waiting results.
 - **Duplicates.** The nonce covers a retry within minutes. After that the core

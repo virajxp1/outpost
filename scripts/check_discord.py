@@ -127,11 +127,13 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
         routes = engine.inbox.routes(bot.prefix)
         if not cancelled and routes and engine.get(1).state == State.CANCELLED:
             cancelled = True
-            print("Cancellation confirmed. Lock your phone, then send !start second")
+            print("Cancellation confirmed. Send !start second")
         if cancelled and len(routes) == 2:
             break
     else:
         raise SystemExit("No matching commands within five minutes")
+    # Discord shows no notification while its app is open, so wait for the owner.
+    input("Lock your phone, then press Return here: ")
     task = engine.claim()
     if not task or task.number != 2 or not task.session_id:
         raise SystemExit("Unexpected task")
@@ -161,9 +163,9 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
         or not replies[1][1].endswith(f": {url}")
     ):
         raise SystemExit("FAIL Expected one reply to each receipt")
-    if input("Did Discord notify you about both replies? [y/N] ").lower() != "y":
+    if input("Did your phone show a notification for the draft? [y/N] ").lower() != "y":
         raise SystemExit("FAIL Check your Discord and phone notification settings")
-    print("PASS cancellation, one synthetic draft and notifications")
+    print("PASS cancellation, one synthetic draft and its notification")
 
 
 def main(args: list[str] | None = None) -> None:
