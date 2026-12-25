@@ -397,7 +397,7 @@ def test_ignored_commands_are_logged(
     engine = TaskEngine(tmp_path / "db")
     assert Discord(engine, "11", "22", REPO, feed.call).poll(30) == 37
     assert not feed.sent and "37 is not a valid" in caplog.text
-    assert "33 has no text. Check Message Content Intent" in caplog.text
+    assert "33 has no text. Send commands as text, not files" in caplog.text
     assert "34 is not a valid" in caplog.text and "35 is not a valid" in caplog.text
     assert "message 36" not in caplog.text and "secret" not in caplog.text
 

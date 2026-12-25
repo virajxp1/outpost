@@ -230,7 +230,9 @@ class Discord:
             self._start(m.id, prompt)
         elif not m.content:
             logging.warning(
-                "Discord message %s has no text. Check Message Content Intent", m.id
+                "Discord message %s has no text. Send commands as text, not files,"
+                " or check Message Content Intent",
+                m.id,
             )
         else:
             logging.warning("Discord message %s is not a valid command", m.id)
