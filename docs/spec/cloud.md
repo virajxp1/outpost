@@ -3,9 +3,8 @@
 The [cloud policy module](../../src/outpost/features/registry.py) defines what a
 worker may reach through the core and how the core keeps its durable files. The
 owner and operator rely on it before the first Compute Engine deployment.
-These checks are offline: synthetic Git data, local TLS creation and injected
-registry replies. Real GCP network isolation and restart evidence remain with
-the [roadmap phase 2 cloud canary](../product/roadmap.md#2-isolate-each-cloud-session).
+CLOUD-1 to CLOUD-5 are offline: synthetic Git data, local TLS creation and
+injected registry replies. The [canary](#cloud-canary) tests a real deployment.
 
 Run `uv run --locked --extra core pytest -q tests/test_cloud_policy.py`.
 
@@ -18,8 +17,32 @@ Run `uv run --locked --extra core pytest -q tests/test_cloud_policy.py`.
 | CLOUD-5 | Keep the task database, mirrors, handoff artifacts and gateway identity across core restart in one owner-only storage directory, with an optional mount requirement for deployment. Refuse symlinked or shared roots, linked or foreign database and artifact paths, missing identity or database beside existing durable state, an empty database beside artifact or mirror data, and incomplete, damaged, expired, not-yet-valid or mismatched identity files; create identities atomically without replacing an existing directory, serialize identity probes under one parent lock, clean literal suffix-shaped leftovers without touching unrelated paths, provide explicit rotation even for unusable, missing or interrupted identities and cleanup of damaged leftovers, retain mount enforcement across rotation, finish fresh bootstrap safely under a marker, and never silently rotate a persisted pin. | [test_restart_retains_core_state](../../tests/test_cloud_policy.py), [test_storage_refuses_unsafe_or_damaged_identity](../../tests/test_cloud_policy.py), [test_storage_refuses_damaged_identity_and_linked_state](../../tests/test_cloud_policy.py), [test_storage_refuses_missing_durable_state](../../tests/test_cloud_policy.py), [test_open_finishes_fresh_bootstrap](../../tests/test_cloud_policy.py), [test_identity_creation_is_atomic](../../tests/test_cloud_policy.py), [test_identity_cleanup_uses_literal_names_and_checks_parent](../../tests/test_cloud_policy.py), [test_identity_requires_openssl_path](../../tests/test_cloud_policy.py), [test_private_read_refuses_negative_limit](../../tests/test_cloud_policy.py), [test_identity_validity_and_rotation](../../tests/test_cloud_policy.py), [test_rotation_recovers_interrupted_swap](../../tests/test_cloud_policy.py), [test_rotate_keeps_mount_requirement](../../tests/test_cloud_policy.py), [test_open_cleans_stale_identity_leftovers](../../tests/test_cloud_policy.py), [test_storage_mount_and_concurrent_open](../../tests/test_cloud_policy.py) |
 
 The default registry allowlist is host-level, not path-level. Update it with
-policy evidence and verify the real redirect hops in the phase 2 cloud canary;
-permitted registries and networked CI remain exposure risks described in the
-[cloud setup guide](../engineering/cloud.md#residual-risk). The policy and
-storage primitives here are not yet wired into the live core; the phase 2
-cloud canary must exercise them live before any deployment is trusted.
+policy evidence. Permitted registries and networked CI remain exposure risks
+described in the [cloud setup guide](../engineering/cloud.md#residual-risk).
+
+CLOUD-2 and CLOUD-3 are policy only. No core serves DNS or registry downloads
+yet, because workers start from an image that already holds their containers.
+The firewall therefore opens only the gateway port, and every worker lookup fails.
+
+## Cloud canary
+
+The [script](../../scripts/check_cloud.py) proves isolation and restart recovery
+on temporary VMs. The owner runs it as described in the
+[setup guide](../engineering/cloud.md#run-the-canary). These tests replace
+`gcloud`, the Compute Engine API and SSH with local doubles. They do not prove
+that a live run passes.
+
+Run `uv run --locked --extra core pytest -q tests/test_cloud_canary.py`.
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| CLOUD-6 | Without `--live` create nothing. Require an explicit project ID and a choice about the Tailscale route. Build only from committed files. No option raises the caps: two VMs at once, 12 workers, 30 minutes per worker, one hour for the image builder and three hours for the core, all `t2a-standard-1`. Refuse to start without quota. `--plan` prints the worst-case cost and contacts nothing. | [test_needs_approval_and_project, test_plan_contacts_nothing, test_cost_grows_with_each_cap, test_only_committed_source, test_quota_and_machine_cap_stop_before_a_machine, test_worker_caps_hold_on_the_core, test_zone_is_limited_to_the_machine_series](../../tests/test_cloud_canary.py) |
+| CLOUD-7 | Setup creates only what is missing, with firewall refusals before allowances. A worker VM may reach only the gateway, and only the core may reach its SSH port. Stop if any firewall rule differs from the plan. Compare the project's resources before and after the run. | [test_run_creates_checks_and_removes_everything, test_setup_is_repeatable, test_kept_project_can_run_again, test_firewall_leaves_workers_one_route, test_changed_firewall_rule_stops_the_run, test_extra_firewall_rule_stops_the_run, test_new_project_and_released_address_may_lag](../../tests/test_cloud_canary.py) |
+| CLOUD-8 | Use only a project with this installation's label, which the script sets on the project it creates. Delete only resources with its label, or its exact description where Google supports no label. Clean up after any failure or signal. Continue past a failed lookup or a closed terminal. Wait for a machine that appears late. Report an incomplete cleanup and let `--teardown` finish it. | [test_foreign_project_is_never_used, test_missing_project_needs_permission_to_create, test_ambiguous_billing_account_stops_before_creation, test_foreign_resources_survive_and_stop_setup, test_cleans_up_after_failure_or_signal, test_cleanup_continues_without_a_terminal, test_teardown_removes_another_logins_binding, test_signal_during_cleanup_does_not_stop_it, test_cleanup_waits_for_a_late_machine, test_incomplete_cleanup_is_reported_and_can_resume, test_project_is_deleted_even_when_cleanup_fails, test_failed_project_setup_removes_the_new_project, test_failed_first_inventory_removes_the_new_project, test_teardown_refuses_a_foreign_project_untouched, test_teardown_can_repeat_after_project_deletion, test_cleanup_survives_a_failed_lookup, test_teardown_passes_once_an_unready_project_is_deleted, test_leftover_machine_blocks_a_new_run, test_leftover_data_disk_blocks_a_new_run](../../tests/test_cloud_canary.py) |
+| CLOUD-9 | Fail on a missing or wrong provider deadline, a public address, an attached identity on a worker, any open path other than the gateway, an outage under two minutes, a `LOST` task, a missing contact after restart, a worker removed by anyone but the provider or any resource left behind. Kill the core just before and just after a create call. After a failure, show each VM's console before cleanup. | [test_one_failed_lookup_does_not_waste_the_run, test_machine_found_after_a_lost_reply_is_inspected, test_worker_must_outlive_the_core, test_crash_is_a_real_kill_around_creation, test_bad_worker_vm_fails, test_any_open_path_fails, test_outage_needs_two_minutes_contact_and_success, test_only_the_provider_may_delete, test_inventory_names_what_is_left, test_run_fails_if_a_caller_deletes_the_worker, test_failure_shows_each_console_before_cleanup, test_refused_worker_creation_shows_the_reason, test_failed_delivery_shows_the_worker_console, test_image_script_cannot_be_swallowed_by_its_commands, test_public_address_or_forwarding_rule_fails, test_host_events_are_answered_and_hidden](../../tests/test_cloud_canary.py) |
+| CLOUD-10 | The scripted worker keeps its session through lost contact and finishes after it returns. Its probe covers every refused target. | [test_worker_keeps_contact_through_an_outage, test_probe_reports_open_and_blocked_tcp, test_probe_covers_every_blocked_target](../../tests/test_cloud_canary.py) |
+
+The [scenarios on the core VM](../../scripts/cloud_host.py) reuse the
+[local canary](docker.md#local-end-to-end-canary) with real worker VMs. They
+then test the network, owner access, crashes and the outage. The provider and
+GitHub stay fakes on the core, so no run needs a key or spends model credit.

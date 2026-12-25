@@ -1,7 +1,7 @@
 """Compute Engine machines: one private temporary VM per session.
 
-The cloud transport is injected. Offline tests use a fake; this module does
-not make live GCP calls or hold credentials.
+The cloud transport is injected. Offline tests use a fake. The live transport
+is in gce_live.py; this module makes no network calls and holds no credentials.
 """
 
 import re
@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
 from outpost.kernel.compute import (
     CLEANUP_DELAYS,
     WORKER_RUNTIME,
+    WORKER_TAG,
     ComputeError,
     Machine,
     MachineAddressError,
@@ -36,6 +37,7 @@ from outpost.kernel.validation import GCP_PROJECT as _PROJECT
 from outpost.kernel.validation import GCP_PROJECT_ID as _PROJECT_ID
 from outpost.kernel.validation import GCP_REGION_ID as _REGION_ID
 from outpost.kernel.validation import GCP_ZONE as _ZONE
+from outpost.kernel.validation import SSH_KEY
 
 _IMAGE = re.compile(
     rf"projects/(?P<project>{_PROJECT_ID})/global/images/(?P<name>{_NAME_ID})"
@@ -47,6 +49,14 @@ _SUBNET = re.compile(
     rf"projects/(?P<project>{_PROJECT_ID})/regions/"
     rf"(?P<region>{_REGION_ID})/subnetworks/(?P<name>{_NAME_ID})"
 )
+
+
+# Arm only, since the pinned OpenCode is an arm64 build. T2A also takes the
+# Persistent Disk type below, which newer Arm series refuse.
+_MACHINE_TYPE = re.compile(r"t2a-standard-(?:1|2|4|8|16|32|48)")
+_DISK_TYPE = "pd-balanced"
+# Compute Engine refuses a shorter time limit.
+MIN_DEADLINE_SECONDS = 30
 
 
 class GceError(ComputeError):
@@ -78,7 +88,9 @@ class GcePolicy(BaseModel):
     network: str
     subnet: str
     deadline_seconds: int
-    machine_type: str = "e2-medium"
+    core_address: str
+    core_ssh_key: str
+    machine_type: str = "t2a-standard-1"
 
     @field_validator("installation_id")
     @classmethod
@@ -117,10 +129,24 @@ class GcePolicy(BaseModel):
     def subnet_ref(cls, value: str, info: ValidationInfo) -> str:
         return _reference(value, _SUBNET, "subnet", info.data.get("project"))
 
+    @field_validator("core_address")
+    @classmethod
+    def private_core(cls, value: str) -> str:
+        if not is_private_address(value, allow_loopback=False):
+            raise ValueError("invalid core address")
+        return value
+
+    @field_validator("core_ssh_key")
+    @classmethod
+    def public_key(cls, value: str) -> str:
+        if SSH_KEY.fullmatch(value) is None:
+            raise ValueError("invalid core SSH public key")
+        return value
+
     @field_validator("machine_type")
     @classmethod
     def machine_type_name(cls, value: str) -> str:
-        if _INSTANCE.fullmatch(value) is None:
+        if _MACHINE_TYPE.fullmatch(value) is None:
             raise ValueError("invalid machine type")
         return value
 
@@ -128,9 +154,12 @@ class GcePolicy(BaseModel):
     @classmethod
     def deadline(cls, value: int) -> int:
         try:
-            return require_deadline_seconds(value)
+            seconds = require_deadline_seconds(value)
         except ComputeError:
             raise ValueError("invalid deletion deadline") from None
+        if seconds < MIN_DEADLINE_SECONDS:
+            raise ValueError("invalid deletion deadline")
+        return seconds
 
 
 class GceTransport(Protocol):
@@ -314,18 +343,38 @@ class Gce:
 
     def _body(self, session_id: str, name: str) -> dict[str, object]:
         policy = self._policy
+        labels = labels_for(policy.installation_id, session_id)
+        # Any project member can read metadata, so it holds nothing secret.
+        metadata = {
+            "block-project-ssh-keys": "TRUE",
+            "enable-guest-attributes": "TRUE",
+            "outpost-core-address": policy.core_address,
+            "outpost-role": "worker",
+            "outpost-ssh-key": policy.core_ssh_key,
+        }
         return {
             "name": name,
             "machineType": (
                 f"projects/{policy.project}/zones/{policy.zone}/"
                 f"machineTypes/{policy.machine_type}"
             ),
-            "labels": labels_for(policy.installation_id, session_id),
+            "labels": labels,
+            "tags": {"items": [WORKER_TAG]},
+            "metadata": {
+                "items": [{"key": k, "value": v} for k, v in metadata.items()]
+            },
             "disks": [
                 {
                     "boot": True,
                     "autoDelete": True,
-                    "initializeParams": {"sourceImage": policy.image},
+                    "initializeParams": {
+                        "sourceImage": policy.image,
+                        "diskType": (
+                            f"projects/{policy.project}/zones/{policy.zone}/"
+                            f"diskTypes/{_DISK_TYPE}"
+                        ),
+                        "labels": labels,
+                    },
                 }
             ],
             "networkInterfaces": [
@@ -342,7 +391,7 @@ class Gce:
                 "automaticRestart": False,
                 "onHostMaintenance": "TERMINATE",
                 "instanceTerminationAction": "DELETE",
-                "maxRunDuration": f"{policy.deadline_seconds}s",
+                "maxRunDuration": {"seconds": str(policy.deadline_seconds)},
             },
         }
 

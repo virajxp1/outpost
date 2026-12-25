@@ -1,9 +1,6 @@
 """Run disposable CLI-to-Docker sessions with loopback-only test transports."""
 
-import json
-import sys
 from contextlib import ExitStack
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -12,17 +9,17 @@ from unittest.mock import patch
 from local_fixture import (
     REF,
     REPO,
-    Observed,
+    LocalSite,
     cleanup,
-    containers,
     denied,
     harness,
     normal,
 )
 
 from outpost.features.canary import Provider, check_budget, check_statuses
-from outpost.features.local import LocalCompute, _scratch
-from outpost.kernel.tasks import State
+from outpost.kernel.tasks import ACTIVE_STATES, State
+
+SITE = LocalSite()
 
 
 def submit(cli, limit, number=1):
@@ -38,37 +35,28 @@ def submit(cli, limit, number=1):
     assert out == f"{number} QUEUED {REPO}\n"
 
 
-def scripted(root, mode):
-    command = (
-        sys.executable,
-        str(Path(__file__).with_name("local_worker.py")),
-        str(root / "report"),
-        mode,
-    )
-    return partial(Observed, command=command)
-
-
-def launch(root, core, cli, limit):
+def launch(root, core, cli, limit, site):
     submit(cli, limit)
     core.runner.tick()
+    assert core.runner.engine.get(1).state in ACTIVE_STATES, "the launch failed"
     backend = core.runner.backend.compute
     session = core.runner.engine.get(1).session_id
-    deadline = monotonic() + 150
-    report = root / "report"
-    while not report.exists():
+    deadline = monotonic() + site.wait
+    while (report := backend.report(session)) is None:
         if backend.exited(session) or monotonic() >= deadline:
             raise RuntimeError(f"Missing worker report for {root.name}")
         sleep(0.1)
-    assert containers(session)
-    return backend, json.loads(report.read_text())
+    return backend, report
 
 
-def budget(root, limit, daily, calls):
+def budget(root, limit, daily, calls, site=SITE):
     print(f"Budget task={limit} daily={daily}")
     provider = Provider()
     # Keep reservation and admission on one UTC day even across midnight.
     with (
-        harness(root, scripted(root, "budget"), provider.routes(), daily) as (
+        harness(
+            root, site.scripted(root, "budget"), provider.routes(), daily, site=site
+        ) as (
             core,
             remote,
             cli,
@@ -77,7 +65,7 @@ def budget(root, limit, daily, calls):
             core.runner.engine, "_clock", return_value=core.runner.engine._clock()
         ),
     ):
-        backend, report = launch(root, core, cli, limit)
+        backend, report = launch(root, core, cli, limit, site)
         engine = core.runner.engine
         check_budget(engine, provider, report["model"], calls)
         if calls:
@@ -93,7 +81,7 @@ def budget(root, limit, daily, calls):
             assert cli("cancel", "2") == f"2 CANCELLED {REPO}\n"
             core.runner.tick()
             assert engine.get(2).state == State.CANCELLED
-            assert engine.get(2).session_id is None and not backend._workers
+            assert engine.get(2).session_id is None and backend.idle()
             assert not any(
                 ref.startswith("refs/heads/outpost/") for ref in remote.refs()
             )
@@ -103,14 +91,16 @@ def budget(root, limit, daily, calls):
         cleanup(core, backend)
 
 
-def attack(root):
+def attack(root, site=SITE):
     provider = Provider()
-    with harness(root, scripted(root, "attack"), provider.routes(), 50) as (
+    with harness(
+        root, site.scripted(root, "attack"), provider.routes(), 50, site=site
+    ) as (
         core,
         remote,
         cli,
     ):
-        backend, report = launch(root, core, cli, 50)
+        backend, report = launch(root, core, cli, 50, site)
         check_statuses(
             report,
             dict(
@@ -137,20 +127,27 @@ def attack(root):
         return backend.token
 
 
-def restart(root, old_token):
+def restart(root, old_token, site=SITE):
     provider = Provider(unknown=True)
     with ExitStack() as stack:
         with harness(
-            root, scripted(root, "hang"), provider.routes(), 50, close=False
+            root,
+            site.scripted(root, "hang"),
+            provider.routes(),
+            50,
+            close=False,
+            site=site,
         ) as (core, remote, cli):
             stack.callback(core.runner.backend.compute.close)
-            backend, report = launch(root, core, cli, 50)
+            backend, report = launch(root, core, cli, 50, site)
             denied(core, old_token)
             print("PASS prior session credential denied on active session")
             tip = report.pop("tip")
             check_statuses(report, dict(checkpoint=200, unknown=503))
             assert len(provider.calls) == 1 and not remote.writes
-        with harness(root, LocalCompute, provider.routes(), 50, remote=remote) as (
+        with harness(
+            root, site.agent(), provider.routes(), 50, remote=remote, site=site
+        ) as (
             reopened,
             remote,
             cli,
@@ -171,8 +168,7 @@ def restart(root, old_token):
             print("PASS only the verified checkpoint pushed, no draft")
             assert engine.spent(1) == 2
             print("PASS unknown two-cent charge retained")
-            assert task.cleaned and not containers(task.session_id)
-            assert not _scratch(task.session_id).exists()
+            assert task.cleaned
             # WORKER-7. Only the original compute owns the hung process group.
             stack.close()
             cleanup(reopened, backend)

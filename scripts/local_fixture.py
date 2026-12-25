@@ -1,7 +1,10 @@
 """Loopback core and installed CLI with the recorded OpenCode task."""
 
+import json
+import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -31,8 +34,74 @@ class Manual:
         stop.wait()
 
 
+class Observed(LocalCompute):
+    """Local workers, with what the checks need to see of them."""
+
+    def __init__(self, *args, report=None, **options):
+        super().__init__(*args, **options)
+        self._report = report
+
+    def launch(self, assignment, request, token):
+        super().launch(assignment, request, token)
+        self.token = token
+        self.process = self._workers[assignment.session_id]
+
+    def target(self):
+        return (*self._endpoint(), self._pin)
+
+    def report(self, session):
+        """What the scripted worker saw, or None until it has finished."""
+        if not self._report.exists():
+            return None
+        assert containers(session)
+        return json.loads(self._report.read_text())
+
+    def idle(self):
+        return not self._workers
+
+    def check_removed(self, session):
+        assert not containers(session)
+        print("PASS container removed")
+        assert not _scratch(session).exists()
+        print("PASS scratch removed")
+        if hasattr(self, "process"):
+            assert self.process.poll() is not None
+            print("PASS worker stopped")
+
+
+class LocalSite:
+    """Run the checks with Docker workers on this computer."""
+
+    address = LOCAL
+    owner_port = 0
+    worker_port = 0
+    seconds = 300  # For one task with the real agent.
+    wait = 150
+
+    def agent(self):
+        return Observed
+
+    def scripted(self, root, mode):
+        report = root / "report"
+        script = Path(__file__).with_name("local_worker.py")
+        command = (sys.executable, str(script), str(report), mode)
+        return partial(Observed, command=command, report=report)
+
+
 @contextmanager
-def harness(root, compute, routes, daily, *, chat_routes=None, close=True, remote=None):
+def harness(
+    root,
+    compute,
+    routes,
+    daily,
+    *,
+    chat_routes=None,
+    close=True,
+    remote=None,
+    site=None,
+    access=None,
+):
+    site = site or LocalSite()
     path = root / DATABASE
     if remote is None:
         owner, token, cert, key, pin = prepare(root)
@@ -43,7 +112,7 @@ def harness(root, compute, routes, daily, *, chat_routes=None, close=True, remot
         cert, key, pin = stored_identity(root)
     started = Future()
     stop = Event()
-    backend = compute(lambda: (LOCAL, started.result()[1]), pin)
+    backend = compute(lambda: (site.address, started.result()[1]), pin)
     with core_lock(path), ThreadPoolExecutor() as pool:
         core = Core(
             path,
@@ -53,6 +122,7 @@ def harness(root, compute, routes, daily, *, chat_routes=None, close=True, remot
             backend,
             routes,
             chat_routes=chat_routes,
+            access=access,
         )
         core.runner.engine.set_daily_budget(daily)
         service = pool.submit(
@@ -60,12 +130,12 @@ def harness(root, compute, routes, daily, *, chat_routes=None, close=True, remot
             core.owner,
             core.worker,
             Manual(),
-            LOCAL,
+            site.address,
             cert,
             key,
             stop,
-            0,
-            0,
+            site.owner_port,
+            site.worker_port,
             started,
         )
         try:
@@ -78,6 +148,7 @@ def harness(root, compute, routes, daily, *, chat_routes=None, close=True, remot
                 assert code == 0, (out, err)
                 return out
 
+            cli.connection = port, owner
             yield core, remote, cli
         finally:
             stop.set()
@@ -88,23 +159,14 @@ def harness(root, compute, routes, daily, *, chat_routes=None, close=True, remot
                     backend.close()
 
 
-class Observed(LocalCompute):
-    def launch(self, assignment, request, token):
-        super().launch(assignment, request, token)
-        self.token = token
-        self.process = self._workers[assignment.session_id]
-
-
 def containers(session):
     return Docker()._run("ps", "-aq", f"--filter=label=outpost.session={session}")
 
 
 def denied(core, token):
-    backend = core.runner.backend.compute
     session = core.runner.engine.get(1).session_id
     status, _ = pinned_request(
-        *backend._endpoint(),
-        backend._pin,
+        *core.runner.backend.compute.target(),
         "POST",
         task_path(1, session, "heartbeat"),
         token.get_secret_value(),
@@ -116,27 +178,29 @@ def cleanup(core, backend):
     task = core.runner.engine.get(1)
     denied(core, backend.token)
     print("PASS credential revoked")
-    assert task.cleaned and not containers(task.session_id)
-    print("PASS container removed")
-    assert not _scratch(task.session_id).exists()
-    print("PASS scratch removed")
-    assert backend.process.poll() is not None
-    print("PASS worker stopped")
+    assert task.cleaned
+    backend.check_removed(task.session_id)
 
 
-def normal(root: Path):
+def normal(root: Path, site=None):
+    site = site or LocalSite()
     record = Record()
     chat = {"synthetic": provider("normal", record)}
-    with harness(root, Observed, {}, 500, chat_routes=chat) as (core, remote, cli):
+    with harness(root, site.agent(), {}, 500, chat_routes=chat, site=site) as (
+        core,
+        remote,
+        cli,
+    ):
         runner = core.runner
         engine = runner.engine
         backend = runner.backend.compute
         prompt = "Fix answer.txt and run sh test.sh."
+        seconds = str(site.seconds)
         queued = cli(
-            "submit", REPO, "--seconds", "300", "--budget-cents", "500", prompt=prompt
+            "submit", REPO, "--seconds", seconds, "--budget-cents", "500", prompt=prompt
         )
         assert queued == f"1 QUEUED {REPO}\n"
-        deadline = monotonic() + 300
+        deadline = monotonic() + site.seconds
         while True:
             runner.tick()
             task = engine.get(1)

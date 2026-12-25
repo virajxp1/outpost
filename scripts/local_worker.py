@@ -47,7 +47,7 @@ def protected(repo: Path, base: str) -> bytes:
     return git(repo, "bundle", "create", "--version=2", "-", ref)
 
 
-def run(job: Job, report: Path, mode: str) -> None:
+def run(job: Job, report: Path, mode: str, probe=None) -> None:
     def post(action, data, number=job.number, session=job.session_id):
         status, _ = pinned_request(
             job.address,
@@ -67,7 +67,9 @@ def run(job: Job, report: Path, mode: str) -> None:
         snapshot = checkout(repo, job.request("base", b""), job.base)
         with launch(snapshot, session_id=job.session_id) as worker:
             job.request("ready", b"")
-            if mode == "budget":
+            if probe is not None:
+                results = probe()
+            elif mode == "budget":
                 results = {"model": post("model", body)}
             elif mode == "hang":
                 test = worker.run(("sh", "-c", "echo right >answer.txt && sh test.sh"))
