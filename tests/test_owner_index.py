@@ -146,3 +146,42 @@ def test_lineage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     child, parent = response.json()["tasks"]
     assert child["parent_number"] == 1 and child["root_branch"] == "outpost/1"
     assert parent["actions"] == ["open_draft"]
+
+
+def test_deep_page(tmp_path: Path) -> None:
+    path = tmp_path / "db"
+    core, _, owner = wired(path, Review())
+    task = TaskRequest.model_validate(TASK)
+    for _ in range(100):
+        core.runner.engine.submit(task)
+    # Count SQLite VM steps instead of measuring elapsed time on a shared host.
+    steps = 0
+
+    def count() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    def monitor(db: sqlite3.Connection, *args: object) -> None:
+        db.set_progress_handler(count, 1000)
+
+    event.listen(Engine, "checkout", monitor)
+    try:
+
+        def cost() -> int:
+            nonlocal steps
+            steps = 0
+            assert len(owner.get("/tasks?before=101&limit=100").json()["tasks"]) == 100
+            return steps
+
+        baseline = cost()
+        with sqlite3.connect(path) as db:
+            for _ in range(10):
+                db.execute("""INSERT INTO task(request_json,state,extra_seconds,probe,
+                    managed,cleaned,recovered,delivered,startup_grace)
+                    SELECT request_json,state,extra_seconds,probe,managed,cleaned,
+                    recovered,delivered,startup_grace FROM task LIMIT 100""")
+        # Allow 100 instructions per newer task, enough for a single scan.
+        assert cost() - baseline < 100
+    finally:
+        event.remove(Engine, "checkout", monitor)

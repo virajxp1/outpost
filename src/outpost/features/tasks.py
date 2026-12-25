@@ -237,7 +237,9 @@ def _reserve(
 
 def _require_latest(db: Session, root: int, number: int) -> None:
     """Refuse while a later attempt may still move, or has moved, the branch."""
-    blocker = db.scalar(index.latest_blocker(root, number))
+    blocker = db.scalar(
+        index.blockers().where(col(Task.root_number) == root, col(Task.number) > number)
+    )
     if blocker is not None:
         raise TaskConflict(f"Branch already continued by task {blocker}")
 

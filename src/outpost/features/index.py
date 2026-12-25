@@ -1,23 +1,21 @@
 """Owner task summaries. Never load bundle contents or contact a provider."""
 
 from sqlalchemy import ColumnElement, Integer, func, literal_column, select
-from sqlalchemy.orm import Mapped, Session, aliased
+from sqlalchemy.orm import Session
 from sqlmodel import col
 
 from outpost.db.queue import Artifact, Event, Reservation, Task
 from outpost.kernel.tasks import FINAL, State, TaskConflict
 
 
-def latest_blocker(root: int | ColumnElement[int], number: int | Mapped[int]):
-    later = aliased(Task)
-    unpublished = col(later.state).in_([State.CANCELLED, State.FAILED]) | (
-        col(later.recovered) & col(later.recovery_digest).is_(None)
+def blockers():
+    unpublished = col(Task.state).in_([State.CANCELLED, State.FAILED]) | (
+        col(Task.recovered) & col(Task.recovery_digest).is_(None)
     )
     return (
-        select(col(later.number))
-        .where(col(later.root_number) == root, col(later.number) > number, ~unpublished)
-        .order_by(col(later.number).desc())
-        .limit(1)
+        select(func.max(Task.number).label("latest"), col(Task.root_number))
+        .where(col(Task.root_number).is_not(None), ~unpublished)
+        .group_by(col(Task.root_number))
     )
 
 
@@ -62,9 +60,13 @@ def page(db: Session, day: str, now: float, before: int | None, limit: int):
     spent = select(charges()).where(col(Reservation.number) == number).scalar_subquery()
     today = select(charges()).where(col(Reservation.day) == day).scalar_subquery()
     budget = literal_column("(SELECT daily_cents FROM budget)", Integer())
-    blocker = latest_blocker(
-        func.coalesce(Task.root_number, number), number
-    ).scalar_subquery()
+    # Scan newer attempts once for the whole page. Root numbers are unindexed.
+    window = select(number)
+    if before is not None:
+        window = window.where(number < before)
+    bounds = window.order_by(number.desc()).limit(limit + 1).subquery()
+    oldest = select(func.min(bounds.c.number)).scalar_subquery()
+    later = blockers().where(number > oldest).subquery()
 
     def artifact(final: bool):
         return (
@@ -82,8 +84,8 @@ def page(db: Session, day: str, now: float, before: int | None, limit: int):
         spent,
         artifact(True),
         artifact(False),
-        (today < budget) & blocker.is_(None),
-    )
+        (today < budget) & (func.coalesce(later.c.latest, 0) <= number),
+    ).outerjoin(later, later.c.root_number == func.coalesce(Task.root_number, number))
     if before is not None:
         query = query.where(number < before)
     return db.execute(query.order_by(number.desc()).limit(limit + 1)).all()
