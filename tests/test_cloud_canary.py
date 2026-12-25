@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 from io import TextIOWrapper
 from pathlib import Path
 from socket import create_server
-from subprocess import DEVNULL, CompletedProcess
+from subprocess import DEVNULL, CompletedProcess, run
 from types import SimpleNamespace
 from typing import Any
 
@@ -727,6 +727,31 @@ def test_crash_is_a_real_kill_around_creation(
     assert len(api.instances) == machines
 
 
+DIE = """
+import os, sys, threading, time
+sys.path.insert(0, sys.argv[1])
+import cloud_host
+
+memory = [bytes(1000) for _ in range(300_000)]  # A large process ends slowly.
+
+def crash():
+    cloud_host.die()
+    os.write(1, b"alive")
+
+threading.Thread(target=crash).start()
+time.sleep(30)
+"""
+
+
+# CLOUD-9
+def test_nothing_runs_after_the_crash() -> None:
+    """The core creates VMs on a thread, which can briefly outlive a plain kill."""
+    scripts = str(Path(__file__).parents[1] / "scripts")
+    for _ in range(3):
+        done = run([sys.executable, "-c", DIE, scripts], capture_output=True)
+        assert done.returncode == -signal.SIGKILL and not done.stdout
+
+
 GOOD_VM: dict[str, Any] = {
     "scheduling": {
         "maxRunDuration": {"seconds": "180"},
@@ -986,6 +1011,7 @@ def test_zone_is_limited_to_the_machine_series() -> None:
 # CLOUD-9
 def test_image_script_cannot_be_swallowed_by_its_commands(tmp_path: Path) -> None:
     ran: list[tuple[list[str], dict[str, Any]]] = []
+    copies: list[str] = []
 
     def record(command: list[str], **options: Any) -> CompletedProcess[bytes]:
         ran.append((command, options))
@@ -996,7 +1022,10 @@ def test_image_script_cannot_be_swallowed_by_its_commands(tmp_path: Path) -> Non
             pass
 
         def run(self, *remote: object, **options: Any) -> bytes:
-            return record([str(word) for word in remote], **options).stdout
+            copies.append(str(remote[-1]))
+            if len(copies) in (1, 3):
+                raise SshError("the proxy was slow")
+            return b""
 
         def command(self, *remote: str) -> list[str]:
             return list(remote)
@@ -1009,6 +1038,10 @@ def test_image_script_cannot_be_swallowed_by_its_commands(tmp_path: Path) -> Non
     shell.prepare(b"tar")
     command, options = ran[-1]
     assert command[-1] == "sudo sh /tmp/cloud_image.sh"
+    assert copies == [
+        *["cat > /tmp/outpost.tar"] * 2,
+        *["cat > /tmp/cloud_image.sh"] * 2,
+    ]
     assert options["stdin"] == DEVNULL and "input" not in options
 
 

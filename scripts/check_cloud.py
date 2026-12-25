@@ -22,7 +22,7 @@ from secrets import token_hex
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
-from outpost.adapters.compute.ssh import PYTHON, Ssh
+from outpost.adapters.compute.ssh import PYTHON, Ssh, SshError
 from outpost.features.canary import (
     CAPS,
     abandoned_month,
@@ -791,10 +791,23 @@ class Shell:
         """Copy the committed source and build the image from it."""
         ssh = self._ssh("build")
         ssh.connect(BUILDER, BUILDER, seconds=420)
-        ssh.run(BUILDER, BUILDER, "cat > /tmp/outpost.tar", data=archive, timeout=300)
+
+        def copy(data, target):  # Each call opens a new tunnel, which can be slow.
+            persist(
+                lambda: ssh.run(
+                    BUILDER, BUILDER, f"cat > {target}", data=data, timeout=300
+                ),
+                seconds=60,
+                every=5,
+                passing=lambda error: isinstance(error, SshError),
+                clock=self._site.cloud.clock,
+                pause=self._site.cloud.pause,
+            )
+
+        copy(archive, "/tmp/outpost.tar")
         script = (ROOT / "scripts/cloud_image.sh").read_bytes()
         # The build must not share its script's stdin with apt and docker.
-        ssh.run(BUILDER, BUILDER, "cat > /tmp/cloud_image.sh", data=script)
+        copy(script, "/tmp/cloud_image.sh")
         done = self._run(
             ssh.command(BUILDER, BUILDER, "sudo sh /tmp/cloud_image.sh"),
             stdin=subprocess.DEVNULL,

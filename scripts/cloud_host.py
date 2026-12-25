@@ -76,6 +76,13 @@ def created():
     return LEDGER.read_text().split() if LEDGER.exists() else []
 
 
+def die():
+    """Crash at exactly this point."""
+    os.kill(os.getpid(), signal.SIGKILL)
+    while True:  # On some systems this thread goes on for some milliseconds.
+        sleep(1)
+
+
 class CanaryTransport(GceLive):
     """Enforce the caps, inspect each VM, and crash on request."""
 
@@ -93,7 +100,7 @@ class CanaryTransport(GceLive):
             raise GceError("the canary's VM lifetime cap is exceeded")
         self._place = project, zone
         if self._crash == "before":
-            os.kill(os.getpid(), signal.SIGKILL)
+            die()
         with LEDGER.open("a") as ledger:
             ledger.write(f"{name}\n")
             ledger.flush()
@@ -104,7 +111,7 @@ class CanaryTransport(GceLive):
             print(f"Worker VM creation: {error}")
             raise
         if self._crash == "after":
-            os.kill(os.getpid(), signal.SIGKILL)
+            die()
         self._inspect(name, row)
         print(f"PASS worker VM {name}: private, no identity, provider deadline")
         return row
@@ -483,7 +490,7 @@ class CoreProcess:
     def start(self, crash=""):
         command = [sys.executable, "-u", __file__, str(self.root), self.mode, crash]
         self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL)
-        deadline = monotonic() + 180
+        deadline = monotonic() + 300  # It may first delete an orphan.
         while True:
             with suppress(OSError):
                 create_connection((LOCAL, self.site.owner_port), timeout=1).close()
