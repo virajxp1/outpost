@@ -1,9 +1,20 @@
-"""Each successful task is one durable inbox item until acknowledged."""
+"""Each finished task is one durable inbox item until acknowledged."""
+
+from dataclasses import dataclass
 
 from sqlmodel import col, select
 
 from outpost.db.queue import Queue, Task
-from outpost.kernel.tasks import State
+from outpost.kernel.tasks import FINAL, State
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """How a task ended. Only a success has a draft."""
+
+    id: str
+    state: State
+    draft_url: str | None
 
 
 def _matches(task: Task | None, origin: str) -> bool:
@@ -11,8 +22,7 @@ def _matches(task: Task | None, origin: str) -> bool:
         task
         and task.origin
         and task.origin == origin
-        and task.state == State.SUCCEEDED
-        and task.draft_url
+        and task.state in FINAL
         and task.delivery_id
     )
 
@@ -30,17 +40,26 @@ class Inbox:
             )
             if pending_only:
                 query = query.where(
-                    Task.state == State.SUCCEEDED, col(Task.delivered).is_(False)
+                    col(Task.state).in_(FINAL),
+                    col(Task.delivery_id).is_not(None),
+                    col(Task.delivered).is_(False),
                 )
             return [(number, origin) for number, origin in db.exec(query) if origin]
 
-    def pending(self, number: int, origin: str) -> dict[str, str] | None:
+    def outcome(self, number: int, origin: str) -> Outcome | None:
         with self.queue.write() as db:
             task = db.get(Task, number)
             if task and _matches(task, origin) and not task.delivered:
-                assert task.delivery_id and task.draft_url
-                return {"id": task.delivery_id, "draft_url": task.draft_url}
+                assert task.delivery_id
+                return Outcome(task.delivery_id, task.state, task.draft_url)
             return None
+
+    def pending(self, number: int, origin: str) -> dict[str, str] | None:
+        """Only a draft. The owner API reports other outcomes as task states."""
+        item = self.outcome(number, origin)
+        if item and item.draft_url:
+            return {"id": item.id, "draft_url": item.draft_url}
+        return None
 
     def ack(self, number: int, origin: str, item: str) -> bool:
         with self.queue.write() as db:

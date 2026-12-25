@@ -16,16 +16,28 @@ and channel IDs.
 
 ## Run the approved live check
 
-Before you start, you need a Discord server you manage. The check talks only
-to Discord. It uses a temporary queue, synthetic Git work and a fake validator.
+Before you start, you need a Discord server you manage and the private folder
+from the [live setup](live-setup.md). The check talks only to Discord. It uses a
+temporary queue, synthetic Git work and a fake validator.
 
 1. Create an application in the [developer portal](https://discord.com/developers/applications).
-   On its Bot page, reset the token and copy it. Keep it private.
+   On its Bot page, reset the token and copy it. Paste it after running this,
+   then press Return:
+
+   ```sh
+   (umask 077; read -rs t; printf '%s\n' "$t" > ~/outpost-live/discord-token)
+   ```
+
 2. Create an empty private text channel. Only you and the bot may be members.
    Enable Developer Mode under Advanced in Discord, then copy the channel ID.
-3. Run `uv run --locked --extra core python scripts/check_discord.py --live`.
-   Paste the token at the hidden prompt. The script finds your user ID and
-   offers to enable Message Content Intent.
+3. Run the check. It finds your user ID and offers to enable Message Content
+   Intent:
+
+   ```sh
+   uv run --locked --extra core python scripts/check_discord.py \
+     ~/outpost-live --live
+   ```
+
 4. Open the invite link it prints and add the bot to your server. Add the bot
    to the private channel. The link asks only for View Channel, Send Messages
    and Read Message History.
@@ -33,51 +45,68 @@ to Discord. It uses a temporary queue, synthetic Git work and a fake validator.
    everyone can view and asks about any other role or member its permissions
    let in. It cannot detect administrators or the server owner, who can view
    every channel.
-6. Within five minutes send `!start first`. Copy `!cancel NUMBER` from the
-   receipt into a new message.
-7. When the terminal confirms the cancellation, send `!start second`. Expect
-   one synthetic link on the second receipt and `PASS` in the terminal.
+6. Within five minutes send `!start first` from your phone. Copy
+   `!cancel NUMBER` from the receipt into a new message. Expect a reply that
+   says the request was cancelled.
+7. When the terminal confirms the cancellation, send `!start second` and lock the
+   phone. Expect one reply with a synthetic link.
+8. Say whether your phone showed both notifications. Expect `PASS` and the
+   `discord` setting for `live.json`.
 
 The messages stay in the channel. You can repeat the check without deleting them.
 
-## Run on the core
+## Turn it on
 
-Pass `discord=DiscordConfig(owner_id, channel_id, SecretStr(bot_token))`
-to `outpost.service.run_core` using string IDs and
-`outpost.surfaces.discord.DiscordConfig`. This Python option defaults off,
-and no launcher or CLI command sets it yet.
-Set `time_limit_seconds` and `budget_cents` there to change the limit for each
-Discord task. Keep credentials in the core process. Use one bot per queue. The
-listener shares the core lock, repository policy, dispatch checks and access
-revocation.
+Discord is off unless `live.json` has a `discord` setting:
+
+```json
+"discord": {
+  "owner": "YOUR_USER_ID",
+  "channel": "CHANNEL_ID",
+  "time_limit_seconds": 600,
+  "budget_cents": 10
+}
+```
+
+Keep the quotes around both IDs. The limits apply to each Discord task and
+default to 120 seconds and 10 cents. The budget cannot exceed `daily_cents`. The
+token stays in `discord-token`, never in `live.json` or on the command line.
+Then start `outpost serve` as in the [live setup](live-setup.md#live-task). To
+turn Discord off, remove the setting. Use one bot per queue. The listener shares
+the core lock, repository policy, dispatch checks and access revocation.
 
 Wait for the listening marker after each startup. If you see two, only messages
-after the second count. Messages sent before it are
-skipped, so an old command cannot start spending after a restart. Send a
-cancellation again if the core restarted. Send [commands](../spec/discord.md)
-as new messages. Discord can see them, so keep secrets out of prompts.
+after the second count. Messages sent before it are skipped, so an old command
+cannot start spending after a restart. Send a cancellation again if the core
+restarted. Send [commands](../spec/discord.md) as new messages. Discord can see
+them, so keep secrets out of prompts.
 
-- **Receipts.** A receipt identifies the request before it is queued. Only the
-  receipt bound at submission can receive the result. Discord checks nonces for
-  only a few minutes, so a crash can leave an orphan receipt.
-- **Results.** The link replaces the receipt text. An edit is safe to retry and
-  keeps one link per task, but Discord may not notify you, so check the channel.
-  A task continued through the owner API delivers there, not to Discord.
-- **Other outcomes.** Only success and `!cancel` change a receipt. For a task that
-  failed, expired or was cancelled elsewhere, use `outpost status NUMBER`. A
-  repository that fails its policy check gets a receipt and stays queued.
+- **Receipts.** A receipt identifies the request before it is queued. Discord
+  checks nonces for only a few minutes, so a crash can leave an orphan receipt.
+- **Results.** Each task ends with one new reply that mentions you: the draft
+  link, or that it failed, expired, was lost or was cancelled. An edit would not
+  notify you. A mention does, unless your
+  [own settings](https://docs.discord.com/developers/resources/message#allowed-mentions-object)
+  silence it. A task continued through the owner API delivers there instead.
+- **Stopped core.** Nothing is sent while the core is off, including after its
+  50 minutes. The next start with the same owner and channel sends waiting results.
+- **Duplicates.** The nonce covers a retry within minutes. After that the core
+  looks for its reply in the channel before it posts. A second reply is still
+  possible if you delete the first before the core records it, if you switch to
+  another bot at that moment or if Discord accepts a request long after it timed
+  out.
+- **Waiting requests.** A repository that fails its policy check gets a receipt
+  and stays queued. Use `outpost status NUMBER`.
 - **Ignored messages.** The core logs the ID of each owner message that is not a
   valid command and of each cancellation it refuses. A
   message without text is a file on its own, or Message Content Intent is off.
-- **Lost receipts.** If a receipt is deleted or you switch to another bot, the
-  result stays pending. Read the link with `outpost status NUMBER`.
 - **Denied access.** After a refused token, lost permission or deleted channel the
-  core logs `Discord control is off` and keeps running without Discord. Fix the
-  cause, then restart the core. Losing only Read Message History while the core
-  runs is not logged, because Discord then returns an empty list. A restart
-  detects it.
+  core logs `Discord control is off` with the cause and keeps running without
+  Discord. Fix the cause, then restart the core. Losing only Read Message History
+  while the core runs is not logged, because Discord then returns an empty list. A
+  restart detects it.
 - **Rate limits.** The bot respects [Retry-After](https://docs.discord.com/developers/topics/rate-limits).
-- **Bursts.** Discord returns at most 100 messages per poll and does not document
+- **Bursts.** Discord returns at most 100 messages per page and does not document
   which ones when more are waiting. Keep the channel for commands only.
-- **Mentions.** Every create and edit sends `allowed_mentions` with an empty
-  parse array. No prompt or worker text is sent back.
+- **Untrusted text.** No prompt, worker text or error is sent back. Only your own
+  ID is in `allowed_mentions`, and link previews are off.
