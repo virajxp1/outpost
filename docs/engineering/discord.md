@@ -65,7 +65,9 @@ as new messages. Discord can see them, so keep secrets out of prompts.
   A task continued through the owner API delivers there, not to Discord.
 - **Other outcomes.** Only success and `!cancel` change a receipt. For a task that
   failed, expired or was cancelled elsewhere, use `outpost status NUMBER`. A
-  repository that fails its policy check gets a receipt and stays queued.
+  request also gets a receipt if its repository is refused. It stays queued
+  while the installation is stopped or a safeguard fails. If the core does not
+  serve that repository, it ends as FAILED with a [reason](../spec/tasks.md).
 - **Ignored messages.** The core logs the ID of each owner message that is not a
   valid command and of each cancellation it refuses. A
   message without text is a file on its own, or Message Content Intent is off.

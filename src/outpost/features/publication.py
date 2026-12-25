@@ -55,7 +55,7 @@ class Publisher:
         if task.parent_number and target.head == work.assignment.base:
             raise _unpublished(task)
         if target.head != work.tip:
-            raise TaskRefused("Branch is not at this task's accepted result")
+            raise TaskRefused(f"Branch is not at the saved result of task {number}")
         # A failed delivery may have opened its draft without recording it.
         recorded = task.draft_url or task.expected_draft
         try:
@@ -63,7 +63,9 @@ class Publisher:
             if recorded and draft != recorded:
                 raise RepositoryDenied("Conflicting draft")
         except RepositoryDenied:
-            raise TaskRefused("Draft does not match the one from this task") from None
+            raise TaskRefused(
+                f"Draft of task {number} was closed, merged or changed"
+            ) from None
         return work.tip, draft
 
     def _finished_work(self, task: Task) -> Work:
@@ -71,8 +73,10 @@ class Publisher:
         # A failed delivery may still have pushed the accepted result.
         if task.state in (State.SHIPPING, State.SUCCEEDED, State.FAILED):
             work = self.engine.saved_work(task.number, final=True)
-        elif task.recovery_digest:
+        elif task.recovered or task.recovery_digest:
             work = self.engine.saved_work(task.number, final=False)
+            if not task.recovery_digest:
+                work = None  # Never selected, so never pushed.
         recovering = task.state in (State.LOST, State.EXPIRED) and not task.recovered
         if task.state not in FINAL or recovering:
             raise TaskConflict(f"Task {task.number} is not finished. Try again later.")

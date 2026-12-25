@@ -25,7 +25,7 @@ from test_continuation import (
 from test_core_api import TASK, wired
 from test_publication import REF, REPO
 from test_repositories import BRANCH
-from test_runner import Fake
+from test_runner import Fake, save_checkpoint
 from typer.testing import CliRunner
 
 from outpost.adapters.git import GitUnavailable
@@ -66,9 +66,9 @@ def restarted(path: Path, remote: Review) -> tuple[Core, Fake, TestClient]:
     ("change", "reason"),
     [
         ("missing", "Branch does not exist. Submit a new task."),
-        ("diverged", "Branch is not at this task's accepted result"),
-        ("closed", "Draft does not match the one from this task"),
-        ("undrafted", "Draft does not match the one from this task"),
+        ("diverged", "Branch is not at the saved result of task 1"),
+        ("closed", "Draft of task 1 was closed, merged or changed"),
+        ("undrafted", "Draft of task 1 was closed, merged or changed"),
     ],
 )
 def test_refusal_frees_queue(
@@ -271,17 +271,28 @@ def test_damaged_result(tmp_path: Path, damage: Callable[[Path], None]) -> None:
 
 
 # CONT-2 CONT-4
-def test_unreadable_result(ready: Ready, tmp_path: Path, clock: Clock) -> None:
+@pytest.mark.parametrize("moved", [True, False])
+def test_unreadable_result(
+    ready: Ready, tmp_path: Path, clock: Clock, moved: bool
+) -> None:
     core, _, owner, _ = ready
     file = bundle_file(tmp_path, 1)
-    file.chmod(0)
+    target = file.parent if moved else file
+    hidden = target.with_name("hidden")
+    if moved:
+        target.rename(hidden)
+    else:
+        target.chmod(0)
     assert owner.post(CONTINUE, json=FOLLOW).json() == {
         "detail": "Saved result for task 1 cannot be read. "
         "Check the core's private files."
     }
     # The owner can still repair access, so the queued continuation waits.
     assert drive(core, clock, 2) == State.QUEUED
-    file.chmod(0o600)
+    if moved:
+        hidden.rename(target)
+    else:
+        target.chmod(0o600)
     clock.now += 300
     assert drive(core, clock, 2, seconds=1) == State.STARTING
 
@@ -335,7 +346,7 @@ def test_damaged_checkpoint_releases_branch(
     assert not engine.get(2).recovered
     assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {
         "detail": "Saved checkpoint for task 2 is missing or damaged. "
-        "Continue task 1 instead."
+        "Continue task 1 instead or submit a new task."
     }
     # A refused request must not give up the delivery either.
     remote.pulls[0] = replace(remote.pulls[0], draft=False)
@@ -379,7 +390,37 @@ def test_damage_before_selection_releases_branch(
     assert owner.post(CONTINUE, json=FOLLOW).status_code == 409
     clock.now += 60
     core.runner.tick()
+    assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {
+        "detail": "Saved checkpoint for task 2 is missing or damaged. "
+        "Continue task 1 instead or submit a new task."
+    }
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
+
+
+# CONT-2
+@pytest.mark.parametrize("damaged", [True, False])
+def test_unselected_root_checkpoint(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, damaged: bool
+) -> None:
+    monkeypatch.setattr("outpost.app.TaskEngine", partial(TaskEngine, clock=clock))
+    core, backend, owner = wired(tmp_path / "db", Review())
+    engine = core.runner.engine
+    assert owner.post("/tasks", json=dict(TASK, time_limit_seconds=60)).json()
+    core.runner.tick()
+    save_checkpoint(engine, 1, *backend.ready(engine))
+    clock.now = 60
+    engine.sweep()
+    if damaged:
+        bundle_file(tmp_path, 1).unlink()
+    # The core was down for the whole recovery window.
+    clock.now = 120
+    core.runner.tick()
+    assert engine.get(1).recovered and engine.get(1).recovery_digest is None
+    assert owner.post(CONTINUE, json=FOLLOW).json()["detail"] == (
+        "Saved checkpoint for task 1 is missing or damaged. Submit a new task."
+        if damaged
+        else "No published branch. Submit a new task."
+    )
 
 
 # CONT-5

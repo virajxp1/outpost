@@ -418,12 +418,12 @@ def test_refusal_reasons(tmp_path: Path) -> None:
 
     assert "Branch does not exist" in reason()
     remote.move("e" * 40)
-    assert "Branch is not at this task's accepted result" in reason()
+    assert "Branch is not at the saved result of task 1" in reason()
     remote.move(str(tip["sha"]))
     draft = remote.pulls[0]
     for change in (replace(draft, open=False), replace(draft, draft=False)):
         remote.pulls[0] = change
-        assert "Draft does not match" in reason()
+        assert "Draft of task 1 was closed, merged or changed" in reason()
     remote.pulls[0] = draft
     reply = owner.post(CONTINUE, json=dict(FOLLOW, context="  "))
     assert reply.status_code == 422

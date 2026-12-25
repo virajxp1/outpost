@@ -261,14 +261,19 @@ def _require_latest(db: Session, root: int, number: int, files: Path) -> None:
             raise TaskConflict(f"Branch already continued by task {task.number}")
 
 
+def _saved(
+    db: Session, task: Task, *, final: bool
+) -> tuple[handoff.Assignment, Artifact] | None:
+    assigned = handoff.assignment(task)
+    record = db.get(Artifact, (task.number, final))
+    return (assigned, record) if assigned and record else None
+
+
 def _damaged(db: Session, task: Task, files: Path) -> bool:
     """True only if the pinned checkpoint is gone for good, not just unreadable."""
-    assigned = handoff.assignment(task)
-    record = db.get(Artifact, (task.number, False))
+    saved = _saved(db, task, final=False)
     try:
-        return bool(
-            assigned and record and handoff.load(files, assigned, record) is None
-        )
+        return saved is not None and handoff.load(files, *saved) is None
     except OSError:
         return False
 
@@ -1088,34 +1093,29 @@ class TaskEngine:
         return task
 
     def _work(self, db: Session, task: Task, *, final: bool) -> handoff.Work | None:
-        assigned = handoff.assignment(task)
-        record = db.get(Artifact, (task.number, final))
-        if assigned is None or record is None:
-            return None
-        return handoff.read(self._queue.work, assigned, record)
+        saved = _saved(db, task, final=final)
+        return handoff.read(self._queue.work, *saved) if saved else None
 
     def saved_work(self, number: int, *, final: bool) -> handoff.Work | None:
         """Return None only if nothing was saved. Explain a file that is unusable."""
         with self._queue.write() as db:
             task = _get(db, number)
-            assigned = handoff.assignment(task)
-            record = db.get(Artifact, (number, final))
-            if assigned is None or record is None:
+            saved = _saved(db, task, final=final)
+            if saved is None:
                 return None
             name = f"Saved {'result' if final else 'checkpoint'} for task {number}"
             try:
-                work = handoff.load(self._queue.work, assigned, record)
+                work = handoff.load(self._queue.work, *saved)
             except OSError:
                 raise TaskConflict(
                     f"{name} cannot be read. Check the core's private files."
                 ) from None
             if work is None:
                 # Only a lost attempt releases the branch to its parent.
-                advice = (
-                    "Submit a new task."
-                    if final or not task.parent_number
-                    else f"Continue task {task.parent_number} instead."
-                )
+                advice = "Submit a new task."
+                if task.parent_number and not final:
+                    parent = task.parent_number
+                    advice = f"Continue task {parent} instead or submit a new task."
                 raise TaskRefused(f"{name} is missing or damaged. {advice}")
             return work
 

@@ -118,14 +118,16 @@ def read(directory: Path, assigned: Assignment, record: Artifact) -> Work | None
 
 
 def load(directory: Path, assigned: Assignment, record: Artifact) -> Work | None:
-    """Return None only if the file is missing or damaged. Raise if unreadable."""
+    """Return None only if the file is missing or damaged. Raise if unreadable.
+
+    A missing directory also raises, because the owner may have moved it.
+    """
     if not SESSION_ID.fullmatch(record.key):
         return None
-    path = directory / f"{record.key}.bundle"
+    if not private_directory(directory):
+        raise PermissionError("Expected a private artifact directory")
     try:
-        if not private_directory(directory):
-            raise PermissionError("Expected a private artifact directory")
-        data = private_read(path, record.size)
+        data = private_read(directory / f"{record.key}.bundle", record.size)
     except (FileNotFoundError, OversizedFile):
         return None
     if len(data) != record.size:
