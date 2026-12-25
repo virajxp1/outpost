@@ -52,7 +52,7 @@ from outpost.kernel.tasks import (
 from outpost.kernel.validation import SHA1_ID
 
 _CLOCK_BACKSTEP = 5.0
-# With the retry schedule this spans about 15 seconds, so one late GitHub
+# With the retry schedule this spans at least 15 seconds, so one late GitHub
 # listing does not end a task.
 _MAX_REFUSALS = 5
 _log = logging.getLogger(__name__)
@@ -276,6 +276,15 @@ def _damaged(db: Session, task: Task, files: Path) -> bool:
         return saved is not None and handoff.load(files, *saved) is None
     except OSError:
         return False
+
+
+def next_step(task: Task) -> str:
+    """What the owner can do when this task cannot be continued."""
+    # These hold the branch, so its parent cannot be continued either.
+    held = task.state in (State.SHIPPING, State.SUCCEEDED)
+    if task.parent_number and not held:
+        return f"Continue task {task.parent_number} instead or submit a new task."
+    return "Submit a new task."
 
 
 def _shipped(db: Session, number: int) -> bool:
@@ -1111,12 +1120,7 @@ class TaskEngine:
                     f"{name} cannot be read. Check the core's private files."
                 ) from None
             if work is None:
-                # Only a lost attempt releases the branch to its parent.
-                advice = "Submit a new task."
-                if task.parent_number and not final:
-                    parent = task.parent_number
-                    advice = f"Continue task {parent} instead or submit a new task."
-                raise TaskRefused(f"{name} is missing or damaged. {advice}")
+                raise TaskRefused(f"{name} is missing or damaged. {next_step(task)}")
             return work
 
     def checkpoint(self, number: int) -> handoff.Work | None:

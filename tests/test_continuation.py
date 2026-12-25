@@ -295,7 +295,9 @@ def test_retry_after_unpublished_attempt(tmp_path: Path) -> None:
     assert refused.status_code == 409 and "task 2" in refused.json()["detail"]
     core.runner.tick()
     engine.launch_failed(2, backend.launches[-1][0].session_id)
-    assert reason(2) == "Nothing published. Continue task 1 instead."
+    assert (
+        reason(2) == "Nothing published. Continue task 1 instead or submit a new task."
+    )
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
     # This attempt ships, but its push is refused and the branch stays put.
     data = follow_up(tmp_path)
@@ -305,7 +307,9 @@ def test_retry_after_unpublished_attempt(tmp_path: Path) -> None:
     core.runner.tick()
     assert engine.get(3).state == State.FAILED
     remote.pulls[0] = pull
-    assert reason(3) == "Nothing published. Continue task 1 instead."
+    assert (
+        reason(3) == "Nothing published. Continue task 1 instead or submit a new task."
+    )
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 4}
     core.runner.tick()
     job, secret = backend.launches[-1]

@@ -118,9 +118,30 @@ def test_refused_attempt_leaves_parent_continuable(ready: Ready, clock: Clock) -
     assert drive(core, clock, 2) == State.FAILED
     remote.pulls[0] = replace(remote.pulls[0], draft=True)
     reply = owner.post("/tasks/2/continue", json=FOLLOW)
-    assert reply.json() == {"detail": "Nothing published. Continue task 1 instead."}
+    assert reply.json() == {
+        "detail": "Nothing published. Continue task 1 instead or submit a new task."
+    }
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
     assert drive(core, clock, 3, seconds=1) == State.STARTING
+
+
+# CONT-4 REPO-5
+def test_merged_draft_waits_for_fresh_evidence(
+    ready: Ready, tmp_path: Path, clock: Clock
+) -> None:
+    core, _, _, remote = ready
+    remote.pulls[0] = replace(remote.pulls[0], open=False)
+    default = remote.refs()[f"refs/heads/{BRANCH}"]
+    default["sha"] = "d" * 40
+    assert drive(core, clock, 2) == State.QUEUED
+    assert (tmp_path / "db.installation-stop").exists()
+    # The operator recorded fresh evidence and restarted the core.
+    move_default(remote, "d" * 40)
+    (tmp_path / "db.installation-stop").unlink()
+    core, _, owner = wired(tmp_path / "db", remote)
+    assert drive(core, clock, 2) == State.FAILED
+    reason = owner.get("/tasks/2").json()["reason"]
+    assert reason == "Draft of task 1 was closed, merged or changed"
 
 
 # CONT-4
@@ -307,6 +328,22 @@ def test_damaged_shipping_result(tmp_path: Path) -> None:
     assert core.runner.engine.get(2).state == State.SHIPPING
     detail = owner.post("/tasks/2/continue", json=FOLLOW).json()["detail"]
     assert detail == "Saved result for task 2 is missing or damaged. Submit a new task."
+
+
+# CONT-2
+def test_damaged_failed_result(ready: Ready, tmp_path: Path) -> None:
+    core, backend, owner, remote = ready
+    ship(core, backend, follow_up(tmp_path))
+    remote.pulls[0] = replace(remote.pulls[0], draft=False)
+    core.runner.tick()
+    assert core.runner.engine.get(2).state == State.FAILED
+    remote.pulls[0] = replace(remote.pulls[0], draft=True)
+    bundle_file(tmp_path, 2).unlink()
+    assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {
+        "detail": "Saved result for task 2 is missing or damaged. "
+        "Continue task 1 instead or submit a new task."
+    }
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
 
 
 def lose(ready: Ready, path: Path, clock: Clock) -> str:

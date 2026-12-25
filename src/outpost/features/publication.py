@@ -18,7 +18,7 @@ from outpost.features.ancestry import verify
 from outpost.features.handoff import Work
 from outpost.features.installation import Installation, InstallationHalted
 from outpost.features.repositories import RepositoryNotAllowed, RepositoryPolicy
-from outpost.features.tasks import TaskEngine
+from outpost.features.tasks import TaskEngine, next_step
 from outpost.kernel.tasks import FINAL, State, TaskConflict, TaskRefused
 
 # With the retry schedule this spans about 8.5 minutes, so a short outage that
@@ -226,9 +226,8 @@ def _report(number: int, error: RepositoryDenied | BundleError) -> None:
 
 
 def _unpublished(task: Task) -> TaskRefused:
-    if parent := task.parent_number:
-        return TaskRefused(f"Nothing published. Continue task {parent} instead.")
-    return TaskRefused("No published branch. Submit a new task.")
+    cause = "Nothing published" if task.parent_number else "No published branch"
+    return TaskRefused(f"{cause}. {next_step(task)}")
 
 
 def _same_draft(target: Target, pulls: tuple[Pull, ...], draft: str | None) -> bool:
