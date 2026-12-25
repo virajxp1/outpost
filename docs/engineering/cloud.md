@@ -43,7 +43,8 @@ With several open billing accounts, add `--billing-account`. A new project can
 lack quota for T2A CPUs. The script then stops before it creates a VM and names
 the region to request quota in. If a zone has no free capacity, run again with
 `--zone us-central1-b` or `--zone us-central1-f`. After a failure, the script
-prints the last console lines of each VM before it deletes them.
+prints the last console lines of each VM before it deletes them. The scenarios
+use one connection, so losing the network for over a minute ends the run.
 
 ## Clean up
 

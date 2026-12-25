@@ -63,6 +63,7 @@ class ApiDouble:
     refuse: dict[str, tuple[int, str]] = field(
         default_factory=dict[str, tuple[int, str]]
     )
+    recover: int = 0  # The call number from which nothing is refused.
     operation_error: str = ""
     slow: int = 0
     page: int = 500
@@ -86,6 +87,8 @@ class ApiDouble:
     ) -> None:
         self.calls.append((method, url))
         self.headers.append(headers)
+        if len(self.calls) == self.recover:
+            self.refuse.clear()
         if method in self.refuse:
             status, reason = self.refuse[method]
             self._set(status, {"error": {"errors": [{"reason": reason}]}})
@@ -183,6 +186,27 @@ def test_list_reads_every_page() -> None:
         double.instances[session] = {"name": f"vm-{session[0]}", "labels": labels}
     rows = compute(double).list(PROJECT, ZONE)
     assert [row["name"] for row in rows] == ["vm-a", "vm-b"]
+
+
+# COMPUTE-6
+def test_reads_survive_a_short_outage_but_a_create_is_sent_once() -> None:
+    clock = Clock()
+    double = ApiDouble()
+    double.refuse["GET"] = (503, "backendError")
+    api = compute(double, clock)
+    with pytest.raises(ApiError, match="503"):
+        api.list(PROJECT, ZONE)
+    assert 20 <= clock.now < 40 and len(double.calls) > 2
+    double.recover = len(double.calls) + 2
+    assert api.list(PROJECT, ZONE) == []
+
+    double = ApiDouble(refuse={"GET": (403, "forbidden"), "POST": (503, "x")})
+    api = compute(double)
+    with pytest.raises(ApiError, match="403"):
+        api.list(PROJECT, ZONE)
+    with pytest.raises(AmbiguousCreate):
+        api.insert(PROJECT, ZONE, NAME, {"name": NAME})
+    assert [method for method, _ in double.calls] == ["GET", "POST"]
 
 
 # COMPUTE-6

@@ -1060,6 +1060,35 @@ def test_probe_reports_open_and_blocked_tcp() -> None:
 
 
 # CLOUD-10
+def test_core_controls_every_outside_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The other targets are on the core. The firewall comparison covers them."""
+
+    def opened(*_: object) -> str:
+        return "open"
+
+    for name in ("tcp", "dns", "lookup"):
+        monkeypatch.setattr(WORKER, name, opened)
+    assert set(BLOCKED) - set(WORKER.outside()) == {
+        "core_ssh",
+        "core_owner",
+        "core_dns",
+    }
+
+
+# CLOUD-9
+@pytest.mark.parametrize(
+    "step", ["instances list", "forwarding-rules list", "addresses list"]
+)
+def test_public_checks_survive_a_failed_lookup(step: str) -> None:
+    double = cloud()
+    target = site(double)
+    target.project(create=True, billing=None)
+    double.fail[step] = "503"
+    double.recover = double.clock.now + 25
+    target.public_checks()
+
+
+# CLOUD-10
 def test_probe_covers_every_blocked_target(monkeypatch: pytest.MonkeyPatch) -> None:
     def blocked(*_: object) -> str:
         return "blocked"

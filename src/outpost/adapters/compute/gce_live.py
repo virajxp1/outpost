@@ -9,9 +9,11 @@ from urllib.parse import quote, urlencode
 
 from outpost.adapters.compute.gce import AmbiguousCreate, GceError
 from outpost.kernel.compute import Machine
+from outpost.kernel.retry import persist
 
 HOST = "compute.googleapis.com"
 OPERATION_SECONDS = 180
+READ_SECONDS = 20
 _LIMIT = 16 << 20
 _MAX_PAGES = 100
 
@@ -82,6 +84,25 @@ class ComputeApi:
         self._pause = pause
 
     def _call(
+        self, method: str, path: str, body: Mapping[str, object] | None = None
+    ) -> dict[str, object]:
+        """Repeat a read. A repeated create or delete could act twice."""
+        return persist(
+            lambda: self._send(method, path, body),
+            seconds=READ_SECONDS if method == "GET" else 0,
+            every=5,
+            passing=lambda error: (
+                method == "GET"
+                and (
+                    isinstance(error, OSError)
+                    or (isinstance(error, ApiError) and error.status >= 500)
+                )
+            ),
+            clock=self._clock,
+            pause=self._pause,
+        )
+
+    def _send(
         self, method: str, path: str, body: Mapping[str, object] | None = None
     ) -> dict[str, object]:
         headers = {

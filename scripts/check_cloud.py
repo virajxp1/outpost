@@ -41,6 +41,7 @@ from outpost.kernel.compute import (
     WORKER_TAG,
     ComputeError,
 )
+from outpost.kernel.retry import persist
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE, BUILDER, DATA = "outpost-core", "outpost-builder", "outpost-core-data"
@@ -127,14 +128,14 @@ class Gcloud:
 
     def retry(self, action, seconds=120):
         """New APIs, accounts and permissions take a while to become visible."""
-        deadline = self.clock() + seconds
-        while True:
-            try:
-                return action()
-            except CloudError:
-                if self.clock() >= deadline:
-                    raise
-                self.pause(10)
+        return persist(
+            action,
+            seconds=seconds,
+            every=10,
+            passing=lambda error: isinstance(error, CloudError),
+            clock=self.clock,
+            pause=self.pause,
+        )
 
 
 def _base(value):
@@ -606,11 +607,15 @@ class Site:
 
     def public_checks(self):
         """No address outside the project's own ranges may lead to a VM."""
-        for row in KINDS[0].rows(self.cloud):
+        vms, addresses, forwards = (
+            self.cloud.retry(lambda kind=kind: kind.rows(self.cloud), 60)
+            for kind in (KINDS[0], *WATCHED[1:])
+        )
+        for row in vms:
             for interface in row["networkInterfaces"]:
                 assert not interface.get("accessConfigs"), "a VM has a public address"
-        assert not WATCHED[2].rows(self.cloud), "a forwarding rule exists"
-        for row in WATCHED[1].rows(self.cloud):
+        assert not forwards, "a forwarding rule exists"
+        for row in addresses:
             assert row.get("purpose") == "NAT_AUTO", "a public address is reserved"
         print("PASS no public address or forwarding rule leads to a VM", flush=True)
 

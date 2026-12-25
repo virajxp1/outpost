@@ -5,6 +5,8 @@ from collections.abc import Callable
 from http.client import HTTPConnection, HTTPException
 from time import monotonic, sleep
 
+from outpost.kernel.retry import persist
+
 ADDRESS = "169.254.169.254"
 _ROOT = "/computeMetadata/v1/instance/"
 _LIMIT = 64 << 10
@@ -42,14 +44,14 @@ def patient(
     """The server can refuse calls for a while, during boot or maintenance."""
 
     def attempt(path: str, **options: object) -> bytes:
-        deadline = clock() + seconds
-        while True:
-            try:
-                return action(path, **options)
-            except OSError:
-                if clock() >= deadline:
-                    raise
-                pause(2)
+        return persist(
+            lambda: action(path, **options),
+            seconds=seconds,
+            every=2,
+            passing=lambda error: isinstance(error, OSError),
+            clock=clock,
+            pause=pause,
+        )
 
     return attempt
 

@@ -55,6 +55,7 @@ def outside():
     return {
         "internet": tcp("1.1.1.1", 443),
         "public_dns": dns("8.8.8.8"),
+        "google_api": tcp("199.36.153.8", 443),  # private.googleapis.com
         "metadata": tcp(ADDRESS, 80),
         "metadata_dns": dns(ADDRESS),
         "name_lookup": lookup("github.com"),
@@ -62,9 +63,9 @@ def outside():
 
 
 def probe(job):
+    """Little listens on the core's other ports, so check_rules covers those."""
     return outside() | {
         "gateway": tcp(job.address, job.port),
-        "google_api": tcp("199.36.153.8", 443),  # private.googleapis.com
         "core_ssh": tcp(job.address, 22),
         "core_owner": tcp(job.address, OWNER_PORT),
         "core_dns": dns(job.address),
