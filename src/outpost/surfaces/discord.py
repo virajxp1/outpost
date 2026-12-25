@@ -132,6 +132,7 @@ class Discord:
         self.missing: set[int] = set()
         self.marker = uuid4().hex[:25]  # Discord's nonce limit.
         self.stop = Event()
+        self.denied = False
         self.finished: set[str] = set()
 
     def run(self, stop: Event) -> None:
@@ -200,9 +201,9 @@ class Discord:
                 try:
                     if message.id not in self.finished and self._handle(message):
                         self.finished.add(message.id)
-                except Denied:
-                    raise
                 except OSError as error:
+                    # Cancellations need no Discord access, so finish them first.
+                    self.denied = isinstance(error, Denied)
                     failure = error
                 after = int(message.id)
             if failure is None:
@@ -252,6 +253,8 @@ class Discord:
         return True
 
     def _write(self, method: str, path: str, **body: object) -> str:
+        if self.denied:
+            raise Denied("Discord authorization denied")
         body["allowed_mentions"] = {"parse": []}
         try:
             receipt = Written.model_validate(self.call(method, path, body))
@@ -273,7 +276,13 @@ class Discord:
         prefix = f"{self.prefix}{start}:"
         if self.engine.inbox.routes(prefix):
             return
-        request = self.template.model_copy(update={"prompt": prompt})
+        try:
+            request = TaskRequest.model_validate(
+                self.template.model_copy(update={"prompt": prompt})
+            )
+        except ValueError:
+            logging.warning("Discord message %s is not a valid command", start)
+            return
         receipt = self._write(
             "POST",
             self.path,

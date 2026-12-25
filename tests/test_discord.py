@@ -350,9 +350,11 @@ def test_ignored_commands_are_logged(
         event("!start " + "secret" * 300, mid="34"),
         dict(event(mid="35"), edited_timestamp="now"),
         event("!start other", author="12", mid="36"),
+        event("!start \ud83d", mid="37"),
     ]
     engine = TaskEngine(tmp_path / "db")
-    assert Discord(engine, "11", "22", REPO, feed.call).poll(30) == 36
+    assert Discord(engine, "11", "22", REPO, feed.call).poll(30) == 37
+    assert not feed.sent and "37 is not a valid" in caplog.text
     assert "33 has no text. Check Message Content Intent" in caplog.text
     assert "34 is not a valid" in caplog.text and "35 is not a valid" in caplog.text
     assert "36" not in caplog.text and "secret" not in caplog.text
@@ -509,6 +511,33 @@ def test_cancel_during_outage(tmp_path: Path) -> None:
     feed.fail = False
     assert bot.poll(33) == 36
     assert engine.get(2).state == State.CANCELLED
+
+
+# DISCORD-2 DISCORD-4
+def test_cancel_after_denied_start(tmp_path: Path) -> None:
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    bot = Discord(engine, "11", "22", REPO, feed.call)
+    feed.messages = [event()]
+    bot.poll(30)
+    feed.messages = [
+        event(mid="34"),
+        event("!cancel 33", mid="35"),
+        event(mid="36"),
+    ]
+    writes: list[str] = []
+
+    def denied(method: str, path: str, body: dict[str, object]) -> object:
+        if method == "GET":
+            return feed.messages
+        writes.append(method)
+        raise discord.Denied
+
+    bot.call = denied
+    with pytest.raises(discord.Denied):
+        bot.poll(33)
+    assert engine.get(1).state == State.CANCELLED
+    assert writes == ["POST"]
 
 
 # DISCORD-2
