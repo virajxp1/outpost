@@ -366,7 +366,14 @@ def test_assignment_cannot_be_rewritten(tmp_path: Path, clock: Clock) -> None:
     engine, _, _ = running(path, clock, "a" * 40)
     assigned = engine.assignment(1)
     with closing(sqlite3.connect(path)) as db:
-        for column in ("session_id", "base", "request_json"):
+        for column in (
+            "session_id",
+            "base",
+            "request_json",
+            "parent_number",
+            "root_number",
+            "expected_draft",
+        ):
             with pytest.raises(sqlite3.IntegrityError, match="immutable"):
                 db.execute(f"UPDATE task SET {column} = ?", ("f" * 40,))
     assert assigned and engine.assignment(1) == assigned

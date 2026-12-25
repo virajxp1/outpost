@@ -27,11 +27,15 @@ class Assignment:
     session_id: str
     repository: str
     base: str
+    root_number: int | None = None
 
     @property
     def root(self) -> int:
-        # Every admitted task starts its own branch. No continuation yet.
-        return self.number
+        return self.root_number or self.number
+
+    @property
+    def continued(self) -> bool:
+        return self.root != self.number
 
     @property
     def ref(self) -> str:
@@ -59,7 +63,13 @@ class Work:
 def assignment(task: Task) -> Assignment | None:
     if not task.base or not task.session_id:
         return None
-    return Assignment(task.number, task.session_id, task.request.repository, task.base)
+    return Assignment(
+        task.number,
+        task.session_id,
+        task.request.repository,
+        task.base,
+        task.root_number,
+    )
 
 
 def stage(

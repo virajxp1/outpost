@@ -24,10 +24,12 @@ from outpost.worker.tools import TOOLS, instructions, live_chat
 type Send = Callable[[str, bytes], bytes]
 
 
-def execute(send: Send, base: str, edited: str, answer: bytes) -> tuple[Any, Any]:
+def execute(
+    send: Send, base: str, edited: str, answer: bytes, continued: bool = False
+) -> tuple[Any, Any]:
     launch = MagicMock()
     worker = launch.return_value.__enter__.return_value
-    worker.run.side_effect = [b"RED", answer, b"PASS"]
+    worker.run.side_effect = [b"RAN" if continued else b"RED", answer, b"PASS"]
     with patch.object(main, "server") as server:
         agent = server.return_value.__enter__.return_value
         agent.exited.return_value = False
@@ -39,6 +41,7 @@ def execute(send: Send, base: str, edited: str, answer: bytes) -> tuple[Any, Any
             launch=launch,
             activity=lambda: None,
             live_model="vendor/model",
+            continued=continued,
         )
     server.assert_called_once_with(worker, ("README.md", "lib/add.sh"))
     return agent, worker
@@ -195,6 +198,40 @@ def test_failing_test_may_print(tmp_path: Path, code: int, red: bytes) -> None:
         ["sh", "-c", main.FAILS], cwd=tmp_path, capture_output=True, check=False
     )
     assert result.returncode == 0 and result.stdout == red
+
+
+# WORKER-4
+@pytest.mark.parametrize(("code", "ran"), [(1, b"RAN"), (0, b"RAN"), (2, b"")])
+def test_continuation_may_start_passing(tmp_path: Path, code: int, ran: bytes) -> None:
+    (tmp_path / "test.sh").write_text(f"echo expected 4, got 2\nexit {code}\n")
+    result = subprocess.run(
+        ["sh", "-c", main.RUNS], cwd=tmp_path, capture_output=True, check=False
+    )
+    assert result.returncode == 0 and result.stdout == ran
+
+
+# WORKER-4 CONT-1
+def test_continue_from_accepted_result(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    base, bundle = commit(source, FILES)
+    uploads: dict[str, bytes] = {}
+
+    def send(action: str, body: bytes) -> bytes:
+        uploads[action] = body
+        return b'{"text":"reply"}' if action == "model" else bundle
+
+    def tip() -> str:
+        git(source, "bundle", "unbundle", "-", data=uploads["result"])
+        return uploads["result"].splitlines()[1].split()[0].decode()
+
+    execute(send, base, "lib/add.sh", FIXED)
+    first = tip()
+    git(source, "update-ref", "refs/heads/base", first)
+    bundle = git(source, "bundle", "create", "--version=2", "-", "refs/heads/base")
+    execute(send, first, "README.md", b"Adds.\n", continued=True)
+    second = tip()
+    assert git(source, "rev-parse", f"{second}^").decode().strip() == first
+    assert git(source, "show", f"{second}:lib/add.sh") == FIXED
 
 
 # WORKER-8

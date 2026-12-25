@@ -446,7 +446,7 @@ def test_published_ledger(job: Job, clock: Clock) -> None:
     clock.now = 60
     runner.tick()
     assert engine.get(1).recovered
-    assert engine.published(REPO) == {REF: example_bundle()[1]}
+    assert engine.published(REPO) == {REF: (example_bundle()[1],)}
     assert engine.published("tester/other") == {}
 
 

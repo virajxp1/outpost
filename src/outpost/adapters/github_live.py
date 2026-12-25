@@ -504,7 +504,8 @@ class _Transport:
             or target.ref == "refs/heads/" + target.default
             or not previous
             or self.previous_key != (target.repository, target.ref)
-            or previous.pulls
+            or previous.pulls != ((target.draft,) if target.draft else ())
+            or (target.draft is not None and bundle is None)
             or previous != self.snapshot(token, target.repository, target.ref)
         ):
             raise OSError("Publication changed")

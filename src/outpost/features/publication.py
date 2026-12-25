@@ -1,7 +1,7 @@
 """Runner hooks for conditional branch delivery and verified draft publication."""
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from outpost.adapters.git import BundleError, GitUnavailable
 from outpost.adapters.github import (
@@ -13,12 +13,13 @@ from outpost.adapters.github import (
     Target,
     TransportFault,
 )
+from outpost.db.queue import Task
 from outpost.features.ancestry import verify
 from outpost.features.handoff import Work
 from outpost.features.installation import Installation, InstallationHalted
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.tasks import TaskEngine
-from outpost.kernel.tasks import State
+from outpost.kernel.tasks import FINAL, State, TaskConflict
 
 # With the retry schedule this spans about 8.5 minutes, so a short outage that
 # surfaces as an unexpected type does not fail accepted work.
@@ -31,6 +32,47 @@ class Publisher:
     engine: TaskEngine
     policy: RepositoryPolicy
     installation: Installation
+
+    def continuation_base(self, number: int) -> tuple[str, str | None]:
+        """Return the verified tip and draft. Explain a refusal to the owner."""
+        task = self.engine.get(number)
+        work = self._finished_work(task)
+        try:
+            with self.installation.access() as app:
+                target, pulls = self._read(app, work, final=True)
+        except (InspectionUnavailable, TransportFault):
+            raise OSError("Inspection unavailable") from None
+        except RepositoryDenied as error:
+            raise TaskConflict(str(error)) from None
+        if target.head is None:
+            raise TaskConflict("Branch does not exist. Submit a new task.")
+        if task.parent_number and target.head == work.assignment.base:
+            raise _unpublished(task)
+        if target.head != work.tip:
+            raise TaskConflict("Branch is not at this task's accepted result")
+        # A failed delivery may have opened its draft without recording it.
+        recorded = task.draft_url or task.expected_draft
+        try:
+            draft = _url(target, pulls) if pulls else None
+            if recorded and draft != recorded:
+                raise RepositoryDenied("Conflicting draft")
+        except RepositoryDenied:
+            raise TaskConflict("Draft does not match the one from this task") from None
+        return work.tip, draft
+
+    def _finished_work(self, task: Task) -> Work:
+        recovering = task.state in (State.LOST, State.EXPIRED) and not task.recovered
+        if task.state not in FINAL or recovering:
+            raise TaskConflict(f"Task {task.number} is not finished. Try again later.")
+        work = None
+        # A failed delivery may still have pushed the accepted result.
+        if task.state in (State.SUCCEEDED, State.FAILED):
+            work = self.engine.accepted_work(task.number)
+        elif task.recovery_digest:
+            work = self.engine.checkpoint(task.number)
+        if not work:
+            raise _unpublished(task)
+        return work
 
     def publish(self, work: Work) -> str | None:
         """Runner commits the outcome through finish_publication."""
@@ -98,8 +140,8 @@ class Publisher:
         retries.clear(number)
         return url
 
-    def _observe(
-        self, app: GitHubApp, work: Work, final: bool
+    def _read(
+        self, app: GitHubApp, work: Work, *, final: bool
     ) -> tuple[Target, tuple[Pull, ...]]:
         job = work.assignment
         base, head, pulls = self.policy.publication_head(
@@ -109,21 +151,43 @@ class Publisher:
             final=final,
             published=self.engine.published(job.repository),
         )
-        if base.sha != job.base:
-            raise RepositoryDenied("Default branch conflict")
+        if base.sha != self.engine.get(job.root).base:
+            raise RepositoryDenied("Default branch moved since the original task")
         target = Target(job.repository, base.branch, base.sha, job.ref, head, work.tip)
+        return target, pulls
+
+    def _observe(
+        self, app: GitHubApp, work: Work, final: bool
+    ) -> tuple[Target, tuple[Pull, ...]]:
+        target, pulls = self._read(app, work, final=final)
+        job, head = work.assignment, target.head
+        if job.continued:
+            if head not in (job.base, work.tip):
+                raise RepositoryDenied("Missing or changed continuation branch")
+            draft = self.engine.get(job.number).expected_draft
+            if draft:
+                if (
+                    pulls
+                    and {head, pulls[0].tip} == {job.base, work.tip}
+                    and _same_draft(replace(target, tip=pulls[0].tip), pulls, draft)
+                ):
+                    # After a push, either GitHub listing can lag the other.
+                    raise OSError("Branch and draft not yet consistent")
+                if not _same_draft(replace(target, tip=head), pulls, draft):
+                    raise RepositoryDenied("Conflicting continuation draft")
+                target = replace(target, draft=pulls[0])
         return target, pulls
 
     def _deliver(self, app: GitHubApp, work: Work, *, final: bool) -> str | None:
         target, pulls = self._observe(app, work, final)
         verify(work, target.head)
         if target.head != work.tip:
-            if pulls:
+            if pulls and not target.draft:
                 raise RepositoryDenied("Conflicting pull")
             app.apply(target, work.data)
             target, pulls = self._confirm(app, target, work, final)
         if not final:
-            if pulls:
+            if pulls and not target.draft:
                 raise RepositoryDenied("Unexpected pull for checkpoint")
             return None
         if not pulls:
@@ -148,6 +212,19 @@ def _report(number: int, error: RepositoryDenied | BundleError) -> None:
     """Refusal reasons are fixed core text, never transport or worker output."""
     level = logging.CRITICAL if isinstance(error, InstallationStop) else logging.ERROR
     _log.log(level, "Publication refused for task %d: %s", number, error)
+
+
+def _unpublished(task: Task) -> TaskConflict:
+    if parent := task.parent_number:
+        return TaskConflict(f"Nothing published. Continue task {parent} instead.")
+    return TaskConflict("No published branch. Submit a new task.")
+
+
+def _same_draft(target: Target, pulls: tuple[Pull, ...], draft: str | None) -> bool:
+    try:
+        return (_url(target, pulls) if pulls else None) == draft
+    except RepositoryDenied:
+        return False
 
 
 def _url(target: Target, pulls: tuple[Pull, ...]) -> str:

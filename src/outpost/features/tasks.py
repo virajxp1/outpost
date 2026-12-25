@@ -198,6 +198,10 @@ def _on_day(at: float) -> ColumnElement[bool]:
     return col(Reservation.day) == _day(at)
 
 
+def _day_spent(db: Session, budget: int, now: float) -> bool:
+    return _total_cents(db, _on_day(now)) >= budget
+
+
 def _daily_budget(db: Session) -> int | None:
     """Read inside each transaction so every process sees the owner's change."""
     return db.connection().exec_driver_sql("SELECT daily_cents FROM budget").scalar()
@@ -229,6 +233,21 @@ def _reserve(
     return reservation.id
 
 
+def _require_latest(db: Session, root: int, number: int) -> None:
+    """Refuse while a later attempt may still move, or has moved, the branch."""
+    later = db.exec(
+        select(Task)
+        .where(Task.root_number == root, col(Task.number) > number)
+        .order_by(col(Task.number).desc())
+    )
+    for task in later:
+        unpublished = task.state in (State.CANCELLED, State.FAILED) or (
+            task.recovered and task.recovery_digest is None
+        )
+        if not unpublished:
+            raise TaskConflict(f"Branch already continued by task {task.number}")
+
+
 def _shipped(db: Session, number: int) -> bool:
     shipping = select(Event).where(
         Event.number == number, Event.state == State.SHIPPING
@@ -244,6 +263,7 @@ class TaskEngine:
         capacity: int | None = None,
         clock: Callable[[], float] = time,
         create: bool = True,
+        continue_base: Callable[[int], tuple[str, str | None]] | None = None,
         admit: Callable[[TaskRequest], str | None] | None = None,
     ) -> None:
         """With create=False, open only an existing Outpost database."""
@@ -252,6 +272,7 @@ class TaskEngine:
         self._capacity = capacity
         self._clock = clock
         self._admit = admit
+        self._continue_base = continue_base
         self.retries = Retries(clock)
         self._block_lock = Lock()
         self._block_depth: dict[int, int] = {}
@@ -267,8 +288,35 @@ class TaskEngine:
     def submit(self, request: TaskRequest, *, origin: str = "local") -> Task:
         return self._submit(request, probe=False, origin=origin)
 
+    def continue_task(
+        self, number: int, request: TaskRequest, *, context: str, origin: str = "local"
+    ) -> Task:
+        parent = self.get(number)
+        request = TaskRequest.model_validate(request)
+        if parent.request.repository != request.repository or not context.strip():
+            raise TaskConflict("Require matching repository and approved context")
+        if not self._continue_base:
+            raise TaskConflict("Cannot verify branch")
+        _, draft = self._continue_base(number)
+        combined = TaskRequest.model_validate(
+            {
+                **request.model_dump(),
+                "prompt": f"Owner-approved context:\n{context}\n\n"
+                f"New request:\n{request.prompt}",
+            }
+        )
+        return self._submit(
+            combined, probe=False, origin=origin, parent_number=number, draft=draft
+        )
+
     def _submit(
-        self, request: TaskRequest, *, probe: bool, origin: str | None = None
+        self,
+        request: TaskRequest,
+        *,
+        probe: bool,
+        origin: str | None = None,
+        parent_number: int | None = None,
+        draft: str | None = None,
     ) -> Task:
         request = TaskRequest.model_validate(request)
         with self._queue.write() as db:
@@ -278,6 +326,15 @@ class TaskEngine:
                 state=State.QUEUED,
                 probe=probe,
             )
+            if parent_number is not None:
+                parent = _get(db, parent_number)
+                if _day_spent(db, _daily_budget(db) or 0, self._clock()):
+                    raise TaskConflict("No daily budget remaining")
+                root = parent.root_number or parent.number
+                _require_latest(db, root, parent.number)
+                task.parent_number = parent.number
+                task.root_number = root
+                task.expected_draft = draft
             db.add(task)
             db.flush()
             db.add(Event(number=task.number, state=task.state, at=self._clock()))
@@ -327,10 +384,7 @@ class TaskEngine:
         occupied = col(Task.state).in_(ACTIVE_STATES)
         occupied |= col(Task.managed) & ~col(Task.cleaned)
         active = select(func.count()).select_from(Task).where(occupied)
-        if (
-            db.exec(active).one() >= self._capacity
-            or _total_cents(db, _on_day(now)) >= budget
-        ):
+        if db.exec(active).one() >= self._capacity or _day_spent(db, budget, now):
             return None
         return db.exec(
             select(Task)
@@ -338,6 +392,17 @@ class TaskEngine:
             .order_by(col(Task.number))
             .limit(1)
         ).first()
+
+    def _resolve_base(self, candidate: Task) -> str | None:
+        if candidate.parent_number:
+            if not self._continue_base:
+                return None
+            base, draft = self._continue_base(candidate.parent_number)
+            if draft != candidate.expected_draft:
+                raise TaskConflict("Draft changed since the request")
+            return base
+        assert self._admit
+        return self._admit(candidate.request)
 
     def claim(
         self,
@@ -360,10 +425,14 @@ class TaskEngine:
             return None
         try:
             with self.blocking():
-                base = self._admit(candidate.request)
+                base = self._resolve_base(candidate)
         except OSError:
             self.retries.failed(candidate.number)
             raise
+        except TaskConflict as error:
+            self.retries.failed(candidate.number)
+            _log.warning("Task %d is waiting: %s", candidate.number, error)
+            return None
         self.retries.clear(candidate.number)
         if type(base) is not str or not SHA1_ID.fullmatch(base):
             return None
@@ -971,23 +1040,30 @@ class TaskEngine:
                 and self._work(db, task, final=True) is not None
             ]
 
-    def published(self, repository: str) -> dict[str, str]:
-        """Map each ref the core may have pushed to the only tip it would push.
+    def published(self, repository: str) -> dict[str, tuple[str, ...]]:
+        """Map each ref to the tips the core may have pushed there.
+
+        A continuation keeps its parent's tip too, because its push may be
+        pending or refused and a GitHub listing can lag behind it.
 
         A result becomes eligible in the transaction that enters SHIPPING and
         a checkpoint once recovery pins it, both before any remote write.
         """
         with Session(self._queue.engine) as db:
             rows = db.exec(
-                select(Task, Artifact).where(
+                select(Task, Artifact)
+                .where(
                     Artifact.number == Task.number,
                     ~col(Task.probe),
                     col(Artifact.final)
                     | (col(Artifact.digest) == col(Task.recovery_digest)),
                 )
+                .order_by(col(Task.number))
             ).all()
             return {
-                assigned.ref: artifact.tip
+                assigned.ref: (assigned.base, artifact.tip)
+                if task.parent_number
+                else (artifact.tip,)
                 for task, artifact in rows
                 if (assigned := handoff.assignment(task)) is not None
                 and assigned.repository == repository

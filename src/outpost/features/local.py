@@ -66,6 +66,7 @@ class LocalCompute:
             base=assignment.base,
             prompt=request.prompt,
             live_model=self._live_model,
+            continued=assignment.continued,
         )
         scratch = _scratch(assignment.session_id)
         scratch.mkdir(mode=0o700)

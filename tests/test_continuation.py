@@ -1,0 +1,560 @@
+"""CONT-1 CONT-2 PUB-8. Real Git histories and private queue, offline transport."""
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from dataclasses import replace
+from io import BytesIO
+from pathlib import Path
+from typing import cast
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+from support import Clock, accept, example_bundle
+from test_bundles import bundle, commit, git
+from test_core_api import TASK, wired
+from test_publication import REF, REPO, Backend, Remote
+from test_repositories import BRANCH, POLICY
+from test_runner import Fake, save_checkpoint
+
+from outpost.adapters.github import Target
+from outpost.app import Core
+from outpost.features.runner import Runner
+from outpost.features.tasks import SessionDenied, TaskEngine
+from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
+
+pytestmark = pytest.mark.usefixtures("validation_cli")
+
+
+def request(n: int) -> TaskRequest:
+    return TaskRequest(
+        repository=REPO,
+        prompt=f"change {n}",
+        budget_cents=n + 5,
+        time_limit_seconds=n * 60,
+    )
+
+
+class Review(Remote):
+    lag = False
+
+    def fetch(self, token: SecretStr, repository: str, branch: str) -> bytes:
+        self.authenticate(token, repository, "fetch")
+        assert branch == "outpost/1"
+        return example_bundle()[2].replace(b"refs/heads/result", REF.encode(), 1)
+
+    def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
+        if not self.pulls:
+            return super().apply(token, target, bundle)
+        assert bundle and target.head == self.refs()[REF]["sha"]
+        assert target.ref == REF and target.head == self.pulls[0].tip
+        self.move(target.tip)
+        if not self.lag:
+            self.pulls[0] = replace(self.pulls[0], tip=target.tip)
+        self.writes.append("push")
+
+
+def opened(path: Path, clock: Clock, remote: Remote) -> TaskEngine:
+    def check(number: int) -> tuple[str, str | None]:
+        return Backend(engine, remote, path).publisher.continuation_base(number)
+
+    engine = TaskEngine(
+        path / "db",
+        capacity=1,
+        clock=clock,
+        admit=lambda _: remote.base,
+        continue_base=check,
+    )
+    if engine.daily_budget() is None:
+        engine.set_daily_budget(20)
+    return engine
+
+
+def test_chain(tmp_path: Path, clock: Clock) -> None:
+    remote = Review()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "result")
+    git(repo, "bundle", "unbundle", "-", data=example_bundle()[2])
+    sessions: set[str] = set()
+    deliveries: set[str] = set()
+    old = ""
+    for n in (1, 2, 3):
+        engine = opened(tmp_path, clock, remote)
+        if n == 1:
+            engine.submit(request(n))
+            data = example_bundle()[2]
+            git(repo, "reset", "--hard", example_bundle()[1])
+        else:
+            engine.continue_task(n - 1, request(n), context="private note")
+            engine = opened(tmp_path, clock, remote)
+            assert "private note" in engine.get(n).request.prompt
+            assert "private note" not in repr(engine.get(n))
+            commit(repo, f"file{n}")
+            data = bundle(repo)
+        task = engine.claim()
+        assert task and task.session_id and task.number == n
+        assert task.request.budget_cents == 5 + n
+        assigned = engine.assignment(n)
+        assert assigned and assigned.ref == REF
+        if n > 1:
+            assert assigned.base == remote.pulls[0].tip
+            with pytest.raises(SessionDenied):
+                engine.check_worker(n, task.session_id, old)
+        sid = task.session_id
+        sessions.add(sid)
+        engine.signal(n, sid, Signal.READY)
+        old = engine.issue_token(n, sid).get_secret_value()
+        charge = engine.reserve(n, sid, n)
+        assert charge
+        engine.settle(charge, n)
+        engine.accept_work(n, sid, old, BytesIO(data), max_bytes=65536, max_commits=1)
+        work = engine.accepted_work(n)
+        assert work
+        url = deliver(engine, remote, tmp_path, n)
+        assert url == f"https://github.com/{REPO}/pull/8"
+        engine.finish_publication(n, url)
+        item = engine.inbox.pending(n, "local")
+        assert item and engine.inbox.ack(n, "local", item["id"])
+        deliveries.add(item["id"])
+    assert len(deliveries) == len(sessions) == 3
+    assert engine.spent_today() == 6 and [engine.spent(i) for i in (1, 2, 3)] == [
+        1,
+        2,
+        3,
+    ]
+    assert remote.writes == ["push", "draft", "push", "push"]
+    assert remote.snapshots()[-1]["tip"] == remote.base
+    check_refusals(engine, remote)
+
+
+def check_refusals(engine: TaskEngine, remote: Remote) -> None:
+    engine.set_daily_budget(6)
+    with pytest.raises(TaskConflict, match="daily"):
+        engine.continue_task(3, request(4), context="note")
+    engine.set_daily_budget(20)
+    tip = remote.pulls[0].tip
+    del remote.refs()[REF]
+    for missing in (True, False):
+        if not missing:
+            remote.move("d" * 40)
+        reason = "Branch does not exist" if missing else "Branch is not at"
+        with pytest.raises(TaskConflict, match=reason):
+            engine.continue_task(3, request(4), context="note")
+        assert engine.last_number() == 3
+    remote.move(tip)
+
+    def attempt(_: int) -> bool:
+        try:
+            engine.continue_task(3, request(4), context="note")
+            return True
+        except TaskConflict:
+            return False
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(pool.map(attempt, range(2))) == 1
+    remote.fault = RuntimeError("private")
+    with pytest.raises(OSError):
+        engine.claim()
+    remote.fault = None
+    engine.retries.clear(4)
+    remote.move("e" * 40)
+    assert engine.claim() is None
+    assert engine.get(4).state == State.QUEUED
+    engine.cancel(4)
+    remote.move(tip)
+    assert engine.continue_task(3, request(5), context="note").number == 5
+
+
+# CONT-3
+def test_owner(tmp_path: Path) -> None:
+    remote = Review()
+    core, backend, owner = wired(tmp_path / "db", remote)
+    engine = core.runner.engine
+    owner.post("/tasks", json=TASK)
+    path = "/tasks/1/continue"
+    body = dict(TASK, context="approved")
+    assert TestClient(core.owner).post(path, json=body).status_code == 401
+    assert TestClient(core.worker).post(path, json=body).status_code == 404
+    assert owner.post(path, json=body).status_code == 409
+    core.runner.tick()
+    engine.extend(1, 30)
+    accept(engine, 1, *backend.ready(engine))
+    core.runner.tick()
+    assert owner.post(path, json=dict(body, origin="local")).status_code == 422
+    body["time_limit_seconds"] = 85
+    assert owner.post(path, json=body).json() == {"number": 2}
+    assert engine.get(2).origin == "owner"
+    core.runner.tick()
+    assert engine.get(1).extra_seconds == 30
+    child = engine.get(2)
+    assert child.extra_seconds == 0 and child.request.time_limit_seconds == 85
+    job, secret = backend.launches[1]
+    worker = TestClient(core.worker)
+    worker.headers["Authorization"] = "Bearer " + secret.get_secret_value()
+    url = f"/tasks/2/{job.session_id}/base"
+    assert worker.get(url).content.startswith(
+        f"# v2 git bundle\n{job.base} refs/heads/base".encode()
+    )
+    remote.move("e" * 40)
+    assert worker.get(url).status_code == 403
+
+
+# PUB-8
+def deliver(engine: TaskEngine, remote: Review, path: Path, n: int) -> str | None:
+    work = engine.accepted_work(n)
+    assert work
+    publisher = Backend(engine, remote, path).publisher
+    if n > 1:
+        # Other tasks can still be admitted before the push.
+        POLICY.check(remote.app(), POLICY.owner, REPO, engine.published(REPO))
+        tip = remote.pulls[0].tip
+        del remote.refs()[REF]
+        assert publisher.publish(work) is None
+        remote.move("e" * 40)
+        assert publisher.publish(work) is None
+        remote.move(tip)
+        pull = remote.pulls[0]
+        remote.pulls[0] = replace(pull, number=99)
+        assert publisher.publish(work) is None
+        remote.pulls[0] = pull
+    url = publisher.publish(work)
+    assert publisher.publish(work) == url
+    return url
+
+
+# CONT-2 PUB-8
+def test_parent_finishes_during_submission(tmp_path: Path) -> None:
+    from test_core_api import shipping
+
+    remote = Review()
+    core, _ = shipping(tmp_path / "db", remote)
+    runner = core.runner
+    assert runner.engine.get(1).state == State.SHIPPING
+
+    def verify(number: int) -> tuple[str, str | None]:
+        runner.tick()
+        return core.publisher.continuation_base(number)
+
+    owner = TaskEngine(tmp_path / "db", continue_base=verify)
+    child = owner.continue_task(1, request(2), context="summary")
+    assert child.expected_draft and child.expected_draft == owner.get(1).draft_url
+
+
+def finished(path: Path) -> tuple[Core, Fake, TestClient, Review]:
+    """Publish task 1 so the owner can continue it."""
+    remote = Review()
+    core, backend, owner = wired(path / "db", remote)
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    core.runner.tick()
+    accept(core.runner.engine, 1, *backend.ready(core.runner.engine))
+    core.runner.tick()
+    assert core.runner.engine.get(1).state == State.SUCCEEDED
+    return core, backend, owner, remote
+
+
+def follow_up(path: Path) -> bytes:
+    """One commit on top of the published result of task 1."""
+    repo = path / "next"
+    repo.mkdir()
+    git(repo, "init", "-b", "result")
+    git(repo, "bundle", "unbundle", "-", data=example_bundle()[2])
+    git(repo, "reset", "--hard", example_bundle()[1])
+    commit(repo, "next")
+    return bundle(repo)
+
+
+def ship(core: Core, backend: Fake, data: bytes) -> int:
+    """Launch the queued continuation and accept its result, without a tick."""
+    engine = core.runner.engine
+    core.runner.tick()
+    job, secret = backend.launches[-1]
+    token = secret.get_secret_value()
+    engine.worker_contact(job.number, job.session_id, token, Signal.READY)
+    engine.accept_work(
+        job.number, job.session_id, token, BytesIO(data), max_bytes=65536, max_commits=1
+    )
+    return job.number
+
+
+FOLLOW = dict(TASK, context="approved")
+CONTINUE = "/tasks/1/continue"
+
+
+# CONT-2
+def test_retry_after_unpublished_attempt(tmp_path: Path) -> None:
+    core, backend, owner, remote = finished(tmp_path)
+    engine = core.runner.engine
+
+    def reason(number: int) -> str:
+        reply = owner.post(f"/tasks/{number}/continue", json=FOLLOW)
+        assert reply.status_code == 409
+        return reply.json()["detail"]
+
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 2}
+    refused = owner.post(CONTINUE, json=FOLLOW)
+    assert refused.status_code == 409 and "task 2" in refused.json()["detail"]
+    core.runner.tick()
+    engine.launch_failed(2, backend.launches[-1][0].session_id)
+    assert reason(2) == "Nothing published. Continue task 1 instead."
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
+    # This attempt ships, but its push is refused and the branch stays put.
+    data = follow_up(tmp_path)
+    assert ship(core, backend, data) == 3
+    pull = remote.pulls[0]
+    remote.pulls[0] = replace(pull, draft=False)
+    core.runner.tick()
+    assert engine.get(3).state == State.FAILED
+    remote.pulls[0] = pull
+    assert reason(3) == "Nothing published. Continue task 1 instead."
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 4}
+    core.runner.tick()
+    job, secret = backend.launches[-1]
+    base = TestClient(core.worker).get(
+        f"/tasks/4/{job.session_id}/base",
+        headers={"Authorization": "Bearer " + secret.get_secret_value()},
+    )
+    assert base.status_code == 200 and job.base == example_bundle()[1]
+    assert ship(core, backend, data) == 4
+    core.runner.tick()
+    assert engine.get(4).draft_url == engine.get(1).draft_url
+    stale = owner.post(CONTINUE, json=FOLLOW)
+    assert stale.status_code == 409 and engine.last_number() == 4
+
+
+# CONT-2
+def test_lost_attempt_blocks_until_recovered(tmp_path: Path, clock: Clock) -> None:
+    remote = Review()
+    engine = opened(tmp_path, clock, remote)
+    engine.submit(request(1))
+    runner = Runner(engine, Backend(engine, remote, tmp_path))
+    runner.tick()
+    accept(engine, 1, *cast(Backend, runner.backend).ready(engine))
+    runner.tick()
+    engine.continue_task(1, request(2), context="note")
+    runner.tick()
+    job, secret = cast(Backend, runner.backend).launches[-1]
+    token = secret.get_secret_value()
+    engine.worker_contact(2, job.session_id, token, Signal.READY)
+    engine.save_checkpoint(
+        2,
+        job.session_id,
+        token,
+        BytesIO(follow_up(tmp_path)),
+        max_bytes=65536,
+        max_commits=1,
+    )
+    clock.now = 60
+    engine.sweep()
+    assert engine.get(2).state == State.LOST
+    with pytest.raises(TaskConflict, match="task 2"):
+        engine.continue_task(1, request(3), context="note")
+    runner.tick()
+    assert engine.get(2).recovered and remote.pulls[0].tip == remote.refs()[REF]["sha"]
+    assert len(remote.pulls) == 1
+    child = engine.continue_task(2, request(3), context="note")
+    assert child.expected_draft == engine.get(1).draft_url and child.root_number == 1
+
+
+# CONT-2 TASK-15
+def test_changed_branch_backs_off(
+    tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    remote = Review()
+    engine = opened(tmp_path, clock, remote)
+    engine.submit(request(1))
+    runner = Runner(engine, Backend(engine, remote, tmp_path))
+    runner.tick()
+    accept(engine, 1, *cast(Backend, runner.backend).ready(engine))
+    runner.tick()
+    engine.continue_task(1, request(2), context="note")
+    tip = remote.pulls[0].tip
+    remote.move("e" * 40)
+    for _ in range(3):
+        runner.tick()
+    calls = len(remote.calls)
+    runner.tick()
+    assert len(remote.calls) == calls and engine.get(2).state == State.QUEUED
+    assert "Task 2 is waiting: Branch is not at" in caplog.text
+    remote.move(tip)
+    clock.now += 300
+    runner.tick()
+    assert engine.get(2).state == State.STARTING
+
+
+# PUB-8
+def test_draft_head_lags_push(tmp_path: Path) -> None:
+    core, backend, owner, remote = finished(tmp_path)
+    engine = core.runner.engine
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 201
+    ship(core, backend, follow_up(tmp_path))
+    remote.lag = True
+    core.runner.tick()
+    core.runner.tick()
+    assert engine.get(2).state == State.SHIPPING
+    assert remote.writes == ["push", "draft", "push"]
+    # The branch listing can be the late one instead.
+    tip = str(remote.refs()[REF]["sha"])
+    remote.pulls[0] = replace(remote.pulls[0], tip=tip)
+    remote.move(example_bundle()[1])
+    engine.retries.clear(2)
+    core.runner.tick()
+    assert engine.get(2).state == State.SHIPPING
+    remote.move(tip)
+    engine.retries.clear(2)
+    core.runner.tick()
+    assert engine.get(2).draft_url == engine.get(1).draft_url
+    assert remote.writes == ["push", "draft", "push"]
+
+
+# CONT-2
+def test_refusal_reasons(tmp_path: Path) -> None:
+    core, _, owner, remote = finished(tmp_path)
+    tip = remote.refs().pop(REF)
+
+    def reason() -> str:
+        reply = owner.post(CONTINUE, json=FOLLOW)
+        assert reply.status_code == 409 and core.runner.engine.last_number() == 1
+        return reply.json()["detail"]
+
+    assert "Branch does not exist" in reason()
+    remote.move("e" * 40)
+    assert "Branch is not at this task's accepted result" in reason()
+    remote.move(str(tip["sha"]))
+    draft = remote.pulls[0]
+    for change in (replace(draft, open=False), replace(draft, draft=False)):
+        remote.pulls[0] = change
+        assert "Draft does not match" in reason()
+    remote.pulls[0] = draft
+    default = f"refs/heads/{BRANCH}"
+    saved = deepcopy(remote.evidence)
+    for snapshot in remote.snapshots():
+        snapshot.update(tip="d" * 40, reviewed_revision="d" * 40)
+        cast(dict[str, dict[str, object]], snapshot["refs"])[default]["sha"] = "d" * 40
+    assert "Default branch moved" in reason()
+    remote.evidence = saved
+    reply = owner.post(CONTINUE, json=dict(FOLLOW, context="  "))
+    assert reply.status_code == 422
+    remote.move("e" * 40, "refs/heads/other")
+    assert "handoff drift" in reason()
+    assert reason() == "Installation stopped"
+    assert remote.writes == ["push", "draft"]
+
+
+# PUB-8
+def test_late_branch_listing_after_success(tmp_path: Path) -> None:
+    core, backend, owner, remote = finished(tmp_path)
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 201
+    ship(core, backend, follow_up(tmp_path))
+    core.runner.tick()
+    assert core.runner.engine.get(2).state == State.SUCCEEDED
+    remote.move(example_bundle()[1])
+    # An old listing refuses a continuation but does not stop the installation.
+    assert owner.post("/tasks/2/continue", json=FOLLOW).status_code == 409
+    assert owner.post("/tasks", json=TASK).status_code == 201
+
+
+# CONT-2
+def test_continue_pushed_failure(tmp_path: Path) -> None:
+    core, backend, owner, remote = finished(tmp_path)
+    engine = core.runner.engine
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 201
+    data = follow_up(tmp_path)
+    ship(core, backend, data)
+    remote.lag = True
+    core.runner.tick()
+    # The push landed, then the owner touched the draft before it was confirmed.
+    tip = str(remote.refs()[REF]["sha"])
+    draft = replace(remote.pulls[0], tip=tip)
+    remote.pulls[0] = replace(draft, draft=False)
+    core.runner.tick()
+    assert engine.get(2).state == State.FAILED
+    remote.pulls[0] = draft
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 409
+    assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {"number": 3}
+    core.runner.tick()
+    assert backend.launches[-1][0].base == tip
+    assert engine.get(3).expected_draft == engine.get(1).draft_url
+
+
+# CONT-3
+def test_move_during_transfer_is_no_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, backend, owner, remote = finished(tmp_path)
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 201
+    core.runner.tick()
+    job, secret = backend.launches[-1]
+    fetch = remote.fetch
+
+    def moved(token: SecretStr, repository: str, branch: str) -> bytes:
+        data = fetch(token, repository, branch)
+        return data.replace(job.base.encode(), b"e" * 40, 1)
+
+    monkeypatch.setattr(remote, "fetch", moved)
+    url = f"/tasks/2/{job.session_id}/base"
+    headers = {"Authorization": "Bearer " + secret.get_secret_value()}
+    worker = TestClient(core.worker)
+    assert worker.get(url, headers=headers).status_code == 403
+    monkeypatch.setattr(remote, "fetch", fetch)
+    assert worker.get(url, headers=headers).status_code == 200
+
+
+# PUB-8
+def test_draft_closed_during_push(tmp_path: Path) -> None:
+    core, backend, owner, remote = finished(tmp_path)
+    engine = core.runner.engine
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 201
+    ship(core, backend, follow_up(tmp_path))
+    remote.lag = True
+    core.runner.tick()
+    assert engine.get(2).state == State.SHIPPING
+    # A closed pull keeps its old head, so waiting for it would never end.
+    remote.pulls[0] = replace(remote.pulls[0], open=False)
+    core.runner.tick()
+    assert engine.get(2).state == State.FAILED
+
+
+# CONT-2
+def test_unfinished_parent_asks_to_wait(tmp_path: Path, clock: Clock) -> None:
+    remote = Review()
+    engine = opened(tmp_path, clock, remote)
+    engine.submit(request(2))
+    runner = Runner(engine, Backend(engine, remote, tmp_path))
+    with pytest.raises(TaskConflict, match="not finished"):
+        engine.continue_task(1, request(2), context="note")
+    runner.tick()
+    sid, token = cast(Backend, runner.backend).ready(engine)
+    save_checkpoint(engine, 1, sid, token)
+    clock.now = 60
+    engine.sweep()
+    assert engine.get(1).state == State.LOST
+    with pytest.raises(TaskConflict, match="not finished"):
+        engine.continue_task(1, request(2), context="note")
+    runner.tick()
+    assert engine.continue_task(1, request(2), context="note").expected_draft is None
+
+
+# CONT-2
+def test_continue_root_with_unrecorded_draft(tmp_path: Path) -> None:
+    remote = Review()
+    core, backend, owner = wired(tmp_path / "db", remote)
+    engine = core.runner.engine
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    core.runner.tick()
+    accept(engine, 1, *backend.ready(engine))
+    remote.crash = "draft"
+    with pytest.raises(SystemExit):
+        core.runner.tick()
+    remote.crash = ""
+    # The core stopped before recording the draft. Then the owner touched it.
+    draft = remote.pulls[0]
+    remote.pulls[0] = replace(draft, draft=False)
+    core.runner.tick()
+    assert engine.get(1).state == State.FAILED
+    remote.pulls[0] = draft
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 2}
+    ship(core, backend, follow_up(tmp_path))
+    core.runner.tick()
+    assert engine.get(2).draft_url == f"https://github.com/{REPO}/pull/{draft.number}"
+    assert len(remote.pulls) == 1

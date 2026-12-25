@@ -20,7 +20,7 @@ def _copy_database(source: Path, target: Path) -> None:
         db.backup(copy)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
 def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None:
     path = tmp_path / "tasks.db"
     legacy_database(path, version)
@@ -32,11 +32,14 @@ def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None
 
     engine = TaskEngine(path, create=False, clock=clock)
     active = engine.get(1)
-    assert active.deadline_seconds is None and active.extra_seconds == 0
+    if version >= 10:
+        assert active.deadline_seconds == 800 and active.extra_seconds == 20
+    else:
+        assert active.deadline_seconds is None and active.extra_seconds == 0
     if version >= 9:
         assert engine.updates(1, 3)[0][0].log == "testing"
     with pytest.raises(TaskConflict):
-        engine.extend(1, 1)
+        engine.extend(1, 181 if version >= 10 else 1)
     assert active.origin is None
     assert active.state == State.STARTING
     assert active.session_id == SESSION
@@ -79,11 +82,20 @@ def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None
         assert list(db.iterdump()) == original
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert db.execute("PRAGMA user_version").fetchone() == (11,)
+        assert db.execute("PRAGMA user_version").fetchone() == (12,)
         assert db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' "
             "AND name IN ('launchintent', 'coreliveness') ORDER BY name"
         ).fetchall() == [("coreliveness",), ("launchintent",)]
+
+
+def test_upgrade_keeps_files(tmp_path: Path, clock: Clock) -> None:
+    path = tmp_path / "tasks.db"
+    legacy_database(path, 11)
+    assert TaskEngine(path, create=False, clock=clock).get(1).root_number is None
+    with closing(sqlite3.connect(path)) as db:
+        rows = db.execute("SELECT number, name, data FROM transfer").fetchall()
+    assert rows == [(1, "note.txt", b"kept")]
 
 
 @pytest.mark.parametrize("version", [1, 2, 3, 4])

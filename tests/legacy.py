@@ -135,11 +135,23 @@ PRAGMA user_version = 10;
 ALTER TABLE task ADD COLUMN deadline_seconds INTEGER;
 ALTER TABLE task ADD COLUMN extra_seconds INTEGER DEFAULT 0 NOT NULL;
 ALTER TABLE event ADD COLUMN added_seconds INTEGER;
+UPDATE task SET deadline_seconds=800,extra_seconds=20 WHERE number=1;
+"""
+
+
+_V11 = """
+PRAGMA user_version = 11;
+CREATE TABLE transfer (
+    id INTEGER PRIMARY KEY, number INTEGER NOT NULL REFERENCES task(number),
+    outbox BOOLEAN NOT NULL, name TEXT NOT NULL, data BLOB NOT NULL,
+    UNIQUE(number, outbox, name)
+);
+INSERT INTO transfer VALUES (1,1,0,'note.txt',X'6B657074');
 """
 
 
 def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None:
-    assert 1 <= version <= 10 and (not shipping or version >= 2)
+    assert 1 <= version <= 11 and (not shipping or version >= 2)
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript(_V1)
         db.execute(
@@ -150,7 +162,8 @@ def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None
             "INSERT INTO event VALUES "
             "(1,1,'QUEUED',0.0),(2,1,'STARTING',0.0),(3,2,'QUEUED',0.0)"
         )
-        for additions in (_V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10)[: version - 1]:
+        later = (_V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10, _V11)
+        for additions in later[: version - 1]:
             db.executescript(additions)
         if shipping:
             db.executescript("""

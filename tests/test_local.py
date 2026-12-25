@@ -76,6 +76,7 @@ def test_private_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         token="session-token",
         base="a" * 40,
         prompt="private é",
+        continued=False,
     )
     assert "GITHUB_TOKEN" not in environment and "PATH" in environment
     assert "session-token" not in str(args) + str(environment)
@@ -96,6 +97,20 @@ def test_live_model_launch(tmp_path: Path) -> None:
     until((tmp_path / "job").exists)
     job, _, _ = json.loads((tmp_path / "job").read_text())
     assert job["live_model"] == "vendor/model"
+
+
+# WORKER-4
+def test_continuation_launch(tmp_path: Path) -> None:
+    command = (sys.executable, "-c", _RECORD, str(tmp_path / "job"), "0", "0")
+    compute = LocalCompute(lambda: ("127.0.0.1", 7), PIN, command=command)
+    compute.launch(
+        Assignment(2, SID, "team/repo", "a" * 40, root_number=1),
+        REQUEST,
+        SecretStr("session-token"),
+    )
+    until((tmp_path / "job").exists)
+    job, _, _ = json.loads((tmp_path / "job").read_text())
+    assert job["continued"] is True and main.Job(**job).continued
 
 
 # WORKER-7
