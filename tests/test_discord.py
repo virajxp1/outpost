@@ -537,6 +537,25 @@ def test_racing_receipts(tmp_path: Path) -> None:
 
 
 # DISCORD-2
+def test_lost_receipt_response(tmp_path: Path) -> None:
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    feed.messages = [event()]
+    bot = Discord(engine, "11", "22", REPO, feed.call)
+    feed.fail = True
+    with pytest.raises(OSError):
+        bot.poll(30)
+    feed.fail = False
+    bot.poll(30)
+    # Discord returns the first receipt again for a repeated enforced nonce.
+    assert [(s[2]["nonce"], s[2]["enforce_nonce"]) for s in feed.sent] == [
+        ("33", True),
+        ("33", True),
+    ]
+    assert engine.last_number() == 1
+
+
+# DISCORD-2
 def test_cancel_during_outage(tmp_path: Path) -> None:
     engine = TaskEngine(tmp_path / "db")
     feed = Feed()
@@ -638,6 +657,10 @@ def test_independent_edits(tmp_path: Path, malformed: bool) -> None:
         engine.signal(number, task.session_id, Signal.READY)
         accept(engine, number, task.session_id)
         engine.finish_publication(number, f"https://github.com/{REPO}/pull/{number}")
+    bot.stop.set()
+    bot.deliver()  # The core is stopping, so leave both for the next start.
+    assert not engine.get(2).delivered
+    bot.stop.clear()
     with pytest.raises(OSError):
         bot.deliver()
     assert not engine.get(1).delivered
