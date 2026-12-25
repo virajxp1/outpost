@@ -46,6 +46,8 @@ class Publisher:
             raise TaskConflict(str(error)) from None
         if target.head is None:
             raise TaskConflict("Branch does not exist. Submit a new task.")
+        if task.parent_number and target.head == work.assignment.base:
+            raise _unpublished(task)
         if target.head != work.tip:
             raise TaskConflict("Branch is not at this task's accepted result")
         # A failed delivery may have opened its draft without recording it.
@@ -69,7 +71,7 @@ class Publisher:
         elif task.recovery_digest:
             work = self.engine.checkpoint(task.number)
         if not work:
-            raise TaskConflict("No published branch. Submit a new task.")
+            raise _unpublished(task)
         return work
 
     def publish(self, work: Work) -> str | None:
@@ -210,6 +212,12 @@ def _report(number: int, error: RepositoryDenied | BundleError) -> None:
     """Refusal reasons are fixed core text, never transport or worker output."""
     level = logging.CRITICAL if isinstance(error, InstallationStop) else logging.ERROR
     _log.log(level, "Publication refused for task %d: %s", number, error)
+
+
+def _unpublished(task: Task) -> TaskConflict:
+    if parent := task.parent_number:
+        return TaskConflict(f"Nothing published. Continue task {parent} instead.")
+    return TaskConflict("No published branch. Submit a new task.")
 
 
 def _same_draft(target: Target, pulls: tuple[Pull, ...], draft: str | None) -> bool:

@@ -153,7 +153,9 @@ def run(
         with launch(snapshot) as worker:
             check_base, expected = (RUNS, b"RAN") if continued else (FAILS, b"RED")
             if worker.run(("sh", "-c", check_base)) != expected:
-                raise OSError("expected failing test")
+                raise OSError(
+                    "test did not run" if continued else "expected failing test"
+                )
             with server(worker, sources) as agent:
                 request("ready", b"")
                 with contact(request, agent) as check:
