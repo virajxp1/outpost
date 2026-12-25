@@ -290,7 +290,7 @@ def test_copied_reply_does_not_count(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("state", "reason"),
     [
-        (State.FAILED, "failed without a draft"),
+        (State.FAILED, "failed without a verified draft"),
         (State.EXPIRED, "stopped at its time or spending limit"),
         (State.LOST, "stopped after the core lost contact with its worker"),
         (State.CANCELLED, "cancelled"),

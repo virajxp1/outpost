@@ -22,7 +22,7 @@ DEFAULT_SECONDS = 120
 DEFAULT_CENTS = 10
 SUPPRESS_EMBEDS = 1 << 2
 REASONS = {
-    State.FAILED: "failed without a draft",
+    State.FAILED: "failed without a verified draft",
     State.EXPIRED: "stopped at its time or spending limit",
     State.LOST: "stopped after the core lost contact with its worker",
     State.CANCELLED: "cancelled",

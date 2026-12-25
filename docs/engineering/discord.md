@@ -70,7 +70,7 @@ Discord is off unless `live.json` has a `discord` setting:
 ```
 
 Keep the quotes around both IDs. The limits apply to each Discord task and
-default to 120 seconds and 10 cents. The budget cannot exceed `daily_cents`. The
+default to 120 seconds and 10 cents. The budget, including the default, cannot exceed `daily_cents`. The
 token stays in `discord-token`, never in `live.json` or on the command line.
 Then start `outpost serve` as in the [live setup](live-setup.md#live-task). To
 turn Discord off, remove the setting. Use one bot per queue. The listener shares
@@ -90,6 +90,8 @@ them, so keep secrets out of prompts.
   [own settings](https://docs.discord.com/developers/resources/message#allowed-mentions-object)
   silence it or the [Discord app is open](https://support.discord.com/hc/en-us/articles/218892547)
   on that phone. A task continued through the owner API delivers there instead.
+- **Failures.** A failed task may still have opened a draft that the core could not
+  verify. Check GitHub before you send the work again.
 - **Stopped core.** Nothing is sent while the core is off, including after its
   50 minutes. The next start with the same owner and channel sends waiting results.
 - **Duplicates.** The nonce covers a retry within minutes. After that the core

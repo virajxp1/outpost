@@ -22,7 +22,6 @@ from pydantic import (
     Field,
     SecretStr,
     ValidationError,
-    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -121,16 +120,6 @@ class Settings(BaseModel):
             raise ValueError("invalid provider")
         return parsed
 
-    @field_validator("discord")
-    @classmethod
-    def discord_budget(
-        cls, value: DiscordSettings | None, info: ValidationInfo
-    ) -> DiscordSettings | None:
-        daily = info.data.get("daily_cents")
-        if value and daily and value.budget_cents > daily:
-            raise ValueError("Discord task budget exceeds the daily limit")
-        return value
-
     @model_validator(mode="after")
     def disposable(self) -> Self:
         refuse_outpost(self.repository)
@@ -203,6 +192,8 @@ def _secret(path: Path) -> SecretStr:
 def _discord(root: Path, config: Settings) -> DiscordConfig | None:
     if config.discord is None:
         return None
+    if config.discord.budget_cents > config.daily_cents:
+        raise SetupError("Check live.json: discord.budget_cents exceeds daily_cents")
     return DiscordConfig(
         **config.discord.model_dump(), token=_secret(root / DISCORD_TOKEN)
     )

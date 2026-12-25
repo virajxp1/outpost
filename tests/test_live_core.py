@@ -676,7 +676,7 @@ def test_discord_is_off_by_default(folder: Path, remote: GitHub) -> None:
         ({"channel": 22}, "Check live.json: discord.channel"),
         ({"token": BOT_TOKEN}, "Check live.json: discord.token"),
         ({"time_limit_seconds": 0}, "Check live.json: discord.time_limit_seconds"),
-        ({"budget_cents": 21}, "Check live.json: discord"),
+        ({"budget_cents": 21}, "discord.budget_cents exceeds daily_cents"),
     ],
 )
 def test_wrong_discord_setting(
