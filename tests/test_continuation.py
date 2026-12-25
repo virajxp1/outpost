@@ -355,7 +355,7 @@ def test_lost_attempt_blocks_until_recovered(tmp_path: Path, clock: Clock) -> No
     assert child.expected_draft == engine.get(1).draft_url and child.root_number == 1
 
 
-# CONT-2 TASK-15
+# CONT-4 TASK-15
 def test_changed_branch_backs_off(
     tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
 ) -> None:

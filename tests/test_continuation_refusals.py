@@ -12,6 +12,7 @@ from typing import cast
 import pytest
 from fastapi.testclient import TestClient
 from support import Clock, accept, example_bundle
+from test_cli_flow import SECRET, Service, invoke, serving, view
 from test_continuation import (
     CONTINUE,
     FOLLOW,
@@ -202,7 +203,25 @@ def test_cli_shows_reason(ready: Ready, tmp_path: Path, clock: Clock) -> None:
     assert shown.stderr == "Reason: Branch does not exist. Submit a new task.\n"
 
 
-# CONT-1
+# CLI-3 CLI-12
+@pytest.mark.parametrize(
+    ("state", "reason", "error"),
+    [
+        ("FAILED", "Branch does not exist", "Reason: Branch does not exist\n"),
+        ("FAILED", "\x1b[2J", "Unexpected reply from the core.\n"),
+        ("QUEUED", "early", "Unexpected reply from the core.\n"),
+    ],
+)
+def test_core_reply_reason(tmp_path: Path, state: str, reason: str, error: str) -> None:
+    token = tmp_path / "owner-token"
+    token.write_text(SECRET + "\n")
+    token.chmod(0o600)
+    with serving(Service((200, view(state, reason=reason)))) as core:
+        _, _, shown = invoke(core, token, "status", "1")
+    assert shown == error
+
+
+# CONT-2
 @pytest.mark.parametrize("fault", [None, RuntimeError("private diagnostics")])
 def test_outage_during_request(tmp_path: Path, fault: Exception | None) -> None:
     core, _, owner, remote = finished(tmp_path)
