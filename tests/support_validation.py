@@ -49,7 +49,8 @@ for option in args[:end]:
         suffix = ",dst=/source-objects,readonly"
         assert option.startswith(prefix) and option.endswith(suffix)
         command[command.index("/source-objects", 3)] = option[len(prefix):-len(suffix)]
-os.execv(sys.executable, [sys.executable, *command])
+# The container has only the standard library. -S hides this project too.
+os.execv(sys.executable, [sys.executable, "-S", *command])
 """
 
 

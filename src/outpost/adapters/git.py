@@ -10,12 +10,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from outpost.kernel.validation import SHA1
-
-_RESULT = re.compile(
-    rb"# v2 git bundle\n(" + SHA1.encode() + rb") refs/heads/result\n\n(?=PACK)"
-)
-
+# The validator container runs this file alone, so import nothing from outpost.
+_RESULT = re.compile(rb"# v2 git bundle\n([0-9a-f]{40}) refs/heads/result\n\n(?=PACK)")
 
 _MAX_OBJECTS = 50_000
 _MAX_EXPANDED = 64 << 20

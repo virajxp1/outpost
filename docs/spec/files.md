@@ -12,8 +12,9 @@ can use these paths through code exercised by its test. It has no general
 file reader or arbitrary shell. Outpost does not add attachments to model
 requests or Git snapshots. Reject a shell result other than PASS before
 forwarding live chat. Verify the proposed bytes against the first model edit
-applied to the untouched source, even when the test rewrites the checkout. Repository code can read inputs, so send only
-data that the task is allowed to see.
+applied to the untouched source, even when the test rewrites the checkout.
+Repository code can read inputs, so send only data that the task is allowed
+to see.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
