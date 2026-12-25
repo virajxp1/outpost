@@ -27,7 +27,12 @@ type Send = Callable[[str, bytes], bytes]
 
 
 def execute(
-    send: Send, base: str, edited: str, answer: bytes, continued: bool = False
+    send: Send,
+    base: str,
+    edited: str,
+    answer: bytes,
+    continued: bool = False,
+    edit: str = EDIT,
 ) -> tuple[Any, Any]:
     launch = MagicMock()
     worker = launch.return_value.__enter__.return_value
@@ -39,7 +44,7 @@ def execute(
         agent.api.return_value = replies(edited)
 
         def drive(text: str, turns: int, model: Callable[[bytes], bytes]) -> str:
-            assert model(json.dumps(request(0)).encode()) == EDIT.encode()
+            assert model(json.dumps(request(0)).encode()) == edit.encode()
             return "session"
 
         agent.exchange.side_effect = drive
@@ -227,10 +232,11 @@ def test_continue_from_accepted_result(tmp_path: Path) -> None:
     source = tmp_path / "source"
     base, bundle = commit(source, FILES)
     uploads: dict[str, bytes] = {}
+    edit = EDIT
 
     def send(action: str, body: bytes) -> bytes:
         uploads[action] = body
-        return b'{"text":"reply"}' if action == "model" else bundle
+        return json.dumps({"text": edit}).encode() if action == "model" else bundle
 
     def tip() -> str:
         git(source, "bundle", "unbundle", "-", data=uploads["result"])
@@ -240,7 +246,14 @@ def test_continue_from_accepted_result(tmp_path: Path) -> None:
     first = tip()
     git(source, "update-ref", "refs/heads/base", first)
     bundle = git(source, "bundle", "create", "--version=2", "-", "refs/heads/base")
-    execute(send, first, "README.md", b"Adds.\n", continued=True)
+    for old, new in {
+        "lib/add.sh": "README.md",
+        "$1 - $2": "Adds two numbers.",
+        "$1 + $2": "Adds.",
+    }.items():
+        assert old in edit
+        edit = edit.replace(old, new)
+    execute(send, first, "README.md", b"Adds.\n", continued=True, edit=edit)
     second = tip()
     assert git(source, "rev-parse", f"{second}^").decode().strip() == first
     assert git(source, "show", f"{second}:lib/add.sh") == FIXED
