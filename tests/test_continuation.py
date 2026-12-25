@@ -15,7 +15,7 @@ from test_bundles import bundle, commit, git
 from test_core_api import TASK, wired
 from test_publication import REF, REPO, Backend, Remote
 from test_repositories import BRANCH, POLICY
-from test_runner import Fake
+from test_runner import Fake, save_checkpoint
 
 from outpost.adapters.github import Target
 from outpost.app import Core
@@ -55,7 +55,7 @@ class Review(Remote):
 
 
 def opened(path: Path, clock: Clock, remote: Remote) -> TaskEngine:
-    def check(number: int) -> str:
+    def check(number: int) -> tuple[str, str | None]:
         return Backend(engine, remote, path).publisher.continuation_base(number)
 
     engine = TaskEngine(
@@ -232,7 +232,7 @@ def test_parent_finishes_during_submission(tmp_path: Path) -> None:
     runner = core.runner
     assert runner.engine.get(1).state == State.SHIPPING
 
-    def verify(number: int) -> str:
+    def verify(number: int) -> tuple[str, str | None]:
         runner.tick()
         return core.publisher.continuation_base(number)
 
@@ -490,3 +490,63 @@ def test_move_during_transfer_is_no_stop(
     assert worker.get(url, headers=headers).status_code == 403
     monkeypatch.setattr(remote, "fetch", fetch)
     assert worker.get(url, headers=headers).status_code == 200
+
+
+# PUB-8
+def test_draft_closed_during_push(tmp_path: Path) -> None:
+    core, backend, owner, remote = finished(tmp_path)
+    engine = core.runner.engine
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 201
+    ship(core, backend, follow_up(tmp_path))
+    remote.lag = True
+    core.runner.tick()
+    assert engine.get(2).state == State.SHIPPING
+    # A closed pull keeps its old head, so waiting for it would never end.
+    remote.pulls[0] = replace(remote.pulls[0], open=False)
+    core.runner.tick()
+    assert engine.get(2).state == State.FAILED
+
+
+# CONT-2
+def test_unfinished_parent_asks_to_wait(tmp_path: Path, clock: Clock) -> None:
+    remote = Review()
+    engine = opened(tmp_path, clock, remote)
+    engine.submit(request(2))
+    runner = Runner(engine, Backend(engine, remote, tmp_path))
+    with pytest.raises(TaskConflict, match="not finished"):
+        engine.continue_task(1, request(2), context="note")
+    runner.tick()
+    sid, token = cast(Backend, runner.backend).ready(engine)
+    save_checkpoint(engine, 1, sid, token)
+    clock.now = 60
+    engine.sweep()
+    assert engine.get(1).state == State.LOST
+    with pytest.raises(TaskConflict, match="not finished"):
+        engine.continue_task(1, request(2), context="note")
+    runner.tick()
+    assert engine.continue_task(1, request(2), context="note").expected_draft is None
+
+
+# CONT-2
+def test_continue_root_with_unrecorded_draft(tmp_path: Path) -> None:
+    remote = Review()
+    core, backend, owner = wired(tmp_path / "db", remote)
+    engine = core.runner.engine
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    core.runner.tick()
+    accept(engine, 1, *backend.ready(engine))
+    remote.crash = "draft"
+    with pytest.raises(SystemExit):
+        core.runner.tick()
+    remote.crash = ""
+    # The core stopped before recording the draft. Then the owner touched it.
+    draft = remote.pulls[0]
+    remote.pulls[0] = replace(draft, draft=False)
+    core.runner.tick()
+    assert engine.get(1).state == State.FAILED
+    remote.pulls[0] = draft
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 2}
+    ship(core, backend, follow_up(tmp_path))
+    core.runner.tick()
+    assert engine.get(2).draft_url == f"https://github.com/{REPO}/pull/{draft.number}"
+    assert len(remote.pulls) == 1

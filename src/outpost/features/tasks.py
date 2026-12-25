@@ -263,7 +263,7 @@ class TaskEngine:
         capacity: int | None = None,
         clock: Callable[[], float] = time,
         create: bool = True,
-        continue_base: Callable[[int], str] | None = None,
+        continue_base: Callable[[int], tuple[str, str | None]] | None = None,
         admit: Callable[[TaskRequest], str | None] | None = None,
     ) -> None:
         """With create=False, open only an existing Outpost database."""
@@ -297,7 +297,7 @@ class TaskEngine:
             raise TaskConflict("Require matching repository and approved context")
         if not self._continue_base:
             raise TaskConflict("Cannot verify branch")
-        self._continue_base(number)
+        _, draft = self._continue_base(number)
         combined = TaskRequest.model_validate(
             {
                 **request.model_dump(),
@@ -305,7 +305,9 @@ class TaskEngine:
                 f"New request:\n{request.prompt}",
             }
         )
-        return self._submit(combined, probe=False, origin=origin, parent_number=number)
+        return self._submit(
+            combined, probe=False, origin=origin, parent_number=number, draft=draft
+        )
 
     def _submit(
         self,
@@ -314,6 +316,7 @@ class TaskEngine:
         probe: bool,
         origin: str | None = None,
         parent_number: int | None = None,
+        draft: str | None = None,
     ) -> Task:
         request = TaskRequest.model_validate(request)
         with self._queue.write() as db:
@@ -331,7 +334,7 @@ class TaskEngine:
                 _require_latest(db, root, parent.number)
                 task.parent_number = parent.number
                 task.root_number = root
-                task.expected_draft = parent.draft_url or parent.expected_draft
+                task.expected_draft = draft
             db.add(task)
             db.flush()
             db.add(Event(number=task.number, state=task.state, at=self._clock()))
@@ -394,7 +397,10 @@ class TaskEngine:
         if candidate.parent_number:
             if not self._continue_base:
                 return None
-            return self._continue_base(candidate.parent_number)
+            base, draft = self._continue_base(candidate.parent_number)
+            if draft != candidate.expected_draft:
+                raise TaskConflict("Draft changed since the request")
+            return base
         assert self._admit
         return self._admit(candidate.request)
 

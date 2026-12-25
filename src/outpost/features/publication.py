@@ -13,12 +13,13 @@ from outpost.adapters.github import (
     Target,
     TransportFault,
 )
+from outpost.db.queue import Task
 from outpost.features.ancestry import verify
 from outpost.features.handoff import Work
 from outpost.features.installation import Installation, InstallationHalted
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.tasks import TaskEngine
-from outpost.kernel.tasks import State, TaskConflict
+from outpost.kernel.tasks import FINAL, State, TaskConflict
 
 # With the retry schedule this spans about 8.5 minutes, so a short outage that
 # surfaces as an unexpected type does not fail accepted work.
@@ -32,17 +33,10 @@ class Publisher:
     policy: RepositoryPolicy
     installation: Installation
 
-    def continuation_base(self, number: int) -> str:
-        """Return the verified tip to continue from. Explain a refusal to the owner."""
+    def continuation_base(self, number: int) -> tuple[str, str | None]:
+        """Return the verified tip and draft. Explain a refusal to the owner."""
         task = self.engine.get(number)
-        work = None
-        # A failed delivery may still have pushed the accepted result.
-        if task.state in (State.SUCCEEDED, State.FAILED):
-            work = self.engine.accepted_work(number)
-        elif task.recovered and task.recovery_digest:
-            work = self.engine.checkpoint(number)
-        if not work:
-            raise TaskConflict("No published branch. Submit a new task.")
+        work = self._finished_work(task)
         try:
             with self.installation.access() as app:
                 target, pulls = self._read(app, work, final=True)
@@ -54,9 +48,29 @@ class Publisher:
             raise TaskConflict("Branch does not exist. Submit a new task.")
         if target.head != work.tip:
             raise TaskConflict("Branch is not at this task's accepted result")
-        if not _same_draft(target, pulls, task.draft_url or task.expected_draft):
-            raise TaskConflict("Draft does not match the one from this task")
-        return work.tip
+        # A failed delivery may have opened its draft without recording it.
+        recorded = task.draft_url or task.expected_draft
+        try:
+            draft = _url(target, pulls) if pulls else None
+            if recorded and draft != recorded:
+                raise RepositoryDenied("Conflicting draft")
+        except RepositoryDenied:
+            raise TaskConflict("Draft does not match the one from this task") from None
+        return work.tip, draft
+
+    def _finished_work(self, task: Task) -> Work:
+        recovering = task.state in (State.LOST, State.EXPIRED) and not task.recovered
+        if task.state not in FINAL or recovering:
+            raise TaskConflict(f"Task {task.number} is not finished. Try again later.")
+        work = None
+        # A failed delivery may still have pushed the accepted result.
+        if task.state in (State.SUCCEEDED, State.FAILED):
+            work = self.engine.accepted_work(task.number)
+        elif task.recovery_digest:
+            work = self.engine.checkpoint(task.number)
+        if not work:
+            raise TaskConflict("No published branch. Submit a new task.")
+        return work
 
     def publish(self, work: Work) -> str | None:
         """Runner commits the outcome through finish_publication."""
@@ -150,7 +164,11 @@ class Publisher:
                 raise RepositoryDenied("Missing or changed continuation branch")
             draft = self.engine.get(job.number).expected_draft
             if draft:
-                if len(pulls) == 1 and {head, pulls[0].tip} == {job.base, work.tip}:
+                if (
+                    pulls
+                    and {head, pulls[0].tip} == {job.base, work.tip}
+                    and _same_draft(replace(target, tip=pulls[0].tip), pulls, draft)
+                ):
                     # After a push, either GitHub listing can lag the other.
                     raise OSError("Branch and draft not yet consistent")
                 if not _same_draft(replace(target, tip=head), pulls, draft):

@@ -219,7 +219,7 @@ class Core:
                 published = engine.published(task.repository)
                 return policy.check(app, policy.owner, task.repository, published).sha
 
-        def continuation_base(number: int) -> str:
+        def continuation_base(number: int) -> tuple[str, str | None]:
             return self.publisher.continuation_base(number)
 
         engine = TaskEngine(
