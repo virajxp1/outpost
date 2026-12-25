@@ -811,6 +811,60 @@ def test_outage_waits_for_publication_after_cleanup() -> None:
 
 
 # CLOUD-9
+def test_failed_inspection_names_the_property(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(HOST, "LEDGER", tmp_path / "created")
+    transport = HOST.CanaryTransport(compute(ApiDouble()), None, 1800)
+    with pytest.raises(GceError):  # The VM gets another deadline than expected.
+        Gce(make_policy(deadline_seconds=900), transport).create(SESSION)
+    assert "wrong provider deadline" in capsys.readouterr().out
+
+
+# CLOUD-9
+def test_worker_log_is_shown_before_its_machine_goes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    events: list[str] = []
+
+    class Site:
+        def read(self, session: str, name: str) -> str:
+            events.append(f"read {name}")
+            return "agent exited early"
+
+    def removed(_: object, session: str) -> None:
+        events.append("deleted")
+
+    monkeypatch.setattr(HOST.CloudCompute, "delete", removed)
+    backend = object.__new__(HOST.Backend)
+    backend._site = Site()
+    backend.delete(SESSION)
+    assert events == ["read log", "deleted"]
+    assert "agent exited early" in capsys.readouterr().out
+
+
+# CLOUD-9
+@pytest.mark.parametrize("joined", [False, True])
+def test_tailnet_is_left_only_if_it_was_joined(
+    monkeypatch: pytest.MonkeyPatch, joined: bool
+) -> None:
+    ran: list[list[str]] = []
+
+    def record(command: list[str], **_: object) -> CompletedProcess[bytes]:
+        ran.append(command)
+        return CompletedProcess(command, 0, b"", b"")
+
+    class Access:
+        def close(self) -> None:
+            raise OSError("cleanup failed")
+
+    monkeypatch.setattr("subprocess.run", record)
+    with pytest.raises(OSError, match="cleanup failed"):
+        HOST.leave(Access(), SimpleNamespace(joined=joined))
+    assert ran == ([["tailscale", "logout"]] if joined else [])
+
+
+# CLOUD-9
 def test_only_the_provider_may_delete() -> None:
     check_provider_deletion(["insert", "compute.instances.deferredDelete"])
     for kinds in ([], ["insert", "delete"], ["delete", "deferredDelete"]):

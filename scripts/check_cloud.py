@@ -205,6 +205,7 @@ WATCHED = (
     Kind("address", "compute addresses"),
     Kind("forwarding rule", "compute forwarding-rules"),
 )
+KIND = {kind.name: kind for kind in (*KINDS, *WATCHED)}
 
 
 class Site:
@@ -238,14 +239,14 @@ class Site:
         """VMs and disks belong to one run. The rest of the setup can be reused."""
         return [
             f"{kind.name} {kind.key(row)}"
-            for kind in KINDS[:2]
+            for kind in (KIND["instance"], KIND["disk"])
             for row in kind.rows(self.cloud)
             if self.owned(row)
         ]
 
     def find(self, name, key):
         """Return our own resource, or None. Refuse a foreign one with its name."""
-        kind = next(kind for kind in KINDS if kind.name == name)
+        kind = KIND[name]
         for row in self.cloud.retry(lambda: kind.rows(self.cloud), 60):
             if kind.key(row) == key:
                 if not self.owned(row):
@@ -471,7 +472,7 @@ class Site:
         """A refused probe does not show which rule refused it, so compare them."""
         expected = {name: _rule(options) for name, options in self.rules()}
         actual = {}
-        for row in KINDS[3].rows(self.cloud):
+        for row in KIND["firewall rule"].rows(self.cloud):
             name = _base(row["name"])
             if name in expected or _base(row["network"]) == self.plan.network:
                 actual[name] = {key: row.get(key) for key in _RULE_FIELDS}
@@ -489,7 +490,7 @@ class Site:
         if self.find("service account", self.account) is None:
             cloud("iam", "service-accounts", "create", ACCOUNT, about)
         # Google blocks the ID of a deleted role for weeks, so never reuse one.
-        roles = [row for row in KINDS[-1].rows(cloud) if self.owned(row)]
+        roles = [row for row in KIND["role"].rows(cloud) if self.owned(row)]
         verb, role = "create", f"{ROLE}_{token_hex(4)}"
         if roles:
             verb, role = "update", _base(roles[0]["name"])
@@ -523,7 +524,7 @@ class Site:
 
     def machine(self, name, key, seconds, *, user, image, options, metadata=""):
         """Create one capped VM without a public address."""
-        rows = KINDS[0].rows(self.cloud)
+        rows = KIND["instance"].rows(self.cloud)
         if len(rows) >= CAPS.alive:
             raise CloudError("The canary's VM cap is reached")
         self.cloud(
@@ -609,7 +610,7 @@ class Site:
         """No address outside the project's own ranges may lead to a VM."""
         vms, addresses, forwards = (
             self.cloud.retry(lambda kind=kind: kind.rows(self.cloud), 60)
-            for kind in (KINDS[0], *WATCHED[1:])
+            for kind in (*(KIND["instance"], KIND["address"], KIND["forwarding rule"]),)
         )
         for row in vms:
             for interface in row["networkInterfaces"]:
@@ -623,7 +624,9 @@ class Site:
         """Show why a VM did not start. Cleanup must follow whatever happens here."""
         try:
             names = [
-                row["name"] for row in KINDS[0].rows(self.cloud) if self.owned(row)
+                row["name"]
+                for row in KIND["instance"].rows(self.cloud)
+                if self.owned(row)
             ]
             for name in map(_base, names):
                 text = self.cloud(

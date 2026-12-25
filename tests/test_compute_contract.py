@@ -640,7 +640,7 @@ def test_gce_instance_request_has_deadline_private_network_and_no_identity() -> 
     assert "accessConfigs" not in interface
     assert "ipv6AccessConfigs" not in interface
     assert "natIP" not in json.dumps(body)
-    assert body["serviceAccounts"] == []
+    assert "serviceAccounts" not in body  # Naming it needs one more permission.
     assert "serviceAccount" not in body
     assert body["canIpForward"] is False
     disks = cast(list[dict[str, object]], body["disks"])

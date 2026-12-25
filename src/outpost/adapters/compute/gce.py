@@ -380,7 +380,6 @@ class Gce:
             "networkInterfaces": [
                 {"network": policy.network, "subnetwork": policy.subnet}
             ],
-            "serviceAccounts": [],
             "canIpForward": False,
             "shieldedInstanceConfig": {
                 "enableSecureBoot": True,

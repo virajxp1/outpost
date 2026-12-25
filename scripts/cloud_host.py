@@ -105,7 +105,7 @@ class CanaryTransport(GceLive):
             raise
         if self._crash == "after":
             os.kill(os.getpid(), signal.SIGKILL)
-        check_worker_vm(row, self._seconds)
+        self._inspect(name, row)
         print(f"PASS worker VM {name}: private, no identity, provider deadline")
         return row
 
@@ -113,11 +113,18 @@ class CanaryTransport(GceLive):
         if self._mode is not None:
             runtime = f"/opt/outpost/scripts/cloud_worker.py {self._mode}"
         # A lost create reply leaves a VM that nothing has inspected yet.
-        check_worker_vm(self._api.get(*self._place, machine.name), self._seconds)
+        self._inspect(machine.name, self._api.get(*self._place, machine.name))
         try:
             super().bootstrap(machine, runtime, payload)
         except (ComputeError, OSError):
             self._show_console(machine)  # The adapter deletes this VM next.
+            raise
+
+    def _inspect(self, name, row):
+        try:
+            check_worker_vm(row, self._seconds)
+        except AssertionError as error:  # The adapter hides this reason too.
+            print(f"FAIL worker VM {name}: {error or 'unsafe setting'}")
             raise
 
     def _show_console(self, machine):
@@ -126,6 +133,12 @@ class CanaryTransport(GceLive):
         except (ComputeError, OSError) as error:
             text = f"unavailable: {type(error).__name__}"
         print(console_tail(machine.name, text))
+
+
+def show_log(site, session):
+    """The log goes with its VM, so read it before each deletion."""
+    if log := site.read(session, "log"):
+        print(f"Worker log: {log[-2000:]}", flush=True)
 
 
 class Backend(CloudCompute):
@@ -145,6 +158,10 @@ class Backend(CloudCompute):
     def launch(self, assignment, request, token):
         self.token = token
         super().launch(assignment, request, token)
+
+    def delete(self, session_id):
+        show_log(self._site, session_id)
+        super().delete(session_id)
 
     def target(self):
         return self._setup.address, self._setup.port, self._setup.pin
@@ -176,8 +193,7 @@ class Setup(CloudSetup):
 
     def close(self):
         for machine in self.adapter.list_owned():
-            if log := self.site.read(machine.session_id, "log"):
-                print(f"Worker log: {log[-2000:]}")
+            show_log(self.site, machine.session_id)
             self.adapter.delete(machine.session_id)
 
 
@@ -187,6 +203,7 @@ class CloudSite:
     seconds = 900  # For one task with the real agent, including the VM boot.
     wait = 300
     owner_port = cloud_worker.OWNER_PORT
+    joined = False  # Whether the core has tried to join the tailnet.
 
     def __init__(self, config):
         plan = NetworkPlan(config["project"], zone=config["zone"])
@@ -332,6 +349,7 @@ def tailnet_checks(site, access, port, owner, session):
     run = ("sudo", "-n")
     try:
         subprocess.run([*run, "systemctl", "start", "tailscaled"], check=True)
+        site.joined = True
         subprocess.run(
             [
                 *(*run, "tailscale", "up", f"--auth-key=file:{key}"),
@@ -354,6 +372,16 @@ def tailnet_checks(site, access, port, owner, session):
         json.loads(sys.stdin.readline()),
         dict(tailnet_owner=200, tailnet_identity=200, tailnet_no_bearer=401),
     )
+
+
+def leave(access, site):
+    try:
+        access.close()
+    finally:
+        if site.joined:
+            # An ephemeral node goes at once. Any other key would leave one behind.
+            left = subprocess.run(["tailscale", "logout"], timeout=60).returncode
+            print("Remove outpost-canary by hand" if left else "Left the tailnet")
 
 
 def network(root, site):
@@ -389,11 +417,7 @@ def network(root, site):
             cleanup(core, backend)
             assert not remote.writes
     finally:
-        access.close()
-        if site.config["tailnet_key"]:
-            # An ephemeral node goes at once. Any other key would leave one behind.
-            left = subprocess.run(["tailscale", "logout"], timeout=60).returncode
-            print("Left the tailnet" if not left else "Remove outpost-canary by hand")
+        leave(access, site)
 
 
 def worker_identity(backend, session):
@@ -585,6 +609,10 @@ def outage(root, site):
         kept = CoreStorage.open(root, require_mount=True)
         assert kept.identity.pin == core.pin
         print("PASS database, accepted work and gateway pin kept on the data disk")
+    except BaseException:
+        for machine in site.adapter().list_owned():
+            show_log(site, machine.session_id)
+        raise
     finally:
         core.stop()
 
