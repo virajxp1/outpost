@@ -8,6 +8,7 @@ from io import TextIOWrapper
 from pathlib import Path
 from socket import create_server
 from subprocess import DEVNULL, CompletedProcess
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -38,6 +39,7 @@ from outpost.features.canary import (
 )
 from outpost.features.reconciliation import CloudSetup
 from outpost.kernel.compute import INSTALLATION_LABEL, SESSION_LABEL, WORKER_TAG
+from outpost.kernel.tasks import State
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 CHECK = script("check_cloud")
@@ -793,6 +795,19 @@ def test_outage_needs_two_minutes_contact_and_success() -> None:
             check_outage(states, **values)
     with pytest.raises(AssertionError, match="LOST"):
         check_outage([*states[:3], "LOST"], down=120, contact=201, back=200)
+
+
+# CLOUD-9
+def test_outage_waits_for_publication_after_cleanup() -> None:
+    """The core removes the VM first and publishes in a later step."""
+
+    def task(state: State, cleaned: bool) -> SimpleNamespace:
+        return SimpleNamespace(state=state, cleaned=cleaned)
+
+    assert not HOST.finished(task(State.SHIPPING, True))
+    assert not HOST.finished(task(State.SUCCEEDED, False))
+    for state in (State.SUCCEEDED, State.LOST, State.FAILED):
+        assert HOST.finished(task(state, True))
 
 
 # CLOUD-9

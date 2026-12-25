@@ -52,7 +52,7 @@ from outpost.features.serve_cli import TailscaleCli
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.compute import ComputeError, machine_name
 from outpost.kernel.routes import task_path
-from outpost.kernel.tasks import State
+from outpost.kernel.tasks import ACTIVE_STATES, State
 from outpost.service import run_core
 from outpost.worker.start import RUN
 
@@ -550,6 +550,11 @@ def crash(root, site, stage):
         core.stop()
 
 
+def finished(task):
+    """The core removes the VM first, so SHIPPING can outlast the cleanup."""
+    return task.cleaned and task.state not in (*ACTIVE_STATES, State.SHIPPING)
+
+
 def outage(root, site):
     core = CoreProcess(root, site, "outage")
     try:
@@ -567,7 +572,7 @@ def outage(root, site):
         back = time()
         core.start()
         heard = core.wait(lambda task: task.last_contact > back, 60, "contact")
-        done = core.wait(lambda task: task.cleaned, 300, "completion")
+        done = core.wait(finished, 300, "completion")
         check_outage(
             [event.state for event in core.engine.history(1)],
             down=back - killed,
