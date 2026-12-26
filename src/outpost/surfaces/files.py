@@ -9,7 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from outpost.features.files import Files, Full, Worker
 from outpost.kernel.files import MAX_BYTES, valid_name
 
-_INERT = {
+INERT_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox; frame-ancestors 'none'",
@@ -49,7 +49,7 @@ def file_routes(
     def listing(
         number: int, request: Request, response: Response
     ) -> list[dict[str, str | int]]:
-        response.headers.update(_INERT)
+        response.headers.update(INERT_HEADERS)
         return files.listing(number, authorize(request))
 
     @app.put(root + "/{name}")
@@ -80,5 +80,5 @@ def file_routes(
                 if preview
                 else 'attachment; filename="download.bin"',
             }
-            | _INERT,
+            | INERT_HEADERS,
         )

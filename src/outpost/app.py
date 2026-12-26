@@ -20,6 +20,7 @@ from outpost.adapters.github import (
     RepositoryDenied,
 )
 from outpost.adapters.openrouter import OpenRouter
+from outpost.features import activity
 from outpost.features.access import (
     AccessDenied,
     AccessRequest,
@@ -53,7 +54,7 @@ from outpost.kernel.tasks import (
     TaskRequest,
     TaskView,
 )
-from outpost.surfaces.files import file_routes
+from outpost.surfaces.files import INERT_HEADERS, file_routes
 
 RECEIVE_SECONDS = 30
 _JSON_LIMIT = 65536
@@ -266,6 +267,8 @@ class Core:
         file_routes(self.worker, TASK_PREFIX + "files", files, _body, _bearer)
         prefix = TASK_PREFIX
 
+        _activity_routes(self.owner, self.worker, files, key)
+
         @self.worker.get(prefix + "base")
         def base(number: int, session: str, request: Request) -> Response:
             token = _bearer(request)
@@ -296,6 +299,32 @@ class Core:
             )
 
         _worker_posts(self.worker, engine, gateway, prefix, access)
+
+
+def _activity_routes(owner: FastAPI, listener: FastAPI, files: Files, key: str) -> None:
+    @owner.get("/tasks/{number:int}/activity")
+    def reports(number: int, request: Request, response: Response) -> dict[str, object]:
+        _owner_only(request, key)
+        response.headers.update(INERT_HEADERS)
+        return activity.feed(files, number)
+
+    @listener.post(TASK_PREFIX + "activity")
+    async def report(number: int, session: str, request: Request) -> Response:
+        token = _bearer(request)
+        worker = session, token
+
+        def authorize() -> None:
+            with files.engine.activity_access(number, worker):
+                pass
+
+        await run_in_threadpool(authorize)
+        data = await _body(request, activity.MAX_BODY)
+        try:
+            entry = activity.parse(data, token)
+        except (ValueError, RecursionError):
+            raise HTTPException(400) from None
+        await run_in_threadpool(activity.append, files, number, worker, entry)
+        return Response(status_code=200)
 
 
 def _owner_only(request: Request, key: str) -> None:

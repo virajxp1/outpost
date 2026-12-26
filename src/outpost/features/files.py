@@ -1,6 +1,7 @@
 """Immutable task files. Names are database keys, never filesystem paths."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import Session
@@ -32,11 +33,16 @@ class Files:
     engine: TaskEngine
     limits: FileLimits
 
-    def _expire(self, db: Session, now: float) -> None:
+    def expire(
+        self,
+        db: Session,
+        now: float,
+        table: Literal["transfer", "activity"] = "transfer",
+    ) -> None:
         db.connection().exec_driver_sql(
             f"""
-            DELETE FROM transfer WHERE number IN (
-                SELECT DISTINCT f.number FROM transfer f
+            DELETE FROM {table} WHERE number IN (
+                SELECT DISTINCT f.number FROM {table} f
                 JOIN task t ON t.number=f.number
                 JOIN event e ON e.number=t.number AND e.state=t.state
                 WHERE t.state IN ({_MARKS}) AND e.at <= ?
@@ -47,11 +53,12 @@ class Files:
 
     def reap(self) -> None:
         with self.engine.file_access(None) as (db, _, now):
-            self._expire(db, now)
+            self.expire(db, now)
+            self.expire(db, now, "activity")
 
     def listing(self, number: int, worker: Worker) -> list[dict[str, str | int]]:
         with self.engine.file_access(number, worker) as (db, _, now):
-            self._expire(db, now)
+            self.expire(db, now)
             rows = db.connection().exec_driver_sql(
                 "SELECT name,length(data) FROM transfer "
                 "WHERE number=? AND outbox=? ORDER BY id",
@@ -61,7 +68,7 @@ class Files:
 
     def read(self, number: int, worker: Worker, name: str) -> bytes:
         with self.engine.file_access(number, worker) as (db, _, now):
-            self._expire(db, now)
+            self.expire(db, now)
             data = (
                 db.connection()
                 .exec_driver_sql(
@@ -79,7 +86,7 @@ class Files:
             assert task is not None
             if not accepts_files(task.state):
                 raise TaskConflict("task no longer accepts files")
-            self._expire(db, now)
+            self.expire(db, now)
             conn = db.connection()
             used = "SELECT count(*),coalesce(sum(length(data)),0) FROM transfer"
             count, size = conn.exec_driver_sql(used).one()
