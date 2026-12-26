@@ -8,12 +8,26 @@ Never commit project IDs, keys, pins or disk snapshots.
 
 ## Run the canary
 
-You need the `gcloud` CLI, a login and one open billing account. The script uses
-your login and never prints a token. It refuses any project that it did not
-create.
+You need the `gcloud` CLI, a login and an approved open billing account. The
+operator needs project creation and billing association permission, permission
+to enable APIs and manage Compute Engine and project IAM, and IAP access. The
+script uses the operator login and accepts only a dedicated project it created.
+The owner must approve billable resources and, if selected, whole-project
+shutdown. A full private access check also needs the owner's tailnet approval.
+
+The offline plan estimates about **USD 0.80 per run** at Iowa on-demand list
+rates. It assumes 10 aggregate T2A VM-hours at the provider deadlines, 20 GiB
+boot disks, a 10 GiB data disk, one 20 GiB image, four hours of NAT, 5 GiB NAT
+processing and 1 GiB internet egress. The fake provider incurs zero model
+charges. Traffic, cleanup delays, taxes and additional runs can raise the
+actual bill. If cleanup never runs, the retained image, stopped builder disk
+and NAT address alone are estimated at **USD 6.65 per 730 hours**. See
+[VM pricing](https://cloud.google.com/products/compute/pricing/general-purpose),
+[disk and image pricing](https://cloud.google.com/compute/disks-image-pricing)
+and [network pricing](https://cloud.google.com/vpc/network-pricing).
 
 1. Choose a new, globally unique project ID. Print the resources and the
-   worst-case cost. This contacts nothing:
+   estimated cost. This contacts nothing:
 
    ```sh
    uv run --locked --extra core python scripts/check_cloud.py \
@@ -57,8 +71,13 @@ uv run --locked --extra core python scripts/check_cloud.py \
   --teardown --project YOUR_PROJECT_ID --delete-project
 ```
 
-It deletes only resources with this installation's label or exact description.
-It is safe to repeat. Without `--delete-project` it keeps the project.
+Run teardown only after the active canary has stopped. The run reserves an
+empty VPC by name to bar a second live run. Teardown checks pending Compute
+Engine operations and removes a stale reservation along with owned resources.
+Without `--delete-project`, cleanup only removes installation-marked resources
+and IAM grants and keeps the project. With `--delete-project`, the operator
+authorizes shutdown of the entire dedicated project, including any resources
+added separately. Keep the project exclusive to the canary.
 
 ## Network and identity
 
@@ -81,7 +100,7 @@ create, inspect and delete VMs in this project, and nothing else.
 
 The core's only durable data is on a dedicated disk mounted at
 `/var/lib/outpost`, never on the boot disk. At first boot the guest service
-formats a blank data disk, mounts it and gives it to the unprivileged `outpost`
+formats the blank disk attached as `outpost-core-data`, mounts it and gives it to the unprivileged `outpost`
 user with mode `0700`. No worker mounts it. The canary deletes this disk with
 the core.
 

@@ -509,7 +509,7 @@ def test_only_the_core_user_may_start_tailscale(tmp_path: Path) -> None:
 
 
 # COMPUTE-7
-def test_core_formats_only_one_blank_disk(
+def test_core_formats_only_the_named_data_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(guest, "chown", no_chown)
@@ -518,19 +518,22 @@ def test_core_formats_only_one_blank_disk(
         used = {"type": "disk", "mountpoints": [None]}
         return {"name": name, "fstype": fstype} | used | more
 
-    boot = disk("/dev/nvme0n1", None, children=[{"name": "/dev/nvme0n1p1"}])
     system = GuestDouble(tmp_path)
-    system.disks = [boot, disk("/dev/nvme0n2", None)]
+    system.disks = [disk("/dev/nvme0n2", None)]
     guest.mount_data(system, tmp_path / "data")
-    assert [c[-1] for c in system.calls if c[0] == "mkfs.ext4"] == ["/dev/nvme0n2"]
+    device = "/dev/disk/by-id/google-outpost-core-data"
+    assert [c[-1] for c in system.calls if c[0] == "mkfs.ext4"] == [device]
+    assert any(c == ("mount", device, str(tmp_path / "data")) for c in system.calls)
     assert (tmp_path / "data").stat().st_mode & 0o777 == 0o700
     system.calls.clear()
-    system.disks = [boot, disk("/dev/nvme0n2", "ext4")]
+    system.disks = [disk("/dev/nvme0n2", "ext4")]
     guest.mount_data(system, tmp_path / "data")
     assert not [c for c in system.calls if c[0] == "mkfs.ext4"]
-    system.disks = [disk("/dev/a", None), disk("/dev/b", None)]
-    with pytest.raises(ValueError, match="at most one"):
+    system.calls.clear()
+    system.disks = []
+    with pytest.raises(ValueError, match="expected the data disk"):
         guest.mount_data(system, tmp_path / "data")
+    assert not [c for c in system.calls if c[0] == "mkfs.ext4"]
 
 
 # COMPUTE-7

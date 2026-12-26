@@ -84,30 +84,26 @@ def lock_down(core: str, execute: Run = run, etc: Path = Path("/etc")) -> None:
     execute("nft", "-f", "-", data=LOCKDOWN)
 
 
-def _blank_disk(execute: Run) -> str | None:
-    """Return the one attached disk that nothing uses yet."""
-    listing = json.loads(
-        execute("lsblk", "--json", "--paths", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINTS")
-    )
-    disks = [
-        row["name"]
-        for row in listing["blockdevices"]
-        if row["type"] == "disk"
-        and not row.get("children")
-        and not row["fstype"]
-        and not any(row["mountpoints"])
-    ]
-    if len(disks) > 1:
-        raise ValueError("expected at most one blank disk")
-    return disks[0] if disks else None
-
-
 def mount_data(execute: Run = run, path: Path = DATA) -> None:
-    """Format a blank data disk once and mount it for the core user."""
-    if (disk := _blank_disk(execute)) is not None:
-        execute("mkfs.ext4", "-q", "-m", "0", "-L", "outpost-data", disk)
+    """Format only the named core data disk, once."""
+    device = "/dev/disk/by-id/google-outpost-core-data"
+    listing = json.loads(
+        execute(
+            "lsblk", "--json", "--paths", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINTS", device
+        )
+    )
+    disks = listing["blockdevices"]
+    if len(disks) != 1:
+        raise ValueError("expected the data disk")
+    (disk,) = disks
+    if disk["type"] != "disk" or disk.get("children") or any(disk["mountpoints"]):
+        raise ValueError("expected the data disk to be unmounted and unpartitioned")
+    if not disk["fstype"]:
+        execute("mkfs.ext4", "-q", "-m", "0", "-L", "outpost-data", device)
+    elif disk["fstype"] != "ext4":
+        raise ValueError("unexpected filesystem on the core data disk")
     path.mkdir(mode=0o700, exist_ok=True)
-    execute("mount", "LABEL=outpost-data", str(path))
+    execute("mount", device, str(path))
     chown(path, USER, USER)
     path.chmod(0o700)
 

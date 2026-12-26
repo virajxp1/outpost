@@ -17,8 +17,10 @@ import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from http.client import HTTPException, HTTPSConnection
+from io import BytesIO
 from pathlib import Path
 from secrets import token_hex
+from tarfile import open as open_tar
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
@@ -26,6 +28,7 @@ from outpost.adapters.compute.ssh import PYTHON, Ssh, SshError
 from outpost.features.canary import (
     CAPS,
     abandoned_month,
+    assert_private_interface,
     check_core_vm,
     check_inventory,
     check_provider_deletion,
@@ -46,6 +49,7 @@ from outpost.kernel.retry import persist
 ROOT = Path(__file__).resolve().parents[1]
 CORE, BUILDER, DATA = "outpost-core", "outpost-builder", "outpost-core-data"
 ACCOUNT, ROLE = "outpost-core", "outpostCore"
+LOCK_NETWORK = "outpost-canary-lock"
 TUNNEL = "roles/iap.tunnelResourceAccessor"
 ZONES = ("us-central1-a", "us-central1-b", "us-central1-f")  # Those with T2A.
 IAP_RANGE = "35.235.240.0/20"
@@ -145,6 +149,7 @@ def _base(value):
 _RULE_FIELDS = (
     *("network", "direction", "priority", "targetTags", "disabled"),
     *("sourceRanges", "destinationRanges", "allowed", "denied"),
+    *("sourceTags", "sourceServiceAccounts", "targetServiceAccounts"),
 )
 
 
@@ -156,6 +161,9 @@ def _rule(options):
     sources, targets = flags.get("source-ranges"), flags.get("destination-ranges")
     return {
         "network": flags["network"],
+        "sourceTags": None,
+        "sourceServiceAccounts": None,
+        "targetServiceAccounts": None,
         "direction": flags["direction"],
         "priority": int(flags["priority"]),
         "targetTags": [flags["target-tags"]],
@@ -219,14 +227,20 @@ class Site:
         self.account = f"{ACCOUNT}@{plan.project}.iam.gserviceaccount.com"
         self.zone = f"--zone={plan.zone}"
         self.made = self.gone = False
+        self.creation = None
+        self.has_lock = False
         self.role = None  # Known once it exists.
 
-    def owned(self, row):
+    def owned(self, row, *, by_description=False):
         """Networks, rules, routers and IAM have no labels, only a description."""
         labels = row.get("labels") or {}
-        return (
-            labels.get(INSTALLATION_LABEL) == self.id
-            or row.get("description") == self.mark
+        if by_description:
+            return row.get("description") == self.mark
+        return labels.get(INSTALLATION_LABEL) == self.id
+
+    def owns_resource(self, kind, row):
+        return self.owned(
+            row, by_description=kind.name not in ("instance", "disk", "image")
         )
 
     def inventory(self):
@@ -234,6 +248,29 @@ class Site:
             kind.name: {kind.key(row) for row in kind.rows(self.cloud)}
             for kind in (*KINDS, *WATCHED)
         }
+
+    def acquire(self):
+        """GCE allows only one network with this name per project."""
+        try:
+            self.cloud(
+                *("compute", "networks", "create", LOCK_NETWORK),
+                *("--subnet-mode=custom", f"--description={self.mark}"),
+            )
+        except CloudError as error:
+            if "already exists" not in str(error):
+                raise
+            raise InUse(
+                f"Network {LOCK_NETWORK} already exists, so another run is active or "
+                "was killed. If none is active, use --teardown"
+            ) from error
+        self.has_lock = True
+
+    def release(self):
+        if self.has_lock:
+            lock = self.find("network", LOCK_NETWORK)
+            if lock is not None:
+                KIND["network"].delete(self.cloud, lock)
+            self.has_lock = False
 
     def leftovers(self):
         """VMs and disks belong to one run. The rest of the setup can be reused."""
@@ -249,7 +286,7 @@ class Site:
         kind = KIND[name]
         for row in self.cloud.retry(lambda: kind.rows(self.cloud), 60):
             if kind.key(row) == key:
-                if not self.owned(row):
+                if not self.owns_resource(kind, row):
                     raise CloudError(f"{name} {key} exists but is not Outpost's")
                 return row
         return None
@@ -265,9 +302,10 @@ class Site:
                     f"Project {project} is not visible. Add --create-project"
                 )
             billing = billing or self._only_billing_account()
+            self.creation = token_hex(16)
             cloud(
                 *("projects", "create", project, f"--name={project}"),
-                f"--labels={self.mark}",
+                f"--labels={self.mark},outpost-create-attempt={self.creation}",
                 scoped=False,
             )
             self.made = True
@@ -293,13 +331,18 @@ class Site:
 
     def abandon_project(self):
         """Setup failed. Remove the project if it exists and is ours."""
+        if self.creation is None:
+            return
         try:
             row = self._describe()
         except CloudError:
             if self.made:
                 raise
             return  # The project was never created, or belongs to someone else.
-        if self.owned(row):
+        if (
+            self.owned(row)
+            and (row.get("labels") or {}).get("outpost-create-attempt") == self.creation
+        ):
             self.delete_project()
 
     def _describe(self):
@@ -490,7 +533,11 @@ class Site:
         if self.find("service account", self.account) is None:
             cloud("iam", "service-accounts", "create", ACCOUNT, about)
         # Google blocks the ID of a deleted role for weeks, so never reuse one.
-        roles = [row for row in KIND["role"].rows(cloud) if self.owned(row)]
+        roles = [
+            row
+            for row in KIND["role"].rows(cloud)
+            if self.owned(row, by_description=True)
+        ]
         verb, role = "create", f"{ROLE}_{token_hex(4)}"
         if roles:
             verb, role = "update", _base(roles[0]["name"])
@@ -513,10 +560,18 @@ class Site:
             (f"user:{owner}", TUNNEL),
         )
 
+    def _tunnel_condition(self):
+        return {"title": self.id, "expression": "destination.port == 22"}
+
     def _bind(self, verb, member, role):
+        condition = "None"
+        if role == TUNNEL:
+            condition = ",".join(
+                f"{key}={value}" for key, value in self._tunnel_condition().items()
+            )
         self.cloud(
             *("projects", f"{verb}-iam-policy-binding", self.plan.project),
-            *(f"--member={member}", f"--role={role}", "--condition=None"),
+            *(f"--member={member}", f"--role={role}", f"--condition={condition}"),
             scoped=False,
         )
 
@@ -614,7 +669,7 @@ class Site:
         )
         for row in vms:
             for interface in row["networkInterfaces"]:
-                assert not interface.get("accessConfigs"), "a VM has a public address"
+                assert_private_interface(interface)
         assert not forwards, "a forwarding rule exists"
         for row in addresses:
             assert row.get("purpose") == "NAT_AUTO", "a public address is reserved"
@@ -623,20 +678,23 @@ class Site:
     def consoles(self):
         """Show why a VM did not start. Cleanup must follow whatever happens here."""
         try:
-            names = [
-                row["name"]
-                for row in KIND["instance"].rows(self.cloud)
-                if self.owned(row)
-            ]
-            for name in map(_base, names):
+            rows = KIND["instance"].rows(self.cloud)
+        except CloudError as error:
+            print(f"No console output: {error}")
+            return
+        for row in rows:
+            if not self.owned(row):
+                continue
+            name = _base(row["name"])
+            try:
                 text = self.cloud(
                     *("compute", "instances", "get-serial-port-output", name),
-                    self.zone,
+                    f"--zone={_base(row['zone'])}",
                     timeout=60,
                 )
                 print(_EMAIL.sub("<account>", console_tail(name, text)))
-        except CloudError as error:
-            print(f"No console output: {error}")
+            except CloudError as error:
+                print(f"No console output for {name}: {error}")
 
     def provider_deletion(self, name, seconds):
         """Remove the core, then wait for the provider's own deadline."""
@@ -668,15 +726,28 @@ class Site:
         failures, empty = [], 0
         for _ in range(12):
             found = 0
+            bindings_left = True
             for kind in KINDS:
                 try:
                     if kind.name == "service account":
-                        found += self._unbind(failures)
+                        pending = self._unbind(failures)
+                        found += pending
+                        bindings_left = bool(pending)
+                    if kind.name in ("service account", "role") and bindings_left:
+                        continue
                     found += self._delete_owned(kind, failures)
                 except CloudError as error:
                     # An unread list may hide something, so this round is not empty.
                     found += 1
                     failures.append(str(error))
+            try:
+                pending = self.cloud.read(
+                    "compute", "operations", "list", "--filter=status!=DONE"
+                )
+                found += len(pending or [])
+            except CloudError as error:
+                found += 1
+                failures.append(str(error))
             empty = 0 if found else empty + 1
             if empty == 2:
                 return
@@ -688,6 +759,10 @@ class Site:
         deadline = self.cloud.clock() + 120
         while True:
             after = not_default(self.cloud.retry(self.inventory))
+            if self.has_lock:
+                after.get("network", set()).discard(LOCK_NETWORK)
+                if not after.get("network"):
+                    after.pop("network", None)
             try:
                 check_inventory(before, after)
                 return
@@ -697,7 +772,16 @@ class Site:
                 self.cloud.pause(10)
 
     def _delete_owned(self, kind, failures):
-        rows = [row for row in kind.rows(self.cloud) if self.owned(row)]
+        rows = [
+            row
+            for row in kind.rows(self.cloud)
+            if self.owns_resource(kind, row)
+            and not (
+                self.has_lock
+                and kind.name == "network"
+                and kind.key(row) == LOCK_NETWORK
+            )
+        ]
         # The core goes first, since it can still create workers.
         rows.sort(key=lambda row: SESSION_LABEL in (row.get("labels") or {}))
         for row in rows:
@@ -712,18 +796,28 @@ class Site:
         policy = self.cloud.read(
             "projects", "get-iam-policy", self.plan.project, scoped=False
         )
-        present = {
-            (member, binding["role"])
-            for binding in policy.get("bindings", [])
-            for member in binding["members"]
+        roles = {
+            row["name"]
+            for row in KIND["role"].rows(self.cloud)
+            if self.owned(row, by_description=True)
         }
         # Setup may have run under another login than this cleanup.
-        ours = {
-            (member, role)
-            for member, role in present
-            if f"/roles/{ROLE}_" in role
-            or (role == TUNNEL and member.startswith("user:"))
-        }
+        ours = set()
+        for binding in policy.get("bindings", []):
+            role, condition = binding["role"], binding.get("condition")
+            for member in binding["members"]:
+                if (
+                    role == TUNNEL
+                    and member.startswith("user:")
+                    and condition == self._tunnel_condition()
+                ):
+                    ours.add((member, role))
+                if (
+                    role in roles
+                    and member == f"serviceAccount:{self.account}"
+                    and condition is None
+                ):
+                    ours.add((member, role))
         for member, role in sorted(ours):
             try:
                 self._bind("remove", member, role)
@@ -805,7 +899,9 @@ class Shell:
             )
 
         copy(archive, "/tmp/outpost.tar")
-        script = (ROOT / "scripts/cloud_image.sh").read_bytes()
+        with open_tar(fileobj=BytesIO(archive), mode="r:") as source_tar:
+            with source_tar.extractfile("scripts/cloud_image.sh") as script_file:
+                script = script_file.read()
         # The build must not share its script's stdin with apt and docker.
         copy(script, "/tmp/cloud_image.sh")
         done = self._run(
@@ -908,10 +1004,12 @@ def show_plan(site, out=print):
     )
     out("Creates: APIs " + ", ".join(SERVICES))
     out("  network outpost, 2 subnets, 1 router with NAT, 7 firewall rules")
+    out("  empty network outpost-canary-lock, which bars a second run")
     out(f"  service account {ACCOUNT}, custom role {ROLE}, 2 project role bindings")
     out("  1 image, 1 data disk, the builder, the core and one VM per session")
+    out("Traffic and cleanup time can raise the actual cost.")
     for title, costs in (
-        ("Worst case for one run", worst_case()),
+        ("Estimated cost for one run", worst_case()),
         ("Per month if nothing is ever cleaned up", abandoned_month()),
     ):
         out(f"\n{title}, USD:")
@@ -931,7 +1029,8 @@ def live(site, args, shell, packed, notify=print):
         if left := site.leftovers():
             raise InUse(f"{', '.join(left)} left from another run. Use --teardown")
         before = not_default(site.inventory())
-    except InUse:
+        site.acquire()
+    except InUse:  # The project may belong to a competing run. Leave it alone.
         raise
     except BaseException:
         if args.delete_project:
@@ -982,6 +1081,8 @@ def finish(site, before, delete_project, failure=None):
                 site.teardown()
                 if before is not None:
                     site.check_empty(before)
+                if not delete_project:
+                    site.release()
             finally:
                 # This also ends the bill for anything that could not be deleted.
                 if delete_project:
@@ -1071,6 +1172,8 @@ def options(argv):
             if not args.owner_login:
                 parser.error("--tailnet-key-file needs --owner-login")
             args.tailnet_key = args.tailnet_key_file.read_text().strip()
+            if not args.tailnet_key:
+                parser.error("--tailnet-key-file is empty")
     return args
 
 

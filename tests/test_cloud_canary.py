@@ -4,10 +4,12 @@ import os
 import signal
 import sys
 from collections.abc import Callable, Iterator
-from io import TextIOWrapper
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from socket import create_server
 from subprocess import DEVNULL, CompletedProcess, run
+from tarfile import TarInfo
+from tarfile import open as open_tar
 from types import SimpleNamespace
 from typing import Any
 
@@ -150,7 +152,13 @@ def leftovers(double: CloudDouble) -> dict[str, list[str]]:
         kind: names
         for kind, rows in double.rows.items()
         if kind not in ignored
-        and (names := [n for n, r in rows.items() if not r.get("deleted")])
+        and (
+            names := [
+                n
+                for n, r in rows.items()
+                if not r.get("deleted") and (n != CHECK.LOCK_NETWORK or double.active())
+            ]
+        )
     }
 
 
@@ -174,6 +182,24 @@ def test_needs_approval_and_project(words: list[str]) -> None:
 
 
 # CLOUD-6
+def test_empty_tailnet_key_is_refused(tmp_path: Path) -> None:
+    key = tmp_path / "key"
+    key.write_text("  ")
+    with pytest.raises(SystemExit):
+        CHECK.options(
+            [
+                "--live",
+                "--project",
+                PROJECT,
+                "--tailnet-key-file",
+                str(key),
+                "--owner-login",
+                OWNER,
+            ]
+        )
+
+
+# CLOUD-6
 def test_plan_contacts_nothing(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -185,6 +211,8 @@ def test_plan_contacts_nothing(
     out = capsys.readouterr().out
     total = sum(cost.dollars for cost in worst_case())
     assert f"{total:6.2f}  Total" in out and total < 1
+    assert "Estimated cost for one run" in out
+    assert "Traffic and cleanup time can raise the actual cost" in out
     assert sum(cost.dollars for cost in abandoned_month()) < 10
     assert all(cost.source.startswith("https://") for cost in worst_case())
 
@@ -223,7 +251,7 @@ def test_run_creates_checks_and_removes_everything(
         "image": 1,
         "firewall rule": 7,
         "router": 1,
-        "network": 2,  # Google adds the default network.
+        "network": 3,  # Includes the default network and the canary lock.
         "subnet": 2,
         "service account": 1,
         "role": 1,
@@ -310,6 +338,20 @@ def test_foreign_project_is_never_used() -> None:
     assert PROJECT in double.rows["project"]
     with pytest.raises(CHECK.CloudError, match="not Outpost's"):
         site(double).delete_project()
+
+
+# CLOUD-8
+def test_description_alone_does_not_own_a_labelable_resource() -> None:
+    double = cloud()
+    target = site(double)
+    target.project(create=True, billing=None)
+    double.rows["disk"]["unrelated"] = {
+        "name": "unrelated",
+        "zone": "zones/us-central1-a",
+        "description": target.mark,
+    }
+    target.teardown()
+    assert "unrelated" in double.rows["disk"]
 
 
 # CLOUD-8
@@ -413,12 +455,20 @@ def test_teardown_removes_another_logins_binding() -> None:
     target.project(create=True, billing=None)
     target.identity()
     role = "roles/iap.tunnelResourceAccessor"
+    foreign = {
+        ("user:other@example.com", role, "None"),
+        ("user:other@example.com", "roles/owner", "None"),
+        (
+            f"serviceAccount:{target.account}",
+            f"projects/{PROJECT}/roles/outpostCore_foreign",
+            "None",
+        ),
+    }
     double.bindings = {
-        (m.replace("person", "other"), r) for m, r in double.bindings
-    } | {("user:other@example.com", "roles/owner")}
-    assert ("user:other@example.com", role) in double.bindings
+        (m.replace("person", "other"), r, c) for m, r, c in double.bindings
+    } | foreign
     target.teardown()
-    assert double.bindings == {("user:other@example.com", "roles/owner")}
+    assert double.bindings == foreign
 
 
 # CLOUD-7
@@ -428,6 +478,8 @@ def test_teardown_removes_another_logins_binding() -> None:
         {"disabled": True},
         {"priority": 2000},
         {"targetTags": []},
+        {"sourceTags": ["extra"]},
+        {"sourceServiceAccounts": ["other@example.com"]},
         {"destinationRanges": ["10.0.0.0/8"]},
         {"denied": [{"IPProtocol": "tcp"}]},
         {"network": "networks/default"},
@@ -483,7 +535,7 @@ def test_cleanup_waits_for_a_late_machine() -> None:
     def interrupted() -> None:
         row = double.rows["instance"].pop(WORKER_VM)
         double.rows["disk"].pop(WORKER_VM)
-        double.late.append((double.clock.now + 5, WORKER_VM, row))
+        double.late.append((double.clock.now + 90, WORKER_VM, row))
         raise CHECK.Interrupted("stopped")
 
     with pytest.raises(CHECK.Interrupted):
@@ -514,6 +566,55 @@ def test_project_is_deleted_even_when_cleanup_fails() -> None:
 
 
 # CLOUD-8
+def test_second_run_cannot_enter_before_the_first_creates_vms() -> None:
+    double = cloud()
+
+    def run_competing_canary(words: str) -> None:
+        if words != f"compute regions describe {site(double).plan.region}":
+            return
+        double.hook = lambda _: None
+        with pytest.raises(CHECK.CloudError, match="already exists"):
+            go(double, "--delete-project")
+        assert double.active()
+
+    double.hook = run_competing_canary
+    go(double)
+    assert double.active()
+
+
+# CLOUD-8
+def test_failed_preflight_preserves_a_retained_project() -> None:
+    double = cloud()
+    site(double).project(create=True, billing=None)
+    double.fail["instances list"] = "unavailable"
+    with pytest.raises(CHECK.CloudError, match="unavailable"):
+        go(double, "--delete-project")
+    assert double.active()
+
+
+# CLOUD-8
+def test_failed_or_stopped_reservation_removes_only_a_new_project() -> None:
+    stops: list[Callable[[], None]] = [
+        failure(CHECK.CloudError("unavailable")),
+        failure(CHECK.Interrupted("stopped")),
+    ]
+    for stop in stops:
+        for retained in (False, True):
+            double = cloud()
+            if retained:
+                site(double).project(create=True, billing=None)
+
+            def reserve(words: str, stop: Callable[[], None] = stop) -> None:
+                if words == f"compute networks create {CHECK.LOCK_NETWORK}":
+                    stop()
+
+            double.hook = reserve
+            with pytest.raises((CHECK.CloudError, CHECK.Interrupted)):
+                go(double, "--delete-project")
+            assert double.active() == retained
+
+
+# CLOUD-8
 @pytest.mark.parametrize("step", ["billing projects link", "services enable"])
 def test_failed_project_setup_removes_the_new_project(step: str) -> None:
     double = cloud()
@@ -540,7 +641,7 @@ def test_teardown_refuses_a_foreign_project_untouched(
     double = cloud()
     double.enabled = True
     double.rows["project"][PROJECT] = {"name": PROJECT, "labels": {}}
-    binding = (f"user:{OWNER}", "roles/iap.tunnelResourceAccessor")
+    binding = (f"user:{OWNER}", "roles/iap.tunnelResourceAccessor", "None")
     double.bindings.add(binding)
     use(monkeypatch, double)
     with pytest.raises(SystemExit, match="not Outpost's"):
@@ -929,9 +1030,10 @@ def test_failure_shows_each_console_before_cleanup(
     out = capsys.readouterr().out
     for name in ("outpost-core", WORKER_VM):
         assert f"Guest setup failed on {name} for <account>" in out
-    double.fail["get-serial-port-output"] = "denied"
+    double.fail["get-serial-port-output outpost-core"] = "denied"
     with pytest.raises(SshError):
         go(double, during=failure(SshError("unreachable")))
+    assert f"Guest setup failed on {WORKER_VM} for <account>" in capsys.readouterr().out
     assert leftovers(double) == {"network": ["default"]}
 
 
@@ -1012,6 +1114,7 @@ def test_zone_is_limited_to_the_machine_series() -> None:
 def test_image_script_cannot_be_swallowed_by_its_commands(tmp_path: Path) -> None:
     ran: list[tuple[list[str], dict[str, Any]]] = []
     copies: list[str] = []
+    payloads: list[bytes] = []
 
     def record(command: list[str], **options: Any) -> CompletedProcess[bytes]:
         ran.append((command, options))
@@ -1023,6 +1126,7 @@ def test_image_script_cannot_be_swallowed_by_its_commands(tmp_path: Path) -> Non
 
         def run(self, *remote: object, **options: Any) -> bytes:
             copies.append(str(remote[-1]))
+            payloads.append(options["data"])
             if len(copies) in (1, 3):
                 raise SshError("the proxy was slow")
             return b""
@@ -1035,7 +1139,14 @@ def test_image_script_cannot_be_swallowed_by_its_commands(tmp_path: Path) -> Non
 
     shell = CHECK.Shell(site(cloud()), tmp_path, run=record)
     shell._ssh = remote
-    shell.prepare(b"tar")
+    script_bytes = b"#!/bin/sh\n# committed image script\n"
+    archive = BytesIO()
+    with open_tar(fileobj=archive, mode="w") as packed:
+        member = TarInfo("scripts/cloud_image.sh")
+        member.size = len(script_bytes)
+        packed.addfile(member, BytesIO(script_bytes))
+    shell.prepare(archive.getvalue())
+    assert payloads[-1] == script_bytes
     command, options = ran[-1]
     assert command[-1] == "sudo sh /tmp/cloud_image.sh"
     assert copies == [
@@ -1058,6 +1169,14 @@ def test_public_address_or_forwarding_rule_fails() -> None:
         (
             "instance",
             {"name": "i", "due": 1e9, "networkInterfaces": [{"accessConfigs": [1]}]},
+        ),
+        (
+            "instance",
+            {
+                "name": "i",
+                "due": 1e9,
+                "networkInterfaces": [{"ipv6AccessConfigs": [1]}],
+            },
         ),
     ):
         double.rows[kind]["bad"] = row

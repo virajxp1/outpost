@@ -44,6 +44,11 @@ def labels(text: str) -> dict[str, str]:
     return dict(part.split("=", 1) for part in text.split(",") if part)
 
 
+def network(row: Row) -> str:
+    named = row.get("network") or row.get("flags", {}).get("network", "")
+    return str(named).rsplit("/", 1)[-1]
+
+
 @dataclass
 class CloudDouble:
     project: str
@@ -51,7 +56,9 @@ class CloudDouble:
     rows: dict[str, dict[str, Row]] = field(
         default_factory=lambda: {kind: {} for kind in GROUPS.values()}
     )
-    bindings: set[tuple[str, str]] = field(default_factory=set[tuple[str, str]])
+    bindings: set[tuple[str, str, str]] = field(
+        default_factory=set[tuple[str, str, str]]
+    )
     billed: bool = False
     enabled: bool = False
     t2a: int = 8
@@ -160,7 +167,10 @@ class CloudDouble:
             "subnet": ("instance", "router"),
         }
         for blocker in blockers.get(kind, ()):
-            if self.rows[blocker]:
+            users = self.rows[blocker].values()
+            if kind == "network":  # An empty network can go while others are used.
+                users = [row for row in users if network(row) == name]
+            if users:
                 raise Refused(f"{name} is used by a {blocker}")
         self.remove(kind, name)
         if kind == "instance":
@@ -209,20 +219,30 @@ class CloudDouble:
     def _project_get_iam_policy(self, names: list[str], flags: dict[str, str]) -> Row:
         return {
             "bindings": [
-                {"members": [member], "role": role} for member, role in self.bindings
+                {"members": [member], "role": role}
+                | (
+                    {
+                        "condition": dict(
+                            entry.split("=", 1) for entry in condition.split(",")
+                        )
+                    }
+                    if condition != "None"
+                    else {}
+                )
+                for member, role, condition in self.bindings
             ]
         }
 
     def _project_add_iam_policy_binding(
         self, names: list[str], flags: dict[str, str]
     ) -> str:
-        self.bindings.add((flags["member"], flags["role"]))
+        self.bindings.add((flags["member"], flags["role"], flags["condition"]))
         return ""
 
     def _project_remove_iam_policy_binding(
         self, names: list[str], flags: dict[str, str]
     ) -> str:
-        self.bindings.remove((flags["member"], flags["role"]))
+        self.bindings.remove((flags["member"], flags["role"], flags["condition"]))
         return ""
 
     def _account_list(self, names: list[str], flags: dict[str, str]) -> list[Row]:
@@ -250,6 +270,8 @@ class CloudDouble:
         return f"boot\nGuest setup failed on {names[0]} for {OWNER}\n"
 
     def _operation_list(self, names: list[str], flags: dict[str, str]) -> list[Row]:
+        if flags["filter"] == "status!=DONE":
+            return [{"status": "RUNNING", "operationType": "insert"} for _ in self.late]
         name = flags["filter"].rsplit("/", 1)[1].removesuffix("$")
         rows = self.rows["operation"].values()
         return [row for row in rows if row["target"] == name]
@@ -257,6 +279,13 @@ class CloudDouble:
     def _service_account_create(self, names: list[str], flags: dict[str, str]) -> str:
         email = f"{names[0]}@{self.project}.iam.gserviceaccount.com"
         return self.create("service account", email, flags, email=email)
+
+    def _role_create(self, names: list[str], flags: dict[str, str]) -> str:
+        self.create("role", names[0], flags)
+        self.rows["role"][names[0]]["name"] = (
+            f"projects/{self.project}/roles/{names[0]}"
+        )
+        return ""
 
     def _role_list(self, names: list[str], flags: dict[str, str]) -> list[Row]:
         rows = self.rows["role"].values()

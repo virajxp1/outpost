@@ -61,7 +61,7 @@ class CloudCaps:
 
 
 CAPS = CloudCaps()
-_COMPUTE = "https://gcloud-compute.com/t2a-standard-1.html (not a Google page)"
+_COMPUTE = "https://cloud.google.com/products/compute/pricing/general-purpose"
 _DISKS = "https://cloud.google.com/compute/disks-image-pricing"
 _NAT = "https://cloud.google.com/nat/pricing"
 _VPC = "https://cloud.google.com/vpc/network-pricing"
@@ -69,7 +69,7 @@ _VPC = "https://cloud.google.com/vpc/network-pricing"
 
 @dataclass(frozen=True)
 class Cost:
-    """USD list prices for us-central1, read on 2026-12-24."""
+    """USD list prices for us-central1, read on 2026-12-25."""
 
     item: str
     quantity: float
@@ -132,8 +132,14 @@ def check_vm(
     interfaces = row.get("networkInterfaces")
     assert isinstance(interfaces, list)
     (interface,) = cast(list[object], interfaces)
-    for public in ("accessConfigs", "ipv6AccessConfigs"):
-        assert not _mapping(interface).get(public), "public address"
+    assert_private_interface(interface)
+
+
+def assert_private_interface(interface: object) -> None:
+    entry = _mapping(interface)
+    assert not (entry.get("accessConfigs") or entry.get("ipv6AccessConfigs")), (
+        "public address"
+    )
 
 
 def check_worker_vm(row: Mapping[str, object], seconds: int) -> None:
