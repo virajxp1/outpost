@@ -22,6 +22,11 @@ def workflow(event: str = "push", job: str = "runs-on: ubuntu-latest") -> bytes:
         "{push: {branches: ['outpost/1']}}",
         "{push: {branches: ['feat/**']}}",
         "{push: {branches-ignore: [main]}}",
+        "{push: {branches: [refs/heads/outpost/1]}}",
+        "{push: {branches: [main, '*']}}",
+        "{push: {branches: main}}",
+        "{push: {branches: [], tags: [v1]}}",
+        "{push: {paths: [docs]}}",
         "{pull_request: {branches: [main], paths: [docs]}}",
         "workflow_dispatch",
         "release",
@@ -103,7 +108,52 @@ def test_defaults() -> None:
         assert check_workflows({FILE: workflow(event)}).problems
 
 
+@pytest.mark.parametrize(
+    "runner",
+    ["ubuntu-24.04-arm", "ubuntu-26.04", "ubuntu-slim", "windows-11-arm"]
+    + ["windows-2025-vs2026", "macos-15-intel", "macos-26-intel"],
+)
+def test_standard_runners(runner: str) -> None:
+    assert not check_workflows({FILE: workflow(job=f"runs-on: {runner}")}).problems
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "env: {X: '${{ toJSON(secrets) }}'}",
+        "env: {X: '${{ SECRETS.X }}'}",
+        "env: {X: '${{ secrets.GITHUB_TOKEN_2 }}'}",
+        'env: {X: "${{ \\x73ecrets.X }}"}',
+        "env: {'${{ secrets.X }}': y}",
+        "run-name: ${{ secrets.X }}",
+    ],
+)
+def test_workflow_secrets(extra: str) -> None:
+    result = check_workflows({FILE: workflow() + extra.encode()})
+    assert [(p.rule, p.job, p.line) for p in result.problems] == [
+        ("secret", "build", 6)
+    ]
+
+
+def test_unknown_fields() -> None:
+    data = workflow(job="runs-on: ubuntu-latest\n    snapshot: x") + b"future: x"
+    result = check_workflows({FILE: data})
+    assert [(p.rule, p.line) for p in result.problems] == [("shape", 7), ("shape", 6)]
+
+
 # FLOW-3
+def test_self_reference() -> None:
+    files = {
+        FILE: workflow(job=f"uses: $/{OTHER}"),
+        OTHER: workflow("workflow_call", "runs-on: self-hosted"),
+    }
+    assert [(p.file, p.rule) for p in check_workflows(files).problems] == [
+        (OTHER, "runner")
+    ]
+    files[FILE] = workflow(job=f"uses: $/{OTHER}@main")
+    assert [p.rule for p in check_workflows(files).problems] == ["call"]
+
+
 def test_calls() -> None:
     files = {
         FILE: workflow("push", f"uses: ./{OTHER}"),
@@ -167,3 +217,38 @@ def test_long_directive() -> None:
     assert check_workflows(
         {FILE: b"%YAML " + b"1" * 5000 + b".1\n---\n" + workflow()}
     ).problems
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "build.yml",
+        ".github/workflows/README.md",
+        ".github/workflows/nested/build.yml",
+        ".github/workflows/a\nb.yml",
+        ".github/workflows/a\u202eb.yml",
+    ],
+)
+def test_paths(path: str) -> None:
+    result = check_workflows({path: workflow()})
+    assert [(p.file, p.rule) for p in result.problems] == [
+        (".github/workflows", "path")
+    ]
+
+
+def test_total_size() -> None:
+    data = workflow() + b"#" * (256 * 1024 - len(workflow()))
+    names = [f".github/workflows/{i}.yml" for i in range(9)]
+    assert not check_workflows(dict.fromkeys(names[:8], data)).problems
+    assert [p.rule for p in check_workflows(dict.fromkeys(names, data)).problems] == [
+        "limit"
+    ]
+
+
+def test_problem_limit() -> None:
+    jobs = "".join(f"  j{i}: {{}}\n" for i in range(500))
+    env = "".join(f"  s{i}: secrets\n" for i in range(100))
+    result = check_workflows({FILE: f"on: push\njobs:\n{jobs}env:\n{env}".encode()})
+    assert len(result.jobs) == 500
+    assert len(result.problems) == 1001
+    assert result.problems[-1].rule == "limit"

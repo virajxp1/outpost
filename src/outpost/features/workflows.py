@@ -6,16 +6,29 @@ from dataclasses import dataclass
 
 from outpost.features.workflow_yaml import Invalid, Node, parse
 
+_MAX_PROBLEMS = 1000
+# Exact standard hosted labels from GitHub's runner reference. Others may be
+# self-hosted or larger runners.
 _RUNNERS = {
+    "ubuntu-slim",
     "ubuntu-latest",
     "ubuntu-22.04",
     "ubuntu-24.04",
+    "ubuntu-26.04",
+    "ubuntu-22.04-arm",
+    "ubuntu-24.04-arm",
+    "ubuntu-26.04-arm",
     "windows-latest",
     "windows-2022",
     "windows-2025",
+    "windows-2025-vs2026",
+    "windows-11-arm",
+    "windows-11-vs2026-arm",
     "macos-latest",
     "macos-15",
+    "macos-15-intel",
     "macos-26",
+    "macos-26-intel",
 }
 _EXCLUDED = {"issues", "schedule", "workflow_call"}
 _CHECKED = {
@@ -59,7 +72,10 @@ _JOB = {
 _FIX = {
     "yaml": "Use one simple UTF-8 YAML mapping under 256 KiB and 40 levels. "
     "Remove tags, anchors, aliases and duplicate keys.",
-    "shape": "Use standard lowercase workflow and job fields with literal job IDs.",
+    "path": "Keep only .yml and .yaml files with printable names directly in "
+    ".github/workflows.",
+    "shape": "Use literal job IDs and remove empty jobs and unsupported or "
+    "miscased fields.",
     "trigger": "Remove the privileged or unsupported event or correct its filters.",
     "permissions": "Set permissions to {} or give only contents read access.",
     "secret": "Remove secret references and forwarding. Use only secrets.GITHUB_TOKEN.",
@@ -67,7 +83,7 @@ _FIX = {
     "runner": "Set runs-on to a standard hosted label such as ubuntu-latest.",
     "call": "Call a local workflow with workflow_call and remove cycles.",
     "limit": "Reduce the snapshot to 100 workflows, 2 MiB total, "
-    "500 jobs and 100 shared findings per file.",
+    "500 jobs and 100 shared findings per file, and 1000 findings in total.",
 }
 
 
@@ -95,7 +111,7 @@ def _excluded_push(config: Node) -> bool:
         return bool(branches) and all(
             b.text
             and re.fullmatch(r"[a-zA-Z0-9_./-]+", b.text)
-            and not b.text.startswith("outpost/")
+            and not b.text.startswith(("outpost/", "refs/"))
             for b in branches
         )
     return any(fields[k].items for k in ("tags", "tags-ignore") if k in fields)
@@ -126,8 +142,11 @@ def _permissions(node: Node) -> bool:
 
 def _rules(root: Node, job: Node) -> Iterator[tuple[str, int]]:
     fields = job.fields
-    if not fields or fields.keys() - _JOB:
+    if not fields:
         yield "shape", job.line
+    for key, value in fields.items():
+        if key not in _JOB:
+            yield "shape", value.line
     permissions = fields.get("permissions", root.fields.get("permissions"))
     if permissions is None or not _permissions(permissions):
         yield "permissions", permissions.line if permissions else job.line
@@ -142,8 +161,9 @@ def _rules(root: Node, job: Node) -> Iterator[tuple[str, int]]:
 
 
 def _triggers(root: Node) -> Iterator[tuple[str, int]]:
-    if root.fields.keys() - _ROOT:
-        yield "shape", root.line
+    for key, value in root.fields.items():
+        if key not in _ROOT:
+            yield "shape", value.line
     for name, config in _events(root).items():
         if name not in _EXCLUDED | _CHECKED:
             yield "trigger", config.line
@@ -158,6 +178,12 @@ def _parse_files(
 ) -> dict[str, Node]:
     roots: dict[str, Node] = {}
     for path, data in sorted(files.items()):
+        # A path is untrusted text, so never repeat an unprintable one.
+        if not path.isprintable() or not re.fullmatch(
+            r"\.github/workflows/[^/]+\.ya?ml", path
+        ):
+            problems.append(Problem(".github/workflows", None, 1, "path", _FIX["path"]))
+            continue
         try:
             root = parse(data)
             if not root.fields.get("jobs", Node(1)).fields:
@@ -178,9 +204,11 @@ def _shared(root: Node) -> list[tuple[str, int]]:
 
 
 def _target(call: Node, roots: dict[str, Node], active: set[str]) -> str | None:
-    target = (call.text or "").removeprefix("./")
+    # GitHub resolves both prefixes at the caller's commit.
+    text = call.text or ""
+    target = text[2:]
     if (
-        not re.fullmatch(r"\./\.github/workflows/[\w.-]+\.ya?ml", call.text or "")
+        not text.startswith(("./", "$/"))
         or target not in roots
         or target in active
         or "workflow_call" not in _events(roots[target])
@@ -228,8 +256,11 @@ def _inspect(
                     reasons.append(("call", call.line))
                 else:
                     visit(target)
-            for rule, line in shared + reasons:
-                problems.append(Problem(path, label, line, rule, _FIX[rule]))
+            room = max(0, _MAX_PROBLEMS + 1 - len(problems))
+            problems.extend(
+                Problem(path, label, line, rule, _FIX[rule])
+                for rule, line in (shared + reasons)[:room]
+            )
         active.remove(path)
 
     for path, root in roots.items():
@@ -238,4 +269,8 @@ def _inspect(
             for name, config in _events(root).items()
         ):
             visit(path)
+    if len(problems) > _MAX_PROBLEMS:
+        problems[_MAX_PROBLEMS:] = [
+            Problem(".github/workflows", None, 1, "limit", _FIX["limit"])
+        ]
     return Report(tuple(jobs), tuple(problems))
