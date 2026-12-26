@@ -16,6 +16,7 @@ from outpost.db.lock import core_lock
 from outpost.features.access import AccessCleanupError, PrivateAccess, cancel_task
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.gateway import Route
+from outpost.features.reconciliation import CloudSetup
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute
 from outpost.listeners import serve, startup
@@ -27,7 +28,7 @@ def run_core(
     owner_token: SecretStr,
     policy: RepositoryPolicy,
     github: GitHubApp,
-    compute: Compute,
+    compute: Compute | CloudSetup,
     routes: Mapping[str, Route],
     *,
     file_limits: FileLimits = DEFAULT_LIMITS,

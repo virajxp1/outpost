@@ -20,6 +20,9 @@ from outpost.kernel.validation import (
 
 INSTALLATION_LABEL = "outpost-installation"
 SESSION_LABEL = "outpost-session"
+# Firewall rules select machines by these network tags.
+CORE_TAG = "outpost-core"
+WORKER_TAG = "outpost-worker"
 MAX_DEADLINE_SECONDS = 8 * 60 * 60
 CLEANUP_DELAYS = (0.2, 0.5, 1.0)
 WORKER_RUNTIME = "outpost.worker.main"

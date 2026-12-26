@@ -4,6 +4,7 @@ import ssl
 from concurrent.futures import Future, ThreadPoolExecutor
 from http.client import HTTPConnection
 from pathlib import Path
+from socket import create_connection
 from threading import Event
 
 import pytest
@@ -115,3 +116,44 @@ def test_tls_required(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="TLS"):
         started.result(timeout=0)
     assert not loop.started.is_set()
+
+
+# API-1
+def test_fixed_ports_can_be_served_again_at_once(tmp_path: Path) -> None:
+    """A restarted core must not wait for old connections to leave TIME_WAIT."""
+    cert, key, pin = identity(tmp_path)
+    worker = FastAPI()
+
+    @worker.post("/ping")
+    def ping() -> bool:
+        return True
+
+    ports = (0, 0)
+    for _ in range(2):
+        stop = Event()
+        started = Future[tuple[int, int]]()
+        with ThreadPoolExecutor(1) as pool:
+            task = pool.submit(
+                serve,
+                FastAPI(),
+                worker,
+                Loop(),
+                LOCAL,
+                cert,
+                key,
+                stop,
+                ports[0],
+                ports[1],
+                started,
+            )
+            try:
+                ports = started.result(timeout=10)
+                # The server closes first, so its side holds TIME_WAIT.
+                with create_connection((LOCAL, ports[0])) as client:
+                    client.sendall(b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n")
+                    while client.recv(4096):
+                        pass
+                assert pinned_request(LOCAL, ports[1], pin, "POST", "/ping", "x")[0]
+            finally:
+                stop.set()
+            task.result(timeout=15)
