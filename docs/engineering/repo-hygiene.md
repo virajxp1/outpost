@@ -12,7 +12,10 @@ The scripts remove their own resources and GitHub discards the VM after the
 job, including on cancellation or timeout (15 minutes). Docker failure fails
 the job. See the run summary for the failed command and its last 20 lines.
 A second job runs the same checks after replacing Docker with Ubuntu's
-`docker.io` package, which the cloud image installs.
+`docker.io` package, which the cloud image installs. A third job runs
+[check_image.py](../../scripts/check_image.py). It builds the cloud image in an
+Ubuntu container and boots it as a core and as a worker. Run it locally only
+with 8 GB of free disk.
 
 To reproduce on Arm64 with Docker 28 or newer, pull the
 [images](../../README.md) and run the checks in order. The model and GitHub
