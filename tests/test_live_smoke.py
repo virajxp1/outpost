@@ -2,7 +2,7 @@ import json
 import signal
 import subprocess
 from base64 import urlsafe_b64decode
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from http.client import IncompleteRead
 from pathlib import Path
 from threading import Event
@@ -230,15 +230,18 @@ def test_existing_output_symlink_is_refused(paid: list[str], tmp_path: Path) -> 
         {"expires_at": "2999-01-01T00:00:00Z"},
         {"expires_at": "2000-01-01T00:00:00Z"},
         {"expires_at": "2999-01-01T00:00:00"},
-        {"expires_at": (datetime.now(UTC) + timedelta(hours=25)).isoformat()},
+        {"expires_at": "2030-01-02T01:00:00Z"},
     ],
 )
 def test_uncapped_key(paid: list[str], change: dict[str, object]) -> None:
-    server = Socket([Reply(key_info(**change))])
+    info = {"expires_at": "2030-01-02T00:00:00Z"} | change
+    server = Socket([Reply(key_info(**info))])
     with (
+        patch.object(openrouter_live, "datetime", wraps=datetime) as clock,
         patch.object(openrouter_live, "HTTPSConnection", server),
         pytest.raises(SystemExit, match="Set the key"),
     ):
+        clock.now.return_value = datetime(2030, 1, 1, tzinfo=UTC)
         SMOKE.main(paid)
     assert len(server.requests) == 1 and not Path(paid[-1]).exists()
 

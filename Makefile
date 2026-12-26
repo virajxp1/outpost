@@ -5,7 +5,7 @@ check:
 	uv run --no-sync ruff format --check src tests
 	uv run --no-sync ruff check src tests
 	uv run --no-sync basedpyright
-	uv run --no-sync pytest -q src tests
+	uv run --no-sync python scripts/check_tests.py
 	uv build
 	ruby scripts/check.rb
 	ruby scripts/test_check_spec.rb

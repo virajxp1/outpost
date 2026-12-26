@@ -3,9 +3,11 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -244,7 +246,8 @@ def test_parent_finishes_during_submission(tmp_path: Path) -> None:
 def finished(path: Path) -> tuple[Core, Fake, TestClient, Review]:
     """Publish task 1 so the owner can continue it."""
     remote = Review()
-    core, backend, owner = wired(path / "db", remote)
+    with patch("outpost.app.TaskEngine", partial(TaskEngine, clock=Clock())):
+        core, backend, owner = wired(path / "db", remote)
     assert owner.post("/tasks", json=TASK).status_code == 201
     core.runner.tick()
     accept(core.runner.engine, 1, *backend.ready(core.runner.engine))

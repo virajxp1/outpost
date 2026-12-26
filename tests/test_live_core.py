@@ -5,6 +5,7 @@ import os
 import signal
 import time
 from collections.abc import Callable, Generator
+from functools import partial
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
+from support import Clock
 from support_chat import request
 from support_live import KEY, MODEL, GitHub, live_folder, rehearsal, script
 from support_worker import FIXED, replies
@@ -105,6 +107,7 @@ def folder(
     agent.exchange.side_effect = exchange
     agent.api.return_value = replies("lib/add.sh")
     with (
+        patch("outpost.app.TaskEngine", partial(TaskEngine, clock=Clock(time.time()))),
         patch.object(live, "LocalCompute", Threaded),
         patch.object(live, "require_images"),
         patch.object(worker, "server") as server,
