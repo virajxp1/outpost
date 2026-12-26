@@ -25,7 +25,7 @@ from outpost.db.queue import (
     Reservation,
     Task,
 )
-from outpost.features import delivery, events, handoff, sessions
+from outpost.features import delivery, events, handoff, index, sessions
 from outpost.features.retries import Retries
 from outpost.features.sessions import SessionDenied
 from outpost.kernel.compute import (
@@ -36,6 +36,7 @@ from outpost.kernel.compute import (
 )
 from outpost.kernel.tasks import (
     ACTIVE_STATES,
+    FINAL,
     MAX_INT32,
     MAX_ROWID,
     Signal,
@@ -44,6 +45,8 @@ from outpost.kernel.tasks import (
     TaskRefused,
     TaskRequest,
     TaskView,
+    accepts_files,
+    can_transition,
     check_transition,
     is_draft_url,
     timeout,
@@ -195,8 +198,7 @@ def _apply_signal(
 
 def _total_cents(db: Session, *where: ColumnElement[bool]) -> int:
     # An unsettled reservation keeps counting at its reserved amount.
-    total = func.sum(func.coalesce(Reservation.settled_cents, Reservation.cents))
-    return db.exec(select(func.coalesce(total, 0)).where(*where)).one()
+    return db.exec(select(index.charges()).where(*where)).one()
 
 
 def _day(at: float) -> str:
@@ -247,18 +249,54 @@ def _require_latest(db: Session, root: int, number: int, files: Path) -> None:
     """Refuse while a later attempt may still move, or has moved, the branch."""
     later = db.exec(
         select(Task)
-        .where(Task.root_number == root, col(Task.number) > number)
+        .where(
+            Task.root_number == root, col(Task.number) > number, index.holds_branch()
+        )
         .order_by(col(Task.number).desc())
     )
     for task in later:
-        unpublished = task.state in (State.CANCELLED, State.FAILED) or (
-            task.recovered and task.recovery_digest is None
-        )
         if task.recovery_digest and _damaged(db, task, files):
-            # Nothing verified is left to push, so stop trying to deliver it.
+            # Keep the digest as evidence of a possible prior push.
             task.recovered = True
-        elif not unpublished:
+        else:
             raise TaskConflict(f"Branch already continued by task {task.number}")
+
+
+def _headroom(task: Task) -> int:
+    return max(
+        0,
+        (task.deadline_seconds or 0)
+        - task.request.time_limit_seconds
+        - task.extra_seconds,
+    )
+
+
+def _extendable(task: Task, now: float) -> bool:
+    return (
+        task.state in ACTIVE_STATES and _report_floor(task, include_contact=True) <= now
+    )
+
+
+def _actions(
+    task: Task, room: int, possible: bool, final: bool, checkpoint: bool
+) -> list[str]:
+    actions: list[str] = []
+    if task.state == State.CANCELLED or can_transition(task.state, State.CANCELLED):
+        actions.append("cancel")
+    if room:
+        actions.append("extend")
+    if accepts_files(task.state):
+        actions.append("upload")
+    if possible and handoff.assignment(task):
+        try:
+            source = index.continuation_artifact(task)
+        except TaskConflict:
+            source = None
+        if (source is True and final) or (source is False and checkpoint):
+            actions.append("continue")
+    if task.draft_url:
+        actions.append("open_draft")
+    return actions
 
 
 def _saved(
@@ -551,14 +589,10 @@ class TaskEngine:
         with self._queue.write() as db:
             task = _get(db, number)
             now = self._clock()
-            if (
-                task.state not in ACTIVE_STATES
-                or not _report_floor(task, include_contact=True) <= now
-            ):
+            if not _extendable(task, now):
                 raise TaskConflict("no active task at this time")
             if not _expire_due(db, task, now):
-                total = task.request.time_limit_seconds + task.extra_seconds + seconds
-                if task.deadline_seconds is None or total > task.deadline_seconds:
+                if seconds > _headroom(task):
                     raise TaskConflict("machine deadline unavailable or exceeded")
                 task.extra_seconds += seconds
                 db.add(
@@ -730,10 +764,63 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _total_cents(db, _on_day(self._clock()))
 
+    def task_page(
+        self, before: int | None, limit: int, repository: str
+    ) -> dict[str, object]:
+        now = self._clock()
+        with Session(self._queue.engine) as db:
+            rows = index.page(db, _day(now), now, before, limit)
+        tasks: list[dict[str, object]] = []
+        for task, created, last, stop, log, spent, final, checkpoint, possible in rows[
+            :limit
+        ]:
+            room = (
+                _headroom(task)
+                if _extendable(task, now) and _due(task, now) is None
+                else 0
+            )
+            elapsed = 0 if task.claimed_at is None else max(0, stop - task.claimed_at)
+            view = task.view.model_copy(
+                update={"reason": log if task.state == State.FAILED else None}
+            )
+            tasks.append(
+                dict(
+                    **view.model_dump(),
+                    created_at=created,
+                    ended_at=last if task.state in FINAL else None,
+                    elapsed_seconds=elapsed,
+                    activity=log or task.state.value,
+                    spent_cents=spent,
+                    time_limit_seconds=task.request.time_limit_seconds
+                    + task.extra_seconds,
+                    budget_cents=task.request.budget_cents,
+                    extension_seconds=room,
+                    root_branch=f"outpost/{task.root_number or task.number}",
+                    parent_number=task.parent_number,
+                    actions=_actions(
+                        task,
+                        room,
+                        possible and view.repository == repository,
+                        final,
+                        checkpoint,
+                    ),
+                )
+            )
+        return dict(
+            tasks=tasks,
+            next_before=tasks[-1]["number"] if len(rows) > limit else None,
+            continue_requires_live_check=True,
+        )
+
+    def today(self) -> tuple[str, int | None, int]:
+        with self._queue.write() as db:
+            now = self._clock()
+            return _day(now), _daily_budget(db), _total_cents(db, _on_day(now))
+
     def daily_usage(self) -> tuple[int | None, int]:
         """Read the limit and today's charges in one consistent snapshot."""
-        with self._queue.write() as db:
-            return _daily_budget(db), _total_cents(db, _on_day(self._clock()))
+        _, limit, used = self.today()
+        return limit, used
 
     def set_daily_budget(self, cents: int) -> None:
         """Owner operation. The new limit applies to the current UTC day."""

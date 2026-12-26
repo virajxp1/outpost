@@ -90,6 +90,8 @@ def test_refusal_frees_queue(
     assert owner.get("/tasks/2").json() == dict(
         number=2, state="FAILED", repository=REPO, draft_url=None, reason=reason
     )
+    row = next(t for t in owner.get("/tasks").json()["tasks"] if t["number"] == 2)
+    assert row["reason"] == row["activity"] == reason
     events = owner.get("/tasks/2/events").json()
     assert (events["events"][-1]["state"], events["events"][-1]["log"]) == (
         "FAILED",

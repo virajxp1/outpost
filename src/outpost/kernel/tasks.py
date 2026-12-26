@@ -130,8 +130,16 @@ class TaskView(BaseModel):
         return self
 
 
+def accepts_files(state: State) -> bool:
+    return state == State.QUEUED or state in ACTIVE_STATES
+
+
+def can_transition(current: State, target: State) -> bool:
+    return target in _NEXT.get(current, set())
+
+
 def check_transition(current: State, target: State) -> None:
-    if target not in _NEXT.get(current, set()):
+    if not can_transition(current, target):
         raise TaskConflict(f"cannot change {current} to {target}")
 
 

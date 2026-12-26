@@ -120,3 +120,12 @@ or credentials. If there is no published branch, submit a normal new task.
 Without a live model the [worker](worker.md) accepts only its unrepaired
 fixture, so a continuation there ends as FAILED. A [live run](../engineering/live-setup.md)
 can be continued only until the owner deletes its branch or merges any draft.
+
+## Owner overview
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| INDEX-1 | Only the authenticated owner can GET `/tasks`, `/spend/today` and `/repositories`. Return configured repository slugs from local policy. Exclude prompts, names, context, sessions and credentials. Treat activity as untrusted text, using the latest event's redacted label or state. | [test_private_index](../../tests/test_owner_index.py) |
+| INDEX-2 | Return tasks by descending number in one query. Default to 25. Reject limits outside 1–100 or cursors outside positive signed rowids with 422. Pass `next_before` as exclusive `before` until null. New tasks appear on refresh. | [test_pages, test_deep_page](../../tests/test_owner_index.py) |
+| INDEX-3 | Include TaskView (including any terminal refusal reason), Unix creation and nullable end times, active seconds from claim until shipping or termination, lifetime spend including holds, budget, extended time limit, available extension seconds, root branch and parent number. Today's ledger reports UTC date, usage including holds and nullable daily limit in cents. | [test_private_index, test_lineage](../../tests/test_owner_index.py), [test_refusal_frees_queue](../../tests/test_continuation_refusals.py) |
+| INDEX-4 | Return local action hints for cancel (including idempotent retry), extend, upload, continue and open_draft. Writes recheck eligibility, input and file quotas. Continue requires recorded work, available daily budget and no blocking successor. `continue_requires_live_check` is always true. Only the write verifies bundle contents and live GitHub state. | [test_actions, test_lineage](../../tests/test_owner_index.py) |
