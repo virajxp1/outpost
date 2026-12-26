@@ -90,7 +90,7 @@ The probe's late-creation and shared-kernel limitations also apply here.
 
 With the [three demo images](../../README.md#return-a-draft-from-a-local-core)
 cached, run `uv run --locked --extra core python scripts/check_local.py`.
-This opt-in check uses disposable queues, loopback listeners, real Git and
+This check uses disposable queues, loopback listeners, real Git and
 local Docker. It advances the runner one tick at a time. The provider and
 GitHub are fixtures. No live credentials are needed. Each check prints its
 result and a failed assertion stops the run.
