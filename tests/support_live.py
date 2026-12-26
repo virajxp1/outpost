@@ -272,8 +272,19 @@ MODEL = "vendor/live-model"
 KEY = "sk-or-v1-" + "0" * 40
 
 
+KEY_NOW = datetime(2030, 1, 1, tzinfo=UTC)
+
+
+@contextmanager
+def key_clock() -> Generator[None]:
+    """Issue and check the 24-hour key at the same instant."""
+    with patch.object(openrouter_live, "datetime", wraps=datetime) as clock:
+        clock.now.return_value = KEY_NOW
+        yield
+
+
 def key_info(**change: object) -> bytes:
-    tomorrow = (datetime.now(UTC) + timedelta(days=1)).isoformat()
+    tomorrow = (KEY_NOW + timedelta(days=1)).isoformat()
     info = {"limit": 1, "limit_reset": None, "expires_at": tomorrow}
     return json.dumps({"data": info | change}).encode()
 
@@ -335,5 +346,9 @@ def rehearsal(remote: GitHub, **key: object) -> Generator[Socket]:
     turns = [Reply("".join(repository_turn(i, MODEL)).encode()) for i in range(3)]
     checks = [Reply(key_info(**key)), Reply(zero_retention(MODEL, "vendor"))]
     server = Socket(checks + turns)
-    with offline(remote), patch.object(openrouter_live, "HTTPSConnection", server):
+    with (
+        key_clock(),
+        offline(remote),
+        patch.object(openrouter_live, "HTTPSConnection", server),
+    ):
         yield server
