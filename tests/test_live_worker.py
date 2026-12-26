@@ -23,6 +23,18 @@ from outpost.worker.tools import TOOLS, instructions, live_chat
 
 EDIT = "".join(repository_turn(0, "vendor/model"))
 
+
+def edit_turn(old: str, new: str) -> str:
+    """The recorded edit turn with other arguments, aimed at README.md."""
+    first, rest = EDIT.split("\n", 1)
+    chunk = json.loads(first.removeprefix("data: "))
+    call = chunk["choices"][0]["delta"]["tool_calls"][0]["function"]
+    call["arguments"] = json.dumps(
+        {"path": "README.md", "oldString": old, "newString": new}
+    )
+    return f"data: {json.dumps(chunk)}\n{rest}"
+
+
 type Send = Callable[[str, bytes], bytes]
 
 
@@ -59,6 +71,61 @@ def execute(
         )
     server.assert_called_once_with(worker, ("README.md", "lib/add.sh"))
     return agent, worker
+
+
+# WORKER-8
+@pytest.mark.parametrize(
+    ("original", "old", "new", "answer"),
+    # Edits and results recorded from the pinned OpenCode in its container.
+    [
+        ("a\nb\n", "a", "x\ny", "x\ny\nb\n"),
+        ("a\r\nb\r\nc\r\n", "a\nb", "x\ny", "x\r\ny\r\nc\r\n"),
+        ("a\r\nb\r\n", "a", "x\ny", "x\r\ny\r\nb\r\n"),
+        ("a\r\nb\r\nc\r\n", "a\r\nb", "x\r\ny", "x\r\ny\r\nc\r\n"),
+        ("a\nb\nc\n", "a\r\nb", "x\r\ny", "x\ny\nc\n"),
+        ("a\nb\n", "a", "x\r\ny", "x\ny\nb\n"),
+        ("a\r\nb\nc\nd\n", "b\nc", "x\ny", "a\r\nx\ny\nd\n"),
+        ("a\nb\r\nc\r\nd\n", "b\nc", "x\ny", "a\nx\r\ny\r\nd\n"),
+        ("a\nb\r\nc\n", "c", "x\ny", "a\nb\r\nx\ny\n"),
+        ("a\r\nb\r\n", "a\r\nb", "a\nb", "a\nb\r\n"),
+    ],
+)
+def test_line_endings(
+    tmp_path: Path, original: str, old: str, new: str, answer: str
+) -> None:
+    files = FILES | {"README.md": original}
+    base, bundle = commit(tmp_path / "source", files)
+    edit = edit_turn(old, new)
+
+    def send(action: str, body: bytes) -> bytes:
+        return json.dumps({"text": edit}).encode() if action == "model" else bundle
+
+    execute(send, base, "README.md", answer.encode(), edit=edit)
+    # A test that also changes the endings cannot smuggle data into Git.
+    swapped = answer.replace("\r\n", "\n").replace("\n", "\r\n")
+    if swapped == answer:
+        swapped = answer.replace("\r\n", "\n")
+    if "\r\n" not in original or original.count("\n") == original.count("\r\n"):
+        with pytest.raises(OSError, match="approved edit"):
+            execute(send, base, "README.md", swapped.encode(), edit=edit)
+
+
+# WORKER-8
+@pytest.mark.parametrize("old", ["a\nb", "missing", "c", ""])
+def test_inexact_edit_stops_early(tmp_path: Path, old: str) -> None:
+    files = FILES | {"README.md": "a  \nb\nc\nc\n"}
+    base, bundle = commit(tmp_path / "source", files)
+    edit = edit_turn(old, "x")
+    actions: list[str] = []
+
+    def send(action: str, body: bytes) -> bytes:
+        actions.append(action)
+        return json.dumps({"text": edit}).encode() if action == "model" else bundle
+
+    with pytest.raises(OSError, match="exact"):
+        execute(send, base, "README.md", b"x\nc\nc\n", edit=edit)
+    # OpenCode never sees the reply, so it cannot ask for a second one.
+    assert actions[-1] == "model"
 
 
 # FILE-7 WORKER-8
@@ -246,13 +313,7 @@ def test_continue_from_accepted_result(tmp_path: Path) -> None:
     first = tip()
     git(source, "update-ref", "refs/heads/base", first)
     bundle = git(source, "bundle", "create", "--version=2", "-", "refs/heads/base")
-    for old, new in {
-        "lib/add.sh": "README.md",
-        "$1 - $2": "Adds two numbers.",
-        "$1 + $2": "Adds.",
-    }.items():
-        assert old in edit
-        edit = edit.replace(old, new)
+    edit = edit_turn("Adds two numbers.", "Adds.")
     execute(send, first, "README.md", b"Adds.\n", continued=True, edit=edit)
     second = tip()
     assert git(source, "rev-parse", f"{second}^").decode().strip() == first

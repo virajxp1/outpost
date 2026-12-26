@@ -13,7 +13,7 @@ import secrets
 import select
 import subprocess
 import time
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPResponse, parse_headers
@@ -355,22 +355,50 @@ def repair(
     return require_success(messages(agent.api, path, "succeeded"), sources)
 
 
-def verify_edit(stream: bytes, name: str, original: bytes, answer: bytes) -> None:
-    """Bind the checkout to the core's normalized first turn, before Git sees it."""
+def approved_edit(
+    stream: bytes, originals: Mapping[str, bytes]
+) -> tuple[str, frozenset[bytes]]:
+    """Return the file and exact results that the model's first turn allows.
+
+    A repository test can rewrite the checkout, so compare against this before
+    Git sees the file. OpenCode keeps the line endings of the text it matched.
+    A file that mixes endings allows one result for each kind.
+    """
     try:
         event = json.loads(stream.split(b"\n", 1)[0].removeprefix(b"data: "))
         call = event["choices"][0]["delta"]["tool_calls"][0]["function"]
         edit = json.loads(call["arguments"], object_pairs_hook=unique_fields)
-        if call["name"] == "edit" and _relative(edit["path"]) == name:
-            match edit:
-                case {"oldString": str(old), "newString": str(new)} if old:
-                    if (
-                        original.count(old.encode()) == 1
-                        and original.replace(old.encode(), new.encode()) == answer
-                    ):
-                        return
-                case _:
-                    pass
-    except (KeyError, IndexError, TypeError, ValueError, RecursionError):
+        name = _relative(edit["path"])
+        old, new = edit["oldString"].encode(), edit["newString"].encode()
+        if call["name"] == "edit" and old:
+            results = _results(originals[name], old, new)
+            if results:
+                return name, results
+    except (
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        ValueError,
+        RecursionError,
+    ):
         pass
-    raise OSError("Checkout differs from the approved edit")
+    raise OSError("Expected one exact edit in the first turn")
+
+
+def _results(original: bytes, old: bytes, new: bytes) -> frozenset[bytes]:
+    plain_old, plain_new = (text.replace(b"\r\n", b"\n") for text in (old, new))
+    if plain_old == plain_new:  # Only the line endings change.
+        pairs = [(old, new)]
+    else:
+        windows = original.count(b"\r\n")
+        endings = [b"\r\n"] if windows else []
+        if windows != original.count(b"\n") or not windows:
+            endings.append(b"\n")
+        pairs = [
+            (plain_old.replace(b"\n", end), plain_new.replace(b"\n", end))
+            for end in endings
+        ]
+    return frozenset(
+        original.replace(old, new) for old, new in pairs if original.count(old) == 1
+    )

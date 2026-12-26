@@ -24,7 +24,7 @@ from outpost.kernel.files import MAX_BYTES, timeout, valid_name
 from outpost.kernel.routes import task_path
 from outpost.listeners import pinned_request
 from outpost.worker.exchange import Exchange
-from outpost.worker.opencode import Agent, repair, server, verify_edit
+from outpost.worker.opencode import Agent, approved_edit, repair, server
 from outpost.worker.repository import (
     MAX_ANSWER,
     TEST_COMMAND,
@@ -140,7 +140,8 @@ class _Model:
     exchange: Exchange
     live_model: str | None
     activity: Callable[[], None]
-    first: bytes = b""
+    originals: dict[str, bytes]
+    approved: tuple[str, frozenset[bytes]] | None = None
 
     def __call__(self, body: bytes) -> bytes:
         if self.live_model is not None:
@@ -150,8 +151,9 @@ class _Model:
         if not isinstance(stream, str) or not stream:
             raise OSError("invalid model response")
         data = stream.encode()
-        if not self.first:
-            self.first = data
+        if self.approved is None:
+            # Stop before the edit runs and further model calls cost money.
+            self.approved = approved_edit(data, self.originals)
         self.exchange.refresh()
         return data
 
@@ -197,11 +199,14 @@ def run(
                 with contact(request, agent) as check:
                     started(agent)
                     progress(b"editing")
-                    model = _Model(exchange, live_model, activity)
+                    model = _Model(exchange, live_model, activity, originals)
                     name = repair(agent, prompt, model, sources)
                     check()
                     answer = worker.run(("sh", "-c", read_file(name)))
-                    verify_edit(model.first, name, originals[name], answer)
+                    if model.approved is None or (
+                        name != model.approved[0] or answer not in model.approved[1]
+                    ):
+                        raise OSError("Checkout differs from the approved edit")
                     bundle = proposal(repo, base, answer, name)
                     tested = Snapshot(
                         tuple(
