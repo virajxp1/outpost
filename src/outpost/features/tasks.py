@@ -245,8 +245,11 @@ def _reserve(
     return reservation.id
 
 
-def _require_latest(db: Session, root: int, number: int, files: Path) -> None:
-    """Refuse while a later attempt may still move, or has moved, the branch."""
+def _released(db: Session, root: int, number: int, files: Path) -> list[Task]:
+    """Return later attempts whose damaged checkpoint no longer holds the branch.
+
+    Refuse while any other may still move, or has moved, the branch.
+    """
     later = db.exec(
         select(Task)
         .where(
@@ -254,12 +257,12 @@ def _require_latest(db: Session, root: int, number: int, files: Path) -> None:
         )
         .order_by(col(Task.number).desc())
     )
+    released: list[Task] = []
     for task in later:
-        if task.recovery_digest and _damaged(db, task, files):
-            # Keep the digest as evidence of a possible prior push.
-            task.recovered = True
-        else:
+        if not (task.recovery_digest and _damaged(db, task, files)):
             raise TaskConflict(f"Branch already continued by task {task.number}")
+        released.append(task)
+    return released
 
 
 def _headroom(task: Task) -> int:
@@ -316,10 +319,12 @@ def _damaged(db: Session, task: Task, files: Path) -> bool:
         return False
 
 
-def next_step(task: Task) -> str:
+def next_step(task: Task, *, damaged: bool = False) -> str:
     """What the owner can do when this task cannot be continued."""
     # These hold the branch, so its parent cannot be continued either.
-    held = task.state in (State.SHIPPING, State.SUCCEEDED)
+    held = task.state in (State.SHIPPING, State.SUCCEEDED) or (
+        task.recovery_digest is not None and not damaged
+    )
     if task.parent_number and not held:
         return f"Continue task {task.parent_number} instead or submit a new task."
     return "Submit a new task."
@@ -430,7 +435,9 @@ class TaskEngine:
                 if _day_spent(db, _daily_budget(db) or 0, self._clock()):
                     raise TaskConflict("No daily budget remaining")
                 root = parent.root_number or parent.number
-                _require_latest(db, root, parent.number, self._queue.work)
+                for lost in _released(db, root, parent.number, self._queue.work):
+                    # Give up delivery. Keep the digest as evidence of a prior push.
+                    lost.recovered = True
                 task.parent_number = parent.number
                 task.root_number = root
                 task.expected_draft = draft
@@ -446,12 +453,20 @@ class TaskEngine:
     def view(self, number: int) -> TaskView:
         """The owner's view, with the reason if the core refused to start it."""
         with Session(self._queue.engine) as db:
-            task = _get(db, number)
-            reason = db.exec(
-                select(Event.log).where(
-                    Event.number == number, Event.state == State.FAILED
-                )
+            if not _valid_rowid(number):
+                raise TaskNotFound
+            # One statement, so the reason always belongs to the state.
+            failure = (col(Event.number) == Task.number) & (
+                col(Event.state) == State.FAILED
+            )
+            row = db.exec(
+                select(Task, Event.log)
+                .join(Event, failure, isouter=True)
+                .where(Task.number == number)
             ).first()
+            if row is None:
+                raise TaskNotFound
+            task, reason = row
             return task.view.model_copy(update={"reason": reason})
 
     def history(self, number: int) -> Sequence[Event]:
@@ -767,16 +782,39 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _total_cents(db, _on_day(self._clock()))
 
+    def _released_by_all(self, db: Session, task: Task) -> bool:
+        """Answer as the write would. Read files only if a checkpoint decides."""
+        root = task.root_number or task.number
+        try:
+            _released(db, root, task.number, self._queue.work)
+        except TaskConflict:
+            return False
+        return True
+
     def task_page(
         self, before: int | None, limit: int, repository: str
     ) -> dict[str, object]:
         now = self._clock()
         with Session(self._queue.engine) as db:
             rows = index.page(db, _day(now), now, before, limit)
+            held = {
+                task.number
+                for task, *_, possible, pinned in rows[:limit]
+                if possible and pinned and not self._released_by_all(db, task)
+            }
         tasks: list[dict[str, object]] = []
-        for task, created, last, stop, log, spent, final, checkpoint, possible in rows[
-            :limit
-        ]:
+        for (
+            task,
+            created,
+            last,
+            stop,
+            log,
+            spent,
+            final,
+            checkpoint,
+            possible,
+            _,
+        ) in rows[:limit]:
             room = (
                 _headroom(task)
                 if _extendable(task, now) and _due(task, now) is None
@@ -803,7 +841,9 @@ class TaskEngine:
                     actions=_actions(
                         task,
                         room,
-                        possible and view.repository == repository,
+                        possible
+                        and task.number not in held
+                        and view.repository == repository,
                         final,
                         checkpoint,
                     ),
@@ -1210,7 +1250,8 @@ class TaskEngine:
                     f"{name} cannot be read. Check the core's private files."
                 ) from None
             if work is None:
-                raise TaskRefused(f"{name} is missing or damaged. {next_step(task)}")
+                advice = next_step(task, damaged=True)
+                raise TaskRefused(f"{name} is missing or damaged. {advice}")
             return work
 
     def checkpoint(self, number: int) -> handoff.Work | None:

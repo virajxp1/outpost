@@ -9,6 +9,7 @@ from functools import partial
 from io import BytesIO
 from pathlib import Path
 from threading import Event
+from time import sleep
 from typing import cast
 
 import pytest
@@ -484,6 +485,62 @@ def test_recovery_and_parent_retry_are_serialized(
         delivery.result(timeout=10)
         assert retry.result(timeout=10).status_code == 409
     assert remote.refs()[REF]["sha"] == tip
+
+
+def hints(owner: TestClient) -> dict[int, bool]:
+    rows = owner.get("/tasks").json()["tasks"]
+    return {row["number"]: "continue" in row["actions"] for row in rows}
+
+
+# CONT-5 INDEX-4
+def test_intact_checkpoint_keeps_branch(
+    ready: Ready, tmp_path: Path, clock: Clock
+) -> None:
+    core, _, owner, remote = ready
+    lose(ready, tmp_path, clock)
+    assert hints(owner) == {1: False, 2: False}
+    remote.fail_at = "list"
+    core.runner.tick()
+    remote.fail_at = ""
+    # Pinned, but its delivery is still pending.
+    assert hints(owner) == {1: False, 2: False}
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 409
+    clock.now += 300
+    core.runner.tick()
+    assert core.runner.engine.get(2).recovered
+    assert hints(owner) == {1: False, 2: True}
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 409
+    # The owner reset the branch. The intact attempt still holds it.
+    remote.move(example_bundle()[1])
+    remote.pulls[0] = replace(remote.pulls[0], tip=example_bundle()[1])
+    assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {
+        "detail": "Nothing published. Submit a new task."
+    }
+    assert "task 2" in owner.post(CONTINUE, json=FOLLOW).json()["detail"]
+    assert hints(owner)[1] is False
+    bundle_file(tmp_path, 2).unlink()
+    assert hints(owner)[1] is True
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
+    assert hints(owner)[1] is False
+
+
+# TASK-18
+def test_waiting_for_a_retry_keeps_the_core_alive(
+    ready: Ready, tmp_path: Path, clock: Clock
+) -> None:
+    core, _, _, _ = ready
+    engine = core.runner.engine
+    lose(ready, tmp_path, clock)
+    with ThreadPoolExecutor(1) as pool:
+        with engine.continuation_lock:
+            delivery = pool.submit(core.runner.tick)
+            alive = False
+            for _ in range(100):
+                sleep(0.05)
+                if alive := engine.blocking_active():
+                    break
+        delivery.result(timeout=10)
+    assert alive and engine.get(2).recovered
 
 
 # CONT-5
