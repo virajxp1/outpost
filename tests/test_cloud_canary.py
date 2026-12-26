@@ -651,13 +651,15 @@ def test_project_is_deleted_even_when_cleanup_fails() -> None:
 def test_second_run_cannot_enter_before_the_first_creates_vms() -> None:
     double = cloud()
 
+    def both_passed(_: object) -> dict[str, set[str]]:
+        return {}
+
     def run_competing_canary(words: str) -> None:
         if words != f"projects update {PROJECT}":
             return
         double.hook = lambda _: None
-        double.rows["project"][PROJECT]["name"] = PROJECT  # Both passed the check.
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(CHECK.Site, "ready", lambda _: {})
+            patch.setattr(CHECK.Site, "ready", both_passed)
             with pytest.raises(CHECK.InUse, match="already exists"):
                 go(double, "--delete-project")
         assert double.active()
