@@ -3,11 +3,13 @@
 import asyncio
 import json
 import sys
-from contextlib import ExitStack, nullcontext
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic
 from unittest.mock import patch
 
@@ -21,7 +23,8 @@ from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
 from outpost.kernel.routes import task_path
 from outpost.kernel.tasks import State, TaskRequest
-from outpost.worker.main import run
+from outpost.listeners import serve
+from outpost.worker.main import Job, run
 from outpost.worker.opencode import EXECUTABLE
 from outpost.worker.repository import ANSWER, TEST_COMMAND
 from outpost.worker.tools import TOOLS
@@ -30,11 +33,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from support_chat import TRACE  # noqa: E402
 from support_live import repository_turn  # noqa: E402
 from support_worker import FILES, FIXED, LIVE_FILE, commit  # noqa: E402
+from test_cli_flow import SECRET, outpost, token_file  # noqa: E402
+from test_listeners import LOCAL, identity  # noqa: E402
 from test_openrouter import events  # noqa: E402
 from test_repositories import BRANCH, POLICY, REPO, Fixture  # noqa: E402
 from test_runner import Fake  # noqa: E402
 from test_worker_repository import fixture  # noqa: E402
-
 
 
 class Unpublished(Fixture):
@@ -47,7 +51,15 @@ class Unpublished(Fixture):
 
 
 def repository(root, remote=Unpublished, *, live=False):
-    base, _ = commit(root, FILES) if live else fixture(root)
+    file_test = """\
+set -e
+test "$(sh lib/add.sh 3 1)" = 4
+cp /inbox/input.bin /outbox/staging
+mv /outbox/staging /outbox/output.bin.ready
+touch /outbox/partial
+printf PASS
+"""
+    base, _ = commit(root, FILES | {"test.sh": file_test}) if live else fixture(root)
     git(root, "branch", BRANCH, base)
     remote = remote(base)
     remote.bundle = git(
@@ -85,7 +97,7 @@ class Local(Fake):
         )
 
 
-def inspect_agent(agent):
+def inspect_agent(agent, scenario):
     """The agent must be the pinned Linux build in a container without a network."""
     worker = agent.worker
     details = json.loads(
@@ -101,6 +113,21 @@ def inspect_agent(agent):
     environment = worker.run(("cat", f"/proc/{agent.pid}/environ"))
     assert b"OUTPOST" not in environment and b"TOKEN" not in environment
     print(f"agent: PID {agent.pid} in container {worker.container_id[:12]}, no network")
+
+    if scenario == "live":
+        # Exercise the agent's own UID and filesystem permissions.
+        mounts = details["HostConfig"]["Tmpfs"]
+        for path in ("/inbox", "/outbox"):
+            assert "noexec" in mounts[path].split(",")
+        assert agent.worker.run(("cat", "/inbox/input.bin")) == PAYLOAD
+        agent.worker.run(
+            (
+                "sh",
+                "-ec",
+                "test ! -w /inbox && test ! -w /inbox/input.bin || exit 1; "
+                "test ! -e /outbox/input.bin; test ! -e /inbox/output.bin.ready",
+            )
+        )
 
 
 def kill_in_container(agent):
@@ -135,6 +162,7 @@ async def cancel_transfer(core, path, auth, data):
 
 
 LIVE_MODEL = "synthetic/live"
+PAYLOAD = bytes(range(256)) * 300
 
 
 def expected(scenario, record, error):
@@ -146,7 +174,17 @@ def expected(scenario, record, error):
     )
 
 
-def drive(core, backend, prompt, scenario, record):
+def transfer(client, path, action, data):
+    if action.startswith("put/"):
+        return client.put(
+            path + "files/" + action.removeprefix("put/"), content=data
+        ), 201
+    if action.split("/")[0] in {"base", "files"}:
+        return client.get(path + action), 200
+    return client.post(path + action, content=data), 200
+
+
+def drive(core, backend, prompt, scenario, record, transport=None):
     """Run the worker over the core's HTTP surface and return a closed session."""
     job, token = backend.launches[0]
     path = task_path(1, job.session_id, "")
@@ -156,10 +194,8 @@ def drive(core, backend, prompt, scenario, record):
     def request(action, data):
         if action == "result" and scenario == "cancel":
             asyncio.run(cancel_transfer(core, path + action, auth, data))
-        response = client.request(
-            "GET" if action == "base" else "POST", path + action, content=data
-        )
-        if response.status_code != 200:
+        response, expected_status = transfer(client, path, action, data)
+        if response.status_code != expected_status:
             record.refused.append((action, response.status_code))
             denied = response.status_code < 500
             raise (PermissionError if denied else OSError)(action)
@@ -168,12 +204,12 @@ def drive(core, backend, prompt, scenario, record):
         return response.content
 
     def started(agent):
-        inspect_agent(agent)
+        inspect_agent(agent, scenario)
         record.agents.append(agent)
 
     try:
         run(
-            request,
+            transport.request if transport is not None else request,
             job.base,
             prompt,
             started=started,
@@ -204,12 +240,86 @@ class Record:
     failure: BaseException | None = None
 
 
+class ManualQueue:
+    def run(self, stop):
+        stop.wait()
+
+
+@contextmanager
+def file_listeners(root, core):
+    cert, key, pin = identity(root)
+    started = Future()
+    stop = Event()
+    with ThreadPoolExecutor(1) as pool:
+        service = pool.submit(
+            serve,
+            core.owner,
+            core.worker,
+            ManualQueue(),
+            LOCAL,
+            cert,
+            key,
+            stop,
+            0,
+            0,
+            started,
+        )
+        try:
+            owner, worker = started.result(timeout=10)
+            yield f"http://{LOCAL}:{owner}", worker, pin
+        finally:
+            stop.set()
+            service.result(timeout=20)
+
+
+def exchange(root, core, backend, task, record):
+    # The owner CLI rejects symlinked parents, including macOS's /var alias.
+    root = root.resolve()
+    source = root / "input.bin"
+    source.write_bytes(PAYLOAD)
+    token = token_file(root)
+    with file_listeners(root, core) as (owner, port, pin):
+        status, _, error = outpost(owner, token, "send", "1", str(source))
+        assert status == 0, error
+        core.runner.tick()
+        assignment, secret = backend.launches[0]
+        transport = Job(
+            address=LOCAL,
+            port=port,
+            pin=pin,
+            number=assignment.number,
+            session_id=assignment.session_id,
+            token=secret,
+            base=assignment.base,
+            prompt=task.prompt,
+        )
+        job, contact = drive(core, backend, task.prompt, "live", record, transport)
+        assert outpost(owner, token, "files", "1")[:2] == (
+            0,
+            f"output.bin {len(PAYLOAD)}\n",
+        )
+        target = root / "download.bin"
+        status, _, error = outpost(
+            owner, token, "fetch", "1", "output.bin", str(target)
+        )
+        assert status == 0, error
+        assert target.read_bytes() == PAYLOAD
+        try:
+            transport.request("files", b"")
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("Completed worker can still list inbox files")
+        print("files: byte-identical CLI round trip and isolated mounts")
+    return job, contact
+
+
 def check(root, backend, scenario):
     record = Record()
     source = root / "source"
     core = Core(
         root / "queue",
-        SecretStr("a" * 32),
+        SecretStr(SECRET),
         POLICY,
         repository(source, live=scenario == "live").app(),
         backend,
@@ -234,8 +344,11 @@ def check(root, backend, scenario):
         time_limit_seconds=300,
     )
     engine.submit(task)
-    core.runner.tick()
-    job, contact = drive(core, backend, task.prompt, scenario, record)
+    if scenario == "live":
+        job, contact = exchange(root, core, backend, task, record)
+    else:
+        core.runner.tick()
+        job, contact = drive(core, backend, task.prompt, scenario, record)
     assert len(record.agents) == 1
     if scenario == "kill":
         assert len(record.calls) == 1 and engine.get(1).state == State.RUNNING
@@ -268,8 +381,9 @@ def verify_result(scenario, engine, root, job, record, backend):
         assert work
         git(root, "bundle", "unbundle", "-", data=work.data)
         assert git(root, "show", work.tip + ":" + LIVE_FILE) == FIXED
-        assert backend.worker.run(("sh", "test.sh")) == b"PASS"
-        print("repository task: one edit through the narrowed tools")
+        print(
+            "repository task: one edit and passing file test through the narrowed tools"
+        )
         return
     if scenario != "success":
         assert work is None
