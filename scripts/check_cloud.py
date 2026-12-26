@@ -228,7 +228,7 @@ class Site:
         self.zone = f"--zone={plan.zone}"
         self.made = self.gone = False
         self.creation = None
-        self.has_lock = False
+        self.reserving = self.has_lock = False
         self.role = None  # Known once it exists.
 
     def owned(self, row, *, by_description=False):
@@ -251,6 +251,7 @@ class Site:
 
     def acquire(self):
         """GCE allows only one network with this name per project."""
+        self.reserving = True
         try:
             self.cloud(
                 *("compute", "networks", "create", LOCK_NETWORK),
@@ -339,11 +340,22 @@ class Site:
             if self.made:
                 raise
             return  # The project was never created, or belongs to someone else.
+        if not self.reserving and self._reserved():
+            print(f"Another run uses {self.plan.project}, so it stays", flush=True)
+            return
         if (
             self.owned(row)
             and (row.get("labels") or {}).get("outpost-create-attempt") == self.creation
         ):
             self.delete_project()
+
+    def _reserved(self):
+        """A project without a working network API holds no reservation."""
+        try:
+            rows = KIND["network"].rows(self.cloud)
+        except CloudError:
+            return False
+        return LOCK_NETWORK in map(KIND["network"].key, rows)
 
     def _describe(self):
         project = self.plan.project

@@ -615,6 +615,22 @@ def test_failed_or_stopped_reservation_removes_only_a_new_project() -> None:
 
 
 # CLOUD-8
+def test_failed_setup_spares_a_project_another_run_reserved() -> None:
+    double = cloud()
+
+    def compete(words: str) -> None:
+        if words == "iam roles list":
+            double.hook = lambda _: None
+            site(double).acquire()
+            raise CHECK.Interrupted("stopped")
+
+    double.hook = compete
+    with pytest.raises(CHECK.Interrupted):
+        go(double, "--delete-project")
+    assert double.active()
+
+
+# CLOUD-8
 @pytest.mark.parametrize("step", ["billing projects link", "services enable"])
 def test_failed_project_setup_removes_the_new_project(step: str) -> None:
     double = cloud()
@@ -1264,7 +1280,7 @@ def test_worker_keeps_contact_through_an_outage(
     monkeypatch.setattr("outpost.worker.main.INTERVAL", 0.01)
     monkeypatch.setattr(WORKER, "launch", container)
     monkeypatch.setattr(WORKER, "checkout", nothing)
-    monkeypatch.setattr(WORKER, "proposal", nothing)
+    monkeypatch.setattr("local_worker.proposal", nothing)
     monkeypatch.setattr(WORKER, "sleep", pause)
     WORKER.outlive(Job())
     assert sent[:2] == ["base", "ready"]

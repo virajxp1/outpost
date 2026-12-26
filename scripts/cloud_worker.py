@@ -7,12 +7,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
-from local_worker import run
+from local_worker import repair, run
 
 from outpost.adapters.compute.devcontainer import launch
 from outpost.adapters.metadata import ADDRESS
 from outpost.worker.main import Job, contact
-from outpost.worker.repository import checkout, proposal
+from outpost.worker.repository import checkout
 from outpost.worker.start import RUN
 
 REPORT = RUN / "report"
@@ -109,10 +109,7 @@ def outlive(job):
                     check()
                     sleep(1)
                 sleep(15)  # Let the restarted core see several contacts.
-                test = worker.run(("sh", "-c", "echo right >answer.txt && sh test.sh"))
-                if test != b"PASS":
-                    raise RuntimeError("fixture failed")
-                bundle = proposal(repo, job.base, worker.run(("cat", "answer.txt")))
+                bundle = repair(worker, repo, job.base)
                 request("checkpoint", bundle)
                 request("result", bundle)
 

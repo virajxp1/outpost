@@ -68,7 +68,20 @@ done
 docker run --rm --network=none --read-only --user=65534:65534 --cap-drop=ALL \
     "--mount=type=image,source=$opencode,target=/opt/opencode" \
     "$alpine" sha256sum "$executable" | grep -q "^$digest "
-docker run --rm --network=none --entrypoint=python3 "$code" -c 'import sys'
+# The core cannot serve any task if the validator does not run in its container.
+git init --quiet "$work/repo"
+git -C "$work/repo" -c user.name=build -c user.email=build@example.invalid \
+    commit --quiet --allow-empty --message=check
+/opt/outpost/.venv/bin/python - "$work/repo" <<'PYTHON'
+import sys
+from pathlib import Path
+
+from outpost.adapters.git import git
+from outpost.features.bundles import export_base
+
+repo = Path(sys.argv[1])
+export_base(repo, git(repo, "rev-parse", "HEAD").decode().strip(), max_bytes=1 << 20)
+PYTHON
 
 cat > /etc/systemd/system/outpost-guest.service <<'UNIT'
 [Unit]
