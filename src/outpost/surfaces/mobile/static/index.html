@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#1d3040">
+<title>Outpost</title>
+<link rel="icon" href="/panel/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/panel/app.css">
+<script type="module" src="/panel/app.js"></script>
+</head>
+<body>
+<div id="app" data-view="list" hidden>
+<section id="tasks" aria-label="Tasks">
+<header><img class="logo" src="/panel/icon.svg" alt=""><h1>Outpost</h1><small id="count" class="push"></small></header>
+<div id="list" class="scroll">
+<div id="groups"></div>
+<div id="empty" class="center" hidden><strong>No tasks yet</strong><p id="empty-hint" class="muted"></p></div>
+<div class="more"><button id="older" hidden>Load older tasks</button></div>
+<form method="post" action="/panel/sign-out" class="more"><button class="bare muted">Sign out</button></form>
+</div>
+<div class="dock"><button id="new" class="primary">New task</button></div>
+</section>
+<main id="task" aria-label="Task" hidden>
+<header id="head"><button id="back" class="bare" aria-label="Back to tasks"></button><div class="title"><h2 id="name"></h2><small id="where"></small></div><span id="state" class="state push"></span></header>
+<div id="tabs" class="tabs"><button id="show-activity" class="bare" aria-pressed="true">Activity</button><button id="show-files" class="bare" aria-pressed="false">Files</button><small class="push">UTC</small></div>
+<div id="activity" class="scroll">
+<p id="reason" class="notice" hidden></p>
+<p id="branch" class="branch"></p>
+<ol id="feed"></ol>
+</div>
+<div id="side">
+<h2 id="side-title">Task details</h2>
+<div id="limits">
+<h3>Limits</h3>
+<div class="metrics">
+<div class="metric"><span>Elapsed</span><b><span id="elapsed"></span> <small id="time-limit"></small></b><progress id="elapsed-bar" aria-label="Elapsed"></progress></div>
+<div class="metric"><span>Spend</span><b><span id="spent"></span> <small id="budget"></small></b><progress id="spent-bar" aria-label="Spend"></progress></div>
+</div>
+<small>Spend includes reservations</small>
+</div>
+<div id="files">
+<h3>From worker</h3>
+<div id="received"></div>
+<h3>To worker</h3>
+<div id="sent"></div>
+<button id="upload">Upload file</button>
+<small id="upload-note"></small>
+</div>
+</div>
+<div id="actions" class="dock"></div>
+</main>
+<footer><i class="dot" id="link"></i><span id="link-text"></span><span id="today" class="push"></span><progress id="today-bar" aria-label="Spent today (UTC)"></progress></footer>
+</div>
+<div id="gate" class="gate" role="status"><div><strong id="gate-title">Connecting</strong><p id="gate-text" class="muted"></p><button id="retry" hidden>Retry</button></div></div>
+<dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+<noscript><p class="gate">The panel needs JavaScript.</p></noscript>
+</body>
+</html>

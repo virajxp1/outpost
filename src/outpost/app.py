@@ -44,7 +44,7 @@ from outpost.features.repositories import RepositoryNotAllowed, RepositoryPolicy
 from outpost.features.runner import Compute, Runner
 from outpost.features.tasks import SessionDenied, TaskEngine, TaskNotFound
 from outpost.kernel.owner import owner_key
-from outpost.kernel.routes import TASK_PREFIX
+from outpost.kernel.routes import JSON_LIMIT, TASK_PREFIX
 from outpost.kernel.tasks import (
     ACTIVE_STATES,
     Extension,
@@ -55,9 +55,9 @@ from outpost.kernel.tasks import (
     TaskView,
 )
 from outpost.surfaces.files import INERT_HEADERS, file_routes
+from outpost.surfaces.mobile import mobile_routes
 
 RECEIVE_SECONDS = 30
-_JSON_LIMIT = 65536
 
 
 def _bearer(request: Request) -> str:
@@ -264,6 +264,9 @@ class Core:
             _body,
             lambda request: _owner_only(request, key),
         )
+        mobile_routes(
+            self.owner, key, _body, lambda request: _panel_guard(request, access)
+        )
         file_routes(self.worker, TASK_PREFIX + "files", files, _body, _bearer)
         prefix = TASK_PREFIX
 
@@ -356,6 +359,12 @@ def _boundary_owner(request: Request, access: PrivateAccess) -> str:
     return verified
 
 
+def _panel_guard(request: Request, access: PrivateAccess | None) -> None:
+    """A browser reaches a private core only through its owner-only route."""
+    if access is not None:
+        _boundary_owner(request, access)
+
+
 def _access_routes(
     app: FastAPI, key: str, access: PrivateAccess, engine: TaskEngine
 ) -> None:
@@ -376,7 +385,7 @@ def _access_routes(
         _owner_only(request, key)
         try:
             payload = AccessRequest.model_validate_json(
-                await _body(request, _JSON_LIMIT)
+                await _body(request, JSON_LIMIT)
             )
         except ValidationError:
             raise HTTPException(422) from None
@@ -476,7 +485,7 @@ def _continuation_route(app: FastAPI, engine: TaskEngine, key: str) -> None:
     async def continue_task(number: int, request: Request) -> dict[str, int]:
         _owner_only(request, key)
         try:
-            body = _Continuation.model_validate_json(await _body(request, _JSON_LIMIT))
+            body = _Continuation.model_validate_json(await _body(request, JSON_LIMIT))
             task = TaskRequest.model_validate(body.model_dump(exclude={"context"}))
         except ValidationError:
             raise HTTPException(422) from None
@@ -519,7 +528,7 @@ def _owner_routes(
     async def extend(number: int, request: Request) -> TaskView:
         _owner_only(request, key)
         try:
-            change = Extension.model_validate_json(await _body(request, _JSON_LIMIT))
+            change = Extension.model_validate_json(await _body(request, JSON_LIMIT))
         except ValidationError:
             raise HTTPException(422) from None
         task = await run_in_threadpool(engine.extend, number, change.seconds)
@@ -539,7 +548,7 @@ def _owner_routes(
     async def submit(request: Request) -> dict[str, int]:
         _owner_only(request, key)
         try:
-            task = TaskRequest.model_validate_json(await _body(request, _JSON_LIMIT))
+            task = TaskRequest.model_validate_json(await _body(request, JSON_LIMIT))
         except ValidationError:
             raise HTTPException(422) from None
         await run_in_threadpool(approve, task)
@@ -574,7 +583,7 @@ def _worker_posts(
                 "log": 1024,
                 "ready": 0,
                 "heartbeat": 0,
-                "model": _JSON_LIMIT,
+                "model": JSON_LIMIT,
                 "checkpoint": MAX_BASE_BYTES,
                 "result": MAX_BASE_BYTES,
             }

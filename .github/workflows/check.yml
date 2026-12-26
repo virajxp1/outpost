@@ -57,11 +57,28 @@ jobs:
       - run: make sync
       - run: uv run --no-sync python -m pytest -q src tests -p tests.shards --shard ${{ matrix.shard }}
 
+  panel:
+    name: Panel browser check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.33"
+          require-checksums: true
+          enable-cache: false
+      # Uses the Chrome that the runner image already has.
+      - run: make sync
+      - run: uv run --no-sync python scripts/check_mobile.py
+
   check:
     name: Repository checks
-    needs: [static, tests]
+    needs: [static, tests, panel]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - run: test "${{ needs.static.result }}" = success && test "${{ needs.tests.result }}" = success
+      - run: test "${{ needs.static.result }}" = success && test "${{ needs.tests.result }}" = success && test "${{ needs.panel.result }}" = success

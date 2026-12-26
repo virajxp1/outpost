@@ -1,4 +1,4 @@
-"""INDEX-1 INDEX-2 INDEX-3 INDEX-4"""
+"""INDEX-1 INDEX-2 INDEX-3 INDEX-4 PANEL-9"""
 
 import sqlite3
 from pathlib import Path
@@ -43,6 +43,7 @@ def test_private_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert row == dict(
         number=1,
         repository=REPO,
+        name="test",
         state="STARTING",
         created_at=86399,
         ended_at=None,

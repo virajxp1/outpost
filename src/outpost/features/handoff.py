@@ -146,6 +146,41 @@ def load(directory: Path, assigned: Assignment, record: Artifact) -> Work | None
     return work if work.intact() else None
 
 
+def damaged(directory: Path, assigned: Assignment, record: Artifact) -> bool:
+    """True only if the file is gone for good. Raise if it is unreadable."""
+    return load(directory, assigned, record) is None
+
+
+class DamageHints:
+    """Remember verdicts on unchanged files, so a poll does not reread them.
+
+    Use this for hints only. A write must call `load`.
+    """
+
+    def __init__(self) -> None:
+        self._seen: dict[int, tuple[object, bool]] = {}
+
+    def damaged(self, directory: Path, assigned: Assignment, record: Artifact) -> bool:
+        """Like the function above, but remember nothing if it raises."""
+        try:
+            file = (directory / f"{record.key}.bundle").lstat()
+        except FileNotFoundError:
+            return damaged(directory, assigned, record)
+        folder = directory.lstat()
+        # A change to content or access moves the change time, even if the
+        # modification time is put back.
+        version = (
+            record.digest,
+            (folder.st_dev, folder.st_ino, folder.st_mode, folder.st_uid),
+            (file.st_dev, file.st_ino, file.st_size, file.st_ctime_ns),
+        )
+        seen = self._seen.get(record.number)
+        if seen is None or seen[0] != version:
+            seen = version, damaged(directory, assigned, record)
+            self._seen[record.number] = seen
+        return seen[1]
+
+
 def discard(directory: Path, key: str) -> None:
     """A committed replacement must survive cleanup failure. Retry on restart."""
     if not SESSION_ID.fullmatch(key):

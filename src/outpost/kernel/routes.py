@@ -1,5 +1,6 @@
-"""Worker HTTP route shapes shared by the core, policy and worker."""
+"""Worker HTTP route shapes, and the size limit of every JSON request."""
 
+JSON_LIMIT = 65536
 _ROUTE = "/tasks/{number}/{session}/{action}"
 TASK_PREFIX = _ROUTE.replace("{number}", "{number:int}").rsplit("{action}", 1)[0]
 

@@ -1,5 +1,6 @@
 """CONT-2 CONT-4 PUB-8 TASK-20. Refusals end one task, outages and stops do not."""
 
+import os
 import sqlite3
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
@@ -580,6 +581,42 @@ def test_intact_checkpoint_keeps_branch(
     assert hints(owner)[1] is True
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
     assert hints(owner)[1] is False
+
+
+# INDEX-4
+def test_polling_reads_a_checkpoint_once(
+    ready: Ready, tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, _, owner, remote = ready
+    lose(ready, tmp_path, clock)
+    remote.fail_at = "list"
+    core.runner.tick()
+    remote.fail_at = ""
+    reads: list[Path] = []
+
+    def counted(path: Path, limit: int) -> bytes:
+        reads.append(path)
+        return private_read(path, limit)
+
+    monkeypatch.setattr("outpost.features.handoff.private_read", counted)
+    for _ in range(3):
+        assert hints(owner)[1] is False
+    assert len(reads) == 1
+    # The write never trusts what a poll saw.
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 409
+    assert len(reads) > 1
+    # A file that cannot be read now is not remembered as damaged or intact.
+    file = bundle_file(tmp_path, 2)
+    file.chmod(0)
+    assert hints(owner)[1] is False
+    file.chmod(0o600)
+    before = file.stat()
+    _corrupt(file)
+    os.utime(file, ns=(before.st_atime_ns, before.st_mtime_ns))
+    reads.clear()
+    for _ in range(3):
+        assert hints(owner)[1] is True
+    assert len(reads) == 1
 
 
 # TASK-18

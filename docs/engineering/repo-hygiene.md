@@ -23,10 +23,10 @@ uv run --locked --extra core python scripts/check_devcontainer.py
 ```
 
 [GitHub Actions](../../.github/workflows/check.yml) splits
-[`make check`](../../Makefile) into static checks and four pytest jobs.
-Each runner executes its shard serially. Repository checks requires all
-five jobs to succeed. It runs on every
-pull request, including edits to the title or description.
+[`make check`](../../Makefile) into static checks and four pytest jobs, and adds the panel browser check. Each
+runner executes its shard serially. Repository checks requires all six jobs to
+succeed. It runs on every pull request, including edits to the title or
+description.
 
 The local [test runner](../../scripts/check_tests.py) runs two groups of independent
 modules concurrently, then runs everything else serially. The cap applies per
@@ -66,6 +66,9 @@ covers the following cases.
   [`conftest.py`](../../conftest.py) loads that plugin for every test directory.
   Local runs keep pytest's normal behavior.
   [Tests](../../tests/test_ci_skip_policy.py) cover the test-integrity policy.
+- The [panel browser check](../../scripts/check_mobile.py) runs in its own job with
+  the Chrome of the runner image. `make check` leaves it out because it needs a
+  browser.
 - Workflow files must pass [actionlint](https://github.com/rhysd/actionlint)
   (expressions, contexts and job syntax). `make check` skips this step locally
   when actionlint isn't installed, and CI requires the checksum-verified binary.

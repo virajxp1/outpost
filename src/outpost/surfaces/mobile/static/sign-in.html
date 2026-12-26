@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#1d3040">
+<title>Outpost · Sign in</title>
+<link rel="icon" href="/panel/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/panel/app.css">
+</head>
+<body>
+<main class="gate">
+<form method="post" action="/panel/sign-in">
+<h1>Outpost</h1>
+<input type="text" name="username" value="owner" autocomplete="username" hidden>
+<label>Owner token<input type="password" name="token" autocomplete="current-password" autocapitalize="off" spellcheck="false" required autofocus></label>
+<!--error-->
+<button class="primary">Sign in</button>
+<p class="muted">Paste the contents of the core's owner-token file. This browser stays signed in for 7 days and never stores the token itself.</p>
+<p><a href="/panel/">Already signed in? Open the panel</a></p>
+</form>
+</main>
+</body>
+</html>

@@ -31,9 +31,10 @@ core restart alone causes no task to become `LOST`.
 
 ## 3. Work from a phone
 
-Show startup progress, logs and spend on the mobile control panel. Let the
-owner extend or cancel work, exchange files and continue on the same branch
-with a fresh budget.
+The [control panel](../spec/mobile.md) covers tasks, limits, files and
+continuation, checked in a phone-sized browser with synthetic data. Prove it on
+a real phone against the cloud core. Start a task, close the laptop, receive
+the draft, continue on its branch and cancel separate work.
 
 **Pass when** the owner can get a draft with the laptop closed, untrusted
 outbox text cannot execute in the browser and another Discord user cannot
