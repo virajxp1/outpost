@@ -102,6 +102,10 @@ def test_session(failure: str) -> None:
         patch.object(main, "server") as server,
         patch.object(main, "repair") as repair,
         patch.object(main, "proposal", return_value=b"bundle") as proposal,
+        patch(
+            "outpost.worker.activity.git",
+            return_value=b"+++ b/answer.txt\n@@ -1 +1 @@\n-wrong\n+right\n",
+        ),
         patch.object(main, "INTERVAL", 0.02),
     ):
         launch = MagicMock()

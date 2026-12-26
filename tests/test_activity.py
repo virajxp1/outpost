@@ -92,7 +92,7 @@ def test_truncated(tmp_path: Path) -> None:
         assert worker.post(url, content=data).is_success
         return b""
 
-    activity.edit(post, "dir/" * 70 + "a", b"x" * 4096, b"y" * 4096)
+    activity.edit(post, "dir/" * 70 + "a", _repo(tmp_path, b"x" * 4096, b"y" * 4096))
     activity.result(post, b"x" * 3000, False)
     feed = owner.get(ROOT).json()
     assert feed["limited"]
@@ -131,3 +131,62 @@ def test_marker() -> None:
     )
     assert main.test_output(b"PASS\n1") == (b"PASS", False)
     assert main.test_output(b"PASS\n0") == (b"PASS", True)
+
+
+def test_repeated_lines(tmp_path: Path) -> None:
+    import json
+
+    from outpost.worker import activity
+
+    reports: list[bytes] = []
+
+    def post(action: str, data: bytes) -> bytes:
+        reports.append(data)
+        return b""
+
+    lines = b"pass\n" * 100
+    activity.edit(post, "a", _repo(tmp_path, lines * 3, lines + b"x=1\n" + lines * 2))
+    edit = json.loads(reports[0])
+    assert (edit["added"], edit["removed"]) == (1, 0)
+    assert "+x=1" in edit["diff"]
+
+
+def test_styled_token(tmp_path: Path) -> None:
+    from outpost.worker import activity
+
+    owner, worker, route = clients(tmp_path / "db")
+    url = route.removesuffix("files") + "activity"
+    styled = "sk-abcdefgh\x1b[31mSECRET123"
+    assert worker.post(url, json=EDIT | {"diff": styled}).is_success
+    assert "SECRET123" not in owner.get(ROOT).text
+
+    def post(action: str, data: bytes) -> bytes:
+        assert b"SECRET123" not in data
+        assert worker.post(url, content=data).is_success
+        return b""
+
+    activity.result(post, styled.encode(), False)
+    assert owner.get(ROOT).json()["entries"][1]["output"] == "<redacted>"
+
+
+def _repo(root: Path, before: bytes, after: bytes) -> Path:
+    from outpost.adapters.git import git
+    from outpost.worker.repository import proposal
+
+    repo = root / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    (repo / "a").write_bytes(before)
+    git(repo, "add", "a")
+    git(
+        repo,
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-m",
+        "base",
+    )
+    proposal(repo, git(repo, "rev-parse", "HEAD").decode().strip(), after, "a")
+    return repo

@@ -2,8 +2,9 @@
 
 import json
 from collections.abc import Callable
-from difflib import unified_diff
+from pathlib import Path
 
+from outpost.adapters.git import GitUnavailable, git
 from outpost.kernel.redaction import clean
 from outpost.worker.repository import TEST_COMMAND
 
@@ -34,26 +35,32 @@ def send(
         pass
 
 
-def edit(request: Sender, name: str, original: bytes, answer: bytes) -> None:
-    lines = list(
-        unified_diff(
-            original.decode().splitlines(True),
-            answer.decode().splitlines(True),
-            "a/" + name,
-            "b/" + name,
-        )
-    )
+def edit(request: Sender, name: str, repo: Path) -> None:
+    # The proposal commits exactly one file. Count only lines inside its hunks.
+    try:
+        patch = git(
+            repo,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--minimal",
+            "refs/heads/result^",
+            "refs/heads/result",
+        ).decode()
+    except (GitUnavailable, UnicodeError):
+        return
+    _, marker, body = patch.partition("\n@@ ")
+    if not marker:
+        return
+    lines = body.split("\n")[1:]
+    diff = f"--- a/{name}\n+++ b/{name}\n@@ {body}"
     name = clean(name)
     fields: dict[str, object] = {
         "kind": "edit",
         "path": name[:256],
-        "added": sum(line.startswith("+") for line in lines[2:]),
-        "removed": sum(line.startswith("-") for line in lines[2:]),
+        "added": sum(line.startswith("+") for line in lines),
+        "removed": sum(line.startswith("-") for line in lines),
     }
-    diff = "".join(
-        line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
-        for line in lines
-    )
     send(request, fields, "diff", diff, 4096, len(name) > 256)
 
 

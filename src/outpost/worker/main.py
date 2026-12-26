@@ -226,7 +226,7 @@ def run(
                             for path, data, executable in snapshot.files
                         )
                     )
-                    reports.edit(request, name, originals[name], answer)
+                    reports.edit(request, name, repo)
                     progress(b"testing")
                     output = worker.run(("sh", "-c", _TEST), data=tested.tar())
                     stdout, passed = test_output(output)

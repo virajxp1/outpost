@@ -20,7 +20,7 @@ def clean(value: str, token: str | None = None) -> str:
         value = value.replace(token, "<redacted>")
     plain = "".join(
         c
-        for c in _CSI.sub("", redact(value)).replace("\t", r"\t")
+        for c in _CSI.sub("", value).replace("\t", r"\t")
         if c == "\n" or not unicodedata.category(c).startswith("C")
     )
     if token:
