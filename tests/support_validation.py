@@ -49,7 +49,7 @@ for option in args[:end]:
         suffix = ",dst=/source-objects,readonly"
         assert option.startswith(prefix) and option.endswith(suffix)
         command[command.index("/source-objects", 3)] = option[len(prefix):-len(suffix)]
-# The container has only the standard library. -S hides this project too.
+# The validator image has no outpost package, so hide this environment's copy.
 os.execv(sys.executable, [sys.executable, "-S", *command])
 """
 

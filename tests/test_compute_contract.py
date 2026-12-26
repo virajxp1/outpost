@@ -22,6 +22,7 @@ from outpost.kernel.compute import (
     MAX_DEADLINE_SECONDS,
     SESSION_LABEL,
     WORKER_RUNTIME,
+    WORKER_TAG,
     ComputeAdapter,
     ComputeError,
     Machine,
@@ -41,6 +42,7 @@ TOKEN = "d" * 64
 PIN = "e" * 64
 HOST = "unix:///fake"
 PORT = 443
+CORE_KEY = "ssh-ed25519 " + "AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 43
 
 
 def policy_data() -> dict[str, object]:
@@ -52,6 +54,8 @@ def policy_data() -> dict[str, object]:
         "network": "projects/outpost-test-123/global/networks/private",
         "subnet": "projects/outpost-test-123/regions/us-central1/subnetworks/private",
         "deadline_seconds": 28800,
+        "core_address": "10.42.0.2",
+        "core_ssh_key": CORE_KEY,
     }
 
 
@@ -549,6 +553,8 @@ def test_docker_refuses_invalid_policy_before_connecting(
         "network",
         "subnet",
         "deadline_seconds",
+        "core_address",
+        "core_ssh_key",
     ],
 )
 def test_gce_refuses_incomplete_policy(field: str) -> None:
@@ -579,6 +585,13 @@ def test_gce_refuses_incomplete_policy(field: str) -> None:
         {"network": "projects/outpost-test-123/global/networks/../evil"},
         {"subnet": "projects/outpost-test-123/regions/us-central1/subnetworks/p#x"},
         {"machine_type": "e2-medium#x"},
+        {"machine_type": "e2-medium"},
+        {"machine_type": "c4a-standard-1"},
+        {"deadline_seconds": 29},
+        {"core_address": "8.8.8.8"},
+        {"core_address": "127.0.0.1"},
+        {"core_ssh_key": "ssh-rsa AAAA"},
+        {"core_ssh_key": CORE_KEY + "\nssh-ed25519 other"},
     ],
 )
 def test_gce_refuses_invalid_policy(changes: dict[str, object]) -> None:
@@ -614,7 +627,8 @@ def test_gce_instance_request_has_deadline_private_network_and_no_identity() -> 
         SESSION_LABEL,
     }
     scheduling = cast(dict[str, object], body["scheduling"])
-    assert scheduling["maxRunDuration"] == f"{policy.deadline_seconds}s"
+    # The v1 API takes a Duration object. It refuses the "28800s" text form.
+    assert scheduling["maxRunDuration"] == {"seconds": "28800"}
     assert scheduling["instanceTerminationAction"] == "DELETE"
     assert scheduling["automaticRestart"] is False
     assert scheduling["onHostMaintenance"] == "TERMINATE"
@@ -626,7 +640,7 @@ def test_gce_instance_request_has_deadline_private_network_and_no_identity() -> 
     assert "accessConfigs" not in interface
     assert "ipv6AccessConfigs" not in interface
     assert "natIP" not in json.dumps(body)
-    assert body["serviceAccounts"] == []
+    assert "serviceAccounts" not in body  # Naming it needs one more permission.
     assert "serviceAccount" not in body
     assert body["canIpForward"] is False
     disks = cast(list[dict[str, object]], body["disks"])
@@ -634,7 +648,19 @@ def test_gce_instance_request_has_deadline_private_network_and_no_identity() -> 
     assert disks[0]["autoDelete"] is True
     params = cast(dict[str, object], disks[0]["initializeParams"])
     assert params["sourceImage"] == policy.image
-    assert "metadata" not in body
+    assert params["labels"] == body["labels"]
+    # The deny rules select this tag. Without it they do not cover the worker.
+    assert body["tags"] == {"items": [WORKER_TAG]}
+    # The pinned OpenCode is an arm64 build.
+    assert str(body["machineType"]).endswith("/machineTypes/t2a-standard-1")
+    metadata = cast(dict[str, list[dict[str, str]]], body["metadata"])
+    assert {item["key"]: item["value"] for item in metadata["items"]} == {
+        "block-project-ssh-keys": "TRUE",
+        "enable-guest-attributes": "TRUE",
+        "outpost-core-address": policy.core_address,
+        "outpost-role": "worker",
+        "outpost-ssh-key": policy.core_ssh_key,
+    }
     assert "startup-script" not in json.dumps(body)
 
 

@@ -47,7 +47,15 @@ def protected(repo: Path, base: str) -> bytes:
     return git(repo, "bundle", "create", "--version=2", "-", ref)
 
 
-def run(job: Job, report: Path, mode: str) -> None:
+def repair(worker, repo: Path, base: str) -> bytes:
+    """Fix and test the fixture without an agent. Return the proposal."""
+    test = worker.run(("sh", "-c", "echo right >answer.txt && sh test.sh"))
+    if test != b"PASS":
+        raise RuntimeError("fixture failed")
+    return proposal(repo, base, worker.run(("cat", "answer.txt")))
+
+
+def run(job: Job, report: Path, mode: str, probe=None) -> None:
     def post(action, data, number=job.number, session=job.session_id):
         status, _ = pinned_request(
             job.address,
@@ -67,13 +75,12 @@ def run(job: Job, report: Path, mode: str) -> None:
         snapshot = checkout(repo, job.request("base", b""), job.base)
         with launch(snapshot, session_id=job.session_id) as worker:
             job.request("ready", b"")
-            if mode == "budget":
+            if probe is not None:
+                results = probe()
+            elif mode == "budget":
                 results = {"model": post("model", body)}
             elif mode == "hang":
-                test = worker.run(("sh", "-c", "echo right >answer.txt && sh test.sh"))
-                if test != b"PASS":
-                    raise RuntimeError("fixture failed")
-                bundle = proposal(repo, job.base, worker.run(("cat", "answer.txt")))
+                bundle = repair(worker, repo, job.base)
                 results = {
                     "checkpoint": post("checkpoint", bundle),
                     "tip": git(repo, "rev-parse", "refs/heads/result").decode().strip(),
