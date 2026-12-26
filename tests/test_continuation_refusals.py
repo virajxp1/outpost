@@ -415,7 +415,7 @@ def test_recovery_and_parent_retry_are_serialized(
     tip = lose(ready, tmp_path, clock)
     delivering = Event()
     resume = Event()
-    attempt = Publisher._attempt
+    attempt = Publisher._attempt  # pyright: ignore[reportPrivateUsage]
 
     def pause(publisher: Publisher, work: Work, *, final: bool) -> str | None:
         assert not final
