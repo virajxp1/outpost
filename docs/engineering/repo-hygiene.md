@@ -2,6 +2,26 @@
 
 ## Checks before merge
 
+[Real Docker](../../.github/workflows/docker.yml) runs separately on pull
+request open, reopen and new commits. Metadata edits only rerun Repository
+checks. A newer Docker run cancels the previous run for that pull request.
+
+The job uses a disposable GitHub-hosted Ubuntu Arm64 VM and pulls the three
+public images pinned by the Docker adapter. It shares no cache between runs.
+The scripts remove their own resources and GitHub discards the VM after the
+job, including on cancellation or timeout (15 minutes). Docker failure fails
+the job. See the run summary for the failed command and its last 20 lines.
+
+To reproduce on Arm64 with Docker 28 or newer, pull the
+[images](../../README.md) and run the checks in order. The model and GitHub
+transports are fixtures. No service credentials are needed.
+
+```sh
+uv run --locked --extra core python scripts/check_local.py
+uv run --locked --extra core python scripts/check_worker.py
+uv run --locked --extra core python scripts/check_devcontainer.py
+```
+
 [GitHub Actions](../../.github/workflows/check.yml) runs the same
 [`make check`](../../Makefile) command as contributors. It runs on every
 pull request, including edits to the title or description. The [checker](../../scripts/check.rb)
