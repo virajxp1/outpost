@@ -1,9 +1,12 @@
-"""Private Discord smoke with a disposable offline engine and synthetic draft."""
+"""Private Discord smoke with a disposable offline engine and synthetic draft.
+
+It reads the bot token from DIRECTORY/discord-token. Needs --live.
+"""
 
 import argparse
+import json
 import os
 import sys
-from getpass import getpass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -11,6 +14,8 @@ from time import monotonic, sleep
 from pydantic import TypeAdapter, ValidationError
 
 from outpost.kernel.tasks import Signal, State
+from outpost.private import private_directory
+from outpost.surfaces.cli.client import read_token
 from outpost.surfaces.discord import ID, Denied, Discord, Missing, transport
 
 VIEW = 1 << 10
@@ -18,12 +23,40 @@ PERMISSIONS = VIEW | 1 << 11 | 1 << 16  # View, send and read history.
 CONTENT, CONTENT_LIMITED = 1 << 18, 1 << 19
 
 
+def secret(root: Path) -> str:
+    try:
+        if not private_directory(root):
+            raise ValueError
+        return read_token(root / "discord-token").get_secret_value()
+    except (OSError, ValueError):
+        raise SystemExit(
+            f"FAIL {root.name} (chmod 700) must hold the bot token in discord-token"
+            " (chmod 600)"
+        ) from None
+
+
+class LostReply(OSError):
+    """The check discarded an accepted reply."""
+
+
+def lose_replies(call):
+    """Discord accepts the reply, but the bot never learns that."""
+
+    def lossy(method: str, path: str, body: dict[str, object]) -> object:
+        result = call(method, path, body)
+        if "message_reference" in body:
+            raise LostReply("Simulated lost response")
+        return result
+
+    return lossy
+
+
 def patiently(action, *args):
     """Retry outages for a minute, so a blip does not repeat the owner's steps."""
     for left in reversed(range(20)):
         try:
             return action(*args)
-        except (Denied, Missing):
+        except (Denied, Missing, LostReply):
             raise
         except OSError as error:
             if not left:
@@ -90,18 +123,36 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     marker = after = patiently(bot.listen, " · test with a synthetic draft")
     print("Send !start first, then send the !cancel command shown on its receipt.")
     deadline = monotonic() + 300
+
+    def verify_recovery() -> None:
+        lossy = Discord(engine, owner, channel, "org/repo", lose_replies(call))
+        lossy.marker = bot.marker
+        try:
+            patiently(lossy.deliver)
+        except LostReply as error:
+            print(f"{error}. Retrying as after a restart")
+        else:
+            raise SystemExit("FAIL No accepted reply response was discarded")
+        patiently(bot.deliver)
+
     cancelled = False
     while monotonic() < deadline:
         sleep(3)
         after = patiently(bot.poll, after)
         routes = engine.inbox.routes(bot.prefix)
         if not cancelled and routes and engine.get(1).state == State.CANCELLED:
+            verify_recovery()
             cancelled = True
             print("Cancellation confirmed. Send !start second")
         if cancelled and len(routes) == 2:
             break
     else:
         raise SystemExit("No matching commands within five minutes")
+    # Discord shows no notification while its app is open, so wait for the owner.
+    input(
+        "Close Discord on your other devices and lock your phone, then press Return"
+        " here: "
+    )
     task = engine.claim()
     if not task or task.number != 2 or not task.session_id:
         raise SystemExit("Unexpected task")
@@ -109,22 +160,34 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     accept(engine, 2, task.session_id)
     url = "https://github.com/org/repo/pull/1"
     engine.finish_publication(2, url)
-    patiently(bot.deliver)
-    patiently(bot.deliver)
+    verify_recovery()
     # Earlier runs leave their messages, so look only after this run's marker.
     page = patiently(call, "GET", f"{bot.path}?after={marker}&limit=100", {})
-    matches = [m["id"] for m in page if m["content"] == url]
-    if not engine.get(2).delivered or matches != [task.origin.split(":")[-1]]:
-        raise SystemExit("Expected exactly one matching draft on the second receipt")
-    print("PASS cancellation and one synthetic draft")
+    receipts = [engine.get(number).origin.split(":")[-1] for number in (1, 2)]
+    replies = [
+        (m["message_reference"]["message_id"], m["content"])
+        for m in reversed(page)
+        if m.get("message_reference") and m["author"]["id"] == bot.bot
+    ]
+    if (
+        not engine.get(2).delivered
+        or [receipt for receipt, _ in replies] != receipts
+        or not replies[0][1].endswith("cancelled")
+        or not replies[1][1].endswith(f": {url}")
+    ):
+        raise SystemExit("FAIL Expected one reply to each receipt")
+    if input("Did your phone show a notification for the draft? [y/N] ").lower() != "y":
+        raise SystemExit("FAIL Check your Discord and phone notification settings")
+    print("PASS cancellation, one synthetic draft and its notification")
 
 
 def main(args: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, help="Private folder with the token.")
     parser.add_argument("--live", action="store_true", required=True)
-    parser.parse_args(args)
+    root = parser.parse_args(args).directory.resolve()
     try:
-        call = transport(getpass("Bot token: "))
+        call = transport(secret(root))
     except ValueError as error:
         raise SystemExit(f"FAIL {error}") from None
     try:
@@ -137,6 +200,11 @@ def main(args: list[str] | None = None) -> None:
         require_private(call, channel, (app, owner))
         with TemporaryDirectory() as tmp:
             exercise(Path(tmp), owner, channel, call)
+        settings = {"owner": owner, "channel": channel}
+        settings |= {"time_limit_seconds": 600, "budget_cents": 10}
+        print(
+            f'To turn Discord on, add to live.json: "discord": {json.dumps(settings)}'
+        )
     except (Denied, Missing) as error:
         raise SystemExit(f"FAIL {error}. Check the token and bot access") from None
     except OSError as error:
