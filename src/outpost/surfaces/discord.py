@@ -164,12 +164,13 @@ class Discord:
                     raise
                 except OSError as error:
                     logging.warning("Discord poll failed, retrying: %s", error)
-                try:
-                    self.deliver()
-                except (Denied, Missing):
-                    raise
-                except OSError as error:
-                    logging.warning("Discord delivery failed, retrying: %s", error)
+                if after:
+                    try:
+                        self.deliver()
+                    except (Denied, Missing):
+                        raise
+                    except OSError as error:
+                        logging.warning("Discord delivery failed, retrying: %s", error)
                 stop.wait(5)
         except (Denied, Missing) as error:
             # Returning would stop the core and its running tasks with it.
@@ -190,10 +191,10 @@ class Discord:
         self.call("GET", f"{self.path}/{self.marker}", {})
         return int(self.marker)
 
-    def _page(self, after: int) -> list[Message]:
+    def _page(self, cursor: str) -> list[Message]:
         try:
             page = TypeAdapter(list[Message]).validate_python(
-                self.call("GET", f"{self.path}?after={after}&limit=100", {})
+                self.call("GET", f"{self.path}?limit=100{cursor}", {})
             )
         except ValueError:
             raise OSError("invalid Discord message page") from None
@@ -205,7 +206,7 @@ class Discord:
         # repeat messages that a previous attempt finished.
         failure = None
         while True:
-            page = self._page(after)
+            page = self._page(f"&after={after}")
             before = after
             for message in page:
                 if self.stop.is_set():
@@ -301,17 +302,31 @@ class Discord:
                 self.bot = Author.model_validate(self.call("GET", "/users/@me", {})).id
             except ValueError:
                 raise OSError("invalid Discord bot user") from None
-        after = self.searched.get(item, int(receipt))
-        while page := self._page(after):
-            if any(m.author.id == self.bot and m.content == content for m in page):
-                return True
-            if len(page) < 100 or int(page[-1].id) <= after:
+        before = self.searched.get(item)
+        while not self.stop.is_set():
+            cursor = f"&before={before}" if before is not None else ""
+            page = self._page(cursor)
+            if not page:
                 break
-            # Resume here if a rate limit interrupts a long search.
-            after = self.searched[item] = int(page[-1].id)
+            if any(
+                int(m.id) > int(receipt)
+                and m.channel_id == self.channel
+                and m.webhook_id is None
+                and m.author.id == self.bot
+                and m.content == content
+                for m in page
+            ):
+                return True
+            oldest = int(page[0].id)
+            if len(page) < 100 or oldest <= int(receipt):
+                break
+            if before is not None and oldest >= before:
+                raise OSError("Discord history cursor did not advance")
+            # Walk backward so newer messages cannot hide an older result.
+            before = self.searched[item] = oldest
         return False
 
-    def _reply(self, origin: str, item: Outcome) -> None:
+    def _reply(self, origin: str, item: Outcome) -> bool:
         """Send one new message, because Discord documents no alert for edits."""
         start, receipt = origin.split(":")[-2:]
         if item.state == State.SUCCEEDED:
@@ -320,7 +335,16 @@ class Discord:
             reason = REASONS[item.state]
         content = f"<@{self.owner}> Request {start} · {reason}"
         if self._posted(item.id, receipt, content):
-            return
+            return True
+        if self.stop.is_set():
+            return False
+        if self.marker:
+            # A history list can be empty when Read Message History was revoked.
+            self.call("GET", f"{self.path}/{self.marker}", {})
+        if self.stop.is_set():
+            return False
+        # An ambiguous POST may insert a newer result. Start the next scan fresh.
+        self.searched.pop(item.id, None)
         self._post(
             content,
             notify=True,
@@ -329,6 +353,7 @@ class Discord:
             message_reference={"message_id": receipt, "fail_if_not_exists": False},
             flags=SUPPRESS_EMBEDS,  # A preview would show text from the worker.
         )
+        return True
 
     def deliver(self) -> None:
         failure = None
@@ -340,7 +365,8 @@ class Discord:
             if not item:
                 continue
             try:
-                self._reply(origin, item)
+                if not self._reply(origin, item):
+                    return
             except (Denied, Missing):
                 raise
             except OSError as error:

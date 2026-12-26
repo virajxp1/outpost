@@ -106,9 +106,10 @@ them, so keep secrets out of prompts.
   message without text is a file on its own, or Message Content Intent is off.
 - **Denied access.** After a refused token, lost permission or deleted channel the
   core logs `Discord control is off` with the cause and keeps running without
-  Discord. Fix the cause, then restart the core. Losing only Read Message History
-  while the core runs is not logged, because Discord then returns an empty list. A
-  restart detects it.
+  Discord. Fix the cause, then restart the core. Discord can return empty lists
+  after Read Message History is revoked. Before posting a result, the core
+  checks that it can still read its listening marker. Keep that marker until the
+  core restarts.
 - **Rate limits.** The bot respects [Retry-After](https://docs.discord.com/developers/topics/rate-limits).
 - **Bursts.** Discord returns at most 100 messages per page and does not document
   which ones when more are waiting. Keep the channel for commands only.

@@ -225,6 +225,13 @@ def test_lost_reply_response_is_not_repeated(tmp_path: Path) -> None:
     assert engine.get(1).delivered and len(feed.replies) == 1
 
 
+def history_page(
+    path: str, history: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    before = int(path.partition("before=")[2] or 10**20)
+    return [m for m in reversed(history) if int(str(m["id"])) < before][:100]
+
+
 # DISCORD-3
 @pytest.mark.usefixtures("validation_cli")
 def test_history_search(tmp_path: Path) -> None:
@@ -232,18 +239,16 @@ def test_history_search(tmp_path: Path) -> None:
     feed = Feed()
     engine = finished(tmp_path / "db", feed)
     text = f"<@11> Request 33 · draft ready: https://github.com/{REPO}/pull/1"
-    copies = [event(text, author, mid="56") for author in ("11", "12")]
-    noise = [event("chat", "12", mid=str(mid)) for mid in range(57, 200)]
+    copies = [event(text, "12", mid="57")]
+    noise = [event("chat", "12", mid=str(mid)) for mid in range(58, 200)]
     history = [*copies, *noise]
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
-        if method != "GET" or "after=" not in path:
+        if method != "GET" or "?" not in path:
             return feed.call(method, path, body)
-        after = int(path.split("after=")[1].split("&")[0])
-        assert after >= 55
-        return [m for m in history if int(str(m["id"])) > after][:100]
+        return history_page(path, history)
 
-    history.append(event(text, "9", mid="200"))
+    history.insert(0, event(text, "9", mid="56"))
     Discord(engine, "11", "22", REPO, call).deliver()
     assert engine.get(1).delivered and not feed.replies
 
@@ -258,13 +263,12 @@ def test_history_search_resumes(tmp_path: Path) -> None:
     reads = [0]
 
     def call(method: str, path: str, body: dict[str, object]) -> object:
-        if method != "GET" or "after=" not in path:
+        if method != "GET" or "?" not in path:
             return feed.call(method, path, body)
         reads[0] += 1
         if reads[0] % 3 == 0:
             raise OSError("Discord rate limit in effect")
-        after = int(path.split("after=")[1].split("&")[0])
-        return [m for m in history if int(str(m["id"])) > after][:100]
+        return history_page(path, history)
 
     bot = Discord(engine, "11", "22", REPO, call)
     for _ in range(3):
@@ -276,13 +280,46 @@ def test_history_search_resumes(tmp_path: Path) -> None:
 
 # DISCORD-3
 @pytest.mark.usefixtures("validation_cli")
-def test_copied_reply_does_not_count(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "copy",
+    [
+        {"author": {"id": "12"}},
+        {"channel_id": "23"},
+        {"webhook_id": "8"},
+        {"id": "54"},
+    ],
+)
+def test_copied_reply_does_not_count(tmp_path: Path, copy: dict[str, object]) -> None:
     feed = Feed()
     engine = finished(tmp_path / "db", feed)
     text = f"<@11> Request 33 · draft ready: https://github.com/{REPO}/pull/1"
-    feed.messages = [event(text, "12", mid="56")]
+    feed.messages = [event(text, "9", mid="56") | copy]
     Discord(engine, "11", "22", REPO, feed.call).deliver()
     assert engine.get(1).delivered and len(feed.replies) == 1
+
+
+# DISCORD-3 DISCORD-4
+def test_no_result_post_when_history_access_is_lost(tmp_path: Path) -> None:
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    can_read = True
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if not can_read and method == "GET" and "messages" in path:
+            if "?" in path:
+                return []
+            raise discord.Denied("history access denied")
+        return feed.call(method, path, body)
+
+    bot = Discord(engine, "11", "22", REPO, call)
+    bot.listen()
+    feed.messages = [event(mid="56")]
+    bot.poll(55)
+    engine.cancel(1)
+    can_read = False
+    with pytest.raises(discord.Denied, match="history access denied"):
+        bot.deliver()
+    assert not feed.replies and not engine.get(1).delivered
 
 
 # DISCORD-6
@@ -841,9 +878,8 @@ class Server:
         if self.blips.get(method) and not (method == "POST" and self.commands):
             self.blips[method] -= 1
             raise OSError("HTTP 503")
-        if method == "GET" and "after=" not in path:
-            assert path == f"/channels/22/messages/{self.log[-1]['id']}"
-            return self.log[-1]
+        if method == "GET" and "?" not in path:
+            return next(m for m in self.log if m["id"] == path.rpartition("/")[2])
         mid = str(len(self.log) + 1)
         if method == "POST":
             message = event(str(body["content"]), "9", mid=mid)
@@ -851,6 +887,8 @@ class Server:
                 message["message_reference"] = body["message_reference"]
             self.log.append(message)
             return message
+        if "after=" not in path:
+            return history_page(path, self.log)
         if self.commands:
             text = self.commands.pop(0).format(self.started)
             self.started = mid
@@ -906,6 +944,7 @@ def test_live_check(
     printed = capsys.readouterr().out
     assert "client_id=9&scope=bot&permissions=68608" in printed
     assert "PASS" in printed and not any(server.blips.values())
+    assert printed.count("Simulated lost response") == 2
     assert BOT_TOKEN not in printed
     settings = json.loads(printed[printed.index("{") : printed.rindex("}") + 1])
     assert settings["owner"] == "11" and settings["channel"] == "22"

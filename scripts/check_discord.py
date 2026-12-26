@@ -35,13 +35,17 @@ def secret(root: Path) -> str:
         ) from None
 
 
+class LostReply(OSError):
+    """The check discarded an accepted reply."""
+
+
 def lose_replies(call):
     """Discord accepts the reply, but the bot never learns that."""
 
     def lossy(method: str, path: str, body: dict[str, object]) -> object:
         result = call(method, path, body)
         if "message_reference" in body:
-            raise OSError("Simulated lost response")
+            raise LostReply("Simulated lost response")
         return result
 
     return lossy
@@ -52,7 +56,7 @@ def patiently(action, *args):
     for left in reversed(range(20)):
         try:
             return action(*args)
-        except (Denied, Missing):
+        except (Denied, Missing, LostReply):
             raise
         except OSError as error:
             if not left:
@@ -119,13 +123,25 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     marker = after = patiently(bot.listen, " · test with a synthetic draft")
     print("Send !start first, then send the !cancel command shown on its receipt.")
     deadline = monotonic() + 300
+
+    def verify_recovery() -> None:
+        lossy = Discord(engine, owner, channel, "org/repo", lose_replies(call))
+        lossy.marker = bot.marker
+        try:
+            patiently(lossy.deliver)
+        except LostReply as error:
+            print(f"{error}. Retrying as after a restart")
+        else:
+            raise SystemExit("FAIL No accepted reply response was discarded")
+        patiently(bot.deliver)
+
     cancelled = False
     while monotonic() < deadline:
         sleep(3)
         after = patiently(bot.poll, after)
-        patiently(bot.deliver)
         routes = engine.inbox.routes(bot.prefix)
         if not cancelled and routes and engine.get(1).state == State.CANCELLED:
+            verify_recovery()
             cancelled = True
             print("Cancellation confirmed. Send !start second")
         if cancelled and len(routes) == 2:
@@ -141,13 +157,7 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     accept(engine, 2, task.session_id)
     url = "https://github.com/org/repo/pull/1"
     engine.finish_publication(2, url)
-    try:
-        Discord(engine, owner, channel, "org/repo", lose_replies(call)).deliver()
-    except (Denied, Missing):
-        raise
-    except OSError as error:
-        print(f"{error}. Retrying as after a restart")
-    patiently(Discord(engine, owner, channel, "org/repo", call).deliver)
+    verify_recovery()
     # Earlier runs leave their messages, so look only after this run's marker.
     page = patiently(call, "GET", f"{bot.path}?after={marker}&limit=100", {})
     receipts = [engine.get(number).origin.split(":")[-1] for number in (1, 2)]
