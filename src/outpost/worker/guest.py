@@ -88,9 +88,7 @@ def mount_data(execute: Run = run, path: Path = DATA) -> None:
     """Format only the named core data disk, once."""
     device = "/dev/disk/by-id/google-outpost-core-data"
     listing = json.loads(
-        execute(
-            "lsblk", "--json", "--paths", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINTS", device
-        )
+        execute(*("lsblk", "--json", "--paths", "-o", "NAME,TYPE,MOUNTPOINTS", device))
     )
     disks = listing["blockdevices"]
     if len(disks) != 1:
@@ -98,10 +96,12 @@ def mount_data(execute: Run = run, path: Path = DATA) -> None:
     (disk,) = disks
     if disk["type"] != "disk" or disk.get("children") or any(disk["mountpoints"]):
         raise ValueError("expected the data disk to be unmounted and unpartitioned")
-    if not disk["fstype"]:
+    # Read the disk itself. lsblk can miss a filesystem early in boot.
+    found = json.loads(execute("wipefs", "--no-act", "--json", device))["signatures"]
+    if not found:
         execute("mkfs.ext4", "-q", "-m", "0", "-L", "outpost-data", device)
-    elif disk["fstype"] != "ext4":
-        raise ValueError("unexpected filesystem on the core data disk")
+    elif {row["type"] for row in found} != {"ext4"}:
+        raise ValueError("unexpected content on the core data disk")
     path.mkdir(mode=0o700, exist_ok=True)
     execute("mount", device, str(path))
     chown(path, USER, USER)
