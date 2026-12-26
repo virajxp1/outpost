@@ -96,4 +96,6 @@ def feed(files: Files, number: int) -> dict[str, object]:
             "source": "worker",
             "entries": entries,
             "limited": bool(limited) or any(item["truncated"] for item in entries),
+            "dropped": bool(limited),
+            "expired": files.expired(db, number, now),
         }

@@ -144,7 +144,10 @@ export function ask({ key, keep = false, title, body, label, danger = false, pre
       if (error instanceof Unknown) await check()
       else if (error instanceof SignedOut) ready('Signed out. Nothing was sent. ', signIn(), ', then come back here.')
       else if (error instanceof Unreachable) ready('Core unreachable. Nothing was sent.')
-      else if (error instanceof Denied) ready(`The core refused a check before sending (${error.status}). Nothing was sent.`)
+      else if (error instanceof Denied) {
+        ready((error.status === 403 ? 'Tailscale does not identify this device as the owner’s.'
+          : `The core refused a check before sending (${error.status}).`) + ' Nothing was sent.')
+      }
       else if (error instanceof Refused) refusal(error)
       else throw error
     }

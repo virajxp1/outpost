@@ -1,11 +1,14 @@
 """Combine a stored prompt with its context, and name a task from it."""
 
+import re
 import unicodedata
 from functools import lru_cache
 
-from outpost.kernel.redaction import redact
+from outpost.kernel.redaction import clean, redact
 
 NAME_LENGTH = 60
+# A token is ASCII, so a joiner between two other characters hides none.
+_EMOJI_JOINER = re.compile(r"(?<=[^\x00-\x7f])\u200d(?=[^\x00-\x7f])")
 _CONTEXT = "Owner-approved context:\n"
 _REQUEST = "\n\nNew request:\n"
 
@@ -17,12 +20,6 @@ def continuation_prompt(context: str, prompt: str) -> str:
     return f"{before}{_REQUEST}{prompt}"
 
 
-def _printable(line: str) -> str:
-    """Drop control, format (such as bidirectional) and unassigned characters."""
-    spaced = " ".join(line.split())
-    return "".join(c for c in spaced if unicodedata.category(c)[0] != "C")
-
-
 @lru_cache(maxsize=256)  # The panel polls. A prompt never changes.
 def task_name(prompt: str, *, continued: bool = False) -> str | None:
     """Name a task for its owner only. The rest of the prompt stays private."""
@@ -30,8 +27,13 @@ def task_name(prompt: str, *, continued: bool = False) -> str | None:
         # Skip the context, which describes the earlier task.
         prompt = prompt.partition(_REQUEST)[2]
     line = next(iter(prompt.strip().splitlines()), "")
-    # An invisible character can hide a token's start or split the token itself.
-    name = redact(_printable(redact(line))).strip()
+    name = " ".join(line.split())
+    # A color code or an invisible character can hide where a token starts or
+    # split it. clean removes them, but it also matches tokens inside words such
+    # as risk-assessment, so a plain line keeps the word boundaries.
+    seen = _EMOJI_JOINER.sub("", name)
+    hidden = any(unicodedata.category(c).startswith("C") for c in seen)
+    name = (clean(name) if hidden else redact(seen)).strip()
     if not any(c.isalnum() for c in name):
         return None
     if len(name) > NAME_LENGTH:
