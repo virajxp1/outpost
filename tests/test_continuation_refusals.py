@@ -5,7 +5,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import closing
 from dataclasses import replace
-from functools import partial
 from io import BytesIO
 from pathlib import Path
 from threading import Event
@@ -40,7 +39,6 @@ from outpost.db.queue import Task
 from outpost.features.handoff import Work
 from outpost.features.index import holds_branch, task_holds_branch
 from outpost.features.publication import Publisher
-from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State
 from outpost.private import private_read
 from outpost.surfaces.cli import app
@@ -50,10 +48,9 @@ Ready = tuple[Core, Fake, TestClient, Review]
 
 
 @pytest.fixture
-def ready(tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch) -> Ready:
+def ready(tmp_path: Path, clock: Clock) -> Ready:
     """Task 1 is published and its continuation, task 2, is next in the queue."""
-    monkeypatch.setattr("outpost.app.TaskEngine", partial(TaskEngine, clock=clock))
-    setup = finished(tmp_path)
+    setup = finished(tmp_path, clock)
     assert setup[2].post(CONTINUE, json=FOLLOW).json() == {"number": 2}
     return setup
 
@@ -70,8 +67,10 @@ def drive(
     return State.QUEUED
 
 
-def restarted(path: Path, remote: Review) -> tuple[Core, Fake, TestClient]:
-    return wired(path / "db", remote)
+def restarted(
+    path: Path, remote: Review, clock: Clock | None = None
+) -> tuple[Core, Fake, TestClient]:
+    return wired(path / "db", remote, clock=clock)
 
 
 # CONT-4 INDEX-3
@@ -171,7 +170,7 @@ def test_merged_draft_waits_for_fresh_evidence(
     # The operator recorded fresh evidence and restarted the core.
     move_default(remote, "d" * 40)
     (tmp_path / "db.installation-stop").unlink()
-    core, _, owner = wired(tmp_path / "db", remote)
+    core, _, owner = restarted(tmp_path, remote, clock)
     assert drive(core, clock, 2) == State.FAILED
     reason = owner.get("/tasks/2").json()["reason"]
     assert reason == "Draft of task 1 was closed, merged or changed"
@@ -239,12 +238,9 @@ def test_outage_or_stop_keeps_task(
 
 
 # TASK-20
-def test_foreign_repository_frees_queue(
-    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("outpost.app.TaskEngine", partial(TaskEngine, clock=clock))
+def test_foreign_repository_frees_queue(tmp_path: Path, clock: Clock) -> None:
     remote = Review()
-    core, _, owner = restarted(tmp_path, remote)
+    core, _, owner = restarted(tmp_path, remote, clock)
     engine = core.runner.engine
     # A local command cannot check the repository that the core serves.
     engine.submit(request(1).model_copy(update={"repository": "tester/other"}))
@@ -650,10 +646,9 @@ def test_damage_before_selection_releases_branch(
 # CONT-2
 @pytest.mark.parametrize("damaged", [True, False])
 def test_unselected_root_checkpoint(
-    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch, damaged: bool
+    tmp_path: Path, clock: Clock, damaged: bool
 ) -> None:
-    monkeypatch.setattr("outpost.app.TaskEngine", partial(TaskEngine, clock=clock))
-    core, backend, owner = wired(tmp_path / "db", Review())
+    core, backend, owner = restarted(tmp_path, Review(), clock)
     engine = core.runner.engine
     assert owner.post("/tasks", json=dict(TASK, time_limit_seconds=60)).json()
     core.runner.tick()

@@ -7,6 +7,7 @@ from outpost.db.queue import Event, Task
 from outpost.kernel.tasks import State
 
 _LABELS = {
+    b"file transfer incomplete": "file transfer incomplete",
     b"checkout": "checkout",
     b"testing": "testing",
     b"building": "building",

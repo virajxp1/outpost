@@ -1,6 +1,5 @@
 import json
 from concurrent.futures import Future, ThreadPoolExecutor
-from functools import partial
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
@@ -399,11 +398,8 @@ def test_other_outcomes(tmp_path: Path, state: State, reason: str) -> None:
 
 
 # DISCORD-6
-def test_refused_task_says_why(
-    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("outpost.app.TaskEngine", partial(TaskEngine, clock=clock))
-    core, _, _ = wired(tmp_path / "db", Remote())
+def test_refused_task_says_why(tmp_path: Path, clock: Clock) -> None:
+    core, _, _ = wired(tmp_path / "db", Remote(), clock=clock)
     feed = Feed()
     # The task was queued before the core was set to another repository.
     bot = Discord(core.runner.engine, "11", "22", "tester/other", feed.call)

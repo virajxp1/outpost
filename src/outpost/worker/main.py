@@ -9,6 +9,7 @@ import shlex
 import sys
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPException
 from pathlib import Path
@@ -17,10 +18,13 @@ from threading import Event, Thread
 from time import monotonic
 
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
+from outpost.features.bundles import MAX_BASE_BYTES
 from outpost.kernel.compute import WorkerBootstrap
+from outpost.kernel.files import MAX_BYTES, timeout, valid_name
 from outpost.kernel.routes import task_path
 from outpost.listeners import pinned_request
-from outpost.worker.opencode import Agent, repair, server
+from outpost.worker.exchange import Exchange
+from outpost.worker.opencode import Agent, approved_edit, repair, server
 from outpost.worker.repository import (
     MAX_ANSWER,
     TEST_COMMAND,
@@ -52,20 +56,36 @@ class Job(WorkerBootstrap):
     """Worker-side request binding for the shared private launch input."""
 
     def request(self, action: str, body: bytes) -> bytes:
+        method = "GET" if action in ("base", "files") else "POST"
+        limit = 65536 if action == "files" else MAX_BASE_BYTES
+        if action.startswith(("files/", "put/")):
+            operation, _, name = action.partition("/")
+            if not valid_name(name) or len(body) > MAX_BYTES:
+                raise OSError("invalid file transfer")
+            action = f"files/{name}"
+            method = "PUT" if operation == "put" else "GET"
+            limit = MAX_BYTES if method == "GET" else 65536
         try:
             status, reply = pinned_request(
                 self.address,
                 self.port,
                 self.pin,
-                "GET" if action == "base" else "POST",
+                method,
                 task_path(self.number, self.session_id, action),
                 self.token.get_secret_value(),
                 body,
-                timeout=_SECONDS.get(action, 30),
+                timeout=timeout(_SECONDS.get(action, 5 if action == "log" else 30)),
+                limit=limit,
             )
         except HTTPException:
             raise OSError("invalid core reply") from None
-        if status != 200:
+        if action == "files" or action.startswith("files/"):
+            if status in (401, 403):
+                raise PermissionError("file access denied")
+            if status != (201 if method == "PUT" else 200):
+                # A lost PUT response can mean the name is already committed.
+                raise OSError(f"file transfer failed ({status})")
+        elif status != 200:
             raise (PermissionError if status < 500 else OSError)(action)
         return reply
 
@@ -106,6 +126,38 @@ def contact(request: Request, agent: Agent) -> Generator[Callable[[], None]]:
         thread.join()
 
 
+def _progress(request: Request, label: bytes) -> None:
+    try:
+        request("log", label)
+    except PermissionError:
+        raise
+    except OSError:
+        pass  # Losing an optional update must not abort the repair.
+
+
+@dataclass
+class _Model:
+    exchange: Exchange
+    live_model: str | None
+    activity: Callable[[], None]
+    originals: dict[str, bytes]
+    approved: tuple[str, frozenset[bytes]] | None = None
+
+    def __call__(self, body: bytes) -> bytes:
+        if self.live_model is not None:
+            body = live_chat(body, self.live_model)
+        self.activity()
+        stream: object = json.loads(self.exchange.request("model", body))["text"]
+        if not isinstance(stream, str) or not stream:
+            raise OSError("invalid model response")
+        data = stream.encode()
+        if self.approved is None:
+            # Stop before the edit runs and further model calls cost money.
+            self.approved = approved_edit(data, self.originals)
+        self.exchange.refresh()
+        return data
+
+
 def run(
     request: Request,
     base: str,
@@ -122,48 +174,39 @@ def run(
     It raises PermissionError on denial and another OSError on lost transport.
     """
 
-    def progress(label: bytes) -> None:
-        try:
-            request("log", label)
-        except PermissionError:
-            raise
-        except OSError:
-            pass  # Losing an optional update must not abort the repair.
-
-    def model(body: bytes) -> bytes:
-        if live_model is not None:
-            body = live_chat(body, live_model)
-        activity()
-        stream: object = json.loads(request("model", body))["text"]
-        if not isinstance(stream, str):
-            raise OSError("invalid model response")
-        return stream.encode()
+    progress = partial(_progress, request)
 
     with TemporaryDirectory() as directory:
         repo = Path(directory) / "objects.git"
-        live = live_model is not None
         bundle_base = request("base", b"")
         progress(b"checkout")
-        snapshot = checkout(repo, bundle_base, base, live=live)
+        snapshot = checkout(repo, bundle_base, base, live=live_model is not None)
         del bundle_base
         sources = editable(snapshot)
-        if live:
-            files = {path: data for path, data, _ in snapshot.files}
-            prompt = instructions(prompt, files)
+        originals = {path: data for path, data, _ in snapshot.files}
+        if live_model is not None:
+            prompt = instructions(prompt, originals)
         with launch(snapshot) as worker:
             check_base, expected = (RUNS, b"RAN") if continued else (FAILS, b"RED")
             if worker.run(("sh", "-c", check_base)) != expected:
                 raise OSError(
                     "test did not run" if continued else "expected failing test"
                 )
+            exchange = Exchange(worker, request, progress)
+            exchange.refresh()
             with server(worker, sources) as agent:
                 request("ready", b"")
                 with contact(request, agent) as check:
                     started(agent)
                     progress(b"editing")
+                    model = _Model(exchange, live_model, activity, originals)
                     name = repair(agent, prompt, model, sources)
                     check()
                     answer = worker.run(("sh", "-c", read_file(name)))
+                    if model.approved is None or (
+                        name != model.approved[0] or answer not in model.approved[1]
+                    ):
+                        raise OSError("Checkout differs from the approved edit")
                     bundle = proposal(repo, base, answer, name)
                     tested = Snapshot(
                         tuple(
@@ -176,6 +219,8 @@ def run(
                         raise OSError("test failed")
                     check()
                     request("checkpoint", bundle)
+                    check()
+                    exchange.collect()
                     check()
                     request("result", bundle)
 

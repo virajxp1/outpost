@@ -93,11 +93,15 @@ def test_opencode_mount(monkeypatch: pytest.MonkeyPatch):
         "--mount=type=image,source=ghcr.io/anomalyco/opencode@sha256:"
         f"{digest},target=/opt/opencode"
     )
-    # Nothing else about the isolation changes.
-    rest = [arg for arg in calls[0] if arg != mount]
-    assert [a for a in rest if "label" not in a] == [
-        a for a in plain if "label" not in a
+    # Only the pinned image and the two transfer mounts may differ.
+    expected = [a for a in plain if "label" not in a]
+    start = expected.index("--entrypoint=/bin/sleep")
+    expected[start:start] = [
+        mount,
+        "--tmpfs=/inbox:rw,noexec,nosuid,nodev,size=17m,mode=0755",
+        "--tmpfs=/outbox:rw,noexec,nosuid,nodev,size=17m,mode=1777,nr_inodes=1024",
     ]
+    assert [a for a in calls[0] if "label" not in a] == expected
 
 
 # DEV-3

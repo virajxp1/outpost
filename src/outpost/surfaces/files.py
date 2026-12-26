@@ -6,7 +6,8 @@ from collections.abc import Awaitable, Callable
 from fastapi import FastAPI, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 
-from outpost.features.files import MAX_BYTES, Files, Full, Worker
+from outpost.features.files import Files, Full, Worker
+from outpost.kernel.files import MAX_BYTES, valid_name
 
 _INERT = {
     "Cache-Control": "no-store",
@@ -38,9 +39,7 @@ def file_routes(
 ) -> None:
     def authorize(request: Request, name: str | None = None) -> Worker:
         token = authenticate(request)
-        if name is not None and not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", name
-        ):
+        if name is not None and not valid_name(name):
             raise HTTPException(400)
         if token is None:
             return None

@@ -332,7 +332,15 @@ class Docker:
             "--cpus=1",
             "--env=HOME=/workspace",
             "--tmpfs=/workspace:rw,exec,nosuid,nodev,size=128m,mode=1777",
-            *((agent,) if opencode else ()),
+            *(
+                (
+                    agent,
+                    "--tmpfs=/inbox:rw,noexec,nosuid,nodev,size=17m,mode=0755",
+                    "--tmpfs=/outbox:rw,noexec,nosuid,nodev,size=17m,mode=1777,nr_inodes=1024",
+                )
+                if opencode
+                else ()
+            ),
             "--entrypoint=/bin/sleep",
             ALPINE,
             str(DEVCONTAINER_SECONDS),

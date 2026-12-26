@@ -13,6 +13,7 @@ from support_worker import AUTHOR, FILES, FIXED, commit, replies
 from outpost.adapters.git import BundleError, git
 from outpost.kernel.chat import parse_chat
 from outpost.worker import main, opencode
+from outpost.worker.opencode import approved_edit
 from outpost.worker.repository import (
     MAX_REQUEST,
     MAX_TEXT,
@@ -21,19 +22,45 @@ from outpost.worker.repository import (
 )
 from outpost.worker.tools import TOOLS, instructions, live_chat
 
+EDIT = "".join(repository_turn(0, "vendor/model"))
+
+
+def edit_turn(old: str, new: str) -> str:
+    """The recorded edit turn with other arguments, aimed at README.md."""
+    first, rest = EDIT.split("\n", 1)
+    chunk = json.loads(first.removeprefix("data: "))
+    call = chunk["choices"][0]["delta"]["tool_calls"][0]["function"]
+    call["arguments"] = json.dumps(
+        {"path": "README.md", "oldString": old, "newString": new}
+    )
+    return f"data: {json.dumps(chunk)}\n{rest}"
+
+
 type Send = Callable[[str, bytes], bytes]
 
 
 def execute(
-    send: Send, base: str, edited: str, answer: bytes, continued: bool = False
+    send: Send,
+    base: str,
+    edited: str,
+    answer: bytes,
+    continued: bool = False,
+    edit: str = EDIT,
 ) -> tuple[Any, Any]:
     launch = MagicMock()
     worker = launch.return_value.__enter__.return_value
     worker.run.side_effect = [b"RAN" if continued else b"RED", answer, b"PASS"]
+    worker.freeze_outputs.return_value = b""
     with patch.object(main, "server") as server:
         agent = server.return_value.__enter__.return_value
         agent.exited.return_value = False
         agent.api.return_value = replies(edited)
+
+        def drive(text: str, turns: int, model: Callable[[bytes], bytes]) -> str:
+            assert model(json.dumps(request(0)).encode()) == edit.encode()
+            return "session"
+
+        agent.exchange.side_effect = drive
         main.run(
             send,
             base,
@@ -48,6 +75,74 @@ def execute(
 
 
 # WORKER-8
+@pytest.mark.parametrize(
+    ("original", "old", "new", "answer"),
+    # Edits and results recorded from the pinned OpenCode in its container.
+    [
+        ("a\nb\n", "a", "x\ny", "x\ny\nb\n"),
+        ("a\r\nb\r\nc\r\n", "a\nb", "x\ny", "x\r\ny\r\nc\r\n"),
+        ("a\r\nb\r\n", "a", "x\ny", "x\r\ny\r\nb\r\n"),
+        ("a\r\nb\r\nc\r\n", "a\r\nb", "x\r\ny", "x\r\ny\r\nc\r\n"),
+        ("a\nb\nc\n", "a\r\nb", "x\r\ny", "x\ny\nc\n"),
+        ("a\nb\n", "a", "x\r\ny", "x\ny\nb\n"),
+        ("a\r\nb\nc\nd\n", "b\nc", "x\ny", "a\r\nx\ny\nd\n"),
+        ("a\nb\r\nc\r\nd\n", "b\nc", "x\ny", "a\nx\r\ny\r\nd\n"),
+        ("a\nb\r\nc\n", "c", "x\ny", "a\nb\r\nx\ny\n"),
+        ("a\r\nb\r\n", "a\r\nb", "a\nb", "a\nb\r\n"),
+    ],
+)
+def test_line_endings(original: str, old: str, new: str, answer: str) -> None:
+    name, results = approved_edit(
+        edit_turn(old, new).encode(), {"README.md": original.encode()}
+    )
+    assert name == "README.md" and answer.encode() in results
+    # A test must not pick the endings, or it could smuggle data into Git.
+    mixed = "\n" in original.replace("\r\n", "") and "\r\n" in original
+    assert len(results) <= (2 if mixed else 1)
+
+
+# WORKER-8
+@pytest.mark.parametrize("swap", [False, True])
+def test_commit_keeps_line_endings(tmp_path: Path, swap: bool) -> None:
+    files = FILES | {"README.md": "a\r\nb\r\nc\r\n"}
+    base, bundle = commit(tmp_path / "source", files)
+    edit = edit_turn("a\nb", "x\ny")
+    answer = b"x\ny\nc\n" if swap else b"x\r\ny\r\nc\r\n"
+
+    def send(action: str, body: bytes) -> bytes:
+        return json.dumps({"text": edit}).encode() if action == "model" else bundle
+
+    if swap:
+        with pytest.raises(OSError, match="approved edit"):
+            execute(send, base, "README.md", answer, edit=edit)
+    else:
+        execute(send, base, "README.md", answer, edit=edit)
+
+
+# WORKER-8
+@pytest.mark.parametrize("old", ["a\nb", "missing", "c", ""])
+def test_inexact_edit(old: str) -> None:
+    with pytest.raises(OSError, match="exact"):
+        approved_edit(edit_turn(old, "x").encode(), {"README.md": b"a  \nb\nc\nc\n"})
+
+
+# WORKER-8
+def test_inexact_edit_stops_early(tmp_path: Path) -> None:
+    base, bundle = commit(tmp_path / "source", FILES)
+    edit = edit_turn("missing", "x")
+    actions: list[str] = []
+
+    def send(action: str, body: bytes) -> bytes:
+        actions.append(action)
+        return json.dumps({"text": edit}).encode() if action == "model" else bundle
+
+    with pytest.raises(OSError, match="exact"):
+        execute(send, base, "README.md", b"x\n", edit=edit)
+    # OpenCode never sees the reply, so it cannot ask for a second one.
+    assert actions[-1] == "model"
+
+
+# FILE-7 WORKER-8
 @pytest.mark.parametrize("root", ["", "./", "/workspace/"])
 def test_repository_task(tmp_path: Path, root: str) -> None:
     source = tmp_path / "source"
@@ -58,16 +153,17 @@ def test_repository_task(tmp_path: Path, root: str) -> None:
     def send(action: str, body: bytes) -> bytes:
         if action == "model":
             chats.append(json.loads(body))
-            return b'{"text":"reply"}'
+            return json.dumps({"text": EDIT}).encode()
         if action in {"checkpoint", "result"}:
             uploads[action] = body
         return bundle
 
     agent, worker = execute(send, base, root + "lib/add.sh", FIXED)
-    text, turns, model = agent.exchange.call_args.args
+    text, turns, _ = agent.exchange.call_args.args
+    assert "/inbox" in text and "/outbox" in text and ".ready" in text
     assert turns == 3 and text.startswith("Fix the sum.\n")
     assert all(f"--- {name}\n{body}" in text for name, body in FILES.items())
-    assert model(json.dumps(request(0)).encode()) == b"reply"
+    assert len(chats) == 1
     # The core's gateway accepts exactly this request.
     assert parse_chat(chats[0], TOOLS)[0] == "vendor/model"
     assert uploads["checkpoint"] == uploads["result"]
@@ -99,6 +195,8 @@ def test_refuse_edit(tmp_path: Path, edited: str, answer: bytes) -> None:
     base, bundle = commit(tmp_path / "source", FILES)
 
     def send(action: str, body: bytes) -> bytes:
+        if action == "model":
+            return json.dumps({"text": EDIT}).encode()
         assert action not in {"checkpoint", "result"}
         return bundle
 
@@ -215,10 +313,11 @@ def test_continue_from_accepted_result(tmp_path: Path) -> None:
     source = tmp_path / "source"
     base, bundle = commit(source, FILES)
     uploads: dict[str, bytes] = {}
+    edit = EDIT
 
     def send(action: str, body: bytes) -> bytes:
         uploads[action] = body
-        return b'{"text":"reply"}' if action == "model" else bundle
+        return json.dumps({"text": edit}).encode() if action == "model" else bundle
 
     def tip() -> str:
         git(source, "bundle", "unbundle", "-", data=uploads["result"])
@@ -228,7 +327,8 @@ def test_continue_from_accepted_result(tmp_path: Path) -> None:
     first = tip()
     git(source, "update-ref", "refs/heads/base", first)
     bundle = git(source, "bundle", "create", "--version=2", "-", "refs/heads/base")
-    execute(send, first, "README.md", b"Adds.\n", continued=True)
+    edit = edit_turn("Adds two numbers.", "Adds.")
+    execute(send, first, "README.md", b"Adds.\n", continued=True, edit=edit)
     second = tip()
     assert git(source, "rev-parse", f"{second}^").decode().strip() == first
     assert git(source, "show", f"{second}:lib/add.sh") == FIXED
@@ -268,3 +368,29 @@ def test_live_event_maps_the_recorded_edit() -> None:
 # WORKER-8
 def test_read_file_quotes_name() -> None:
     assert "'a b.txt'" in main.read_file("a b.txt")
+
+
+# FILE-7
+def test_test_side_overwrite(tmp_path: Path) -> None:
+    base, bundle = commit(tmp_path / "source", FILES)
+
+    def send(action: str, body: bytes) -> bytes:
+        if action == "model":
+            return json.dumps({"text": EDIT}).encode()
+        assert action not in {"checkpoint", "result"}
+        if action == "files":
+            return b'[{"name":"input","size":10}]'
+        if action == "files/input":
+            return b"probe-data"
+        return bundle
+
+    with pytest.raises(OSError, match="edit"):
+        execute(send, base, "lib/add.sh", b"probe-data")
+
+
+# FILE-7
+def test_shell_output_private() -> None:
+    body = request(2)
+    body["messages"][-1]["content"] = "probe-data"
+    with pytest.raises(ValueError):
+        live_chat(json.dumps(body).encode(), "vendor/model")
