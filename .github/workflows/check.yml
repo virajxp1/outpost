@@ -12,8 +12,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: Repository checks
+  static:
+    name: Static checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -33,6 +33,35 @@ jobs:
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" | sha256sum --check
           tar -xzf actionlint.tar.gz actionlint
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-      - run: make check
+      - run: make static
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
+
+  tests:
+    name: Tests ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.33"
+          require-checksums: true
+          enable-cache: false
+      - run: make sync
+      - run: uv run --no-sync python -m pytest -q src tests -p tests.shards --shard ${{ matrix.shard }}
+
+  check:
+    name: Repository checks
+    needs: [static, tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: test "${{ needs.static.result }}" = success && test "${{ needs.tests.result }}" = success
