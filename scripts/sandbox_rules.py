@@ -18,8 +18,9 @@ APP = "outpost-sandbox-67feee94"
 MAIN = "heads/main"
 WRITE = {"contents": "write"}
 PULL = {"contents": "read", "pull_requests": "write"}
-READ = dict.fromkeys(("rulesets", "checks", "statuses", "deployments"), "read")
-GRANTS = READ | PULL | WRITE | {"metadata": "read"}
+METADATA = {"metadata": "read"}
+READ = dict.fromkeys(("checks", "statuses", "deployments"), "read")
+GRANTS = READ | PULL | WRITE | METADATA
 WORKFLOW = """name: Sandbox
 on: pull_request
 permissions: {}
@@ -86,7 +87,7 @@ def operation(
     token = minted["token"]
     try:
         require(
-            minted["permissions"] == permissions | {"metadata": "read"},
+            minted["permissions"] == permissions | METADATA,
             "unexpected token grants",
         )
         if repo_id is not None:
@@ -202,7 +203,7 @@ class Experiment:
             operation(
                 jwt,
                 install["id"],
-                {"metadata": "read"},
+                METADATA,
                 None,
                 "GET",
                 "/installation/repositories",
@@ -401,7 +402,7 @@ class Experiment:
             rid = self.admin("/rulesets", "POST", spec)["id"]
             self.rule_ids[name] = rid
             path = f"/rulesets/{rid}"
-            reply = self.app({"rulesets": "read"}, "GET", path)
+            reply = self.app(METADATA, "GET", path)
             self.record(target, reply)
             if reply[0] != 200 or reply[1].get("current_user_can_bypass") != "never":
                 self.failures.append(target + " bypass unknown or allowed")

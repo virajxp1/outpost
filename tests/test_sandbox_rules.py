@@ -7,6 +7,20 @@ from support_live import script
 
 probe = script("sandbox_rules")
 
+# Repository names in the app-permissions schema that GitHub publishes for REST
+# API version 2026-03-10 in github/rest-api-description. A name missing here
+# cannot be granted to an App or requested for a token.
+PUBLISHED = set(
+    """
+    actions administration artifact_metadata attestations checks code_quality
+    codespaces contents dependabot_secrets deployments discussions environments
+    issues merge_queues metadata packages pages pull_requests
+    repository_custom_properties repository_hooks repository_projects
+    secret_scanning_alerts secrets security_events single_file statuses
+    vulnerability_alerts workflows
+    """.split()
+)
+
 
 @pytest.mark.parametrize(
     "status,message",
@@ -47,6 +61,18 @@ def test_revoke_on_interrupt() -> None:
     ):
         probe.operation("jwt", 1, {}, None, "GET", "/installation/repositories")
     assert send.call_args.args == ("fake", "DELETE", "/installation/token")
+
+
+def test_grants() -> None:
+    assert probe.GRANTS.keys() <= PUBLISHED
+    assert probe.GRANTS == {
+        "contents": "write",
+        "pull_requests": "write",
+        "metadata": "read",
+        "checks": "read",
+        "statuses": "read",
+        "deployments": "read",
+    }
 
 
 class Sandbox:
@@ -128,14 +154,15 @@ class Sandbox:
     def app(
         self, grants: dict[str, str], method: str, path: str, body: Any = None
     ) -> tuple[int, Any]:
+        if not grants.keys() <= PUBLISHED:
+            raise RuntimeError("GitHub request failed (422)")
         if method == "GET":
             if path.startswith("/rulesets/"):
-                return 200, dict(
-                    self.admin(path),
-                    current_user_can_bypass=self.failure
-                    if self.failure == "bypass"
-                    else "never",
-                )
+                assert grants == {"metadata": "read"}
+                if self.failure == "hidden":
+                    return 200, self.admin(path)
+                bypass = "always" if self.failure == "bypass" else "never"
+                return 200, dict(self.admin(path), current_user_can_bypass=bypass)
             return 200, {}
         if path == "/pulls":
             self.drafts.append(body["draft"])
@@ -170,7 +197,9 @@ class Sandbox:
         self.classic[0] = value
 
 
-@pytest.mark.parametrize("failure", ["none", "accepted", "lost", "interrupt", "bypass"])
+@pytest.mark.parametrize(
+    "failure", ["none", "accepted", "lost", "interrupt", "bypass", "hidden"]
+)
 def test_experiment(failure: str) -> None:
     sandbox = Sandbox(failure)
 
@@ -209,7 +238,7 @@ def test_experiment(failure: str) -> None:
             )
         ):
             sandbox.exp.run()
-        if failure != "bypass":
+        if failure not in ("bypass", "hidden"):
             assert sandbox.attempts[-1] == "/git/refs/heads/main"
             assert not sandbox.drafts
     assert sandbox.refs == {"heads/main": "initial"}

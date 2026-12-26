@@ -126,9 +126,10 @@ classic rule named by that exact pattern, no rulesets and no open PRs.
 
 Sign in with the owner's GitHub CLI login including workflow access. Install
 `outpost-sandbox-67feee94` only on this repository. For this experiment add
-read access to Rulesets, Checks, Commit statuses and Deployments to the
-usual three grants. Keep the App ID and key in the two private files
-`~/outpost-live/app-id` and `~/outpost-live/app.pem`.
+read access to Checks, Commit statuses and Deployments to the usual three
+grants. GitHub offers no Rulesets permission in App settings, so a token
+with only Metadata read must return both rulesets. Keep the App ID and key
+in the two private files `~/outpost-live/app-id` and `~/outpost-live/app.pem`.
 
 From the checkout with a private, ignored `.context` directory run
 
