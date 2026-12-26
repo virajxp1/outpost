@@ -13,6 +13,7 @@ from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import Engine, event
 from support import Clock, accept, example_bundle
 from test_cli_flow import SECRET, Service, invoke, serving, view
 from test_continuation import (
@@ -36,6 +37,7 @@ from outpost.features.handoff import Work
 from outpost.features.publication import Publisher
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State
+from outpost.private import private_read
 from outpost.surfaces.cli import app
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
@@ -115,6 +117,24 @@ def test_refusal_frees_queue(
         return
     assert drive(core, clock, 3, seconds=1) == State.STARTING
     assert len(backend.launches) == launches + 1
+
+
+# CONT-4
+def test_status_reads_state_and_reason_in_one_snapshot(ready: Ready) -> None:
+    _, _, owner, _ = ready
+    statements: list[str] = []
+
+    def record(conn: object, cursor: object, statement: str, *args: object) -> None:
+        if statement.startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", record)
+    try:
+        reply = owner.get("/tasks/2")
+    finally:
+        event.remove(Engine, "before_cursor_execute", record)
+    assert reply.json()["state"] == "QUEUED" and reply.json()["reason"] is None
+    assert len(statements) == 1
 
 
 # CONT-4
@@ -320,6 +340,29 @@ def test_unreadable_result(
         hidden.rename(target)
     else:
         target.chmod(0o600)
+    clock.now += 300
+    assert drive(core, clock, 2, seconds=1) == State.STARTING
+
+
+# CONT-2 CONT-4
+def test_directory_moved_during_artifact_read(
+    ready: Ready, tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, _, owner, _ = ready
+    folder = bundle_file(tmp_path, 1).parent
+    hidden = folder.with_name("hidden")
+
+    def move_during_read(path: Path, limit: int) -> bytes:
+        folder.rename(hidden)
+        return private_read(path, limit)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("outpost.features.handoff.private_read", move_during_read)
+        reply = owner.post(CONTINUE, json=FOLLOW)
+    assert reply.status_code == 409
+    assert "cannot be read" in reply.json()["detail"]
+    assert drive(core, clock, 2) == State.QUEUED
+    hidden.rename(folder)
     clock.now += 300
     assert drive(core, clock, 2, seconds=1) == State.STARTING
 

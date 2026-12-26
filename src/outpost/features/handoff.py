@@ -1,6 +1,7 @@
 """Private, immutable bundle files. Only a committed artifact row grants use."""
 
 import logging
+import os
 import stat
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -16,6 +17,7 @@ from outpost.kernel.validation import SESSION_ID
 from outpost.private import (
     OversizedFile,
     create_private_file,
+    is_private_directory,
     private_directory,
     private_read,
     sync_directory,
@@ -124,11 +126,19 @@ def load(directory: Path, assigned: Assignment, record: Artifact) -> Work | None
     """
     if not SESSION_ID.fullmatch(record.key):
         return None
-    if not private_directory(directory):
+    original = directory.lstat()
+    if not is_private_directory(original):
         raise PermissionError("Expected a private artifact directory")
     try:
         data = private_read(directory / f"{record.key}.bundle", record.size)
-    except (FileNotFoundError, OversizedFile):
+    except FileNotFoundError:
+        # A moved or replaced work directory is an access failure, not a
+        # definitive loss of this one artifact.
+        current = directory.lstat()
+        if not is_private_directory(current) or not os.path.samestat(current, original):
+            raise PermissionError("Private artifact directory changed") from None
+        return None
+    except OversizedFile:
         return None
     if len(data) != record.size:
         return None
