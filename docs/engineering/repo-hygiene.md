@@ -24,7 +24,20 @@ uv run --locked --extra core python scripts/check_devcontainer.py
 
 [GitHub Actions](../../.github/workflows/check.yml) runs the same
 [`make check`](../../Makefile) command as contributors. It runs on every
-pull request, including edits to the title or description. The [checker](../../scripts/check.rb)
+pull request, including edits to the title or description.
+
+The [test runner](../../scripts/check_tests.py) runs two groups of independent
+modules concurrently, then runs everything else serially. The cap applies per
+checkout. Leave tests that need real clocks, ports, signals or Docker in the
+serial group. New modules run there by default. With `OUTPOST_REAL_DOCKER=1`,
+the entire suite runs serially. Any failing group fails the check.
+
+Each process gets its own temporary directory and pytest cache. The runner
+removes both after the process exits. Direct pytest runs keep failed test
+directories for debugging. To compare with a serial run after `make check`,
+use `uv run --no-sync pytest -q src tests`.
+
+The [checker](../../scripts/check.rb)
 covers the following cases.
 
 - Inline Markdown links to local files and directories must resolve to tracked

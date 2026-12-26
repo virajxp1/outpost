@@ -41,3 +41,6 @@ select = ["E", "F", "I", "B", "UP", "C901", "PLR0912", "PLR0915"]
 include = ["src", "tests", "conftest.py"]
 typeCheckingMode = "strict"
 pythonVersion = "3.12"
+
+[tool.pytest.ini_options]
+tmp_path_retention_policy = "failed"

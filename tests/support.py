@@ -1,11 +1,14 @@
 """Shared test helpers. Fixtures live in conftest.py."""
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, partial
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 
 from outpost.adapters.git import git
 from outpost.db.queue import Task
@@ -22,6 +25,13 @@ class Clock:
 
     def __call__(self) -> float:
         return self.now
+
+
+@contextmanager
+def core_clock(clock: Clock) -> Generator[None]:
+    """Use the same task clock for the engine and its retry queue."""
+    with patch("outpost.app.TaskEngine", partial(TaskEngine, clock=clock)):
+        yield
 
 
 def core(path: Path, capacity: int, **options: Any) -> TaskEngine:

@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 from pydantic import SecretStr
-from support import accept
+from support import Clock, accept
 from support import core as support_core
 from support_live import script
 from test_core_api import wired
@@ -198,7 +198,7 @@ def bot_nonce(engine: TaskEngine, number: int) -> str:
 
 def finished(path: Path, feed: Feed) -> TaskEngine:
     """One started task that published its draft."""
-    engine = support_core(path, 1)
+    engine = support_core(path, 1, clock=Clock())
     feed.messages = [event()]
     Discord(engine, "11", "22", REPO, feed.call).poll(30)
     task = engine.claim()
