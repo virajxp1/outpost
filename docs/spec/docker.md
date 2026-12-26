@@ -59,7 +59,7 @@ with the same cached Alpine digest as the readiness probe.
 | --- | --- | --- |
 | DEV-1 | Reject invalid UTF-8 commands, unsafe paths, unknown settings, unapproved images and unsupported build instructions before launch. | [test_invalid_command_encoding, test_snapshot_paths, test_reject_options, test_only_approved_base, test_build_policy](../../tests/test_devcontainer.py) |
 | DEV-2 | Isolate each session, restrict contact to core-initiated exec streams, invalidate the handle and reconcile both labels on exit including uncertain creation. | [test_session](../../tests/test_devcontainer.py), [check](../../scripts/check_devcontainer.py) |
-| DEV-3 | On request, add the digest-pinned OpenCode image as a read-only mount at /opt/opencode and change no other setting. Hold an exec stream open in both directions until the caller leaves. Refuse streams after exit. | [test_opencode_mount, test_stream, test_session](../../tests/test_devcontainer.py) |
+| DEV-3 | On request, add the digest-pinned OpenCode image as a read-only mount at /opt/opencode and no-exec memory mounts at /inbox and /outbox for [task files](files.md). Change no other setting. Only the fixed file staging and outbox lock commands run as container UID 0. Hold an exec stream open in both directions until the caller leaves. Refuse streams after exit. | [test_opencode_mount, test_stream, test_session](../../tests/test_devcontainer.py) |
 
 Accept exactly one of `.devcontainer.json` and `.devcontainer/devcontainer.json`
 (JSON with comments, unique keys). Use either the exact cached Alpine

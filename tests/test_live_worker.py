@@ -13,6 +13,7 @@ from support_worker import AUTHOR, FILES, FIXED, commit, replies
 from outpost.adapters.git import BundleError, git
 from outpost.kernel.chat import parse_chat
 from outpost.worker import main, opencode
+from outpost.worker.opencode import approved_edit
 from outpost.worker.repository import (
     MAX_REQUEST,
     MAX_TEXT,
@@ -90,32 +91,45 @@ def execute(
         ("a\r\nb\r\n", "a\r\nb", "a\nb", "a\nb\r\n"),
     ],
 )
-def test_line_endings(
-    tmp_path: Path, original: str, old: str, new: str, answer: str
-) -> None:
-    files = FILES | {"README.md": original}
+def test_line_endings(original: str, old: str, new: str, answer: str) -> None:
+    name, results = approved_edit(
+        edit_turn(old, new).encode(), {"README.md": original.encode()}
+    )
+    assert name == "README.md" and answer.encode() in results
+    # A test must not pick the endings, or it could smuggle data into Git.
+    mixed = "\n" in original.replace("\r\n", "") and "\r\n" in original
+    assert len(results) <= (2 if mixed else 1)
+
+
+# WORKER-8
+@pytest.mark.parametrize("swap", [False, True])
+def test_commit_keeps_line_endings(tmp_path: Path, swap: bool) -> None:
+    files = FILES | {"README.md": "a\r\nb\r\nc\r\n"}
     base, bundle = commit(tmp_path / "source", files)
-    edit = edit_turn(old, new)
+    edit = edit_turn("a\nb", "x\ny")
+    answer = b"x\ny\nc\n" if swap else b"x\r\ny\r\nc\r\n"
 
     def send(action: str, body: bytes) -> bytes:
         return json.dumps({"text": edit}).encode() if action == "model" else bundle
 
-    execute(send, base, "README.md", answer.encode(), edit=edit)
-    # A test that also changes the endings cannot smuggle data into Git.
-    swapped = answer.replace("\r\n", "\n").replace("\n", "\r\n")
-    if swapped == answer:
-        swapped = answer.replace("\r\n", "\n")
-    if "\r\n" not in original or original.count("\n") == original.count("\r\n"):
+    if swap:
         with pytest.raises(OSError, match="approved edit"):
-            execute(send, base, "README.md", swapped.encode(), edit=edit)
+            execute(send, base, "README.md", answer, edit=edit)
+    else:
+        execute(send, base, "README.md", answer, edit=edit)
 
 
 # WORKER-8
 @pytest.mark.parametrize("old", ["a\nb", "missing", "c", ""])
-def test_inexact_edit_stops_early(tmp_path: Path, old: str) -> None:
-    files = FILES | {"README.md": "a  \nb\nc\nc\n"}
-    base, bundle = commit(tmp_path / "source", files)
-    edit = edit_turn(old, "x")
+def test_inexact_edit(old: str) -> None:
+    with pytest.raises(OSError, match="exact"):
+        approved_edit(edit_turn(old, "x").encode(), {"README.md": b"a  \nb\nc\nc\n"})
+
+
+# WORKER-8
+def test_inexact_edit_stops_early(tmp_path: Path) -> None:
+    base, bundle = commit(tmp_path / "source", FILES)
+    edit = edit_turn("missing", "x")
     actions: list[str] = []
 
     def send(action: str, body: bytes) -> bytes:
@@ -123,7 +137,7 @@ def test_inexact_edit_stops_early(tmp_path: Path, old: str) -> None:
         return json.dumps({"text": edit}).encode() if action == "model" else bundle
 
     with pytest.raises(OSError, match="exact"):
-        execute(send, base, "README.md", b"x\nc\nc\n", edit=edit)
+        execute(send, base, "README.md", b"x\n", edit=edit)
     # OpenCode never sees the reply, so it cannot ask for a second one.
     assert actions[-1] == "model"
 
