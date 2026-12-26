@@ -367,6 +367,16 @@ def check(root, backend, scenario):
     }[scenario]
     assert engine.get(1).state == expected
     assert contact() == 401
+    if scenario in ("success", "live"):
+        owner = TestClient(core.owner, headers={"Authorization": "Bearer " + SECRET})
+        feed = owner.get("/tasks/1/activity").json()
+        edit, result = feed["entries"]
+        assert feed["source"] == "worker" and not feed["limited"]
+        assert edit["path"] == (ANSWER if scenario == "success" else LIVE_FILE)
+        assert edit["added"] and edit["removed"] and "@@" in edit["diff"]
+        assert result["command"] == TEST_COMMAND and result["passed"]
+        assert result["output"] == "PASS"
+        print("owner activity: worker edit, diff and passing test")
     verify_result(scenario, engine, source, job, record, backend)
     if scenario != "kill":
         assert backend.present()

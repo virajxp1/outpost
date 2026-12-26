@@ -5,7 +5,6 @@ This process holds both service credentials. Workers never receive them.
 
 import json
 import os
-import re
 import secrets
 import time
 from collections.abc import Callable
@@ -40,6 +39,7 @@ from outpost.features.repositories import RepositoryPolicy
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import unique_fields
 from outpost.kernel.layout import DATABASE
+from outpost.kernel.redaction import redact as _redact
 from outpost.kernel.tasks import MAX_INT32, Repository
 from outpost.kernel.validation import slug_text
 from outpost.private import (
@@ -67,9 +67,6 @@ _EVIDENCE_SECONDS = 3600
 # The one installation token lasts an hour. Stop while it can still be revoked.
 _RUN_SECONDS = 3000
 _MAX_OUTPUT_TOKENS = 1024
-_TOKEN = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[a-z]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b"
-)
 Amount = Annotated[int, Field(gt=0, le=MAX_INT32)]
 
 
@@ -128,10 +125,6 @@ class Settings(BaseModel):
     @property
     def policy(self) -> RepositoryPolicy:
         return RepositoryPolicy(self.repository.split("/")[0], self.repository)
-
-
-def _redact(text: str) -> str:
-    return _TOKEN.sub("<redacted>", text)
 
 
 def explain(error: BaseException) -> str:

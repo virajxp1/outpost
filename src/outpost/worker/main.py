@@ -23,6 +23,7 @@ from outpost.kernel.compute import WorkerBootstrap
 from outpost.kernel.files import MAX_BYTES, timeout, valid_name
 from outpost.kernel.routes import task_path
 from outpost.listeners import pinned_request
+from outpost.worker import activity as reports
 from outpost.worker.exchange import Exchange
 from outpost.worker.opencode import Agent, approved_edit, repair, server
 from outpost.worker.repository import (
@@ -40,9 +41,12 @@ FAILS = f'{TEST_COMMAND} >/dev/null; if [ "$?" = 1 ]; then printf RED; fi'
 # A continued base may already pass, but its test must still run.
 RUNS = f'{TEST_COMMAND} >/dev/null; if [ "$?" -le 1 ]; then printf RAN; fi'
 # Test the committed files in a fresh directory, not the agent's working copy.
-_TEST = f'cd "$(mktemp -d -p "$PWD")" && tar -xf - && {TEST_COMMAND}'
+_TEST = (
+    'cd "$(mktemp -d -p "$PWD")" && tar -xf - && '
+    f'( {TEST_COMMAND} || printf "\n[exit failure]" )'
+)
 # The core validates uploads in a container and waits for the model provider.
-_SECONDS = {"base": 120, "model": 600, "checkpoint": 120, "result": 120}
+_SECONDS = {"activity": 2, "base": 120, "model": 600, "checkpoint": 120, "result": 120}
 type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
 
 
@@ -214,8 +218,15 @@ def run(
                             for path, data, executable in snapshot.files
                         )
                     )
+                    reports.edit(request, name, originals[name], answer)
                     progress(b"testing")
-                    if worker.run(("sh", "-c", _TEST), data=tested.tar()) != b"PASS":
+                    output = worker.run(("sh", "-c", _TEST), data=tested.tar())
+                    reports.result(
+                        request,
+                        output.removesuffix(b"\n[exit failure]"),
+                        output == b"PASS",
+                    )
+                    if output != b"PASS":
                         raise OSError("test failed")
                     check()
                     request("checkpoint", bundle)

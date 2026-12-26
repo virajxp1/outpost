@@ -20,7 +20,7 @@ def _copy_database(source: Path, target: Path) -> None:
         db.backup(copy)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
 def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None:
     path = tmp_path / "tasks.db"
     legacy_database(path, version)
@@ -82,7 +82,7 @@ def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None
         assert list(db.iterdump()) == original
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert db.execute("PRAGMA user_version").fetchone() == (12,)
+        assert db.execute("PRAGMA user_version").fetchone() == (13,)
         assert db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' "
             "AND name IN ('launchintent', 'coreliveness') ORDER BY name"

@@ -150,8 +150,19 @@ INSERT INTO transfer VALUES (1,1,0,'note.txt',X'6B657074');
 """
 
 
+_V12 = """
+PRAGMA user_version = 12;
+ALTER TABLE task ADD COLUMN parent_number INTEGER;
+ALTER TABLE task ADD COLUMN root_number INTEGER;
+ALTER TABLE task ADD COLUMN expected_draft VARCHAR;
+CREATE TRIGGER immutable_continuation
+BEFORE UPDATE OF parent_number, root_number, expected_draft ON task
+BEGIN SELECT RAISE(ABORT, 'immutable continuation'); END;
+"""
+
+
 def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None:
-    assert 1 <= version <= 11 and (not shipping or version >= 2)
+    assert 1 <= version <= 12 and (not shipping or version >= 2)
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript(_V1)
         db.execute(
@@ -162,7 +173,7 @@ def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None
             "INSERT INTO event VALUES "
             "(1,1,'QUEUED',0.0),(2,1,'STARTING',0.0),(3,2,'QUEUED',0.0)"
         )
-        later = (_V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10, _V11)
+        later = (_V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10, _V11, _V12)
         for additions in later[: version - 1]:
             db.executescript(additions)
         if shipping:

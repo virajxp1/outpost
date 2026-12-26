@@ -45,9 +45,21 @@ class Files:
             (*FINAL, now - self.limits.retention_days * 86400),
         )
 
+    def expire_activity(self, db: Session, now: float) -> None:
+        db.connection().exec_driver_sql(
+            f"""DELETE FROM activity WHERE number IN (
+                SELECT DISTINCT a.number FROM activity a
+                JOIN task t ON t.number=a.number
+                JOIN event e ON e.number=t.number AND e.state=t.state
+                WHERE t.state IN ({_MARKS}) AND e.at <= ?
+            )""",
+            (*FINAL, now - self.limits.retention_days * 86400),
+        )
+
     def reap(self) -> None:
         with self.engine.file_access(None) as (db, _, now):
             self._expire(db, now)
+            self.expire_activity(db, now)
 
     def listing(self, number: int, worker: Worker) -> list[dict[str, str | int]]:
         with self.engine.file_access(number, worker) as (db, _, now):

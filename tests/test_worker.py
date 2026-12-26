@@ -15,8 +15,13 @@ from outpost.worker import main
 from outpost.worker.exchange import Exchange
 
 
-def _capture_logs(request: main.Request, labels: list[bytes]) -> main.Request:
+def _capture_logs(
+    request: main.Request, labels: list[bytes], reports: list[bytes]
+) -> main.Request:
     def capture(action: str, body: bytes) -> bytes:
+        if action == "activity":
+            reports.append(body)
+            raise OSError
         if action == "log":
             labels.append(body)
             return b""
@@ -57,7 +62,14 @@ def _file_reply(action: str, body: bytes, calls: list[str]) -> bytes:
     return b"base"
 
 
-# FILE-7 WORKER-2 WORKER-4 OWNER-2
+def _verify_reports(failure: str, reports: list[bytes]) -> None:
+    if failure in ("none", "test"):
+        assert len(reports) == 2
+        assert "-wrong" in json.loads(reports[0])["diff"]
+        assert json.loads(reports[1])["passed"] == (failure == "none")
+
+
+# ACT-2 FILE-7 WORKER-2 WORKER-4 OWNER-2
 @pytest.mark.parametrize("failure", ["none", "heartbeat", "checkpoint", "test"])
 def test_session(failure: str) -> None:
     calls: list[str] = []
@@ -66,6 +78,8 @@ def test_session(failure: str) -> None:
     pulse = Event()
     killed = Event()
     base = Snapshot.of({"answer.txt": b"wrong\n", "test.sh": b"test"})
+
+    reports: list[bytes] = []
 
     def request(action: str, body: bytes) -> bytes:
         calls.append(action)
@@ -122,7 +136,7 @@ def test_session(failure: str) -> None:
 
         def execute() -> None:
             main.run(
-                _capture_logs(request, labels),
+                _capture_logs(request, labels, reports),
                 "sha",
                 "repair",
                 launch=launch,
@@ -137,6 +151,7 @@ def test_session(failure: str) -> None:
                 execute()
             assert "result" not in calls
         assert calls[:3] == ["base", "files", "ready"]
+        _verify_reports(failure, reports)
         assert "heartbeat" in calls
         checkout.assert_called_once()
         launch.return_value.__exit__.assert_called_once()
@@ -175,6 +190,8 @@ def test_requires_failing_test() -> None:
     calls: list[str] = []
     labels: list[bytes] = []
 
+    reports: list[bytes] = []
+
     def request(action: str, body: bytes) -> bytes:
         calls.append(action)
         return b""
@@ -187,7 +204,7 @@ def test_requires_failing_test() -> None:
         pytest.raises(OSError, match="failing"),
     ):
         main.run(
-            _capture_logs(request, labels),
+            _capture_logs(request, labels, reports),
             "sha",
             "repair",
             launch=launch,
