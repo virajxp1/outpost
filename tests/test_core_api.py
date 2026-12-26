@@ -1,18 +1,17 @@
-from functools import partial
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from support import Clock, accept, example_bundle, proposal
+from support import Clock, accept, core_clock, example_bundle, proposal
 from test_publication import Remote
 from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake
 
 from outpost.adapters.git import git
 from outpost.app import Core
+from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.gateway import Route
-from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import State
 
 
@@ -311,9 +310,24 @@ def test_interrupted_upload(
     assert engine.get(1).state == State.RUNNING and engine.checkpoint(1) is None
 
 
-def wired(path: Path, remote: Remote) -> tuple[Core, Fake, TestClient]:
+def wired(
+    path: Path,
+    remote: Remote,
+    *,
+    clock: Clock | None = None,
+    file_limits: FileLimits = DEFAULT_LIMITS,
+) -> tuple[Core, Fake, TestClient]:
     backend = Fake()
-    core = Core(path, SecretStr("a" * 32), POLICY, remote.app(), backend, {})
+    with core_clock(clock or Clock(10 * 86400)):
+        core = Core(
+            path,
+            SecretStr("a" * 32),
+            POLICY,
+            remote.app(),
+            backend,
+            {},
+            file_limits=file_limits,
+        )
     core.runner.engine.set_daily_budget(100)
     owner = TestClient(core.owner)
     owner.headers["Authorization"] = "Bearer " + "a" * 32
@@ -393,12 +407,9 @@ def test_outage_is_not_a_stop(tmp_path: Path) -> None:
 
 
 # API-4 TASK-15
-def test_admission_outage_backs_off(
-    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("outpost.app.TaskEngine", partial(TaskEngine, clock=clock))
+def test_admission_outage_backs_off(tmp_path: Path, clock: Clock) -> None:
     remote = Remote()
-    core, backend, owner = wired(tmp_path / "db", remote)
+    core, backend, owner = wired(tmp_path / "db", remote, clock=clock)
     assert owner.post("/tasks", json=TASK).status_code == 201
     remote.fail_at = "inspect"
     times: list[float] = []

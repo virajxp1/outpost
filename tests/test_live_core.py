@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
+from support import Clock, core_clock
 from support_chat import request
 from support_live import KEY, MODEL, GitHub, live_folder, rehearsal, script
 from support_worker import FIXED, replies
@@ -100,18 +101,26 @@ def remote() -> GitHub:
 def folder(
     tmp_path: Path, remote: GitHub, fake_validation_cli: Path
 ) -> Generator[Path]:
+    root = live_folder(tmp_path, remote)
+    # Keep evidence age relative to the fixture, with a ticking service deadline.
+    now = (root / "handoff.json").stat().st_mtime
+    start = time.monotonic()
     agent = MagicMock()
     agent.exited.return_value = False
     agent.exchange.side_effect = exchange
     agent.api.return_value = replies("lib/add.sh")
     with (
+        core_clock(Clock(now)),
+        patch.object(
+            live, "time", SimpleNamespace(time=lambda: now + (time.monotonic() - start))
+        ),
         patch.object(live, "LocalCompute", Threaded),
         patch.object(live, "require_images"),
         patch.object(worker, "server") as server,
         patch.object(CHECK.signal, "signal"),
     ):
         server.return_value.__enter__.return_value = agent
-        yield live_folder(tmp_path, remote)
+        yield root
 
 
 # LIVE-1
@@ -225,7 +234,7 @@ def damage(folder: Path, name: str) -> None:
     path = folder / name
     match name:
         case "handoff.json":
-            old = time.time() - 3601
+            old = path.stat().st_mtime - 3601
             os.utime(path, (old, old))
         case "router-key" | "app.pem":
             path.chmod(0o640)
@@ -431,7 +440,7 @@ def test_folder_must_be_real_directory(folder: Path, tmp_path: Path) -> None:
 # LIVE-2
 def test_future_handoff_is_refused(folder: Path, remote: GitHub) -> None:
     path = folder / "handoff.json"
-    future = time.time() + 3600
+    future = path.stat().st_mtime + 3600
     os.utime(path, (future, future))
     refuse(folder, remote, "over an hour old")
 
@@ -561,7 +570,7 @@ def test_stops_before_access_expires(folder: Path, remote: GitHub) -> None:
 
 # LIVE-3
 def test_sleep_counts_towards_the_limit(folder: Path, remote: GitHub) -> None:
-    now = time.time()
+    now = (folder / "handoff.json").stat().st_mtime
 
     def sleep_an_hour(url: str) -> None:
         clock.time.return_value = now + 3600
