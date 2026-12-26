@@ -131,7 +131,7 @@ def test_session(failure: str) -> None:
         worker.run.side_effect = [
             b"RED",
             b"right\n",
-            b"FAIL" if failure == "test" else b"PASS",
+            b"FAIL\n1" if failure == "test" else b"PASS\n0",
         ]
 
         def execute() -> None:

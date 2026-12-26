@@ -100,3 +100,34 @@ def test_truncated(tmp_path: Path) -> None:
     assert edit["added"] == edit["removed"] == 1
     assert edit["truncated"] and test["truncated"]
     assert len(test["output"]) == 2048
+
+
+def test_controls(tmp_path: Path) -> None:
+    from outpost.worker import activity
+
+    owner, worker, route = clients(tmp_path / "db")
+    url = route.removesuffix("files") + "activity"
+
+    def post(action: str, data: bytes) -> bytes:
+        assert b"sk-abcdefgh" not in data
+        assert worker.post(url, content=data).is_success
+        return b""
+
+    diff = "-return False\n+\treturn False\ntoken\tsk-abcdefgh"
+    assert worker.post(url, json=EDIT | {"diff": diff}).is_success
+    entry = owner.get(ROOT).json()["entries"][0]
+    assert "sk-abcdefgh" not in entry["diff"]
+    assert "+\\treturn False" in entry["diff"]
+    activity.result(post, b"token\x1b[31msk-abcdefgh\x1b[0m", False)
+    assert "<redacted>" in owner.get(ROOT).json()["entries"][1]["output"]
+
+
+def test_marker() -> None:
+    from outpost.worker import main
+
+    assert main.test_output(b"real\n[exit failure]\n0") == (
+        b"real\n[exit failure]",
+        False,
+    )
+    assert main.test_output(b"PASS\n1") == (b"PASS", False)
+    assert main.test_output(b"PASS\n0") == (b"PASS", True)

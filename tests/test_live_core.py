@@ -70,7 +70,7 @@ class Threaded(Fake):
         launch.return_value.__enter__.return_value.run.side_effect = [
             b"RED",
             FIXED,
-            b"PASS",
+            b"PASS\n0",
         ]
         worker.run(
             job.request,

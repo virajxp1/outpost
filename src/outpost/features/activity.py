@@ -1,19 +1,16 @@
 """Two immutable worker reports per task, separate from authoritative events."""
 
 import json
-import re
-import unicodedata
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from outpost.features.files import Files
 from outpost.kernel.chat import unique_fields
-from outpost.kernel.redaction import redact
+from outpost.kernel.redaction import clean
 
 MAX_ROWS = 2048
 MAX_BODY = 16384
-_CSI = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
 
 
 class Report(BaseModel):
@@ -37,15 +34,6 @@ class TestResult(Report):
 
 
 _ENTRY = TypeAdapter(Edit | TestResult)
-
-
-def clean(value: str, token: str) -> str:
-    plain = "".join(
-        c
-        for c in _CSI.sub("", value)
-        if c == "\n" or not unicodedata.category(c).startswith("C")
-    )
-    return redact(plain.replace(token, "<redacted>"))
 
 
 def parse(data: bytes, token: str) -> Edit | TestResult:
@@ -93,7 +81,7 @@ def append(
 
 def feed(files: Files, number: int) -> dict[str, object]:
     with files.engine.file_access(number) as (db, _, now):
-        files.expire_activity(db, now)
+        files.expire(db, now, "activity")
         sql = db.connection().exec_driver_sql
         limited = sql(
             "SELECT activity_limited FROM task WHERE number=?", (number,)

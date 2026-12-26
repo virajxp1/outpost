@@ -7,7 +7,7 @@ the existing events route separately for task state.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
-| ACT-1 | Only the authenticated owner reads reports. Accept strict, bounded JSON from the active task session only. Remove terminal controls and redact recognized tokens. Leave events unchanged. | [test_activity, test_reject](../../tests/test_activity.py) |
+| ACT-1 | Only the authenticated owner reads reports. Accept strict, bounded JSON from the active task session only. Remove terminal controls and redact recognized tokens. Leave events unchanged. | [test_activity, test_reject, test_controls, test_marker](../../tests/test_activity.py) |
 | ACT-2 | Keep one edit and one test per task. Retries are idempotent. Flag clipped entries or dropped reports. Expire reports with the file retention interval. Losing reports cannot block submission. | [test_activity, test_full, test_truncated](../../tests/test_activity.py), [test_session](../../tests/test_worker.py) |
 
 Example response after one edit and the clean snapshot test
@@ -31,7 +31,7 @@ Example response after one edit and the clean snapshot test
 ```
 
 Label the feed **Reported by worker**. Render every value as text, including
-paths, output and unified diff. Never interpret links, markup or commands.
+paths, output and unified diff. Tabs appear as literal `\t`. Never interpret links, markup or commands.
 Redaction covers the current session token and the live core's recognized
 token patterns. Reports can still contain sensitive code. Only the GitHub
 draft is authoritative for review. Reports never authorize actions, renew

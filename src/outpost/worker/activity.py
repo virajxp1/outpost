@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable
 from difflib import unified_diff
 
-from outpost.kernel.redaction import redact
+from outpost.kernel.redaction import clean
 from outpost.worker.repository import TEST_COMMAND
 
 type Sender = Callable[[str, bytes], bytes]
@@ -18,7 +18,7 @@ def send(
     limit: int,
     clipped: bool = False,
 ) -> None:
-    text = redact(text)
+    text = clean(text)
     excerpt = text[:limit]
     while True:
         data = json.dumps(
@@ -43,7 +43,7 @@ def edit(request: Sender, name: str, original: bytes, answer: bytes) -> None:
             "b/" + name,
         )
     )
-    name = redact(name)
+    name = clean(name)
     fields: dict[str, object] = {
         "kind": "edit",
         "path": name[:256],

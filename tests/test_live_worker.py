@@ -49,7 +49,7 @@ def execute(
 ) -> tuple[Any, Any]:
     launch = MagicMock()
     worker = launch.return_value.__enter__.return_value
-    worker.run.side_effect = [b"RAN" if continued else b"RED", answer, b"PASS"]
+    worker.run.side_effect = [b"RAN" if continued else b"RED", answer, b"PASS\n0"]
     worker.freeze_outputs.return_value = b""
     with patch.object(main, "server") as server:
         agent = server.return_value.__enter__.return_value

@@ -43,11 +43,19 @@ RUNS = f'{TEST_COMMAND} >/dev/null; if [ "$?" -le 1 ]; then printf RAN; fi'
 # Test the committed files in a fresh directory, not the agent's working copy.
 _TEST = (
     'cd "$(mktemp -d -p "$PWD")" && tar -xf - && '
-    f'( {TEST_COMMAND} || printf "\n[exit failure]" )'
+    f'( {TEST_COMMAND}; printf "\\n%s" "$?" )'
 )
 # The core validates uploads in a container and waits for the model provider.
 _SECONDS = {"activity": 2, "base": 120, "model": 600, "checkpoint": 120, "result": 120}
 type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
+
+
+def test_output(data: bytes) -> tuple[bytes, bool]:
+    """The shell appends the status after stdout, even on success."""
+    output, separator, status = data.rpartition(b"\n")
+    if not separator:
+        raise OSError("missing test status")
+    return output, status == b"0" and output == b"PASS"
 
 
 def read_file(name: str) -> str:
@@ -221,12 +229,9 @@ def run(
                     reports.edit(request, name, originals[name], answer)
                     progress(b"testing")
                     output = worker.run(("sh", "-c", _TEST), data=tested.tar())
-                    reports.result(
-                        request,
-                        output.removesuffix(b"\n[exit failure]"),
-                        output == b"PASS",
-                    )
-                    if output != b"PASS":
+                    stdout, passed = test_output(output)
+                    reports.result(request, stdout, passed)
+                    if not passed:
                         raise OSError("test failed")
                     check()
                     request("checkpoint", bundle)
