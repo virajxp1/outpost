@@ -268,13 +268,16 @@ def file_listeners(root, core):
 
 
 def exchange(root, core, backend, task, record):
+    # The owner CLI rejects symlinked parents, including macOS's /var alias.
+    root = root.resolve()
     source = root / "input.bin"
     source.write_bytes(PAYLOAD)
     token = root / "owner-token"
     token.write_text(SECRET)
     token.chmod(0o600)
     with file_listeners(root, core) as (owner, port, pin):
-        assert outpost(owner, token, "send", "1", str(source))[0] == 0
+        status, _, error = outpost(owner, token, "send", "1", str(source))
+        assert status == 0, error
         core.runner.tick()
         assignment, secret = backend.launches[0]
         transport = Job(
@@ -293,7 +296,10 @@ def exchange(root, core, backend, task, record):
             f"output.bin {len(PAYLOAD)}\n",
         )
         target = root / "download.bin"
-        assert outpost(owner, token, "fetch", "1", "output.bin", str(target))[0] == 0
+        status, _, error = outpost(
+            owner, token, "fetch", "1", "output.bin", str(target)
+        )
+        assert status == 0, error
         assert target.read_bytes() == PAYLOAD
         try:
             transport.request("files", b"")
