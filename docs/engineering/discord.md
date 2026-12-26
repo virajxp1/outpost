@@ -107,9 +107,9 @@ them, so keep secrets out of prompts.
 - **Denied access.** After a refused token, lost permission or deleted channel the
   core logs `Discord control is off` with the cause and keeps running without
   Discord. Fix the cause, then restart the core. Discord can return empty lists
-  after Read Message History is revoked. Before posting a result, the core
-  checks that it can still read its listening marker. Keep that marker until the
-  core restarts.
+  after Read Message History is revoked. When the result search returns no
+  messages, the core checks read access using its listening marker or the task
+  receipt. If both were deleted, it posts a history check without a mention.
 - **Rate limits.** The bot respects [Retry-After](https://docs.discord.com/developers/topics/rate-limits).
 - **Bursts.** Discord returns at most 100 messages per page and does not document
   which ones when more are waiting. Keep the channel for commands only.

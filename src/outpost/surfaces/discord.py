@@ -303,11 +303,13 @@ class Discord:
             except ValueError:
                 raise OSError("invalid Discord bot user") from None
         before = self.searched.get(item)
+        readable = False
         while not self.stop.is_set():
             cursor = f"&before={before}" if before is not None else ""
             page = self._page(cursor)
             if not page:
                 break
+            readable |= any(m.channel_id == self.channel for m in page)
             if any(
                 int(m.id) > int(receipt)
                 and m.channel_id == self.channel
@@ -324,7 +326,30 @@ class Discord:
                 raise OSError("Discord history cursor did not advance")
             # Walk backward so newer messages cannot hide an older result.
             before = self.searched[item] = oldest
+        if not readable and self.marker and not self.stop.is_set():
+            self._check_history(receipt)
         return False
+
+    def _check_history(self, receipt: str) -> None:
+        # A list can be empty when Read Message History was revoked.
+        try:
+            self.call("GET", f"{self.path}/{self.marker}", {})
+        except Missing:
+            if self.stop.is_set():
+                return
+            try:
+                self.call("GET", f"{self.path}/{receipt}", {})
+            except Missing:
+                if self.stop.is_set():
+                    return
+                # Both messages may have been deleted. A quiet probe separates
+                # an empty readable channel from lost access before notifying.
+                nonce = ("read-" + self.marker)[:25]
+                self.marker = self._post(
+                    "Outpost · checking message history", nonce=nonce
+                )
+                if not self.stop.is_set():
+                    self.call("GET", f"{self.path}/{self.marker}", {})
 
     def _reply(self, origin: str, item: Outcome) -> bool:
         """Send one new message, because Discord documents no alert for edits."""
@@ -336,11 +361,6 @@ class Discord:
         content = f"<@{self.owner}> Request {start} · {reason}"
         if self._posted(item.id, receipt, content):
             return True
-        if self.stop.is_set():
-            return False
-        if self.marker:
-            # A history list can be empty when Read Message History was revoked.
-            self.call("GET", f"{self.path}/{self.marker}", {})
         if self.stop.is_set():
             return False
         # An ambiguous POST may insert a newer result. Start the next scan fresh.

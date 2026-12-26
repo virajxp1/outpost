@@ -322,6 +322,40 @@ def test_no_result_post_when_history_access_is_lost(tmp_path: Path) -> None:
     assert not feed.replies and not engine.get(1).delivered
 
 
+# DISCORD-3 DISCORD-4
+@pytest.mark.parametrize("receipt_deleted", [False, True])
+def test_deleted_marker_does_not_block_result(
+    tmp_path: Path, receipt_deleted: bool
+) -> None:
+    engine = TaskEngine(tmp_path / "db")
+    feed = Feed()
+    marker_deleted = False
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if (
+            method == "GET"
+            and marker_deleted
+            and (path.endswith("/31") or (receipt_deleted and path.endswith("/55")))
+        ):
+            raise discord.Missing("message not found")
+        if method == "POST" and str(body["content"]).startswith("Outpost listening"):
+            return event(str(body["content"]), "9", mid="31")
+        if method == "POST" and body["content"] == "Outpost · checking message history":
+            assert body["allowed_mentions"] == {"parse": []}
+            return event(str(body["content"]), "9", mid="57")
+        return feed.call(method, path, body)
+
+    bot = Discord(engine, "11", "22", REPO, call)
+    bot.listen()
+    feed.messages = [event()]
+    bot.poll(31)
+    engine.cancel(1)
+    marker_deleted = True
+    feed.messages.clear()
+    bot.deliver()
+    assert len(feed.replies) == 1 and engine.get(1).delivered
+
+
 # DISCORD-6
 @pytest.mark.usefixtures("validation_cli")
 @pytest.mark.parametrize(
