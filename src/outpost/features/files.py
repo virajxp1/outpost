@@ -6,14 +6,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import Session
 
 from outpost.features.tasks import TaskEngine, TaskNotFound
+from outpost.kernel.files import MAX_TASK_BYTES, MAX_TASK_FILES
 from outpost.kernel.tasks import FINAL, TaskConflict, accepts_files
 
 _MARKS = ",".join("?" for _ in FINAL)
-MAX_BYTES = 1 << 20
 MAX_FILES = 4096
-# One direction of one task. A hostile worker must not fill the shared store.
-MAX_TASK_BYTES = 16 << 20
-MAX_TASK_FILES = 256
 type Worker = tuple[str, str] | None
 
 

@@ -1,5 +1,6 @@
 """Run a bounded repository snapshot in a disposable local devcontainer."""
 
+import hashlib
 import io
 import json
 import os
@@ -20,6 +21,7 @@ from outpost.adapters.compute.docker import (
     DockerError,
     client_environment,
 )
+from outpost.kernel import files
 
 MAX_FILES = 2000
 MAX_BYTES = 32 << 20
@@ -228,7 +230,7 @@ def parse(snapshot: Snapshot) -> Devcontainer:
 
 def _exec(command: list[str], data: bytes) -> bytes:
     """Bound even a noisy or stalled repository command on the host."""
-    deadline = monotonic() + 60
+    deadline = monotonic() + files.timeout(60)
     try:
         with TemporaryFile() as upload, client_environment() as env:
             upload.write(data)
@@ -271,7 +273,7 @@ class Worker:
     container_id: str
     active: bool = True
 
-    def _command(self, command: tuple[str, ...]) -> list[str]:
+    def _command(self, command: tuple[str, ...], *, admin: bool = False) -> list[str]:
         if not self.active:
             raise DockerError("inactive session")
         return [
@@ -280,14 +282,67 @@ class Worker:
             self.host,
             "exec",
             "-i",
-            "-w",
-            "/workspace",
+            *(("--user=0:0", "-w", "/") if admin else ("-w", "/workspace")),
             self.container_id,
             *command,
         ]
 
     def run(self, command: tuple[str, ...], *, data: bytes = b"") -> bytes:
         return _exec(self._command(command), data)
+
+    def _admin(self, args: tuple[str, ...], data: bytes = b"") -> bytes:
+        # Only fixed commands on root-owned tmpfs mounts, outside the checkout.
+        return _exec(self._command(args, admin=True), data)
+
+    def stage(self, name: str, data: bytes) -> None:
+        if not files.valid_name(name) or len(data) > files.MAX_BYTES:
+            raise ValueError
+        # A timed-out Docker exec can outlive its client. Never share
+        # temporary names or replace a file published by an earlier attempt.
+        script = """
+umask 077
+dir=$(mktemp -d /inbox/.stage.XXXXXX) || exit 1
+trap 'rm -f "$dir/data"; rmdir "$dir"' EXIT
+cat > "$dir/data" &&
+[ "$(wc -c < "$dir/data")" -eq "$2" ] &&
+chmod 444 "$dir/data" &&
+(ln "$dir/data" "/inbox/$1" || cmp -s "$dir/data" "/inbox/$1")
+"""
+        self._admin(("sh", "-c", script, "stage", name, str(len(data))), data)
+
+    def freeze_outputs(self) -> bytes:
+        # Remove directory write access before checking any entry, preventing
+        # replacement by a link between validation and open.
+        return self._admin(
+            (
+                "sh",
+                "-c",
+                "chmod 755 /outbox && cd /outbox && "
+                "find . -mindepth 1 -maxdepth 1 -print0",
+            )
+        )
+
+    def output(self, name: str) -> bytes:
+        if not files.valid_name(name):
+            raise ValueError
+        path = f"/outbox/{name}.ready"
+        # A writer can retain an open fd across the directory lock. Verify
+        # both snapshots against the actual bytes received, including length.
+        script = (
+            'f=$1; [ ! -L "$f" ] && [ -f "$f" ] || exit 1; '
+            'set -- $(ls -nd "$f"); [ "$2" = 1 ] && '
+            f'[ "$5" -le {files.MAX_BYTES} ] || exit 1; '
+            'printf "%s " "$5"; '
+            f'head -c {files.MAX_BYTES + 1} "$f" | sha256sum'
+        )
+        check = ("sh", "-c", script, "output", path)
+        before = self.run(check).split()
+        data = self.run(("head", "-c", str(files.MAX_BYTES + 1), path))
+        after = self.run(check).split()
+        expected = [str(len(data)).encode(), hashlib.sha256(data).hexdigest().encode()]
+        if before != after or before[:2] != expected:
+            raise DockerError("output changed during collection")
+        return data
 
     @contextmanager
     def stream(self, command: tuple[str, ...]) -> Generator[subprocess.Popen[bytes]]:

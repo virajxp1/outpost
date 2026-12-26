@@ -237,3 +237,76 @@ def test_shipping_rejects_upload(tmp_path: Path) -> None:
     _, owner = shipping(path, Remote())
     assert owner.put(ROOT + "/late", content=b"x").status_code == 409
     assert stored(path) == 0
+
+
+# FILE-1 FILE-3 FILE-4 FILE-6 FILE-8
+def test_worker_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    import test_cli_flow as cli
+
+    from outpost.listeners import pinned_request
+    from outpost.worker.main import Job
+
+    token = tmp_path / "owner"
+    token.write_text(cli.SECRET)
+    token.chmod(0o600)
+    running = cli.Running(tmp_path, token)
+    source = tmp_path.resolve() / "input.bin"
+    target = source.with_name("download")
+    source.write_bytes(bytes(range(256)) * 4096)
+    with running.serve() as core:
+        assert cli.invoke(core, token, *cli.SUBMIT, prompt=cli.PROMPT)[0] == 0
+        running.work("ready")
+        assignment, secret = running.compute.launches[0]
+        job = Job(
+            address="127.0.0.1",
+            port=running.worker,
+            pin=running.pin,
+            number=assignment.number,
+            session_id=assignment.session_id,
+            token=secret,
+            base=assignment.base,
+            prompt=cli.PROMPT,
+        )
+        for invalid in ("files/..", "put/a/b", "files/x/text"):
+            with pytest.raises(OSError, match="invalid file transfer"):
+                job.request(invalid, b"")
+        with pytest.raises(OSError, match="invalid file transfer"):
+            job.request("put/large", b"x" * (MIB + 1))
+        assert json.loads(job.request("files", b"")) == []
+        assert cli.invoke(core, token, "send", "1", str(source))[0] == 0
+        assert json.loads(job.request("files", b"")) == [
+            {"name": source.name, "size": MIB}
+        ]
+        with pytest.raises(OSError, match="too large"):
+            pinned_request(
+                job.address,
+                job.port,
+                job.pin,
+                "GET",
+                f"/tasks/1/{job.session_id}/files/input.bin",
+                secret.get_secret_value(),
+                limit=MIB - 1,
+            )
+        data = job.request("files/input.bin", b"")
+        assert data == source.read_bytes()
+        assert job.request("put/output.bin", data) == b""
+        # A retry after a lost acknowledgement cannot replace the upload.
+        with pytest.raises(OSError) as conflict:
+            job.request("put/output.bin", b"replacement")
+        assert not isinstance(conflict.value, PermissionError)
+        monkeypatch.setattr(files, "MAX_TASK_FILES", 1)
+        with pytest.raises(OSError) as quota:
+            job.request("put/extra", b"x")
+        assert not isinstance(quota.value, PermissionError)
+        assert cli.invoke(core, token, "files", "1")[:2] == (0, f"output.bin {MIB}\n")
+        assert cli.invoke(core, token, "fetch", "1", "output.bin", str(target))[0] == 0
+        assert target.read_bytes() == data
+        other = job.model_copy(update={"number": 2})
+        with pytest.raises(PermissionError):
+            other.request("files/input.bin", b"")
+        assert cli.invoke(core, token, "cancel", "1")[0] == 0
+        for action in ("files", "files/input.bin", "put/late"):
+            with pytest.raises(PermissionError):
+                job.request(action, b"")

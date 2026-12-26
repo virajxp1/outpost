@@ -39,6 +39,7 @@ def pinned_request(
     body: bytes = b"",
     *,
     timeout: float = 30,
+    limit: int = 16 << 20,
 ) -> tuple[int, bytes]:
     """Trust exactly one DER leaf digest supplied privately by the launcher."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -55,7 +56,14 @@ def pinned_request(
             raise ssl.SSLError("Unexpected core certificate")
         client.request(method, path, body, {"Authorization": f"Bearer {token}"})
         reply = client.getresponse()
-        return reply.status, reply.read()
+        expected = reply.length
+        data = reply.read(limit + 1)
+        if len(data) > limit:
+            raise OSError("core reply too large")
+        # read(n) can return a short body silently on premature EOF.
+        if expected is not None and len(data) != expected:
+            raise OSError("incomplete core reply")
+        return reply.status, data
     finally:
         client.close()
 

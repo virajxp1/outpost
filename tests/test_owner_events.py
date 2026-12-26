@@ -32,7 +32,9 @@ def test_replay(tmp_path: Path) -> None:
     assert reservation
     assert owner.get(events).json()["spent_cents"] == 5
     engine.settle(reservation, 2)
-    for _ in range(33):
+    notice = "file transfer incomplete"
+    assert worker.post(prefix + "log", content=notice).is_success
+    for _ in range(32):
         assert worker.post(prefix + "log", content=b"testing").is_success
     reopened, _, client = wired(path, Remote())
     page = client.get(events, params={"after": first[-1]["sequence"]}).json()
@@ -40,6 +42,7 @@ def test_replay(tmp_path: Path) -> None:
     rest = page["events"]
     assert rest[0]["log"] == "[redacted]"
     assert rest[1]["state"] == "RUNNING"
+    assert rest[2]["log"] == notice
     assert rest[-1]["log"] == "testing"
     assert len(rest) == 33
     assert first + rest == client.get(events).json()["events"]

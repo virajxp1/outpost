@@ -5,7 +5,13 @@ import json
 from typing import Any, cast
 
 from outpost.kernel.chat import unique_fields
-from outpost.worker.repository import MAX_REQUEST, MODEL, TEST, TEST_COMMAND
+from outpost.worker.repository import (
+    FILE_INSTRUCTIONS,
+    MAX_REQUEST,
+    MODEL,
+    TEST,
+    TEST_COMMAND,
+)
 
 # SHA-256 of the tool definitions that the pinned OpenCode sends.
 _RECORDED = "dda1157303961168fcf0b86e2a55c3a5997d2c5bbeb8f5b6880e6e5b22ed8048"
@@ -52,6 +58,15 @@ def live_chat(body: bytes, model: str) -> bytes:
     recorded = json.dumps(chat.get("tools"), sort_keys=True).encode()
     if chat.get("model") != MODEL or hashlib.sha256(recorded).hexdigest() != _RECORDED:
         raise ValueError("Unexpected OpenCode request")
+    messages: list[dict[str, Any]] = chat.get("messages", [])
+    for previous, current in zip(messages, messages[1:], strict=False):
+        match previous:
+            case {"tool_calls": [{"function": {"name": "shell"}}]} if (
+                current.get("content") != "PASS"
+            ):
+                raise ValueError("Unexpected shell output")
+            case _:
+                pass
     chat.update(model=model, tools=json.loads(TOOLS))
     data = json.dumps(chat, allow_nan=False, ensure_ascii=False).encode()
     if len(data) > MAX_REQUEST:
@@ -71,7 +86,7 @@ def instructions(prompt: str, files: dict[str, bytes]) -> str:
         f"{prompt}\n\nMake one edit call that completes the task in one existing "
         f"file. Then make one shell call with {TEST_COMMAND}. Send one tool call per "
         f"turn. Then finish with a one-line summary. Do not change {TEST}.\n\n"
-        f"The repository contains only these files:\n{listing}"
+        f"{FILE_INSTRUCTIONS}\n\nThe repository contains only these files:\n{listing}"
     )
     if len(json.dumps(text, ensure_ascii=False).encode()) > MAX_REQUEST - (8 << 10):
         raise ValueError("Task prompt and repository are too large")

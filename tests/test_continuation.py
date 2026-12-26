@@ -281,6 +281,45 @@ FOLLOW = dict(TASK, context="approved")
 CONTINUE = "/tasks/1/continue"
 
 
+# FILE-9
+def test_files_stay_with_their_task(tmp_path: Path) -> None:
+    core, backend, owner = wired(tmp_path / "db", Review())
+    engine = core.runner.engine
+
+    def worker(number: int) -> tuple[TestClient, str]:
+        job, secret = backend.launches[-1]
+        assert job.number == number
+        client = TestClient(core.worker)
+        client.headers["Authorization"] = "Bearer " + secret.get_secret_value()
+        return client, f"/tasks/{number}/{job.session_id}/files"
+
+    assert owner.post("/tasks", json=TASK).is_success
+    for name in ("shared", "private"):
+        assert owner.put(f"/tasks/1/files/{name}", content=b"parent").is_success
+    core.runner.tick()
+    parent, old = worker(1)
+    assert parent.put(old + "/output", content=b"parent").is_success
+    accept(engine, 1, *backend.ready(engine))
+    core.runner.tick()
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 2}
+    # The same name is free again, before and after the claim.
+    assert owner.put("/tasks/2/files/shared", content=b"child").is_success
+    core.runner.tick()
+    child, new = worker(2)
+    assert child.get(new).json() == [{"name": "shared", "size": 5}]
+    assert child.get(new + "/shared").content == b"child"
+    for name in ("private", "output"):
+        assert child.get(f"{new}/{name}").status_code == 404
+    for route in (old, new.replace("/2/", "/1/")):
+        assert child.get(route).status_code == 401
+        assert child.get(route + "/private").status_code == 401
+        assert child.put(route + "/x", content=b"x").status_code == 401
+    assert owner.get("/tasks/2/files").json() == []
+    assert child.put(new + "/output", content=b"child").is_success
+    for number, data in ((1, b"parent"), (2, b"child")):
+        assert owner.get(f"/tasks/{number}/files/output").content == data
+
+
 # CONT-2
 def test_retry_after_unpublished_attempt(tmp_path: Path) -> None:
     core, backend, owner, remote = finished(tmp_path)

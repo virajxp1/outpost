@@ -5,6 +5,7 @@ from sqlmodel import Session, col, func, select
 from outpost.db.queue import Event, Task
 
 _LABELS = {
+    b"file transfer incomplete": "file transfer incomplete",
     b"checkout": "checkout",
     b"testing": "testing",
     b"building": "building",
