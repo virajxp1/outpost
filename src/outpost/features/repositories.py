@@ -32,6 +32,10 @@ Published = Mapping[str, tuple[str, ...]]
 _NONE: Published = MappingProxyType({})
 
 
+class RepositoryNotAllowed(RepositoryDenied):
+    """The request names another repository. Says nothing about the installation."""
+
+
 def _name(value: str) -> bool:
     return slug_text(value, segments=1) is not None
 
@@ -304,7 +308,7 @@ class RepositoryPolicy:
     ) -> tuple[Base, str | None, tuple[Pull, ...]]:
         """Read the default and ref inventory from the same gated snapshot."""
         if owner != self.owner or repository != self.repository:
-            raise RepositoryDenied("Owner or repository not allowed")
+            raise RepositoryNotAllowed("Owner or repository not allowed")
         try:
             snapshot = (
                 Snapshot(app.inspect(repository), ())

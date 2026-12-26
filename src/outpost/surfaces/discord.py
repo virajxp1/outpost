@@ -356,6 +356,8 @@ class Discord:
         start, receipt = origin.split(":")[-2:]
         if item.state == State.SUCCEEDED:
             reason = f"draft ready: {item.draft_url}"
+        elif item.refusal:
+            reason = f"could not start: {item.refusal}"
         else:
             reason = REASONS[item.state]
         content = f"<@{self.owner}> Request {start} · {reason}"

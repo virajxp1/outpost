@@ -37,9 +37,9 @@ from outpost.features.files import DEFAULT_LIMITS, FileLimits, Files
 from outpost.features.gateway import Gateway, ModelRefused, Route
 from outpost.features.handoff import Assignment, Work
 from outpost.features.installation import Installation
-from outpost.features.publication import Publisher
+from outpost.features.publication import FOREIGN_REPOSITORY, Publisher
 from outpost.features.reconciliation import CloudSetup
-from outpost.features.repositories import RepositoryPolicy
+from outpost.features.repositories import RepositoryNotAllowed, RepositoryPolicy
 from outpost.features.runner import Compute, Runner
 from outpost.features.tasks import SessionDenied, TaskEngine, TaskNotFound
 from outpost.kernel.owner import owner_key
@@ -49,6 +49,7 @@ from outpost.kernel.tasks import (
     Extension,
     Signal,
     TaskConflict,
+    TaskRefused,
     TaskRequest,
     TaskView,
 )
@@ -142,6 +143,8 @@ def _admission(
         except InspectionUnavailable:
             # Let the engine pace the retry and the runner log it.
             raise OSError("Inspection unavailable") from None
+        except RepositoryNotAllowed:
+            raise TaskRefused(FOREIGN_REPOSITORY) from None
         except RepositoryDenied:
             return None
 
@@ -454,6 +457,11 @@ def _continuation_route(app: FastAPI, engine: TaskEngine, key: str) -> None:
             )
         except TaskConflict as error:
             raise HTTPException(409, str(error)) from None
+        except OSError:
+            raise HTTPException(
+                503,
+                "Cannot check the branch now. No task was created. Try again later.",
+            ) from None
         return {"number": queued.number}
 
 
@@ -474,7 +482,7 @@ def _owner_routes(
     @app.get("/tasks/{number:int}")
     def status(number: int, request: Request) -> TaskView:
         _owner_only(request, key)
-        return engine.get(number).view
+        return engine.view(number)
 
     _event_routes(app, engine, key)
 

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from sqlmodel import col, select
 
 from outpost.db.queue import Queue, Task
+from outpost.features.events import refusal
 from outpost.kernel.tasks import FINAL, State
 
 
@@ -15,6 +16,7 @@ class Outcome:
     id: str
     state: State
     draft_url: str | None
+    refusal: str | None = None
 
 
 def _matches(task: Task | None, origin: str) -> bool:
@@ -51,7 +53,8 @@ class Inbox:
             task = db.get(Task, number)
             if task and _matches(task, origin) and not task.delivered:
                 assert task.delivery_id
-                return Outcome(task.delivery_id, task.state, task.draft_url)
+                reason = db.exec(refusal(number)).first()
+                return Outcome(task.delivery_id, task.state, task.draft_url, reason)
             return None
 
     def pending(self, number: int, origin: str) -> dict[str, str] | None:

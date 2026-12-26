@@ -52,6 +52,7 @@ def test_private_index(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         time_limit_seconds=150,
         budget_cents=10,
         draft_url=None,
+        reason=None,
         extension_seconds=1650,
         root_branch="outpost/1",
         parent_number=None,

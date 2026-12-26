@@ -100,8 +100,10 @@ them, so keep secrets out of prompts.
   possible if you delete the first before the core records it, if you switch to
   another bot at that moment or if Discord accepts a request long after it timed
   out.
-- **Waiting requests.** A repository that fails its policy check gets a receipt
-  and stays queued. Use `outpost status NUMBER`.
+- **Waiting requests.** A request gets a receipt before its repository is checked.
+  It stays queued while the installation is stopped or a safeguard fails. Use
+  `outpost status NUMBER`. If the core no longer serves that repository, the
+  task ends and the reply says why it could not start.
 - **Ignored messages.** The core logs the ID of each owner message that is not a
   valid command and of each cancellation it refuses. A
   message without text is a file on its own, or Message Content Intent is off.
