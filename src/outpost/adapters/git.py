@@ -1,4 +1,7 @@
-"""Git commands and the self-contained program run inside the validator."""
+"""Git commands and the self-contained program run inside the validator.
+
+The validator image has no outpost package. Import only the standard library.
+"""
 
 import hashlib
 import os
@@ -10,12 +13,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from outpost.kernel.validation import SHA1
-
-_RESULT = re.compile(
-    rb"# v2 git bundle\n(" + SHA1.encode() + rb") refs/heads/result\n\n(?=PACK)"
-)
-
+_RESULT = re.compile(rb"# v2 git bundle\n([0-9a-f]{40}) refs/heads/result\n\n(?=PACK)")
 
 _MAX_OBJECTS = 50_000
 _MAX_EXPANDED = 64 << 20
