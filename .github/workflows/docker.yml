@@ -13,8 +13,17 @@ concurrency:
 
 jobs:
   docker:
-    name: Real Docker
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Real Docker
+            package: ""
+          # The cloud image installs this package, which can lag behind Docker's own.
+          - name: Real Docker from Ubuntu
+            package: docker.io
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,6 +34,16 @@ jobs:
           version: "0.11.33"
           require-checksums: true
           enable-cache: false
+      - name: Replace Docker with the Ubuntu package
+        if: matrix.package != ''
+        run: |
+          sudo systemctl stop docker.service docker.socket containerd.service
+          sudo apt-get -q -y purge '^docker-.*' containerd.io
+          sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker/daemon.json
+          sudo apt-get -q update
+          sudo apt-get -q -y install --no-install-recommends "${{ matrix.package }}"
+          sudo systemctl start docker.service
+          dpkg -s "${{ matrix.package }}" | grep '^Version'
       - name: Run isolated Docker checks
         shell: bash
         run: |

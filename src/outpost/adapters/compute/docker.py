@@ -315,11 +315,18 @@ class Docker:
         if self._list(labels):
             raise DockerError("worker removal could not be confirmed")
 
+    def _opencode_mount(self) -> str:
+        """An image mount is always read-only and exposes no host path."""
+        image = self._run("image", "inspect", "--format={{.Id}}", OPENCODE_IMAGE)
+        if not re.fullmatch(f"sha256:{HEX64}", image):
+            raise DockerError("invalid Docker image ID")
+        # Docker 29.0 and 29.1 fail with "file name too long" on a longer source.
+        source = image.removeprefix("sha256:")[:32]
+        return f"--mount=type=image,source={source},target={OPENCODE_ROOT}"
+
     def devcontainer(
         self, *, opencode: bool = False, session_id: str | None = None
     ) -> AbstractContextManager[tuple[str, str]]:
-        # An image mount is always read-only and exposes no host path.
-        agent = f"--mount=type=image,source={OPENCODE_IMAGE},target={OPENCODE_ROOT}"
         labels = (
             f"outpost.devcontainer={uuid4().hex}",
             _session_label(session_id or uuid4().hex),
@@ -334,7 +341,7 @@ class Docker:
             "--tmpfs=/workspace:rw,exec,nosuid,nodev,size=128m,mode=1777",
             *(
                 (
-                    agent,
+                    self._opencode_mount(),
                     "--tmpfs=/inbox:rw,noexec,nosuid,nodev,size=17m,mode=0755",
                     "--tmpfs=/outbox:rw,noexec,nosuid,nodev,size=17m,mode=1777,nr_inodes=1024",
                 )

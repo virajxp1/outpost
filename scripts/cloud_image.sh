@@ -57,17 +57,25 @@ useradd --system --create-home --shell /bin/sh --groups docker outpost
 systemctl start docker
 "$ROOT/.venv/bin/python" - > "$work/images" <<'PYTHON'
 from outpost.adapters.compute.docker import ALPINE, CODE_IMAGE, OPENCODE_IMAGE
-from outpost.worker.opencode import EXECUTABLE, SHA256
-print(ALPINE, CODE_IMAGE, OPENCODE_IMAGE, EXECUTABLE, SHA256)
+
+print(ALPINE, CODE_IMAGE, OPENCODE_IMAGE)
 PYTHON
-read -r alpine code opencode executable digest < "$work/images"
+read -r alpine code opencode < "$work/images"
 for image in "$alpine" "$code" "$opencode"; do
     docker pull --quiet "$image"
 done
 # Fail here, not on a worker, if image mounts or the pinned agent do not work.
-docker run --rm --network=none --read-only --user=65534:65534 --cap-drop=ALL \
-    "--mount=type=image,source=$opencode,target=/opt/opencode" \
-    "$alpine" sha256sum "$executable" | grep -q "^$digest "
+/opt/outpost/.venv/bin/python - <<'PYTHON'
+import subprocess
+
+from outpost.adapters.compute.docker import Docker
+from outpost.worker.opencode import EXECUTABLE, SHA256
+
+with Docker().devcontainer(opencode=True) as (host, container):
+    command = ["docker", "--host", host, "exec", container, "sha256sum", EXECUTABLE]
+    found = subprocess.run(command, check=True, capture_output=True, text=True).stdout
+assert found.split()[0] == SHA256, "wrong agent"
+PYTHON
 # The core cannot serve any task if the validator does not run in its container.
 git init --quiet "$work/repo"
 git -C "$work/repo" -c user.name=build -c user.email=build@example.invalid \
