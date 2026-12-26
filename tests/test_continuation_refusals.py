@@ -16,6 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, event
 from support import Clock, accept, example_bundle
+from test_bundles import bundle, commit
 from test_cli_flow import SECRET, Service, invoke, serving, view
 from test_continuation import (
     CONTINUE,
@@ -54,13 +55,15 @@ def ready(tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch) -> Read
     return setup
 
 
-def drive(core: Core, clock: Clock, number: int, seconds: int = 60) -> State:
-    """Tick once a second until the task leaves the queue."""
-    for _ in range(seconds):
+def drive(
+    core: Core, clock: Clock, number: int, seconds: int = 60, step: int = 1
+) -> State:
+    """Tick every step until the task leaves the queue."""
+    for _ in range(0, seconds, step):
         core.runner.tick()
         if (state := core.runner.engine.get(number).state) != State.QUEUED:
             return state
-        clock.now += 1
+        clock.now += step
     return State.QUEUED
 
 
@@ -160,7 +163,7 @@ def test_merged_draft_waits_for_fresh_evidence(
     remote.pulls[0] = replace(remote.pulls[0], open=False)
     default = remote.refs()[f"refs/heads/{BRANCH}"]
     default["sha"] = "d" * 40
-    assert drive(core, clock, 2) == State.QUEUED
+    assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
     assert (tmp_path / "db.installation-stop").exists()
     # The operator recorded fresh evidence and restarted the core.
     move_default(remote, "d" * 40)
@@ -169,6 +172,16 @@ def test_merged_draft_waits_for_fresh_evidence(
     assert drive(core, clock, 2) == State.FAILED
     reason = owner.get("/tasks/2").json()["reason"]
     assert reason == "Draft of task 1 was closed, merged or changed"
+
+
+# CONT-4 TASK-20
+def test_refusal_after_long_outage_is_quick(ready: Ready, clock: Clock) -> None:
+    core, _, _, remote = ready
+    remote.fail_at = "list"
+    assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
+    remote.fail_at = ""
+    del remote.refs()[REF]
+    assert drive(core, clock, 2, seconds=20) == State.FAILED
 
 
 # CONT-4
@@ -200,7 +213,7 @@ def test_outage_or_stop_keeps_task(
             patch.setattr("outpost.features.repositories.git", timed_out)
         else:
             remote.move("e" * 40, "refs/heads/other")
-        assert drive(core, clock, 2, seconds=1000) == State.QUEUED
+        assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
     assert owner.get("/tasks/2").json()["reason"] is None
     clock.now += 300
     if cause == "stop":
@@ -336,7 +349,7 @@ def test_unreadable_result(
         "Check the core's private files."
     }
     # The owner can still repair access, so the queued continuation waits.
-    assert drive(core, clock, 2) == State.QUEUED
+    assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
     if moved:
         hidden.rename(target)
     else:
@@ -362,7 +375,7 @@ def test_directory_moved_during_artifact_read(
         reply = owner.post(CONTINUE, json=FOLLOW)
     assert reply.status_code == 409
     assert "cannot be read" in reply.json()["detail"]
-    assert drive(core, clock, 2) == State.QUEUED
+    assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
     hidden.rename(folder)
     clock.now += 300
     assert drive(core, clock, 2, seconds=1) == State.STARTING
@@ -485,6 +498,41 @@ def test_recovery_and_parent_retry_are_serialized(
         delivery.result(timeout=10)
         assert retry.result(timeout=10).status_code == 409
     assert remote.refs()[REF]["sha"] == tip
+
+
+# CONT-5 PUB-4 INDEX-4
+def test_rewind_past_a_later_attempt_is_refused(
+    ready: Ready, tmp_path: Path, clock: Clock
+) -> None:
+    core, backend, owner, remote = ready
+    engine = core.runner.engine
+    first = example_bundle()[1]
+    tip = lose(ready, tmp_path, clock)
+    core.runner.tick()
+    assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {"number": 3}
+    # Task 3 continues the checkpoint, but its push is refused.
+    source = tmp_path / "next"
+    commit(source, "third")
+    core.runner.tick()
+    job, secret = backend.launches[-1]
+    args = (3, job.session_id, secret.get_secret_value())
+    engine.worker_contact(*args, Signal.READY)
+    data = BytesIO(bundle(source))
+    engine.accept_work(*args, data, max_bytes=65536, max_commits=2)
+    draft = remote.pulls[0]
+    remote.pulls[0] = replace(draft, draft=False)
+    core.runner.tick()
+    assert engine.get(3).state == State.FAILED and remote.refs()[REF]["sha"] == tip
+    # The branch goes back to task 1, which the ledger no longer lists.
+    bundle_file(tmp_path, 2).unlink()
+    remote.move(first)
+    remote.pulls[0] = replace(draft, tip=first)
+    assert hints(owner)[1] is False
+    reply = owner.post(CONTINUE, json=FOLLOW)
+    assert reply.status_code == 409 and reply.json() == {
+        "detail": "Branch moved past task 1. Submit a new task."
+    }
+    assert engine.last_number() == 3
 
 
 def hints(owner: TestClient) -> dict[int, bool]:

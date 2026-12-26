@@ -1,8 +1,10 @@
 """Bounded worker messages in the durable lifecycle stream."""
 
+from sqlalchemy import SQLColumnExpression
 from sqlmodel import Session, col, func, select
 
 from outpost.db.queue import Event, Task
+from outpost.kernel.tasks import State
 
 _LABELS = {
     b"checkout": "checkout",
@@ -26,6 +28,15 @@ def record(db: Session, task: Task, now: float, data: bytes) -> None:
                 log=_LABELS.get(data, "[redacted]"),
             )
         )
+
+
+def refusal(number: SQLColumnExpression[int] | int):
+    """Why the core ended the task before it started. Workers cannot set this."""
+    return select(Event.log).where(
+        Event.number == number,
+        Event.state == State.FAILED,
+        col(Event.log).is_not(None),
+    )
 
 
 def replay(db: Session, number: int, after: int) -> list[Event]:

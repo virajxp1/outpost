@@ -245,23 +245,59 @@ def _reserve(
     return reservation.id
 
 
-def _released(db: Session, root: int, number: int, files: Path) -> list[Task]:
+def _ledger(db: Session, repository: str) -> dict[str, tuple[str, ...]]:
+    rows = db.exec(
+        select(Task, Artifact)
+        .where(
+            Artifact.number == Task.number,
+            ~col(Task.probe),
+            col(Artifact.final) | (col(Artifact.digest) == col(Task.recovery_digest)),
+        )
+        .order_by(col(Task.number))
+    ).all()
+    return {
+        assigned.ref: (assigned.base, artifact.tip)
+        if task.parent_number
+        else (artifact.tip,)
+        for task, artifact in rows
+        if (assigned := handoff.assignment(task)) is not None
+        and assigned.repository == repository
+    }
+
+
+def _released(
+    db: Session, parent: Task, files: Path, checked: dict[int, bool]
+) -> list[Task]:
     """Return later attempts whose damaged checkpoint no longer holds the branch.
 
-    Refuse while any other may still move, or has moved, the branch.
+    Refuse while any other may still move, or has moved, the branch. `checked`
+    remembers which checkpoint files are damaged.
     """
+    root = parent.root_number or parent.number
     later = db.exec(
         select(Task)
         .where(
-            Task.root_number == root, col(Task.number) > number, index.holds_branch()
+            Task.root_number == root,
+            col(Task.number) > parent.number,
+            index.holds_branch(),
         )
         .order_by(col(Task.number).desc())
     )
     released: list[Task] = []
     for task in later:
-        if not (task.recovery_digest and _damaged(db, task, files)):
+        if task.recovery_digest and task.number not in checked:
+            checked[task.number] = _damaged(db, task, files)
+        if not checked.get(task.number):
             raise TaskConflict(f"Branch already continued by task {task.number}")
         released.append(task)
+    if released:
+        # A tip outside the PUB-4 ledger is drift, so nothing may build on it.
+        saved = _saved(db, parent, final=index.saved_artifact(parent) is True)
+        ledger = _ledger(db, parent.request.repository)
+        if not saved or saved[1].tip not in ledger.get(saved[0].ref, ()):
+            raise TaskConflict(
+                f"Branch moved past task {parent.number}. Submit a new task."
+            )
     return released
 
 
@@ -435,7 +471,7 @@ class TaskEngine:
                 if _day_spent(db, _daily_budget(db) or 0, self._clock()):
                     raise TaskConflict("No daily budget remaining")
                 root = parent.root_number or parent.number
-                for lost in _released(db, root, parent.number, self._queue.work):
+                for lost in _released(db, parent, self._queue.work, {}):
                     # Give up delivery. Keep the digest as evidence of a prior push.
                     lost.recovered = True
                 task.parent_number = parent.number
@@ -456,18 +492,12 @@ class TaskEngine:
             if not _valid_rowid(number):
                 raise TaskNotFound
             # One statement, so the reason always belongs to the state.
-            failure = (col(Event.number) == Task.number) & (
-                col(Event.state) == State.FAILED
-            )
-            row = db.exec(
-                select(Task, Event.log)
-                .join(Event, failure, isouter=True)
-                .where(Task.number == number)
-            ).first()
+            reason = events.refusal(col(Task.number)).correlate(Task).scalar_subquery()
+            row = db.exec(select(Task, reason).where(Task.number == number)).first()
             if row is None:
                 raise TaskNotFound
-            task, reason = row
-            return task.view.model_copy(update={"reason": reason})
+            task, refusal = row
+            return task.view.model_copy(update={"reason": refusal})
 
     def history(self, number: int) -> Sequence[Event]:
         with Session(self._queue.engine) as db:
@@ -540,6 +570,9 @@ class TaskEngine:
             raise
         except TaskConflict as error:
             refused = isinstance(error, TaskRefused)
+            if refused and not self.retries.faults(candidate.number):
+                # An earlier outage must not slow the confirmation.
+                self.retries.clear(candidate.number)
             refusals = self.retries.failed(candidate.number, fault=refused)
             if refused and refusals >= _MAX_REFUSALS:
                 self._refuse(candidate, str(error))
@@ -782,11 +815,12 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _total_cents(db, _on_day(self._clock()))
 
-    def _released_by_all(self, db: Session, task: Task) -> bool:
+    def _released_by_all(
+        self, db: Session, task: Task, checked: dict[int, bool]
+    ) -> bool:
         """Answer as the write would. Read files only if a checkpoint decides."""
-        root = task.root_number or task.number
         try:
-            _released(db, root, task.number, self._queue.work)
+            _released(db, task, self._queue.work, checked)
         except TaskConflict:
             return False
         return True
@@ -797,10 +831,11 @@ class TaskEngine:
         now = self._clock()
         with Session(self._queue.engine) as db:
             rows = index.page(db, _day(now), now, before, limit)
+            checked: dict[int, bool] = {}
             held = {
                 task.number
                 for task, *_, possible, pinned in rows[:limit]
-                if possible and pinned and not self._released_by_all(db, task)
+                if possible and pinned and not self._released_by_all(db, task, checked)
             }
         tasks: list[dict[str, object]] = []
         for (
@@ -1288,24 +1323,7 @@ class TaskEngine:
         a checkpoint once recovery pins it, both before any remote write.
         """
         with Session(self._queue.engine) as db:
-            rows = db.exec(
-                select(Task, Artifact)
-                .where(
-                    Artifact.number == Task.number,
-                    ~col(Task.probe),
-                    col(Artifact.final)
-                    | (col(Artifact.digest) == col(Task.recovery_digest)),
-                )
-                .order_by(col(Task.number))
-            ).all()
-            return {
-                assigned.ref: (assigned.base, artifact.tip)
-                if task.parent_number
-                else (artifact.tip,)
-                for task, artifact in rows
-                if (assigned := handoff.assignment(task)) is not None
-                and assigned.repository == repository
-            }
+            return _ledger(db, repository)
 
     def finish_publication(self, number: int, draft_url: str | None) -> Task:
         """Record a verified draft or a definitive failure. Leave retries pending."""
