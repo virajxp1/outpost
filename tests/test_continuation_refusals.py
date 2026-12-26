@@ -15,6 +15,7 @@ from typing import cast
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, event
+from sqlmodel import Session, SQLModel, create_engine, select
 from support import Clock, accept, example_bundle
 from test_bundles import bundle, commit
 from test_cli_flow import SECRET, Service, invoke, serving, view
@@ -35,7 +36,9 @@ from typer.testing import CliRunner
 
 from outpost.adapters.git import GitUnavailable
 from outpost.app import Core
+from outpost.db.queue import Task
 from outpost.features.handoff import Work
+from outpost.features.index import holds_branch, task_holds_branch
 from outpost.features.publication import Publisher
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State
@@ -181,6 +184,17 @@ def test_refusal_after_long_outage_is_quick(ready: Ready, clock: Clock) -> None:
     assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
     remote.fail_at = ""
     del remote.refs()[REF]
+    assert drive(core, clock, 2, seconds=20) == State.FAILED
+
+
+# CONT-4 TASK-20
+def test_outage_between_refusals_adds_no_delay(ready: Ready, clock: Clock) -> None:
+    core, _, _, remote = ready
+    del remote.refs()[REF]
+    core.runner.tick()
+    remote.fail_at = "list"
+    assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
+    remote.fail_at = ""
     assert drive(core, clock, 2, seconds=20) == State.FAILED
 
 
@@ -748,3 +762,26 @@ def test_root_still_needs_assigned_default(
     core.runner.tick()
     assert core.runner.engine.get(1).state == State.FAILED and not remote.writes
     assert "Default branch moved" in caplog.text
+
+
+# CONT-5
+def test_branch_rules_agree() -> None:
+    engine = create_engine("sqlite://")
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as db:
+        for state in State:
+            for recovered in (False, True):
+                for digest in (None, "digest"):
+                    db.add(
+                        Task(
+                            request_json="{}",
+                            state=state,
+                            recovered=recovered,
+                            recovery_digest=digest,
+                        )
+                    )
+        db.commit()
+        held = set(db.exec(select(Task.number).where(holds_branch())))
+        tasks = db.exec(select(Task)).all()
+        assert held == {task.number for task in tasks if task_holds_branch(task)}
+        assert 0 < len(held) < len(tasks)

@@ -39,9 +39,10 @@ class Retries:
         attempts.at = self._clock()
         return attempts.faults
 
-    def faults(self, number: int) -> int:
-        attempts = self._tasks.get(number)
-        return attempts.faults if attempts else 0
+    def forgive(self, number: int) -> None:
+        """Drop the delay added by outages. Keep the fault count."""
+        if attempts := self._tasks.get(number):
+            attempts.failures = attempts.faults
 
     def clear(self, number: int) -> None:
         self._tasks.pop(number, None)

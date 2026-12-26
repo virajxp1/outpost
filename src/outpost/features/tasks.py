@@ -571,9 +571,9 @@ class TaskEngine:
             raise
         except TaskConflict as error:
             refused = isinstance(error, TaskRefused)
-            if refused and not self.retries.faults(candidate.number):
-                # An earlier outage must not slow the confirmation.
-                self.retries.clear(candidate.number)
+            if refused:
+                # Outages must not slow the confirmation.
+                self.retries.forgive(candidate.number)
             refusals = self.retries.failed(candidate.number, fault=refused)
             if refused and refusals >= _MAX_REFUSALS:
                 self._refuse(candidate, str(error))
