@@ -18,7 +18,9 @@ from outpost.kernel.tasks import State
 
 @pytest.mark.usefixtures("validation_cli")
 # API-1 API-2 API-3
-def test_scoped_exchange(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_scoped_exchange(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source = tmp_path / "repo"
     source.mkdir()
     base, tip, bundle = proposal(source)
@@ -38,6 +40,8 @@ def test_scoped_exchange(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> No
         backend,
         {"local": route},
     )
+    # A computer that sleeps during this test would end the session as LOST.
+    monkeypatch.setattr(core.runner.engine, "_clock", Clock(86400))
     core.runner.engine.set_daily_budget(100)
     owner = TestClient(core.owner)
     worker = TestClient(core.worker)
