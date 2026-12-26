@@ -117,6 +117,9 @@ Run this only after both checks above pass.
    `"files": {"retention_days": 7, "total_bytes": 67108864}`. These are the
    defaults.
 
+   To start tasks from your phone, complete the
+   [Discord setup](discord.md) and add the `discord` setting it prints.
+
 3. Delete `handoff.json` and
    [record it again](test-repository.md#check-the-settings-with-a-script).
    The core refuses a record over an hour old.

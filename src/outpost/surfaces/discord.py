@@ -13,12 +13,20 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter
 
+from outpost.features.delivery import Outcome
 from outpost.features.tasks import TaskEngine
-from outpost.kernel.tasks import TaskConflict, TaskRequest
+from outpost.kernel.tasks import State, TaskConflict, TaskRequest
 
 Call = Callable[[str, str, dict[str, object]], object]
 DEFAULT_SECONDS = 120
 DEFAULT_CENTS = 10
+SUPPRESS_EMBEDS = 1 << 2
+REASONS = {
+    State.FAILED: "failed without a verified draft",
+    State.EXPIRED: "stopped at its time or spending limit",
+    State.LOST: "stopped after the core lost contact with its worker",
+    State.CANCELLED: "cancelled",
+}
 ID = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,19}$")]
 
 
@@ -79,8 +87,10 @@ def transport(token: str) -> Call:
                 },
             )
             response = connection.getresponse()
-            if response.status in (401, 403):
-                raise Denied("Discord authorization denied")
+            if response.status == 401:
+                raise Denied("Discord rejected the bot token")
+            if response.status == 403:
+                raise Denied("Discord denied the bot access to the channel")
             if response.status == 404:
                 raise Missing("Discord channel or message not found")
             if response.status == 429:
@@ -134,7 +144,8 @@ class Discord:
         self.cancel = cancel or engine.cancel
         self.prefix = f"discord:{owner}:{channel}:"
         self.path = f"/channels/{channel}/messages"
-        self.missing: set[int] = set()
+        self.bot = ""
+        self.searched: dict[str, int] = {}
         self.nonce = uuid4().hex[:25]  # Discord's limit.
         self.marker = ""
         self.stop = Event()
@@ -153,10 +164,13 @@ class Discord:
                     raise
                 except OSError as error:
                     logging.warning("Discord poll failed, retrying: %s", error)
-                try:
-                    self.deliver()
-                except OSError as error:
-                    logging.warning("Discord delivery failed, retrying: %s", error)
+                if after:
+                    try:
+                        self.deliver()
+                    except (Denied, Missing):
+                        raise
+                    except OSError as error:
+                        logging.warning("Discord delivery failed, retrying: %s", error)
                 stop.wait(5)
         except (Denied, Missing) as error:
             # Returning would stop the core and its running tasks with it.
@@ -172,17 +186,15 @@ class Discord:
         )
         # If the first response is lost, a retry must return the marker the owner
         # already sees. A second one would skip commands sent between them.
-        self.marker = self.marker or self._write(
-            "POST", self.path, content=text, nonce=self.nonce, enforce_nonce=True
-        )
+        self.marker = self.marker or self._post(text, nonce=self.nonce)
         # Without Read Message History a page is empty, but one message is denied.
         self.call("GET", f"{self.path}/{self.marker}", {})
         return int(self.marker)
 
-    def _page(self, after: int) -> list[Message]:
+    def _page(self, cursor: str) -> list[Message]:
         try:
             page = TypeAdapter(list[Message]).validate_python(
-                self.call("GET", f"{self.path}?after={after}&limit=100", {})
+                self.call("GET", f"{self.path}?limit=100{cursor}", {})
             )
         except ValueError:
             raise OSError("invalid Discord message page") from None
@@ -194,7 +206,7 @@ class Discord:
         # repeat messages that a previous attempt finished.
         failure = None
         while True:
-            page = self._page(after)
+            page = self._page(f"&after={after}")
             before = after
             for message in page:
                 if self.stop.is_set():
@@ -243,39 +255,31 @@ class Discord:
         if not routes or int(start) >= int(event):
             logging.warning("Discord message %s names no earlier request", event)
             return False
-        for number, origin in routes:
+        for number, _ in routes:
             try:
                 self.cancel(number)
             except TaskConflict:
                 logging.warning(
                     "Discord message %s cannot cancel task %d", event, number
                 )
-                continue
-            try:
-                self._edit(origin, f"Request {start} · cancelled")
-            except (Denied, Missing) as error:
-                logging.warning("No Discord receipt for task %d: %s", number, error)
         return True
 
-    def _write(self, method: str, path: str, **body: object) -> str:
+    def _post(self, content: str, *, notify: bool = False, **body: object) -> str:
         if self.denied:
-            raise Denied("Discord authorization denied")
-        body["allowed_mentions"] = {"parse": []}
+            raise Denied("Discord denied the bot access to the channel")
+        body |= {"content": content, "enforce_nonce": True}
+        # Only the configured owner can ever be mentioned.
+        users = {"users": [self.owner]} if notify else {}
+        body["allowed_mentions"] = {"parse": [], **users}
         try:
-            receipt = Written.model_validate(self.call(method, path, body))
+            receipt = Written.model_validate(self.call("POST", self.path, body))
         except ValueError:
             raise OSError("invalid Discord receipt") from None
-        if receipt.content != body["content"]:
+        if receipt.content != content:
             raise OSError("unexpected Discord response")
         if receipt.channel_id != self.channel:
             raise OSError("unexpected Discord channel")
         return receipt.id
-
-    def _edit(self, origin: str, content: str) -> None:
-        """Replace the one receipt named by the trusted origin."""
-        receipt = origin.rpartition(":")[2]
-        if self._write("PATCH", f"{self.path}/{receipt}", content=content) != receipt:
-            raise OSError("unexpected Discord receipt")
 
     def _start(self, start: str, prompt: str) -> None:
         prefix = f"{self.prefix}{start}:"
@@ -288,35 +292,107 @@ class Discord:
         except ValueError:
             logging.warning("Discord message %s is not a valid command", start)
             return
-        receipt = self._write(
-            "POST",
-            self.path,
-            content=f"Request {start} · !cancel {start}",
-            nonce=start,
-            enforce_nonce=True,
-        )
+        receipt = self._post(f"Request {start} · !cancel {start}", nonce=start)
         self.engine.submit(request, origin=prefix + receipt, unique_prefix=prefix)
+
+    def _posted(self, item: str, receipt: str, content: str) -> bool:
+        """Search the channel for this reply. Discord forgets nonces in minutes."""
+        if not self.bot:
+            try:
+                self.bot = Author.model_validate(self.call("GET", "/users/@me", {})).id
+            except ValueError:
+                raise OSError("invalid Discord bot user") from None
+        before = self.searched.get(item)
+        readable = False
+        while not self.stop.is_set():
+            cursor = f"&before={before}" if before is not None else ""
+            page = self._page(cursor)
+            if not page:
+                break
+            readable |= any(m.channel_id == self.channel for m in page)
+            if any(
+                int(m.id) > int(receipt)
+                and m.channel_id == self.channel
+                and m.webhook_id is None
+                and m.author.id == self.bot
+                and m.content == content
+                for m in page
+            ):
+                return True
+            oldest = int(page[0].id)
+            if len(page) < 100 or oldest <= int(receipt):
+                break
+            if before is not None and oldest >= before:
+                raise OSError("Discord history cursor did not advance")
+            # Walk backward so newer messages cannot hide an older result.
+            before = self.searched[item] = oldest
+        if not readable and self.marker and not self.stop.is_set():
+            self._check_history(receipt)
+        return False
+
+    def _check_history(self, receipt: str) -> None:
+        # A list can be empty when Read Message History was revoked.
+        try:
+            self.call("GET", f"{self.path}/{self.marker}", {})
+        except Missing:
+            if self.stop.is_set():
+                return
+            try:
+                self.call("GET", f"{self.path}/{receipt}", {})
+            except Missing:
+                if self.stop.is_set():
+                    return
+                # Both messages may have been deleted. A quiet probe separates
+                # an empty readable channel from lost access before notifying.
+                nonce = ("read-" + self.marker)[:25]
+                self.marker = self._post(
+                    "Outpost · checking message history", nonce=nonce
+                )
+                if not self.stop.is_set():
+                    self.call("GET", f"{self.path}/{self.marker}", {})
+
+    def _reply(self, origin: str, item: Outcome) -> bool:
+        """Send one new message, because Discord documents no alert for edits."""
+        start, receipt = origin.split(":")[-2:]
+        if item.state == State.SUCCEEDED:
+            reason = f"draft ready: {item.draft_url}"
+        else:
+            reason = REASONS[item.state]
+        content = f"<@{self.owner}> Request {start} · {reason}"
+        if self._posted(item.id, receipt, content):
+            return True
+        if self.stop.is_set():
+            return False
+        # An ambiguous POST may insert a newer result. Start the next scan fresh.
+        self.searched.pop(item.id, None)
+        self._post(
+            content,
+            notify=True,
+            nonce=item.id[:25],
+            # The result still arrives if the owner deleted the receipt.
+            message_reference={"message_id": receipt, "fail_if_not_exists": False},
+            flags=SUPPRESS_EMBEDS,  # A preview would show text from the worker.
+        )
+        return True
 
     def deliver(self) -> None:
         failure = None
         inbox = self.engine.inbox
         for number, origin in inbox.routes(self.prefix, pending_only=True):
-            item = inbox.pending(number, origin)
+            item = inbox.outcome(number, origin)
             if self.stop.is_set():
                 return
-            if not item or number in self.missing:
+            if not item:
                 continue
             try:
-                # Each immutable delivery ID owns exactly one editable message.
-                self._edit(origin, item["draft_url"])
-            except (Denied, Missing) as error:
-                # A deleted message never returns and another bot cannot edit this
-                # one. Leave the item for the owner. Polling detects lost access.
-                self.missing.add(number)
-                logging.warning("No Discord receipt for task %d: %s", number, error)
+                if not self._reply(origin, item):
+                    return
+            except (Denied, Missing):
+                raise
             except OSError as error:
                 failure = error
             else:
-                inbox.ack(number, origin, item["id"])
+                inbox.ack(number, origin, item.id)
+                self.searched.pop(item.id, None)
         if failure:
             raise failure

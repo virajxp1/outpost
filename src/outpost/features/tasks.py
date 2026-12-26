@@ -156,9 +156,9 @@ def _transition(
     if state == State.STARTING:
         change = change.values(session_id=uuid4().hex, claimed_at=now)
     elif state == State.SUCCEEDED:
-        change = change.values(
-            draft_url=draft_url, delivery_id=uuid4().hex if task.origin else None
-        )
+        change = change.values(draft_url=draft_url)
+    if state in FINAL and task.origin:
+        change = change.values(delivery_id=uuid4().hex)
     if db.exec(change.values(state=state)).rowcount != 1:
         raise TaskConflict("task changed")
     db.add(Event(number=task.number, state=state, at=now, log=reason))

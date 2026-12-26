@@ -49,11 +49,18 @@ from outpost.private import (
 )
 from outpost.service import run_core
 from outpost.surfaces.cli.client import read_token
+from outpost.surfaces.discord import (
+    DEFAULT_CENTS,
+    DEFAULT_SECONDS,
+    ID,
+    DiscordConfig,
+)
 from outpost.worker.tools import TOOLS
 
 QUEUE = DATABASE
 OWNER_TOKEN = "owner-token"
 APP_KEY = "app.pem"
+DISCORD_TOKEN = "discord-token"
 _LOCAL = "127.0.0.1"
 _EVIDENCE = ("recorded", "before_install", "handoff")
 _EVIDENCE_SECONDS = 3600
@@ -70,6 +77,17 @@ class SetupError(Exception):
     """A fixed message for the owner. Never includes file contents."""
 
 
+class DiscordSettings(BaseModel):
+    """The bot token stays in its own file. Limits apply to each Discord task."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    owner: ID
+    channel: ID
+    time_limit_seconds: Amount = DEFAULT_SECONDS
+    budget_cents: Amount = DEFAULT_CENTS
+
+
 class Settings(BaseModel):
     """Prices are USD cents per million tokens. The daily limit is USD cents."""
 
@@ -84,6 +102,7 @@ class Settings(BaseModel):
     output_price: Amount
     daily_cents: Amount
     files: FileLimits = DEFAULT_LIMITS
+    discord: DiscordSettings | None = None
 
     @field_validator("model")
     @classmethod
@@ -170,6 +189,16 @@ def _secret(path: Path) -> SecretStr:
         ) from None
 
 
+def _discord(root: Path, config: Settings) -> DiscordConfig | None:
+    if config.discord is None:
+        return None
+    if config.discord.budget_cents > config.daily_cents:
+        raise SetupError("Check live.json: discord.budget_cents exceeds daily_cents")
+    return DiscordConfig(
+        **config.discord.model_dump(), token=_secret(root / DISCORD_TOKEN)
+    )
+
+
 def _key(path: Path) -> None:
     try:
         private_regular(path)
@@ -239,15 +268,18 @@ def run(
     *,
     accept_limits: Callable[[str], None] | None = None,
     locked: bool = False,
+    commands: bool = True,
 ) -> None:
     """Serve until stop is set. Call ready with the owner URL once it answers.
 
-    accept_limits is the owner's override in check_key.
+    accept_limits is the owner's override in check_key. Without commands, check
+    the Discord settings but take no work from the channel.
     """
     config = load(root)
     policy = config.policy
     evidence = _evidence(root, policy)
     _key(root / APP_KEY)
+    discord = _discord(root, config)
     require_images()
     path = root / QUEUE
     if stop.is_set():
@@ -257,7 +289,17 @@ def run(
     # Hold the queue before any service call, so a second core cannot race us.
     lock = nullcontext() if locked else core_lock(path)
     with lock:
-        _run_locked(root, config, policy, evidence, path, stop, ready, accept_limits)
+        _run_locked(
+            root,
+            config,
+            policy,
+            evidence,
+            path,
+            stop,
+            ready,
+            accept_limits,
+            discord if commands else None,
+        )
 
 
 def _start_core(
@@ -273,6 +315,7 @@ def _start_core(
     started: Future[tuple[int, int]],
     model: str,
     files: FileLimits,
+    discord: DiscordConfig | None,
 ) -> Future[None]:
     core: Future[None] = Future()
 
@@ -297,6 +340,7 @@ def _start_core(
                 worker_port=0,
                 started=started,
                 locked=True,
+                discord=discord,
             )
         except BaseException as error:
             core.set_exception(error)
@@ -323,6 +367,7 @@ def _run_locked(
     stop: Event,
     ready: Callable[[str], None],
     accept_limits: Callable[[str], None] | None,
+    discord: DiscordConfig | None,
 ) -> None:
     if stop.is_set():
         raise SetupError("Stopped before starting")
@@ -356,6 +401,7 @@ def _run_locked(
                 started,
                 config.model,
                 config.files,
+                discord,
             )
             try:
                 try:
