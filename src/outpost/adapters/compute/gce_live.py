@@ -58,6 +58,15 @@ def _objects(value: object) -> list[dict[str, object]]:
     return [_object(item) for item in cast(list[object], value)]
 
 
+def published_key(items: object) -> str | None:
+    """Pick the SSH host key from a guest's published attributes."""
+    for item in _objects(items):
+        value = item.get("value")
+        if item.get("key") == "ssh-ed25519" and isinstance(value, str):
+            return value
+    return None
+
+
 def _reason(error: object, key: str) -> str:
     """Return the first machine-readable reason, such as QUOTA_EXCEEDED."""
     try:
@@ -220,12 +229,7 @@ class ComputeApi:
             if error.status == 404:
                 return None  # The guest has not published one yet.
             raise
-        items = _objects(_object(reply.get("queryValue", {})).get("items", []))
-        for item in items:
-            value = item.get("value")
-            if item.get("key") == "ssh-ed25519" and isinstance(value, str):
-                return value
-        return None
+        return published_key(_object(reply.get("queryValue", {})).get("items", []))
 
 
 class Delivery(Protocol):
