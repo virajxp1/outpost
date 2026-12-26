@@ -114,3 +114,43 @@ leave the App uninstalled. For every stop after installation, including
 ref changes even if all rows still pass, immediately suspend or uninstall
 the App and withhold credentials. Resolve the cause before retrying or
 discard the repository.
+
+## Isolated ruleset experiment
+
+Use [sandbox_rules.py](../../scripts/sandbox_rules.py) only with separate
+owner authorization for the public, synthetic `virajxp1/outpost-sandbox`.
+This does not qualify a repository for the runner. Keep the runner stopped.
+Reserve exclusive use through cleanup. Verify the history, access, other
+Apps and Actions settings above. The starting state has only `main`, one
+classic rule named by that exact pattern, no rulesets and no open PRs.
+
+Sign in with the owner's GitHub CLI login including workflow access. Install
+`outpost-sandbox-67feee94` only on this repository. For this experiment add
+read access to Rulesets, Checks, Commit statuses and Deployments to the
+usual three grants. Keep the App ID and key in the two private files
+`~/outpost-live/app-id` and `~/outpost-live/app.pem`.
+
+From the checkout with a private, ignored `.context` directory run
+
+```sh
+uv run --locked python scripts/sandbox_rules.py virajxp1/outpost-sandbox --live
+```
+
+The owner installs both rulesets before moving the classic rule to an unused
+pattern. Only repository admins are exempt. The owner temporarily enables
+all merge methods and auto-merge and pushes a synthetic workflow to main.
+The App uses Git ref API writes, an ordinary open PR for merge attempts and
+a separate draft. Closed PRs and Actions history remain public.
+
+Read the printed JSONL file for the snapshot, App replies and restoration
+check. Only explicit repository rule violations count. An ambiguous reply
+or missing bypass field fails the proof. Acceptance stops probing even if
+the write has not appeared yet. The older workflow probe is informational.
+Ctrl-C requests a stop at a safe boundary. Allow cleanup to finish.
+
+Uninstall the App after the experiment. If restoration fails, first remove
+App access. Close the named PRs, verify the recorded fixture SHAs, restore
+the original main tip and delete only the named test refs. Restore merge
+options and the classic rule pattern before removing the two named rulesets.
+Check the snapshot again. A lost token issuance reply cannot be revoked
+by token value. Uninstall immediately on a transport failure.

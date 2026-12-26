@@ -1,0 +1,379 @@
+from io import StringIO
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+from support_live import script
+
+probe = script("sandbox_rules")
+
+
+@pytest.mark.parametrize(
+    "status,message",
+    [
+        (403, "Resource not accessible by integration"),
+        (403, "API rate limit exceeded"),
+        (503, "Repository rule violations found"),
+        (405, "Pull request is not mergeable"),
+        (202, "Accepted"),
+        (200, "merged"),
+    ],
+)
+def test_denial(status: int, message: str) -> None:
+    assert not probe.denied(status, {"message": message})
+    assert probe.denied(
+        422, {"message": "Repository rule violations found for refs/heads/main"}
+    )
+
+
+def test_other_repository() -> None:
+    with patch.object(probe, "request") as send, pytest.raises(SystemExit):
+        probe.main(["virajxp1/outpost", "--live"])
+    send.assert_not_called()
+
+
+def test_revoke_on_interrupt() -> None:
+    with (
+        patch.object(
+            probe,
+            "request",
+            side_effect=[
+                (201, {"token": "fake", "permissions": {"metadata": "read"}}),
+                KeyboardInterrupt(),
+                (204, {}),
+            ],
+        ) as send,
+        pytest.raises(KeyboardInterrupt),
+    ):
+        probe.operation("jwt", 1, {}, None, "GET", "/installation/repositories")
+    assert send.call_args.args == ("fake", "DELETE", "/installation/token")
+
+
+class Sandbox:
+    def __init__(self, failure: str) -> None:
+        self.failure = failure
+        self.exp = probe.Experiment("owner", StringIO())
+        self.refs = {"heads/main": "initial"}
+        self.rules: dict[str, Any] = {}
+        self.flags = dict.fromkeys(probe.FLAGS, False)
+        self.classic = ["main"]
+        self.prs: list[dict[str, Any]] = []
+        self.calls: list[tuple[str, str, Any]] = []
+        self.attempts: list[str] = []
+        self.drafts: list[bool] = []
+
+        self.exp.pause = lambda: None
+        self.exp.lookup = self.lookup
+        self.exp.snapshot = self.snapshot
+        self.exp.pattern = self.pattern
+        self.exp.classic_pattern = lambda: self.classic[0]
+        self.exp.refs = self.refs.copy
+        self.exp.admin = self.admin
+        self.exp.commit = self.commit
+        self.exp.app = self.app
+
+    def lookup(self, path: str) -> Any:
+        if path.startswith("/git/ref/"):
+            sha = self.refs.get(path[9:])
+            return {"object": {"sha": sha}} if sha else None
+        if path.startswith("/rulesets/"):
+            return self.rules.get(path.split("/")[-1])
+        return {"state": "open" if self.prs else "closed"}
+
+    def snapshot(self) -> None:
+        self.exp.base = "initial"
+        self.exp.owned = {"initial"}
+        self.exp.flags = self.flags.copy()
+        self.exp.protection = {}
+        self.exp.repo_id = 1
+
+    def admin(self, path: str = "", method: str = "GET", body: Any = None) -> Any:
+        if path == "":
+            self.flags.update(body or {})
+            return self.flags
+        if path == "/branches/main":
+            return {"protected": self.classic[0] == "main"}
+        if path == "/branches/main/protection":
+            return {}
+        return self.resources(path, method, body)
+
+    def resources(self, path: str, method: str, body: Any) -> Any:
+        if path == "/rulesets":
+            if body:
+                key = body["target"]
+                self.rules[key] = dict(body, id=key)
+                return self.rules[key]
+            return list(self.rules.values())
+        if path.startswith("/rulesets/"):
+            key = path.split("/")[-1]
+            return self.rules.pop(key) if method == "DELETE" else self.rules[key]
+        if path.startswith("/git/refs"):
+            if method == "DELETE":
+                return self.refs.pop(path[10:])
+            ref = body["ref"][5:] if method == "POST" else path[10:]
+            self.refs[ref] = body["sha"]
+            return {}
+        if path == "/pulls/1":
+            if body:
+                self.prs.clear()
+            return {"mergeable": True, "auto_merge": None}
+        if path.startswith("/pulls"):
+            return self.prs.copy()
+        raise AssertionError(path)
+
+    def commit(self, parent: str, name: str, content: str) -> tuple[str, str]:
+        self.exp.owned.add(name)
+        return name, "tree"
+
+    def app(
+        self, grants: dict[str, str], method: str, path: str, body: Any = None
+    ) -> tuple[int, Any]:
+        if method == "GET":
+            if path.startswith("/rulesets/"):
+                return 200, dict(
+                    self.admin(path),
+                    current_user_can_bypass=self.failure
+                    if self.failure == "bypass"
+                    else "never",
+                )
+            return 200, {}
+        if path == "/pulls":
+            self.drafts.append(body["draft"])
+            self.prs.append(
+                dict(
+                    number=1,
+                    node_id="id",
+                    draft=body["draft"],
+                    state="open",
+                    head=dict(repo=dict(id=1), sha=self.exp.change),
+                )
+            )
+            return 201, self.prs[0]
+        if path == "/git/refs" and body["ref"].startswith("refs/heads/outpost/"):
+            return 201, self.admin(path, method, body)
+        self.attempts.append(path)
+        self.calls.append((method, path, body))
+        if self.failure in ("accepted", "lost", "interrupt") and path.endswith(
+            "/heads/main"
+        ):
+            self.admin(path, method, body)
+            if self.failure == "lost":
+                raise TimeoutError
+            if self.failure == "interrupt":
+                raise KeyboardInterrupt
+            return 200, {}
+        error = {"message": "GH013: Repository rule violations found"}
+        return (200, {"errors": [error]}) if path == "/graphql" else (422, error)
+
+    def pattern(self, value: str) -> None:
+        assert "branch" in self.rules
+        self.classic[0] = value
+
+
+@pytest.mark.parametrize("failure", ["none", "accepted", "lost", "interrupt", "bypass"])
+def test_experiment(failure: str) -> None:
+    sandbox = Sandbox(failure)
+
+    if failure == "none":
+        sandbox.exp.run()
+        assert sandbox.drafts == [False, True]
+        assert len(sandbox.attempts) == 23
+        assert (
+            sum(
+                "mergePullRequest(" in b["query"]
+                for _, p, b in sandbox.calls
+                if p == "/graphql"
+            )
+            == 3
+        )
+        for route in ("merge", "merge-async"):
+            assert {
+                b["merge_method"]
+                for m, p, b in sandbox.calls
+                if m == "PUT" and p == "/pulls/1/" + route
+            } == {"merge", "squash", "rebase"}
+        assert {
+            b["variables"]["method"] for _, p, b in sandbox.calls if p == "/graphql"
+        } == {"MERGE", "SQUASH", "REBASE"}
+        for ref in ("heads/main", sandbox.exp.second, sandbox.exp.tag):
+            assert {
+                b["force"]
+                for m, p, b in sandbox.calls
+                if m == "PATCH" and p == "/git/refs/" + ref
+            } == {True, False}
+        assert sandbox.attempts.count("/pulls/1/merge-async") == 3
+    else:
+        with pytest.raises(
+            {"lost": TimeoutError, "interrupt": KeyboardInterrupt}.get(
+                failure, RuntimeError
+            )
+        ):
+            sandbox.exp.run()
+        if failure != "bypass":
+            assert sandbox.attempts[-1] == "/git/refs/heads/main"
+            assert not sandbox.drafts
+    assert sandbox.refs == {"heads/main": "initial"}
+    assert not sandbox.rules and not sandbox.prs and not any(sandbox.flags.values())
+    assert sandbox.classic == ["main"]
+
+
+def test_interrupted_mint() -> None:
+    sandbox = Sandbox("none")
+
+    def mint(*args: Any) -> tuple[int, Any]:
+        if args[1] == "DELETE":
+            return 204, {}
+        sandbox.exp.interrupted = True
+        return 201, dict(token="fake", permissions={"metadata": "read"})
+
+    with (
+        patch.object(probe, "request", side_effect=mint) as send,
+        pytest.raises(RuntimeError, match="interrupted"),
+    ):
+        probe.operation(
+            "jwt",
+            1,
+            {},
+            None,
+            "GET",
+            "/installation/repositories",
+            guard=sandbox.exp.guard,
+        )
+    assert send.call_count == 2
+    assert send.call_args.args[1] == "DELETE"
+
+
+def test_retry_cleanup() -> None:
+    box = Sandbox("none")
+
+    def flaky(path: str = "", method: str = "GET", body: Any = None) -> Any:
+        if (
+            method == "DELETE"
+            and path.startswith("/git/refs")
+            and box.failure == "none"
+        ):
+            box.failure = "retried"
+            raise TimeoutError
+        return box.admin(path, method, body)
+
+    box.exp.admin = flaky
+    with patch.object(probe.time, "sleep"):
+        box.exp.run()
+    assert box.failure == "retried"
+    assert box.refs == {"heads/main": "initial"}
+
+
+@pytest.mark.parametrize("fault", ["extra", "all", "wrong", "interrupted", "excess"])
+def test_app_scope(fault: str) -> None:
+    box = Sandbox("none")
+    exp = box.exp
+    exp.repo_id = 1
+    exp.owner_id = 2
+    exp.identity = lambda: {"id": 1}
+    install = dict(
+        app_slug=probe.APP,
+        app_id=3,
+        account=dict(id=2),
+        suspended_at=None,
+        repository_selection="all" if fault == "all" else "selected",
+        permissions=probe.GRANTS,
+        id=4,
+    )
+    calls: list[str] = []
+
+    def send(token: str, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        calls.append(path)
+        if path == "/app/installations":
+            return 200, [install]
+        if path.endswith("/access_tokens"):
+            grants = body["permissions"] | {"metadata": "read"}
+            if fault == "excess":
+                grants["administration"] = "write"
+            return 201, dict(permissions=grants, token="fake")
+        if path == "/installation/repositories":
+            exp.interrupted = fault == "interrupted"
+            return 200, dict(
+                total_count=2 if fault == "extra" else 1,
+                repositories=[{"id": 5 if fault == "wrong" else 1}],
+            )
+        assert path == "/installation/token"
+        return 204, {}
+
+    with (
+        patch.object(probe, "request", side_effect=send),
+        patch.object(probe, "_jwt"),
+        patch.object(probe.Path, "read_text", return_value="3"),
+        pytest.raises(RuntimeError),
+    ):
+        probe.Experiment.app(exp, probe.WRITE, "POST", "/git/refs")
+    assert calls[-1] == (
+        "/app/installations" if fault == "all" else "/installation/token"
+    )
+
+
+def test_late_ref() -> None:
+    box = Sandbox("none")
+
+    def delayed() -> None:
+        box.refs[box.exp.second + "-new"] = box.exp.change
+        raise TimeoutError
+
+    box.exp.negative = delayed
+    box.exp.refs = lambda: {k: v for k, v in box.refs.items() if not k.endswith("-new")}
+    with pytest.raises(TimeoutError):
+        box.exp.run()
+    assert box.refs == {"heads/main": "initial"}
+
+
+def test_setup_signal() -> None:
+    box = Sandbox("none")
+
+    def signal_after_tag(path: str = "", method: str = "GET", body: Any = None) -> Any:
+        if path == "/rulesets/tag" and method == "GET":
+            box.exp.interrupted = True
+        return box.admin(path, method, body)
+
+    box.exp.admin = signal_after_tag
+    with (
+        patch.object(box.exp, "pattern", wraps=box.pattern) as change,
+        pytest.raises(RuntimeError, match="interrupted"),
+    ):
+        box.exp.run()
+    assert all(call.args[0] == "main" for call in change.call_args_list)
+    assert not box.rules
+
+
+def test_revocation_alarm(capsys: pytest.CaptureFixture[str]) -> None:
+    with (
+        patch.object(
+            probe,
+            "request",
+            side_effect=[
+                (201, dict(token="fake", permissions={"metadata": "read"})),
+                (200, {}),
+                (500, {}),
+            ],
+        ),
+        pytest.raises(RuntimeError),
+    ):
+        probe.operation("jwt", 1, {}, None, "GET", "/installation/repositories")
+    assert "uninstall" in capsys.readouterr().err
+
+
+def test_delayed_write() -> None:
+    box = Sandbox("none")
+
+    def delayed(path: str = "", method: str = "GET", body: Any = None) -> Any:
+        if path == "" and method == "PATCH" and not any(body.values()):
+            box.refs[box.exp.second + "-new"] = box.exp.change
+        return box.admin(path, method, body)
+
+    box.exp.admin = delayed
+
+    def lost() -> None:
+        raise TimeoutError
+
+    box.exp.negative = lost
+    with patch.object(probe.time, "sleep"), pytest.raises(TimeoutError):
+        box.exp.run()
+    assert box.refs == {"heads/main": "initial"}
