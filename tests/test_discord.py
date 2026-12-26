@@ -17,7 +17,7 @@ from test_repositories import POLICY, REPO, Fixture
 from test_runner import Fake
 
 from outpost.features.tasks import TaskEngine, TaskNotFound
-from outpost.kernel.tasks import Signal, State, TaskConflict
+from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
 from outpost.service import run_core
 from outpost.surfaces import discord
 from outpost.surfaces.discord import Discord
@@ -660,6 +660,34 @@ def test_denial_keeps_core_running(
     Discord(TaskEngine(tmp_path / "db"), "11", "22", REPO, denied).run(stop)
     assert calls == ["POST"] and stop.left == 99
     assert "Discord control is off" in caplog.text
+
+
+# DISCORD-4
+@pytest.mark.parametrize("failure", [discord.Denied, discord.Missing])
+def test_denied_reply_stops_calls_and_keeps_result(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, failure: type[OSError]
+) -> None:
+    """Commands still work, but the first result is refused."""
+    engine = TaskEngine(tmp_path / "db")
+    for start in ("33", "34"):
+        request = TaskRequest(
+            repository=REPO, prompt="test", time_limit_seconds=60, budget_cents=1
+        )
+        engine.cancel(engine.submit(request, origin=f"discord:11:22:{start}:40").number)
+    feed = Feed()
+    replies: list[str] = []
+
+    def call(method: str, path: str, body: dict[str, object]) -> object:
+        if "message_reference" in body:
+            replies.append(str(body["content"]))
+            raise failure("reply refused")
+        return feed.call(method, path, body)
+
+    stop = Ticks(100)
+    Discord(engine, "11", "22", REPO, call).run(stop)
+    assert len(replies) == 1 and stop.left == 99
+    assert "Discord control is off until core restart: reply refused" in caplog.text
+    assert not engine.get(1).delivered and not engine.get(2).delivered
 
 
 # DISCORD-4

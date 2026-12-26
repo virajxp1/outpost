@@ -48,9 +48,10 @@ temporary queue, synthetic Git work and a fake validator.
 6. Within five minutes send `!start first` from your phone. Copy
    `!cancel NUMBER` from the receipt into a new message. Expect a reply that
    says the request was cancelled.
-7. When the terminal confirms the cancellation, send `!start second`. Lock your
-   phone, then press Return in the terminal. Expect one reply with a synthetic
-   link.
+7. When the terminal confirms the cancellation, send `!start second`. Close
+   Discord on every other device, because an open app can hold back phone
+   notifications. Lock your phone, then press Return in the terminal. Expect one
+   reply with a synthetic link.
 8. Say whether the locked phone showed a notification for that reply. Expect
    `PASS` and the `discord` setting for `live.json`.
 
@@ -107,7 +108,8 @@ them, so keep secrets out of prompts.
 - **Denied access.** After a refused token, lost permission or deleted channel the
   core logs `Discord control is off` with the cause and keeps running without
   Discord. Fix the cause, then restart the core. Discord can return empty lists
-  after Read Message History is revoked. When the result search returns no
+  after Read Message History is revoked. The core then sees no commands and logs
+  nothing until it has a result to send. When the result search returns no
   messages, the core checks read access using its listening marker or the task
   receipt. If both were deleted, it posts a history check without a mention.
 - **Rate limits.** The bot respects [Retry-After](https://docs.discord.com/developers/topics/rate-limits).

@@ -149,7 +149,10 @@ def exercise(folder: Path, owner: str, channel: str, call) -> None:
     else:
         raise SystemExit("No matching commands within five minutes")
     # Discord shows no notification while its app is open, so wait for the owner.
-    input("Lock your phone, then press Return here: ")
+    input(
+        "Close Discord on your other devices and lock your phone, then press Return"
+        " here: "
+    )
     task = engine.claim()
     if not task or task.number != 2 or not task.session_id:
         raise SystemExit("Unexpected task")
