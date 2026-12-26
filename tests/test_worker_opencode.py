@@ -6,10 +6,12 @@ from io import BufferedReader
 from typing import Any, cast
 
 import pytest
+from test_opencode_contract import load_trace
 
 from outpost.adapters.compute.devcontainer import Worker
 from outpost.worker import opencode
 from outpost.worker.opencode import Agent, require_success, server
+from outpost.worker.tools import instructions
 
 SERVE = "server listening on http://127.0.0.1:4096"
 DIGEST = "eba88cd0ad9a9ef3064538972f8fe581f3ddfb979233c37a698df57bd06a15c9"
@@ -249,5 +251,14 @@ def test_requires_tool_success(exit_code: object) -> None:
 
 # FILE-7
 def test_file_instructions() -> None:
-    system = str(opencode.config()["agents"])
-    assert "/inbox" in system and "/outbox" in system and ".ready" in system
+    text = instructions("Fix it.", {})
+    assert text.count("/inbox") == 1 and "/outbox/NAME.ready" in text
+
+
+# WORKER-1
+def test_system_prompt_matches_recording() -> None:
+    # The recorder compares whole requests, but needs Docker and stays outside CI.
+    agents = cast(dict[str, dict[str, str]], opencode.config()["agents"])
+    for call in load_trace()["calls"]:
+        system = call["request"]["messages"][0]["content"]
+        assert system.startswith(agents["build"]["system"] + "\n# Your Model\n")

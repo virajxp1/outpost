@@ -95,6 +95,16 @@ Submit prints `1 QUEUED tester/sample` on stderr. After about 10 seconds it
 prints `1 SUCCEEDED tester/sample https://github.com/tester/sample/pull/8`.
 The link is fake. Cancel then exits 1 because the task has ended.
 
+Exchange [files](docs/spec/files.md) with a task. Send while it is queued or
+running, and fetch after it reports a file. No part of a local path may be a
+symbolic link, so on macOS use `/private/tmp` instead of `/tmp`.
+
+```sh
+uv run --locked outpost send 1 input.bin --core "$core" --token-file "$token"
+uv run --locked outpost files 1 --core "$core" --token-file "$token"
+uv run --locked outpost fetch 1 output.bin result.bin --core "$core" --token-file "$token"
+```
+
 | Option | Meaning |
 | --- | --- |
 | `--core` | Address of the core on this computer, as `http://127.0.0.1:PORT` |

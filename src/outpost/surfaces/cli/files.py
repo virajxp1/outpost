@@ -46,7 +46,7 @@ def read(path: Path) -> bytes:
                 return data
     except OSError:
         raise ServiceError(
-            "Cannot read file. Use a regular file without links."
+            "Cannot read file. Use a regular file and a path without links."
         ) from None
 
 
@@ -100,5 +100,5 @@ def save(path: Path, data: bytes) -> None:
         raise ServiceError("Destination already exists.") from None
     except OSError:
         raise ServiceError(
-            "Cannot save file. Use a writable directory without links."
+            "Cannot save file. Use a writable directory and a path without links."
         ) from None

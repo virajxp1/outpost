@@ -57,12 +57,7 @@ def config(sources: Sequence[str] = (repository.FIXTURE_SOURCE,)) -> dict[str, o
         "snapshots": False,
         "formatter": False,
         "lsp": False,
-        "agents": {
-            "build": {
-                "system": "Perform the requested edit and test. "
-                + repository.FILE_INSTRUCTIONS
-            }
-        },
+        "agents": {"build": {"system": "Perform the requested edit and test."}},
         "permissions": [
             {"action": "*", "resource": "*", "effect": "deny"},
             *(
