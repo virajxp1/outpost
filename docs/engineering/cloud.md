@@ -34,18 +34,29 @@ and [network pricing](https://cloud.google.com/vpc/network-pricing).
      --plan --project YOUR_NEW_PROJECT_ID
    ```
 
-2. Approve the cost by running with `--live`. Allow about 90 minutes and keep
-   the computer awake. On macOS, put `caffeinate -i` before the command:
+2. Create the project, link billing and wait until Google has settled both.
+   This takes a few minutes and creates nothing billable:
 
    ```sh
    uv run --locked --extra core python scripts/check_cloud.py \
-     --live --project YOUR_NEW_PROJECT_ID --create-project \
-     --skip-tailnet --delete-project
+     --prepare --project YOUR_NEW_PROJECT_ID
    ```
 
-3. Expect a last line that starts with `PASS cloud canary`. Google keeps a
-   deleted project for 30 days, so the next run needs another ID. Without
-   `--delete-project` the empty project stays and can be used again.
+   Continue only if the last line starts with `PASS project`.
+
+3. Approve the cost by running with `--live`. It repeats the check and stops if
+   the project is not new, billed and empty. Allow about 90 minutes and keep the
+   computer awake. On macOS, put `caffeinate -i` before the command:
+
+   ```sh
+   uv run --locked --extra core python scripts/check_cloud.py \
+     --live --project YOUR_NEW_PROJECT_ID --skip-tailnet \
+     --delete-project
+   ```
+
+4. Expect a last line that starts with `PASS cloud canary`. Each run needs a new
+   project ID, even after a failure. Never restore a deleted project, because
+   its old resources come back with it.
 
 `--skip-tailnet` leaves the Tailscale route unproven, and the last line says so.
 To include it, enable HTTPS certificates in your tailnet, connect this computer
@@ -53,9 +64,9 @@ and create a one-time, ephemeral auth key. Save the key in a private file and
 replace `--skip-tailnet` with
 `--tailnet-key-file FILE --owner-login YOUR_TAILNET_LOGIN`.
 
-With several open billing accounts, add `--billing-account`. A new project can
+With several open billing accounts, add `--billing-account` to `--prepare`. A new project can
 lack quota for T2A CPUs. The script then stops before it creates a VM and names
-the region to request quota in. If a zone has no free capacity, run again with
+the region to request quota in. Then run `--live`. If a zone has no free capacity, run again with
 `--zone us-central1-b` or `--zone us-central1-f`. After a failure, the script
 prints the last console lines of each VM before it deletes them. The scenarios
 use one connection, so losing the network for over a minute ends the run.

@@ -1,7 +1,8 @@
 """Owner-run check: prove isolation and restart recovery on real VMs.
 
 --plan      Print resources, limits and cost. Contacts nothing.
---live      Set up the project, run the canary, then remove everything.
+--prepare   Create a new project, link billing and check it. Costs nothing.
+--live      Check that project again, run the canary, then remove everything.
 --teardown  Remove everything a stopped run left. Safe to repeat.
 
 It uses your own gcloud login and creates billable resources only with --live.
@@ -50,6 +51,7 @@ from outpost.kernel.retry import persist
 ROOT = Path(__file__).resolve().parents[1]
 CORE, BUILDER, DATA = "outpost-core", "outpost-builder", "outpost-core-data"
 ACCOUNT, ROLE = "outpost-core", "outpostCore"
+USED = "Outpost canary used"  # A project's name survives deletion and restoration.
 LOCK_NETWORK = "outpost-canary-lock"
 TUNNEL = "roles/iap.tunnelResourceAccessor"
 ZONES = ("us-central1-a", "us-central1-b", "us-central1-f")  # Those with T2A.
@@ -73,7 +75,10 @@ PERMISSIONS = (
     "compute.subnetworks.use",
     "compute.zoneOperations.get",
 )
-_EMAIL = re.compile(r"[^\s'\"<>\[\]:]+@[^\s'\"<>\[\]]+")
+# An email address or a billing account ID.
+_ACCOUNT = re.compile(
+    r"[^\s'\"<>\[\]:]+@[^\s'\"<>\[\]]+|\b[0-9A-F]{6}(?:-[0-9A-F]{6}){2}\b"
+)
 
 
 class CloudError(ComputeError):
@@ -126,7 +131,7 @@ class Gcloud:
             raise CloudError(f"gcloud {' '.join(args[:3])} timed out") from None
         if done.returncode:
             lines = [line for line in done.stderr.splitlines() if line.strip()]
-            reason = _EMAIL.sub("<account>", " ".join(lines[-3:]))[:400]
+            reason = _ACCOUNT.sub("<account>", " ".join(lines[-3:]))[:400]
             raise CloudError(f"gcloud {' '.join(args[:3])} failed: {reason}")
         return done.stdout
 
@@ -310,15 +315,6 @@ class Site:
                 KIND["network"].delete(self.cloud, lock)
             self.has_lock = False
 
-    def leftovers(self):
-        """VMs and disks belong to one run. The rest of the setup can be reused."""
-        return [
-            f"{kind.name} {kind.key(row)}"
-            for kind in (KIND["instance"], KIND["disk"])
-            for row in kind.rows(self.cloud)
-            if self.owned(row)
-        ]
-
     def find(self, name, key):
         """Return our own resource, or None. Refuse a foreign one with its name."""
         kind = KIND[name]
@@ -331,34 +327,61 @@ class Site:
 
     # Setup
 
-    def project(self, *, create, billing):
+    def create(self, billing):
+        """Make the project and wait until it is ready to launch in."""
         cloud, project = self.cloud, self.plan.project
-        known = self._project()
-        if known is None:
-            if not create:
-                raise CloudError(
-                    f"Project {project} is not visible. Add --create-project"
-                )
-            billing = billing or self._only_billing_account()
-            self.creating = True
-            cloud(
-                *("projects", "create", project, f"--name={project}"),
-                f"--labels={self.mark},outpost-create-attempt={self.run}",
-                scoped=False,
-            )
-            self.made = True
-            print(f"Created project {project}", flush=True)
-        elif not self.owned(known):
+        if self._project() is not None:
+            raise CloudError(f"Project {project} already exists. Choose a new ID")
+        billing = billing or self._only_billing_account()
+        self.creating = True
+        cloud(
+            *("projects", "create", project, f"--name={project}"),
+            f"--labels={self.mark},outpost-create-attempt={self.run}",
+            scoped=False,
+        )
+        self.made = True
+        print(f"Created project {project}", flush=True)
+        link = ("billing", "projects", "link", project, f"--billing-account={billing}")
+        cloud.retry(lambda: cloud(*link, scoped=False))
+        apis = [f"{name}.googleapis.com" for name in SERVICES]
+        cloud.retry(lambda: cloud("services", "enable", *apis))
+        # A new project refuses or forgets things at first. One good reply can be luck.
+        for _ in range(3):
+            cloud.retry(self.ready, 300)
+            cloud.pause(10)
+
+    def ready(self):
+        """Change nothing. Refuse any project but a new, billed and empty one."""
+        project = self.plan.project
+        row = self._project()
+        if row is None:
+            raise CloudError(f"Project {project} is not visible. Run --prepare first")
+        if not self.owned(row):
             raise CloudError(
                 f"Project {project} lacks the label {self.mark}. This check only uses "
                 "a project that it created"
             )
-        self.billing(billing)
-        apis = [f"{name}.googleapis.com" for name in SERVICES]
-        cloud.retry(lambda: cloud("services", "enable", *apis))
-        # A new project can refuse its first calls for a minute.
-        cloud.retry(lambda: cloud("compute", "networks", "list"), 300)
-        cloud.retry(lambda: cloud("iam", "roles", "list"), 300)
+        if row["name"] == USED:
+            raise CloudError(f"Project {project} was used before. Prepare a new one")
+        state = self.cloud.read(
+            "billing", "projects", "describe", project, scoped=False
+        )
+        if not state.get("billingEnabled"):
+            raise CloudError(f"Billing is not active for {project}")
+        if self.pending():
+            raise CloudError(f"Google is still changing {project}")
+        inventory = not_default(self.inventory())
+        if found := [f"{kind} {n}" for kind in inventory for n in inventory[kind]]:
+            raise CloudError(
+                f"Project {project} is not empty: {', '.join(sorted(found))}. Another "
+                "run may be active. If none is, use --teardown, then prepare a new one"
+            )
+        return inventory
+
+    def use_up(self):
+        """Mark the project, so that it cannot be launched in again."""
+        project = self.plan.project
+        self.cloud("projects", "update", project, f"--name={USED}", scoped=False)
 
     def _project(self):
         rows = self.cloud.read(
@@ -407,22 +430,6 @@ class Site:
             raise CloudError(f"Project {self.plan.project} is not Outpost's")
         return row.get("lifecycleState") == "DELETE_REQUESTED"
 
-    def billing(self, account):
-        project = self.plan.project
-        state = self.cloud.retry(
-            lambda: self.cloud.read(
-                "billing", "projects", "describe", project, scoped=False
-            )
-        )
-        if state.get("billingEnabled"):
-            return
-        account = account or self._only_billing_account()
-        self.cloud(
-            *("billing", "projects", "link", project),
-            f"--billing-account={account}",
-            scoped=False,
-        )
-
     def _only_billing_account(self):
         found = self.cloud.read(
             "billing", "accounts", "list", "--filter=open=true", scoped=False
@@ -440,7 +447,7 @@ class Site:
         if free < CAPS.alive:
             raise CloudError(
                 f"The project needs {CAPS.alive} free T2A CPUs in {self.plan.region} "
-                f"and has {free:.0f}. Request more quota in the console"
+                f"and has {free:.0f}. Request more quota for it in the console"
             )
 
     def network(self):
@@ -743,7 +750,7 @@ class Site:
                     f"--zone={_base(row['zone'])}",
                     timeout=60,
                 )
-                print(_EMAIL.sub("<account>", console_tail(name, text)))
+                print(_ACCOUNT.sub("<account>", console_tail(name, text)))
             except CloudError as error:
                 print(f"No console output for {name}: {error}")
 
@@ -1069,30 +1076,36 @@ def show_plan(site, out=print):
         out(f"  {sum(cost.dollars for cost in costs):6.2f}  Total")
 
 
+def prepare(site, billing):
+    """Make a project to launch in. Remove it again if it does not become ready."""
+    try:
+        site.create(billing)
+    except BaseException:
+        with uninterrupted():
+            site.abandon_project()
+        raise
+    site.cloud.retry(site.quota)  # Keep the project, so that quota can be requested.
+
+
 def live(site, args, shell, packed, notify=print):
     """Set up, run and always clean up. Return only if every check passed."""
     commit, archive = packed
+    before = site.ready()  # A refusal leaves the project as it was.
+    site.quota()
     try:
-        site.project(create=args.create_project, billing=args.billing_account)
-        if left := site.leftovers():
-            raise InUse(f"{', '.join(left)} left from another run. Use --teardown")
-        before = not_default(site.inventory())
         site.acquire()
-    except InUse:  # The project may belong to a competing run. Leave it alone.
+    except InUse:  # The project belongs to a competing run. Leave it alone.
         raise
     except BaseException:
         with uninterrupted():
-            if args.delete_project:
-                site.abandon_project()
-            if not site.gone:
-                try:
-                    site.withdraw()
-                except CloudError as error:
-                    notify(f"{error}. Run --teardown for {site.plan.project}")
+            try:
+                site.withdraw()
+            except CloudError as error:
+                notify(f"{error}. Run --teardown for {site.plan.project}")
         raise
     failure = None
     try:
-        site.quota()
+        site.use_up()
         notify("Creating the network and the core's identity")
         site.network()
         site.check_rules()
@@ -1192,7 +1205,7 @@ def _interrupt(number, frame):
 
 def explain(error):
     if isinstance(error, (ComputeError, AssertionError, Interrupted, CloudDenied)):
-        return _EMAIL.sub("<account>", str(error)) or type(error).__name__
+        return _ACCOUNT.sub("<account>", str(error)) or type(error).__name__
     return type(error).__name__
 
 
@@ -1200,13 +1213,13 @@ def options(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan", action="store_true", help="print cost and resources")
+    mode.add_argument("--prepare", action="store_true", help="make a new project")
     mode.add_argument("--live", action="store_true", help="approve billable resources")
     mode.add_argument("--teardown", action="store_true", help="remove what is left")
     parser.add_argument("--project", required=True, help="dedicated project ID")
     parser.add_argument(
         *("--zone",), choices=ZONES, default=ZONES[0], help="if one has no capacity"
     )
-    parser.add_argument("--create-project", action="store_true")
     parser.add_argument("--billing-account", help="needed if you have several")
     parser.add_argument(
         "--delete-project", action="store_true", help="shut the project down at the end"
@@ -1241,6 +1254,10 @@ def main(argv=None):
             return
         for number in SIGNALS:
             signal.signal(number, _interrupt)
+        if args.prepare:
+            prepare(site, args.billing_account)
+            print(f"PASS project {args.project} is new, billed, empty and has quota")
+            return
         if args.teardown:
             if site.shut_down():
                 print(f"PASS project {args.project} is already shut down")
