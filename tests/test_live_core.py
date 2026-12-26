@@ -622,3 +622,108 @@ def test_file_limits(folder: Path) -> None:
         path.write_text(json.dumps(settings | {"files": bad}))
         with pytest.raises(ValidationError):
             live.load(folder)
+
+
+BOT_TOKEN = "synthetic-bot-token." + "x" * 40
+
+
+def enable_discord(folder: Path, **change: object) -> None:
+    path = folder / "live.json"
+    settings = json.loads(path.read_text())
+    control = {"owner": "11", "channel": "22", "budget_cents": 15}
+    path.write_text(json.dumps(settings | {"discord": control | change}))
+    token = folder / "discord-token"
+    token.touch(mode=0o600)
+    token.write_text(BOT_TOKEN + "\n")
+
+
+# LIVE-6
+def test_discord_setting_starts_control(folder: Path, remote: GitHub) -> None:
+    enable_discord(folder)
+    stop, tokens = Event(), list[str]()
+
+    def connect(token: str) -> Any:
+        tokens.append(token)
+
+        def call(method: str, path: str, body: dict[str, object]) -> object:
+            assert "15 cents" in str(body)
+            stop.set()
+            raise OSError("offline")
+
+        return call
+
+    with rehearsal(remote), patch("outpost.service.transport", connect):
+        live.run(folder.resolve(), stop, lambda url: None)
+    assert tokens == [BOT_TOKEN]
+
+
+# LIVE-6
+def test_discord_is_off_by_default(folder: Path, remote: GitHub) -> None:
+    (folder / "discord-token").touch(mode=0o644)  # Not read without the setting.
+    stop = Event()
+    with (
+        rehearsal(remote),
+        patch("outpost.service.transport", side_effect=AssertionError),
+    ):
+        live.run(folder.resolve(), stop, lambda url: stop.set())
+
+
+# LIVE-6
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"owner": "my-name"}, "Check live.json: discord.owner"),
+        ({"channel": 22}, "Check live.json: discord.channel"),
+        ({"token": BOT_TOKEN}, "Check live.json: discord.token"),
+        ({"time_limit_seconds": 0}, "Check live.json: discord.time_limit_seconds"),
+        ({"budget_cents": 21}, "discord.budget_cents exceeds daily_cents"),
+    ],
+)
+def test_wrong_discord_setting(
+    folder: Path, remote: GitHub, change: dict[str, object], message: str
+) -> None:
+    enable_discord(folder, **change)
+    refuse(folder, remote, message)
+
+
+# LIVE-6
+@pytest.mark.parametrize("damage", ["missing", "shared", "link", "malformed"])
+def test_unsafe_discord_token(folder: Path, remote: GitHub, damage: str) -> None:
+    enable_discord(folder)
+    token = folder / "discord-token"
+    match damage:
+        case "missing":
+            token.unlink()
+        case "shared":
+            token.chmod(0o640)
+        case "link":
+            token.rename(folder / "elsewhere")
+            token.symlink_to(folder / "elsewhere")
+        case _:
+            token.write_text(BOT_TOKEN + " \n" + BOT_TOKEN)
+    expected = "Missing discord-token" if damage == "missing" else "chmod 600"
+    with rehearsal(remote) as model, patch("signal.signal"):
+        result = CliRunner().invoke(app, ["serve", str(folder), "--live"])
+        assert result.exit_code == 1 and expected in result.stderr
+        assert BOT_TOKEN not in result.output
+    assert not remote.calls and not model.requests
+
+
+# LIVE-6
+def test_discord_keeps_other_checks(folder: Path, remote: GitHub) -> None:
+    enable_discord(folder)
+    damage(folder, "handoff.json")
+    refuse(folder, remote, "over an hour old")
+
+
+# LIVE-4 LIVE-6
+def test_check_leaves_discord_off(folder: Path, remote: GitHub) -> None:
+    """A command from the channel must not add work to the one-task check."""
+    enable_discord(folder)
+    with (
+        rehearsal(remote),
+        patch("outpost.service.transport", side_effect=AssertionError),
+    ):
+        CHECK.main([str(folder), "--live"])
+    engine = TaskEngine(folder / live.QUEUE, create=False)
+    assert engine.last_number() == 1

@@ -84,7 +84,12 @@ def _serve(root, repository, number, accept_limits):
     with ThreadPoolExecutor(1) as pool:
         core = pool.submit(
             lambda: live.run(
-                root, stop, url.set_result, accept_limits=accept_limits, locked=True
+                root,
+                stop,
+                url.set_result,
+                accept_limits=accept_limits,
+                locked=True,
+                commands=False,  # The channel must not add tasks to this check.
             )
         )
         try:
