@@ -11,6 +11,8 @@ public images pinned by the Docker adapter. It shares no cache between runs.
 The scripts remove their own resources and GitHub discards the VM after the
 job, including on cancellation or timeout (15 minutes). Docker failure fails
 the job. See the run summary for the failed command and its last 20 lines.
+A second job runs the same checks after replacing Docker with Ubuntu's
+`docker.io` package, which the cloud image installs.
 
 To reproduce on Arm64 with Docker 28 or newer, pull the
 [images](../../README.md) and run the checks in order. The model and GitHub
