@@ -245,6 +245,7 @@ class Core:
         )
         gateway = Gateway(engine, routes, chat_routes=chat_routes)
 
+        _index_routes(self.owner, engine, key, policy.repository)
         _owner_routes(self.owner, engine, key, approve, access)
 
         file_routes(
@@ -385,6 +386,28 @@ def _access_routes(
             connection=connection,
         )
         return Response(status_code=204)
+
+
+def _index_routes(app: FastAPI, engine: TaskEngine, key: str, repository: str) -> None:
+    @app.get("/tasks")
+    def tasks(
+        request: Request, before: int | None = None, limit: int = 25
+    ) -> dict[str, object]:
+        _owner_only(request, key)
+        if not 1 <= limit <= 100 or (before is not None and not 0 < before < 2**63):
+            raise HTTPException(422)
+        return engine.task_page(before, limit, repository)
+
+    @app.get("/spend/today")
+    def today(request: Request) -> dict[str, object]:
+        _owner_only(request, key)
+        day, limit, used = engine.today()
+        return dict(day=day, limit_cents=limit, used_cents=used)
+
+    @app.get("/repositories")
+    def repositories(request: Request) -> dict[str, list[str]]:
+        _owner_only(request, key)
+        return {"repositories": [repository]}
 
 
 def _event_routes(app: FastAPI, engine: TaskEngine, key: str) -> None:
