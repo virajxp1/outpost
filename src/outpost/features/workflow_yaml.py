@@ -1,0 +1,74 @@
+"""Bounded, string-only YAML. Never construct objects or expand references."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+
+import yaml
+from yaml import events as ev
+
+
+@dataclass
+class Node:
+    line: int
+    text: str | None = None
+    fields: dict[str, Node] = field(default_factory=dict)
+    items: list[Node] = field(default_factory=list)
+    mapping: bool = False
+
+
+class Invalid(ValueError):
+    def __init__(self, line: int = 1):
+        self.line = line
+
+
+def _read(events: Iterator[ev.Event], event: ev.Event, depth: int) -> Node:
+    line = event.start_mark.line + 1 if event.start_mark else 1
+    if depth > 40 or not isinstance(event, (ev.ScalarEvent, ev.CollectionStartEvent)):
+        raise Invalid(line)
+    if event.anchor is not None or event.tag is not None:
+        raise Invalid(line)
+    if isinstance(event, ev.ScalarEvent):
+        if "\x00" in event.value:
+            raise Invalid(line)
+        event.value.encode("utf-8")
+        return Node(line, event.value)
+    node = Node(line, mapping=isinstance(event, ev.MappingStartEvent))
+    seen: set[str] = set()
+    while not isinstance(child := next(events), ev.CollectionEndEvent):
+        entry = _read(events, child, depth + 1)
+        if not node.mapping:
+            node.items.append(entry)
+            continue
+        key = entry.text
+        if not key or key == "<<" or key.casefold() in seen:
+            raise Invalid(entry.line)
+        seen.add(key.casefold())
+        node.fields[key] = _read(events, next(events), depth + 1)
+    return node
+
+
+def parse(data: bytes) -> Node:
+    if len(data) > 256 * 1024:
+        raise Invalid()
+    try:
+        source = data.decode("utf-8-sig")
+        if any(c in source for c in "\u0085\u2028\u2029\ufeff"):
+            raise Invalid()
+        events = yaml.parse(source, Loader=yaml.BaseLoader)
+        next(events)
+        start = next(events)
+        if not isinstance(start, ev.DocumentStartEvent) or start.version or start.tags:
+            raise Invalid()
+        root = _read(events, next(events), 1)
+        if not isinstance(next(events), ev.DocumentEndEvent) or not isinstance(
+            next(events), ev.StreamEndEvent
+        ):
+            raise Invalid()
+        return root
+    except yaml.MarkedYAMLError as error:
+        mark = error.problem_mark
+        raise Invalid(mark.line + 1 if mark else 1) from None
+    except (yaml.YAMLError, UnicodeError, StopIteration, OverflowError, RecursionError):
+        raise Invalid() from None

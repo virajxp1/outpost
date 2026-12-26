@@ -1,0 +1,162 @@
+import pytest
+
+from outpost.features.workflows import check_workflows
+
+FILE = ".github/workflows/build.yml"
+OTHER = ".github/workflows/other.yaml"
+END = ".github/workflows/end.yml"
+
+
+def workflow(event: str = "push", job: str = "runs-on: ubuntu-latest") -> bytes:
+    return (
+        f"on: {event}\npermissions: {{contents: read}}\njobs:\n  build:\n    {job}\n"
+    ).encode()
+
+
+# FLOW-1
+@pytest.mark.parametrize(
+    "event",
+    [
+        "push",
+        "[issues, pull_request]",
+        "{push: {branches: ['outpost/1']}}",
+        "{push: {branches: ['feat/**']}}",
+        "{push: {branches-ignore: [main]}}",
+        "{pull_request: {branches: [main], paths: [docs]}}",
+        "workflow_dispatch",
+        "release",
+        "repository_dispatch",
+    ],
+)
+def test_events(event: str) -> None:
+    result = check_workflows({FILE: workflow(event)})
+    assert result.jobs == ((FILE, "build"),)
+    assert not result.problems
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "[schedule, issues, workflow_call]",
+        "{push: {branches: [main, stable]}}",
+        "{push: {tags: ['v*']}}",
+    ],
+)
+def test_excluded(event: str) -> None:
+    result = check_workflows({FILE: workflow(event, "runs-on: self-hosted")})
+    assert not result.jobs and not result.problems
+
+
+# FLOW-2
+def test_reasons() -> None:
+    result = check_workflows(
+        {
+            FILE: workflow(
+                "pull_request_target",
+                "runs-on: self-hosted\n    permissions: write-all\n"
+                "    environment: prod"
+                "\n    if: false\n    env: {X: \"${{ secrets['PRIVATE_VALUE'] }}\"}",
+            )
+        }
+    )
+    assert {p.rule for p in result.problems} == {
+        "trigger",
+        "runner",
+        "permissions",
+        "environment",
+        "secret",
+    }
+    assert all(
+        p.file == FILE and p.job == "build" and p.line and p.fix
+        for p in result.problems
+    )
+    assert "PRIVATE_VALUE" not in repr(result)
+
+
+@pytest.mark.parametrize(
+    ("field", "rule"),
+    [
+        ("runs-on: [ubuntu-latest]", "runner"),
+        ("runs-on: ${{ matrix.os }}", "runner"),
+        ("runs-on: ${{ inputs.os }}", "runner"),
+        ("runs-on: custom", "runner"),
+        ("permissions: read-all", "permissions"),
+        ("permissions: {id-token: write}", "permissions"),
+        ("secrets: inherit", "secret"),
+        ("if: toJSON(SeCrEtS)", "secret"),
+        ("uses: org/repo/.github/workflows/a.yml@main", "call"),
+        ("uses: ./.github/workflows/missing.yml", "call"),
+    ],
+)
+def test_policy(field: str, rule: str) -> None:
+    assert rule in {
+        p.rule for p in check_workflows({FILE: workflow(job=field)}).problems
+    }
+
+
+def test_defaults() -> None:
+    data = workflow(job="runs-on: ubuntu-latest\n    if: secrets.GITHUB_TOKEN")
+    assert not check_workflows({FILE: data}).problems
+    missing = data.replace(b"permissions: {contents: read}\n", b"")
+    assert check_workflows({FILE: missing}).problems
+    for event in ("workflow_run", "future_event"):
+        assert check_workflows({FILE: workflow(event)}).problems
+
+
+# FLOW-3
+def test_calls() -> None:
+    files = {
+        FILE: workflow("push", f"uses: ./{OTHER}"),
+        OTHER: workflow("workflow_call", f"uses: ./{END}"),
+        END: workflow("workflow_call", "runs-on: self-hosted"),
+    }
+    result = check_workflows(files)
+    assert len(result.jobs) == 3
+    assert [(p.file, p.rule) for p in result.problems] == [(END, "runner")]
+    files[END] = workflow("workflow_call")
+    assert not check_workflows(files).problems
+    files[END] = workflow("workflow_call", f"uses: ./{OTHER}")
+    assert check_workflows(files).problems
+
+
+# FLOW-4
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"on: [",
+        b"\xff",
+        b"true: push\njobs: {}",
+        workflow() + b"on: issues",
+        workflow() + b"ON: issues",
+        workflow() + b"env: &a {X: x}\nname: *a",
+        workflow() + b"name: &a hello",
+        workflow() + b"name: !custom value",
+        workflow() + b"name: " + b"[" * 1000 + b"]" * 1000,
+        workflow() + b"#" * 300000,
+        workflow() + b"---\non: issues",
+        workflow() + b"env: {a: x, a: y}",
+    ],
+)
+def test_invalid(data: bytes) -> None:
+    assert check_workflows({FILE: data}).problems
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        b'name: "\\UFFFFFFFF"',
+        b'name: "\\uD800"',
+        b'name: "\\x00"',
+    ],
+)
+def test_bad_escape(suffix: bytes) -> None:
+    assert check_workflows({FILE: workflow() + suffix}).problems
+
+
+def test_limits() -> None:
+    assert check_workflows({str(i): workflow() for i in range(101)}).problems
+    many = b"on: push\njobs:\n" + b"".join(
+        f"  j{i}: {{runs-on: ubuntu-latest, permissions: {{}}}}\n".encode()
+        for i in range(501)
+    )
+    assert check_workflows({FILE: many}).problems

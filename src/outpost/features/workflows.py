@@ -1,0 +1,241 @@
+"""Offline Actions policy for one complete public repository snapshot."""
+
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+
+from outpost.features.workflow_yaml import Invalid, Node, parse
+
+_RUNNERS = {
+    "ubuntu-latest",
+    "ubuntu-22.04",
+    "ubuntu-24.04",
+    "windows-latest",
+    "windows-2022",
+    "windows-2025",
+    "macos-latest",
+    "macos-15",
+    "macos-26",
+}
+_EXCLUDED = {"issues", "schedule", "workflow_call"}
+_CHECKED = {
+    "push",
+    "pull_request",
+    "workflow_dispatch",
+    "repository_dispatch",
+    "release",
+}
+_ROOT = {
+    "on",
+    "jobs",
+    "permissions",
+    "env",
+    "name",
+    "run-name",
+    "defaults",
+    "concurrency",
+}
+_JOB = {
+    "name",
+    "permissions",
+    "needs",
+    "if",
+    "runs-on",
+    "environment",
+    "concurrency",
+    "outputs",
+    "env",
+    "defaults",
+    "steps",
+    "timeout-minutes",
+    "strategy",
+    "continue-on-error",
+    "container",
+    "services",
+    "uses",
+    "with",
+    "secrets",
+}
+_FIX = {
+    "yaml": "Use one simple UTF-8 YAML mapping under 256 KiB and 40 levels. "
+    "Remove tags, anchors, aliases and duplicate keys.",
+    "shape": "Use standard lowercase workflow and job fields with literal job IDs.",
+    "trigger": "Remove the privileged or unsupported event or correct its filters.",
+    "permissions": "Set permissions to {} or give only contents read access.",
+    "secret": "Remove secret references and forwarding. Use only secrets.GITHUB_TOKEN.",
+    "environment": "Remove the job environment.",
+    "runner": "Set runs-on to a standard hosted label such as ubuntu-latest.",
+    "call": "Call a local workflow with workflow_call and remove cycles.",
+    "limit": "Reduce the snapshot to 100 workflows, 2 MiB total, "
+    "500 jobs and 100 shared findings per file.",
+}
+
+
+@dataclass(frozen=True)
+class Problem:
+    file: str
+    job: str | None
+    line: int
+    rule: str
+    fix: str
+
+
+@dataclass(frozen=True)
+class Report:
+    jobs: tuple[tuple[str, str], ...]
+    problems: tuple[Problem, ...]
+
+
+def _excluded_push(config: Node) -> bool:
+    fields = config.fields
+    if fields.keys() - {"branches", "tags", "tags-ignore", "paths", "paths-ignore"}:
+        return False
+    if "branches" in fields:
+        branches = fields["branches"].items
+        return bool(branches) and all(
+            b.text
+            and re.fullmatch(r"[a-zA-Z0-9_./-]+", b.text)
+            and not b.text.startswith("outpost/")
+            for b in branches
+        )
+    return any(fields[k].items for k in ("tags", "tags-ignore") if k in fields)
+
+
+def _events(root: Node) -> dict[str, Node]:
+    on = root.fields.get("on", Node(root.line))
+    if on.fields:
+        return on.fields
+    return {item.text or "": item for item in on.items or [on]}
+
+
+def _secret_lines(node: Node) -> Iterator[int]:
+    # Include implicit expressions (if), context dumps, indexes and mapping keys.
+    for value in (node.text or "", *node.fields):
+        if "secrets" in re.sub(r"secrets\.GITHUB_TOKEN(?![\w-])", "", value).lower():
+            yield node.line
+    for child in (*node.fields.values(), *node.items):
+        yield from _secret_lines(child)
+
+
+def _permissions(node: Node) -> bool:
+    return node.mapping and all(
+        key == "contents" and value.text in ("read", "none")
+        for key, value in node.fields.items()
+    )
+
+
+def _rules(root: Node, job: Node) -> Iterator[tuple[str, int]]:
+    fields = job.fields
+    if not fields or fields.keys() - _JOB:
+        yield "shape", job.line
+    permissions = fields.get("permissions", root.fields.get("permissions"))
+    if permissions is None or not _permissions(permissions):
+        yield "permissions", permissions.line if permissions else job.line
+    for line in _secret_lines(job):
+        yield "secret", line
+    if "environment" in fields:
+        yield "environment", fields["environment"].line
+    if "uses" not in fields or "runs-on" in fields or "steps" in fields:
+        runner = fields.get("runs-on")
+        if not runner or runner.text not in _RUNNERS:
+            yield "runner", runner.line if runner else job.line
+
+
+def _triggers(root: Node) -> Iterator[tuple[str, int]]:
+    if root.fields.keys() - _ROOT:
+        yield "shape", root.line
+    for name, config in _events(root).items():
+        if name not in _EXCLUDED | _CHECKED:
+            yield "trigger", config.line
+    for key, value in root.fields.items():
+        if key != "jobs":
+            for line in _secret_lines(value):
+                yield "secret", line
+
+
+def _parse_files(
+    files: Mapping[str, bytes], problems: list[Problem]
+) -> dict[str, Node]:
+    roots: dict[str, Node] = {}
+    for path, data in sorted(files.items()):
+        try:
+            root = parse(data)
+            if not root.fields.get("jobs", Node(1)).fields:
+                raise Invalid(root.line)
+            if len(root.fields["jobs"].fields) > 500:
+                problems.append(Problem(path, None, 1, "limit", _FIX["limit"]))
+                continue
+            roots[path] = root
+        except Invalid as error:
+            problems.append(Problem(path, None, error.line, "yaml", _FIX["yaml"]))
+
+    return roots
+
+
+def _shared(root: Node) -> list[tuple[str, int]]:
+    shared = list(_triggers(root))
+    return shared if len(shared) <= 100 else [("limit", 1)]
+
+
+def _target(call: Node, roots: dict[str, Node], active: set[str]) -> str | None:
+    target = (call.text or "").removeprefix("./")
+    if (
+        not re.fullmatch(r"\./\.github/workflows/[\w.-]+\.ya?ml", call.text or "")
+        or target not in roots
+        or target in active
+        or "workflow_call" not in _events(roots[target])
+    ):
+        return None
+    return target
+
+
+def check_workflows(files: Mapping[str, bytes]) -> Report:
+    """Supply repo-relative paths and committed bytes. Any problem blocks."""
+    jobs: list[tuple[str, str]] = []
+    problems: list[Problem] = []
+    if len(files) > 100 or sum(map(len, files.values())) > 2 * 1024 * 1024:
+        return Report(
+            (), (Problem(".github/workflows", None, 1, "limit", _FIX["limit"]),)
+        )
+    roots = _parse_files(files, problems)
+    return _inspect(roots, jobs, problems)
+
+
+def _inspect(
+    roots: dict[str, Node], jobs: list[tuple[str, str]], problems: list[Problem]
+) -> Report:
+    visited: set[str] = set()
+    active: set[str] = set()
+
+    def visit(path: str) -> None:
+        if path in visited:
+            return
+        visited.add(path)
+        active.add(path)
+        root = roots[path]
+        shared = _shared(root)
+
+        for name, job in root.fields["jobs"].fields.items():
+            valid = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name))
+            label = name if valid else "<invalid>"
+            jobs.append((path, label))
+            reasons = list(_rules(root, job))
+            if not valid:
+                reasons.append(("shape", job.line))
+            if call := job.fields.get("uses"):
+                target = _target(call, roots, active)
+                if target is None:
+                    reasons.append(("call", call.line))
+                else:
+                    visit(target)
+            for rule, line in shared + reasons:
+                problems.append(Problem(path, label, line, rule, _FIX[rule]))
+        active.remove(path)
+
+    for path, root in roots.items():
+        if any(
+            name not in _EXCLUDED and not (name == "push" and _excluded_push(config))
+            for name, config in _events(root).items()
+        ):
+            visit(path)
+    return Report(tuple(jobs), tuple(problems))
