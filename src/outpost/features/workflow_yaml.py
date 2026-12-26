@@ -45,7 +45,9 @@ def _read(events: Iterator[ev.Event], event: ev.Event, depth: int) -> Node:
         if not key or key == "<<" or key.casefold() in seen:
             raise Invalid(entry.line)
         seen.add(key.casefold())
-        node.fields[key] = _read(events, next(events), depth + 1)
+        value = _read(events, next(events), depth + 1)
+        value.line = entry.line  # Point at the field, not its first child.
+        node.fields[key] = value
     return node
 
 

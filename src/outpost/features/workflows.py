@@ -72,10 +72,10 @@ _JOB = {
 _FIX = {
     "yaml": "Use one simple UTF-8 YAML mapping under 256 KiB and 40 levels. "
     "Remove tags, anchors, aliases and duplicate keys.",
-    "path": "Keep only .yml and .yaml files with printable names directly in "
-    ".github/workflows.",
-    "shape": "Use literal job IDs and remove empty jobs and unsupported or "
-    "miscased fields.",
+    "path": "Keep only .yml and .yaml files with printable names under 250 "
+    "characters directly in .github/workflows.",
+    "shape": "Define at least one job, use literal job IDs up to 100 characters "
+    "and remove empty jobs and unsupported or miscased fields.",
     "trigger": "Remove the privileged or unsupported event or correct its filters.",
     "permissions": "Set permissions to {} or give only contents read access.",
     "secret": "Remove secret references and forwarding. Use only secrets.GITHUB_TOKEN.",
@@ -111,7 +111,8 @@ def _excluded_push(config: Node) -> bool:
         return bool(branches) and all(
             b.text
             and re.fullmatch(r"[a-zA-Z0-9_./-]+", b.text)
-            and not b.text.startswith(("outpost/", "refs/"))
+            and not b.text.startswith("refs/")
+            and "outpost/" not in b.text.lower()
             for b in branches
         )
     return any(fields[k].items for k in ("tags", "tags-ignore") if k in fields)
@@ -126,18 +127,21 @@ def _events(root: Node) -> dict[str, Node]:
 
 def _secret_lines(node: Node) -> Iterator[int]:
     # Include implicit expressions (if), context dumps, indexes and mapping keys.
-    for value in (node.text or "", *node.fields):
-        if "secrets" in re.sub(r"secrets\.GITHUB_TOKEN(?![\w-])", "", value).lower():
-            yield node.line
+    texts = [(node.text or "", node.line)]
+    texts += [(key, value.line) for key, value in node.fields.items()]
+    for text, line in texts:
+        if "secrets" in re.sub(r"secrets\.GITHUB_TOKEN(?![\w-])", "", text).lower():
+            yield line
     for child in (*node.fields.values(), *node.items):
         yield from _secret_lines(child)
 
 
-def _permissions(node: Node) -> bool:
-    return node.mapping and all(
-        key == "contents" and value.text in ("read", "none")
-        for key, value in node.fields.items()
-    )
+def _permission_lines(node: Node) -> Iterator[int]:
+    if not node.mapping:
+        yield node.line
+    for key, value in node.fields.items():
+        if key != "contents" or value.text not in ("read", "none"):
+            yield value.line
 
 
 def _rules(root: Node, job: Node) -> Iterator[tuple[str, int]]:
@@ -148,8 +152,8 @@ def _rules(root: Node, job: Node) -> Iterator[tuple[str, int]]:
         if key not in _JOB:
             yield "shape", value.line
     permissions = fields.get("permissions", root.fields.get("permissions"))
-    if permissions is None or not _permissions(permissions):
-        yield "permissions", permissions.line if permissions else job.line
+    for line in _permission_lines(permissions) if permissions else [job.line]:
+        yield "permissions", line
     for line in _secret_lines(job):
         yield "secret", line
     if "environment" in fields:
@@ -180,15 +184,17 @@ def _parse_files(
     for path, data in sorted(files.items()):
         # A path is untrusted text, so never repeat an unprintable one.
         if not path.isprintable() or not re.fullmatch(
-            r"\.github/workflows/[^/]+\.ya?ml", path
+            r"\.github/workflows/[^/]{1,250}\.ya?ml", path
         ):
             problems.append(Problem(".github/workflows", None, 1, "path", _FIX["path"]))
             continue
         try:
             root = parse(data)
-            if not root.fields.get("jobs", Node(1)).fields:
-                raise Invalid(root.line)
-            if len(root.fields["jobs"].fields) > 500:
+            jobs = root.fields.get("jobs", root)
+            if jobs is root or not jobs.fields:
+                problems.append(Problem(path, None, jobs.line, "shape", _FIX["shape"]))
+                continue
+            if len(jobs.fields) > 500:
                 problems.append(Problem(path, None, 1, "limit", _FIX["limit"]))
                 continue
             roots[path] = root
@@ -244,7 +250,7 @@ def _inspect(
         shared = _shared(root)
 
         for name, job in root.fields["jobs"].fields.items():
-            valid = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", name))
+            valid = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,99}", name))
             label = name if valid else "<invalid>"
             jobs.append((path, label))
             reasons = list(_rules(root, job))

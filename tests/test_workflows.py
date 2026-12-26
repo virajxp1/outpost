@@ -23,6 +23,10 @@ def workflow(event: str = "push", job: str = "runs-on: ubuntu-latest") -> bytes:
         "{push: {branches: ['feat/**']}}",
         "{push: {branches-ignore: [main]}}",
         "{push: {branches: [refs/heads/outpost/1]}}",
+        "{push: {branches: [refs/heads/main]}}",
+        "{push: {branches: [heads/outpost/1]}}",
+        "{push: {branches: [/outpost/1]}}",
+        "{push: {branches: [Outpost/1]}}",
         "{push: {branches: [main, '*']}}",
         "{push: {branches: main}}",
         "{push: {branches: [], tags: [v1]}}",
@@ -135,6 +139,46 @@ def test_workflow_secrets(extra: str) -> None:
     ]
 
 
+def test_lines() -> None:
+    result = check_workflows(
+        {
+            FILE: b"""on: push
+jobs:
+  build:
+    name: q
+    runs-on:
+      group: big
+    environment:
+      name: prod
+    permissions:
+      contents: read
+      issues: write
+      actions: write
+    env:
+      A: b
+      C: >-
+        text
+        ${{ secrets.X }}
+    secrets: inherit
+"""
+        }
+    )
+    assert sorted((p.line, p.rule) for p in result.problems) == [
+        (5, "runner"),
+        (7, "environment"),
+        (11, "permissions"),
+        (12, "permissions"),
+        (15, "secret"),
+        (18, "secret"),
+    ]
+
+
+@pytest.mark.parametrize("jobs", [b"", b"jobs:\n", b"jobs: {}\n", b"jobs: [a]\n"])
+def test_no_jobs(jobs: bytes) -> None:
+    result = check_workflows({FILE: b"on: push\npermissions: {}\n" + jobs})
+    assert [(p.job, p.rule) for p in result.problems] == [(None, "shape")]
+
+
 def test_unknown_fields() -> None:
     data = workflow(job="runs-on: ubuntu-latest\n    snapshot: x") + b"future: x"
     result = check_workflows({FILE: data})
@@ -226,6 +270,7 @@ def test_long_directive() -> None:
         ".github/workflows/README.md",
         ".github/workflows/nested/build.yml",
         ".github/workflows/a\nb.yml",
+        f".github/workflows/{'a' * 252}.yml",
         ".github/workflows/a\u202eb.yml",
     ],
 )
@@ -252,3 +297,13 @@ def test_problem_limit() -> None:
     assert len(result.jobs) == 500
     assert len(result.problems) == 1001
     assert result.problems[-1].rule == "limit"
+
+
+def test_job_names() -> None:
+    long, bad = "J" * 101, "a b"
+    data = f"on: push\npermissions: {{}}\njobs:\n  {long}: {{}}\n  {bad}: {{}}\n"
+    result = check_workflows({FILE: data.encode()})
+    assert result.jobs == ((FILE, "<invalid>"),) * 2
+    assert {p.job for p in result.problems} == {"<invalid>"}
+    longest = workflow().replace(b"build", b"J" * 100)
+    assert not check_workflows({FILE: longest}).problems
