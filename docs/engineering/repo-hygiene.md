@@ -22,11 +22,13 @@ uv run --locked --extra core python scripts/check_worker.py
 uv run --locked --extra core python scripts/check_devcontainer.py
 ```
 
-[GitHub Actions](../../.github/workflows/check.yml) runs the same
-[`make check`](../../Makefile) command as contributors. It runs on every
+[GitHub Actions](../../.github/workflows/check.yml) splits
+[`make check`](../../Makefile) into static checks and four pytest jobs.
+Each runner executes its shard serially. Repository checks requires all
+five jobs to succeed. It runs on every
 pull request, including edits to the title or description.
 
-The [test runner](../../scripts/check_tests.py) runs two groups of independent
+The local [test runner](../../scripts/check_tests.py) runs two groups of independent
 modules concurrently, then runs everything else serially. The cap applies per
 checkout. Leave tests that need real clocks, ports, signals or Docker in the
 serial group. New modules run there by default. With `OUTPOST_REAL_DOCKER=1`,

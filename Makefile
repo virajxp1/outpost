@@ -1,11 +1,15 @@
-.PHONY: check
+.PHONY: check static test sync
 
-check:
+check: static test
+	@echo "Repository checks passed"
+
+sync:
 	uv sync --locked --extra core
+
+static: sync
 	uv run --no-sync ruff format --check src tests
 	uv run --no-sync ruff check src tests
 	uv run --no-sync basedpyright
-	uv run --no-sync python scripts/check_tests.py
 	uv build
 	ruby scripts/check.rb
 	ruby scripts/test_check_spec.rb
@@ -17,4 +21,6 @@ check:
 	else \
 		echo "actionlint not installed; CI runs it (brew install actionlint)"; \
 	fi
-	@echo "Repository checks passed"
+
+test: sync
+	uv run --no-sync python scripts/check_tests.py
