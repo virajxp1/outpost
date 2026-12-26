@@ -452,6 +452,7 @@ class GuestDouble:
         self.calls: list[tuple[str, ...]] = []
         self.rules = ""
         self.disks: list[dict[str, object]] = []
+        self.signatures: list[str] = []
 
     def __call__(self, *command: str, data: str = "") -> str:
         self.calls.append(command)
@@ -463,6 +464,9 @@ class GuestDouble:
             self.rules = data
         if command[0] == "lsblk":
             return json.dumps({"blockdevices": self.disks})
+        if command[0] == "wipefs":
+            found = [{"type": kind} for kind in self.signatures]
+            return json.dumps({"signatures": found})
         return ""
 
 
@@ -514,22 +518,23 @@ def test_core_formats_only_the_named_data_disk(
 ) -> None:
     monkeypatch.setattr(guest, "chown", no_chown)
 
-    def disk(name: str, fstype: str | None, **more: object) -> dict[str, object]:
-        used = {"type": "disk", "mountpoints": [None]}
-        return {"name": name, "fstype": fstype} | used | more
-
     system = GuestDouble(tmp_path)
-    system.disks = [disk("/dev/nvme0n2", None)]
+    # Early in boot, lsblk can report no filesystem on a disk that has one.
+    system.disks = [
+        {"name": "/dev/nvme0n2", "type": "disk", "mountpoints": [None], "fstype": None}
+    ]
     guest.mount_data(system, tmp_path / "data")
     device = "/dev/disk/by-id/google-outpost-core-data"
     assert [c[-1] for c in system.calls if c[0] == "mkfs.ext4"] == [device]
     assert any(c == ("mount", device, str(tmp_path / "data")) for c in system.calls)
     assert (tmp_path / "data").stat().st_mode & 0o777 == 0o700
     system.calls.clear()
-    system.disks = [disk("/dev/nvme0n2", "ext4")]
+    system.signatures = ["ext4"]
     guest.mount_data(system, tmp_path / "data")
     assert not [c for c in system.calls if c[0] == "mkfs.ext4"]
-    system.calls.clear()
+    system.signatures = ["xfs"]
+    with pytest.raises(ValueError, match="unexpected content"):
+        guest.mount_data(system, tmp_path / "data")
     system.disks = []
     with pytest.raises(ValueError, match="expected the data disk"):
         guest.mount_data(system, tmp_path / "data")
