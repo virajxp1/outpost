@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from support_chat import TRACE  # noqa: E402
 from support_live import repository_turn  # noqa: E402
 from support_worker import FILES, FIXED, LIVE_FILE, commit  # noqa: E402
-from test_cli_flow import SECRET, outpost  # noqa: E402
+from test_cli_flow import SECRET, outpost, token_file  # noqa: E402
 from test_listeners import LOCAL, identity  # noqa: E402
 from test_openrouter import events  # noqa: E402
 from test_repositories import BRANCH, POLICY, REPO, Fixture  # noqa: E402
@@ -277,9 +277,7 @@ def exchange(root, core, backend, task, record):
     root = root.resolve()
     source = root / "input.bin"
     source.write_bytes(PAYLOAD)
-    token = root / "owner-token"
-    token.write_text(SECRET)
-    token.chmod(0o600)
+    token = token_file(root)
     with file_listeners(root, core) as (owner, port, pin):
         status, _, error = outpost(owner, token, "send", "1", str(source))
         assert status == 0, error

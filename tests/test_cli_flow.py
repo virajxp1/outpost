@@ -36,12 +36,16 @@ SUBMIT = ("submit", REPO, *LIMITS)
 URL = f"https://github.com/{REPO}/pull/8"
 
 
-@pytest.fixture
-def token(tmp_path: Path) -> Path:
-    path = tmp_path / "owner-token"
+def token_file(root: Path) -> Path:
+    path = root / "owner-token"
     path.write_text(SECRET + "\n")
     path.chmod(0o600)
     return path
+
+
+@pytest.fixture
+def token(tmp_path: Path) -> Path:
+    return token_file(tmp_path)
 
 
 def start(core: str, token: Path, *args: str) -> subprocess.Popen[str]:
