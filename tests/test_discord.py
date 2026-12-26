@@ -1,12 +1,13 @@
 import json
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 
 import pytest
 from pydantic import SecretStr
-from support import accept
+from support import Clock, accept
 from support import core as support_core
 from support_live import script
 from test_core_api import wired
@@ -395,6 +396,27 @@ def test_other_outcomes(tmp_path: Path, state: State, reason: str) -> None:
         f"<@11> Request 33 · {reason}"
     ]
     assert engine.get(1).delivered
+
+
+# DISCORD-6
+def test_refused_task_says_why(
+    tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("outpost.app.TaskEngine", partial(TaskEngine, clock=clock))
+    core, _, _ = wired(tmp_path / "db", Remote())
+    feed = Feed()
+    # The task was queued before the core was set to another repository.
+    bot = Discord(core.runner.engine, "11", "22", "tester/other", feed.call)
+    feed.messages = [event("!start secret prompt")]
+    bot.poll(30)
+    for _ in range(20):
+        core.runner.tick()
+        bot.deliver()
+        clock.now += 1
+    assert [reply["content"] for reply in feed.replies] == [
+        "<@11> Request 33 · could not start: Repository is not the one this core serves"
+    ]
+    assert core.runner.engine.get(1).delivered
 
 
 # DISCORD-6

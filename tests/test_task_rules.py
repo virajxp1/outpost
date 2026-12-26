@@ -49,7 +49,7 @@ def test_invalid_request(field: str, value: object) -> None:
 def test_transition_matrix() -> None:
     active_exits = {"FAILED", "LOST", "CANCELLED", "EXPIRED"}
     expected = {
-        "QUEUED": {"STARTING", "CANCELLED"},
+        "QUEUED": {"STARTING", "CANCELLED", "FAILED"},
         "STARTING": {"RUNNING"} | active_exits,
         "RUNNING": {"SHIPPING"} | active_exits,
         "SHIPPING": {"SUCCEEDED", "FAILED"},

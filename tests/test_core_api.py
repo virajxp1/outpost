@@ -195,7 +195,9 @@ def test_owner_view(tmp_path: Path) -> None:
     core, _, owner = wired(tmp_path / "db", Remote())
     assert owner.post("/tasks", json=dict(TASK, prompt="secret")).status_code == 201
     core.runner.tick()
-    view = dict(number=1, state="STARTING", repository=REPO, draft_url=None)
+    view = dict(
+        number=1, state="STARTING", repository=REPO, draft_url=None, reason=None
+    )
     assert owner.get("/tasks/1").json() == view
     for path in ("/tasks/1", "/tasks/1/cancel"):
         method = "POST" if path.endswith("cancel") else "GET"

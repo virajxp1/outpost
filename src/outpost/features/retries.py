@@ -39,5 +39,9 @@ class Retries:
         attempts.at = self._clock()
         return attempts.faults
 
+    def faults(self, number: int) -> int:
+        attempts = self._tasks.get(number)
+        return attempts.faults if attempts else 0
+
     def clear(self, number: int) -> None:
         self._tasks.pop(number, None)

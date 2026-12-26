@@ -42,7 +42,9 @@ from outpost.kernel.tasks import (
     Signal,
     State,
     TaskConflict,
+    TaskRefused,
     TaskRequest,
+    TaskView,
     accepts_files,
     can_transition,
     check_transition,
@@ -53,6 +55,9 @@ from outpost.kernel.tasks import (
 from outpost.kernel.validation import SHA1_ID
 
 _CLOCK_BACKSTEP = 5.0
+# With the retry schedule this spans at least 15 seconds, so one late GitHub
+# listing does not end a task.
+_MAX_REFUSALS = 5
 _log = logging.getLogger(__name__)
 
 
@@ -135,7 +140,12 @@ def _expire_due(db: Session, task: Task, now: float) -> bool:
 
 
 def _transition(
-    db: Session, task: Task, state: State, now: float, draft_url: str | None = None
+    db: Session,
+    task: Task,
+    state: State,
+    now: float,
+    draft_url: str | None = None,
+    reason: str | None = None,
 ) -> Task:
     check_transition(task.state, state)
     if task.state in ACTIVE_STATES and state not in ACTIVE_STATES:
@@ -151,7 +161,7 @@ def _transition(
         change = change.values(delivery_id=uuid4().hex)
     if db.exec(change.values(state=state)).rowcount != 1:
         raise TaskConflict("task changed")
-    db.add(Event(number=task.number, state=state, at=now))
+    db.add(Event(number=task.number, state=state, at=now, log=reason))
     db.refresh(task)
     return task
 
@@ -235,13 +245,60 @@ def _reserve(
     return reservation.id
 
 
-def _require_latest(db: Session, root: int, number: int) -> None:
-    """Refuse while a later attempt may still move, or has moved, the branch."""
-    blocker = db.scalar(
-        index.blockers().where(col(Task.root_number) == root, col(Task.number) > number)
+def _ledger(db: Session, repository: str) -> dict[str, tuple[str, ...]]:
+    rows = db.exec(
+        select(Task, Artifact)
+        .where(
+            Artifact.number == Task.number,
+            ~col(Task.probe),
+            col(Artifact.final) | (col(Artifact.digest) == col(Task.recovery_digest)),
+        )
+        .order_by(col(Task.number))
+    ).all()
+    return {
+        assigned.ref: (assigned.base, artifact.tip)
+        if task.parent_number
+        else (artifact.tip,)
+        for task, artifact in rows
+        if (assigned := handoff.assignment(task)) is not None
+        and assigned.repository == repository
+    }
+
+
+def _released(
+    db: Session, parent: Task, files: Path, checked: dict[int, bool]
+) -> list[Task]:
+    """Return later attempts whose damaged checkpoint no longer holds the branch.
+
+    Refuse while any other may still move, or has moved, the branch. `checked`
+    remembers which checkpoint files are damaged.
+    """
+    root = parent.root_number or parent.number
+    later = db.exec(
+        select(Task)
+        .where(
+            Task.root_number == root,
+            col(Task.number) > parent.number,
+            index.holds_branch(),
+        )
+        .order_by(col(Task.number).desc())
     )
-    if blocker is not None:
-        raise TaskConflict(f"Branch already continued by task {blocker}")
+    released: list[Task] = []
+    for task in later:
+        if task.recovery_digest and task.number not in checked:
+            checked[task.number] = _damaged(db, task, files)
+        if not checked.get(task.number):
+            raise TaskConflict(f"Branch already continued by task {task.number}")
+        released.append(task)
+    if released:
+        # A tip outside the PUB-4 ledger is drift, so nothing may build on it.
+        saved = _saved(db, parent, final=index.saved_artifact(parent) is True)
+        ledger = _ledger(db, parent.request.repository)
+        if not saved or saved[1].tip not in ledger.get(saved[0].ref, ()):
+            raise TaskConflict(
+                f"Branch moved past task {parent.number}. Submit a new task."
+            )
+    return released
 
 
 def _headroom(task: Task) -> int:
@@ -281,6 +338,35 @@ def _actions(
     return actions
 
 
+def _saved(
+    db: Session, task: Task, *, final: bool
+) -> tuple[handoff.Assignment, Artifact] | None:
+    assigned = handoff.assignment(task)
+    record = db.get(Artifact, (task.number, final))
+    return (assigned, record) if assigned and record else None
+
+
+def _damaged(db: Session, task: Task, files: Path) -> bool:
+    """True only if the pinned checkpoint is gone for good, not just unreadable."""
+    saved = _saved(db, task, final=False)
+    try:
+        return saved is not None and handoff.load(files, *saved) is None
+    except OSError:
+        return False
+
+
+def next_step(task: Task, *, damaged: bool = False) -> str:
+    """What the owner can do when this task cannot be continued."""
+    pinned = task.recovery_digest is not None
+    held = index.task_holds_branch(task) and not (pinned and damaged)
+    if task.parent_number and not held:
+        return f"Continue task {task.parent_number} instead or submit a new task."
+    if task.parent_number and damaged and task.state in (State.LOST, State.EXPIRED):
+        parent = task.parent_number
+        return f"Continue task {parent} after recovery ends or submit a new task."
+    return "Submit a new task."
+
+
 def _shipped(db: Session, number: int) -> bool:
     shipping = select(Event).where(
         Event.number == number, Event.state == State.SHIPPING
@@ -307,6 +393,8 @@ class TaskEngine:
         self._admit = admit
         self._continue_base = continue_base
         self.retries = Retries(clock)
+        # Serialize checkpoint delivery with owner verification and submission.
+        self.continuation_lock = Lock()
         self._block_lock = Lock()
         self._block_depth: dict[int, int] = {}
         self._block_heartbeat: tuple[ThreadEvent, Thread] | None = None
@@ -338,7 +426,6 @@ class TaskEngine:
             raise TaskConflict("Require matching repository and approved context")
         if not self._continue_base:
             raise TaskConflict("Cannot verify branch")
-        _, draft = self._continue_base(number)
         combined = TaskRequest.model_validate(
             {
                 **request.model_dump(),
@@ -346,9 +433,11 @@ class TaskEngine:
                 f"New request:\n{request.prompt}",
             }
         )
-        return self._submit(
-            combined, probe=False, origin=origin, parent_number=number, draft=draft
-        )
+        with self.continuation_lock:
+            _, draft = self._continue_base(number)
+            return self._submit(
+                combined, probe=False, origin=origin, parent_number=number, draft=draft
+            )
 
     def _submit(
         self,
@@ -383,7 +472,9 @@ class TaskEngine:
                 if _day_spent(db, _daily_budget(db) or 0, self._clock()):
                     raise TaskConflict("No daily budget remaining")
                 root = parent.root_number or parent.number
-                _require_latest(db, root, parent.number)
+                for lost in _released(db, parent, self._queue.work, {}):
+                    # Give up delivery. Keep the digest as evidence of a prior push.
+                    lost.recovered = True
                 task.parent_number = parent.number
                 task.root_number = root
                 task.expected_draft = draft
@@ -396,6 +487,19 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _get(db, number)
 
+    def view(self, number: int) -> TaskView:
+        """The owner's view, with the reason if the core refused to start it."""
+        with Session(self._queue.engine) as db:
+            if not _valid_rowid(number):
+                raise TaskNotFound
+            # One statement, so the reason always belongs to the state.
+            reason = events.refusal(col(Task.number)).correlate(Task).scalar_subquery()
+            row = db.exec(select(Task, reason).where(Task.number == number)).first()
+            if row is None:
+                raise TaskNotFound
+            task, refusal = row
+            return task.view.model_copy(update={"reason": refusal})
+
     def history(self, number: int) -> Sequence[Event]:
         with Session(self._queue.engine) as db:
             _get(db, number)
@@ -403,7 +507,8 @@ class TaskEngine:
                 select(Event)
                 .where(
                     Event.number == number,
-                    col(Event.log).is_(None),
+                    # Workers log only while active. A refusal is a transition.
+                    col(Event.log).is_(None) | (col(Event.state) == State.FAILED),
                     col(Event.added_seconds).is_(None),
                 )
                 .order_by(col(Event.sequence))
@@ -451,10 +556,45 @@ class TaskEngine:
                 return None
             base, draft = self._continue_base(candidate.parent_number)
             if draft != candidate.expected_draft:
-                raise TaskConflict("Draft changed since the request")
+                raise TaskRefused("Draft changed since the request")
             return base
         assert self._admit
         return self._admit(candidate.request)
+
+    def _admitted_base(self, candidate: Task) -> str | None:
+        """Pace retries. End the task only once a refusal of it is confirmed."""
+        try:
+            with self.blocking():
+                base = self._resolve_base(candidate)
+        except OSError:
+            self.retries.failed(candidate.number)
+            raise
+        except TaskConflict as error:
+            refused = isinstance(error, TaskRefused)
+            if refused and not self.retries.faults(candidate.number):
+                # An earlier outage must not slow the confirmation.
+                self.retries.clear(candidate.number)
+            refusals = self.retries.failed(candidate.number, fault=refused)
+            if refused and refusals >= _MAX_REFUSALS:
+                self._refuse(candidate, str(error))
+                return None
+            _log.warning("Task %d is waiting: %s", candidate.number, error)
+            return None
+        self.retries.clear(candidate.number)
+        return base
+
+    def _refuse(self, candidate: Task, reason: str) -> None:
+        """End a task that cannot start, so it does not block the queue."""
+        with self._queue.write() as db:
+            task = _get(db, candidate.number)
+            if (
+                task.state != State.QUEUED
+                or task.request_json != candidate.request_json
+            ):
+                return
+            _transition(db, task, State.FAILED, self._clock(), reason=reason)
+        self.retries.clear(candidate.number)
+        _log.error("Task %d refused: %s", candidate.number, reason)
 
     def claim(
         self,
@@ -475,17 +615,7 @@ class TaskEngine:
                 return _transition(db, candidate, State.STARTING, self._clock())
         if self._admit is None or not self.retries.due(candidate.number):
             return None
-        try:
-            with self.blocking():
-                base = self._resolve_base(candidate)
-        except OSError:
-            self.retries.failed(candidate.number)
-            raise
-        except TaskConflict as error:
-            self.retries.failed(candidate.number)
-            _log.warning("Task %d is waiting: %s", candidate.number, error)
-            return None
-        self.retries.clear(candidate.number)
+        base = self._admitted_base(candidate)
         if type(base) is not str or not SHA1_ID.fullmatch(base):
             return None
         with self._queue.write() as db:
@@ -686,23 +816,50 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _total_cents(db, _on_day(self._clock()))
 
+    def _branch_is_free(
+        self, db: Session, task: Task, checked: dict[int, bool]
+    ) -> bool:
+        """Answer as the write would. Read files only if a checkpoint decides."""
+        try:
+            _released(db, task, self._queue.work, checked)
+        except TaskConflict:
+            return False
+        return True
+
     def task_page(
         self, before: int | None, limit: int, repository: str
     ) -> dict[str, object]:
         now = self._clock()
         with Session(self._queue.engine) as db:
             rows = index.page(db, _day(now), now, before, limit)
+            checked: dict[int, bool] = {}
+            held = {
+                task.number
+                for task, *_, possible, pinned in rows[:limit]
+                if possible and pinned and not self._branch_is_free(db, task, checked)
+            }
         tasks: list[dict[str, object]] = []
-        for task, created, last, stop, log, spent, final, checkpoint, possible in rows[
-            :limit
-        ]:
+        for (
+            task,
+            created,
+            last,
+            stop,
+            log,
+            spent,
+            final,
+            checkpoint,
+            possible,
+            _,
+        ) in rows[:limit]:
             room = (
                 _headroom(task)
                 if _extendable(task, now) and _due(task, now) is None
                 else 0
             )
             elapsed = 0 if task.claimed_at is None else max(0, stop - task.claimed_at)
-            view = task.view
+            view = task.view.model_copy(
+                update={"reason": log if task.state == State.FAILED else None}
+            )
             tasks.append(
                 dict(
                     **view.model_dump(),
@@ -720,7 +877,9 @@ class TaskEngine:
                     actions=_actions(
                         task,
                         room,
-                        possible and view.repository == repository,
+                        possible
+                        and task.number not in held
+                        and view.repository == repository,
                         final,
                         checkpoint,
                     ),
@@ -1109,11 +1268,27 @@ class TaskEngine:
         return task
 
     def _work(self, db: Session, task: Task, *, final: bool) -> handoff.Work | None:
-        assigned = handoff.assignment(task)
-        record = db.get(Artifact, (task.number, final))
-        if assigned is None or record is None:
-            return None
-        return handoff.read(self._queue.work, assigned, record)
+        saved = _saved(db, task, final=final)
+        return handoff.read(self._queue.work, *saved) if saved else None
+
+    def saved_work(self, number: int, *, final: bool) -> handoff.Work | None:
+        """Return None only if nothing was saved. Explain a file that is unusable."""
+        with self._queue.write() as db:
+            task = _get(db, number)
+            saved = _saved(db, task, final=final)
+            if saved is None:
+                return None
+            name = f"Saved {'result' if final else 'checkpoint'} for task {number}"
+            try:
+                work = handoff.load(self._queue.work, *saved)
+            except OSError:
+                raise TaskConflict(
+                    f"{name} cannot be read. Check the core's private files."
+                ) from None
+            if work is None:
+                advice = next_step(task, damaged=True)
+                raise TaskRefused(f"{name} is missing or damaged. {advice}")
+            return work
 
     def checkpoint(self, number: int) -> handoff.Work | None:
         """Core-only access. Never promote a checkpoint to a publication."""
@@ -1149,24 +1324,7 @@ class TaskEngine:
         a checkpoint once recovery pins it, both before any remote write.
         """
         with Session(self._queue.engine) as db:
-            rows = db.exec(
-                select(Task, Artifact)
-                .where(
-                    Artifact.number == Task.number,
-                    ~col(Task.probe),
-                    col(Artifact.final)
-                    | (col(Artifact.digest) == col(Task.recovery_digest)),
-                )
-                .order_by(col(Task.number))
-            ).all()
-            return {
-                assigned.ref: (assigned.base, artifact.tip)
-                if task.parent_number
-                else (artifact.tip,)
-                for task, artifact in rows
-                if (assigned := handoff.assignment(task)) is not None
-                and assigned.repository == repository
-            }
+            return _ledger(db, repository)
 
     def finish_publication(self, number: int, draft_url: str | None) -> Task:
         """Record a verified draft or a definitive failure. Leave retries pending."""

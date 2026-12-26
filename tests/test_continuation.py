@@ -1,7 +1,6 @@
 """CONT-1 CONT-2 PUB-8. Real Git histories and private queue, offline transport."""
 
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -14,7 +13,7 @@ from support import Clock, accept, example_bundle
 from test_bundles import bundle, commit, git
 from test_core_api import TASK, wired
 from test_publication import REF, REPO, Backend, Remote
-from test_repositories import BRANCH, POLICY
+from test_repositories import POLICY
 from test_runner import Fake, save_checkpoint
 
 from outpost.adapters.github import Target
@@ -296,7 +295,9 @@ def test_retry_after_unpublished_attempt(tmp_path: Path) -> None:
     assert refused.status_code == 409 and "task 2" in refused.json()["detail"]
     core.runner.tick()
     engine.launch_failed(2, backend.launches[-1][0].session_id)
-    assert reason(2) == "Nothing published. Continue task 1 instead."
+    assert (
+        reason(2) == "Nothing published. Continue task 1 instead or submit a new task."
+    )
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
     # This attempt ships, but its push is refused and the branch stays put.
     data = follow_up(tmp_path)
@@ -306,7 +307,9 @@ def test_retry_after_unpublished_attempt(tmp_path: Path) -> None:
     core.runner.tick()
     assert engine.get(3).state == State.FAILED
     remote.pulls[0] = pull
-    assert reason(3) == "Nothing published. Continue task 1 instead."
+    assert (
+        reason(3) == "Nothing published. Continue task 1 instead or submit a new task."
+    )
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 4}
     core.runner.tick()
     job, secret = backend.launches[-1]
@@ -356,7 +359,7 @@ def test_lost_attempt_blocks_until_recovered(tmp_path: Path, clock: Clock) -> No
     assert child.expected_draft == engine.get(1).draft_url and child.root_number == 1
 
 
-# CONT-2 TASK-15
+# CONT-4 TASK-15
 def test_changed_branch_backs_off(
     tmp_path: Path, clock: Clock, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -419,20 +422,13 @@ def test_refusal_reasons(tmp_path: Path) -> None:
 
     assert "Branch does not exist" in reason()
     remote.move("e" * 40)
-    assert "Branch is not at this task's accepted result" in reason()
+    assert "Branch is not at the saved result of task 1" in reason()
     remote.move(str(tip["sha"]))
     draft = remote.pulls[0]
     for change in (replace(draft, open=False), replace(draft, draft=False)):
         remote.pulls[0] = change
-        assert "Draft does not match" in reason()
+        assert "Draft of task 1 was closed, merged or changed" in reason()
     remote.pulls[0] = draft
-    default = f"refs/heads/{BRANCH}"
-    saved = deepcopy(remote.evidence)
-    for snapshot in remote.snapshots():
-        snapshot.update(tip="d" * 40, reviewed_revision="d" * 40)
-        cast(dict[str, dict[str, object]], snapshot["refs"])[default]["sha"] = "d" * 40
-    assert "Default branch moved" in reason()
-    remote.evidence = saved
     reply = owner.post(CONTINUE, json=dict(FOLLOW, context="  "))
     assert reply.status_code == 422
     remote.move("e" * 40, "refs/heads/other")
