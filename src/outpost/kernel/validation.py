@@ -26,6 +26,7 @@ SESSION_PATTERN = r"[0-9a-f]{32}"
 SESSION_ANCHORED = f"^{SESSION_PATTERN}$"
 SESSION_ID = re.compile(SESSION_ANCHORED)
 HEX64 = "[0-9a-f]{64}"
+SSH_KEY = re.compile(r"ssh-ed25519 [A-Za-z0-9+/]{68}")
 PIN_ANCHORED = f"^{HEX64}$"
 PIN_PATTERN = re.compile(PIN_ANCHORED)
 

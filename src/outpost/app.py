@@ -38,6 +38,7 @@ from outpost.features.gateway import Gateway, ModelRefused, Route
 from outpost.features.handoff import Assignment, Work
 from outpost.features.installation import Installation
 from outpost.features.publication import Publisher
+from outpost.features.reconciliation import CloudSetup
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute, Runner
 from outpost.features.tasks import SessionDenied, TaskEngine, TaskNotFound
@@ -200,7 +201,7 @@ class Core:
         owner_token: SecretStr,
         policy: RepositoryPolicy,
         github: GitHubApp,
-        compute: Compute,
+        compute: Compute | CloudSetup,
         routes: Mapping[str, Route],
         *,
         file_limits: FileLimits = DEFAULT_LIMITS,
@@ -230,6 +231,9 @@ class Core:
             access.bind(engine)
         self.access = access
         self.publisher = Publisher(engine, policy, installation)
+        reconciler = None
+        if isinstance(compute, CloudSetup):
+            compute, reconciler = compute.compose(engine)
         backend = _Backend(compute, self.publisher)
         files = Files(engine, file_limits)
 
@@ -241,6 +245,7 @@ class Core:
         self.runner = Runner(
             engine,
             backend,
+            reconciler=reconciler,
             after_sweep=sweep,
         )
         gateway = Gateway(engine, routes, chat_routes=chat_routes)

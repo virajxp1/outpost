@@ -24,7 +24,7 @@ connects these checks. The [service](../../src/outpost/service.py) runs one
 core that starts local workers and returns drafts to the CLI. The
 [live core](../spec/live.md#live-core) connects it to GitHub and OpenRouter
 for one disposable test repository. It and the owner-run smoke checks are the
-only code that calls either service. No cloud deployment runs yet; the
+only code that calls either service. No cloud deployment runs yet. The
 [cloud boundary](#cloud-deployment-boundary) defines its first network and
 persistent storage policy. Installing and testing the command requires no
 GitHub App, cloud project or paid model access. The
@@ -40,12 +40,11 @@ address or service account; DNS and outbound traffic go only through core
 services. A cloud core must pin its gateway TLS identity on the persistent
 disk, allow only approved model routes and allowlisted registry downloads, and
 retain the task database, mirrors, handoff artifacts and gateway identity
-across restart. The offline policy checks cover those rules and the storage
-primitive; wiring them into a live core and proving network isolation belong to
-the [roadmap phase 2 cloud canary](../product/roadmap.md#2-isolate-each-cloud-session).
-The [cloud setup guide](../engineering/cloud.md) covers manual first setup,
-teardown and the residual risk of permitted registries and CI. The
-[cloud spec](../spec/cloud.md) links the offline policy and storage checks.
+across restart. DNS and registry downloads are offline policy only: workers
+start from an image that holds their containers, and all their lookups fail.
+The [cloud canary](../spec/cloud.md#cloud-canary) tests the network and restart
+rules on real VMs. The [cloud setup guide](../engineering/cloud.md) covers how
+to run it, teardown and the residual risk of permitted registries and CI.
 
 ## Design for the first task
 
@@ -197,18 +196,21 @@ contract tests.
 The GCE adapter requires an explicit policy for a dedicated project with
 project-scoped private network, subnet and pinned image, plus a
 provider-enforced deletion deadline. It requests no public address and no
-attached service account. The cloud transport is injected for offline
-fake-cloud tests; no live GCP client, credentials or provisioning path exists
-yet. Bootstrap delivers the L11 job, including its one-session token and
+attached service account. The [live transport](../../src/outpost/adapters/compute/gce_live.py)
+uses the core VM's own service account, whose role covers only worker VMs in
+that project. Workers use the Arm T2A series because the pinned OpenCode build
+is Arm only. One image serves the core and the workers. A
+[guest service](../../src/outpost/worker/guest.py) picks the role at boot and
+closes metadata and DNS on a worker before SSH starts. Bootstrap delivers the L11 job, including its one-session token and
 pinned core identity, only through the private transport channel. A failed
 bootstrap revokes access and removes the instance, even after an ambiguous
 create or a public-address violation. The
 [reconciliation path](../../src/outpost/features/reconciliation.py) persists
 creation intent before a provider request, removes owned machines for terminal
 or unknown sessions on every reconcile pass, and leaves active sessions to
-liveness checks. The local core does not yet compose cloud compute or its
-reconciler; dedicated networking setup, service wiring and live cloud proof
-remain later cloud work; see the [compute spec](../spec/compute.md).
+liveness checks. A core given a `CloudSetup` composes cloud compute with its
+reconciler. Only the cloud canary does so today. See the
+[compute spec](../spec/compute.md).
 
 ## Worker contact
 

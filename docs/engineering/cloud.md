@@ -1,143 +1,112 @@
-# Set up the first cloud deployment
+# Set up and test a cloud deployment
 
-This guide prepares the dedicated GCP project network, private worker listener
-and persistent core storage defined by the
-[cloud policy](../spec/cloud.md). It is manual on purpose: full provisioning
-automation is reserved for [roadmap phase 4](../product/roadmap.md#4-make-installation-repeatable).
-The policy checks run offline and make no GCP, GitHub or model calls; the
-[phase 2 cloud canary](../product/roadmap.md#2-isolate-each-cloud-session)
-records the real network and restart evidence after owner approval of
-infrastructure and cost controls. Run every command from an owner-controlled
-shell with the intended project selected. Never commit project IDs, keys, pins
-or disk snapshots.
+[check_cloud.py](../../scripts/check_cloud.py) creates a dedicated Google Cloud
+project, runs the [cloud canary](../spec/cloud.md#cloud-canary) on temporary
+VMs and removes everything. It is the only supported setup. A permanent
+deployment waits for [roadmap phase 4](../product/roadmap.md#4-make-installation-repeatable).
+Never commit project IDs, keys, pins or disk snapshots.
 
-## Network and listener
+## Run the canary
 
-Use one dedicated project, one custom VPC and two subnets in the same region:
-`outpost-core` holds the core and its persistent disk; `outpost-workers` holds
-one short-lived worker VM per session. The policy defaults are in
-`NetworkPlan` in [registry.py](../../src/outpost/features/registry.py). Keep
-the default names and addresses or change both the plan and this setup
-together.
+You need the `gcloud` CLI, a login and an approved open billing account. The
+operator needs project creation and billing association permission, permission
+to enable APIs and manage Compute Engine and project IAM, and IAP access. The
+script uses the operator login and accepts only a dedicated project it created.
+The owner must approve billable resources and, if selected, whole-project
+shutdown. A full private access check also needs the owner's tailnet approval.
+
+The offline plan estimates about **USD 0.80 per run** at Iowa on-demand list
+rates. It assumes 10 aggregate T2A VM-hours at the provider deadlines, 20 GiB
+boot disks, a 10 GiB data disk, one 20 GiB image, four hours of NAT, 5 GiB NAT
+processing and 1 GiB internet egress. The fake provider incurs zero model
+charges. Traffic, cleanup delays, taxes and additional runs can raise the
+actual bill. If cleanup never runs, the retained image, stopped builder disk
+and NAT address alone are estimated at **USD 6.65 per 730 hours**. See
+[VM pricing](https://cloud.google.com/products/compute/pricing/general-purpose),
+[disk and image pricing](https://cloud.google.com/compute/disks-image-pricing)
+and [network pricing](https://cloud.google.com/vpc/network-pricing).
+
+1. Choose a new, globally unique project ID. Print the resources and the
+   estimated cost. This contacts nothing:
+
+   ```sh
+   uv run --locked --extra core python scripts/check_cloud.py \
+     --plan --project YOUR_NEW_PROJECT_ID
+   ```
+
+2. Approve the cost by running with `--live`. Allow about 90 minutes and keep
+   the computer awake. On macOS, put `caffeinate -i` before the command:
+
+   ```sh
+   uv run --locked --extra core python scripts/check_cloud.py \
+     --live --project YOUR_NEW_PROJECT_ID --create-project \
+     --skip-tailnet --delete-project
+   ```
+
+3. Expect a last line that starts with `PASS cloud canary`. Google keeps a
+   deleted project for 30 days, so the next run needs another ID. Without
+   `--delete-project` the empty project stays and can be used again.
+
+`--skip-tailnet` leaves the Tailscale route unproven, and the last line says so.
+To include it, enable HTTPS certificates in your tailnet, connect this computer
+and create a one-time, ephemeral auth key. Save the key in a private file and
+replace `--skip-tailnet` with
+`--tailnet-key-file FILE --owner-login YOUR_TAILNET_LOGIN`.
+
+With several open billing accounts, add `--billing-account`. A new project can
+lack quota for T2A CPUs. The script then stops before it creates a VM and names
+the region to request quota in. If a zone has no free capacity, run again with
+`--zone us-central1-b` or `--zone us-central1-f`. After a failure, the script
+prints the last console lines of each VM before it deletes them. The scenarios
+use one connection, so losing the network for over a minute ends the run.
+
+## Clean up
+
+The script cleans up after success, failure, Ctrl-C and termination. Google
+deletes each VM at its own deadline even if this computer is off. If the
+computer stopped, or the script reports an incomplete cleanup, run:
 
 ```sh
-project=YOUR_DEDICATED_PROJECT
-region=us-central1
-zone=us-central1-a
-core_ip=10.42.0.2
-
-gcloud config set project "$project"
-gcloud compute networks create outpost --subnet-mode=custom
-gcloud compute networks subnets create outpost-core \
-  --network=outpost --region="$region" --range=10.42.0.0/24
-gcloud compute networks subnets create outpost-workers \
-  --network=outpost --region="$region" --range=10.42.1.0/24 \
-  --no-enable-private-ip-google-access
-
-gcloud compute routers create outpost-core-router \
-  --network=outpost --region="$region"
-gcloud compute routers nats create outpost-core-nat \
-  --router=outpost-core-router --region="$region" \
-  --nat-custom-subnet-ip-ranges=outpost-core \
-  --auto-allocate-nat-external-ips
+uv run --locked --extra core python scripts/check_cloud.py \
+  --teardown --project YOUR_PROJECT_ID --delete-project
 ```
 
-Create explicit firewall rules. Use `outpost-worker` and `outpost-core` tags
-on the machines, leave no path to the default network or the public internet
-for workers, and keep core egress through NAT only:
+Run teardown only after the active canary has stopped. The run reserves an
+empty VPC by name to bar a second live run. Teardown checks pending Compute
+Engine operations and removes a stale reservation along with owned resources.
+Without `--delete-project`, cleanup only removes installation-marked resources
+and IAM grants and keeps the project. With `--delete-project`, the operator
+authorizes shutdown of the entire dedicated project, including any resources
+added separately. Keep the project exclusive to the canary.
 
-```sh
-gcloud compute firewall-rules create outpost-deny-worker-egress \
-  --network=outpost --direction=EGRESS --priority=1000 \
-  --target-tags=outpost-worker --destination-ranges=0.0.0.0/0 \
-  --action=DENY --rules=all
-gcloud compute firewall-rules create outpost-allow-worker-core \
-  --network=outpost --direction=EGRESS --priority=900 \
-  --target-tags=outpost-worker --destination-ranges="$core_ip/32" \
-  --action=ALLOW --rules=tcp:8443,udp:53,tcp:53
-gcloud compute firewall-rules create outpost-deny-worker-ingress \
-  --network=outpost --direction=INGRESS --priority=1000 \
-  --target-tags=outpost-worker --source-ranges=0.0.0.0/0 \
-  --action=DENY --rules=all
-gcloud compute firewall-rules create outpost-deny-core-ingress \
-  --network=outpost --direction=INGRESS --priority=1000 \
-  --target-tags=outpost-core --source-ranges=0.0.0.0/0 \
-  --action=DENY --rules=all
-gcloud compute firewall-rules create outpost-allow-core-worker \
-  --network=outpost --direction=INGRESS --priority=900 \
-  --target-tags=outpost-core --source-ranges=10.42.1.0/24 \
-  --action=ALLOW --rules=tcp:8443,udp:53,tcp:53
-gcloud compute firewall-rules create outpost-allow-operator-iap \
-  --network=outpost --direction=INGRESS --priority=900 \
-  --target-tags=outpost-core --source-ranges=35.235.240.0/20 \
-  --action=ALLOW --rules=tcp:22
-```
+## Network and identity
 
-The core has no public address. Reach it for the disk commands with an
-Identity-Aware Proxy tunnel from an account you authorize for the project:
-`gcloud compute ssh outpost-core --zone="$zone" --tunnel-through-iap`. The
-operator rule allows SSH only from Google's IAP range on the core tag; remove
-it when you use startup scripts instead and do not widen it to the internet.
+The defaults are in `NetworkPlan` in [registry.py](../../src/outpost/features/registry.py).
+One custom VPC has two subnets in one region. `outpost-core` holds the core and
+its persistent disk. `outpost-workers` holds one short-lived VM per session.
 
-Each worker's guest image must point `/etc/resolv.conf` at `core_ip`, not
-GCP's default metadata resolver at `169.254.169.254`. VPC firewall rules do not
-filter that link-local traffic, so the guest image must also block metadata and
-link-local traffic (for example a blackhole route/reject rule for
-`169.254.169.254` or metadata concealment) before the worker runs. Worker
-bootstrap owns this guest configuration and the phase 2 cloud canary verifies
-that metadata access and default-resolver lookups fail.
+| Rule | Effect |
+| --- | --- |
+| `outpost-deny-worker-egress`, `outpost-deny-worker-ingress`, `outpost-deny-core-ingress` | Refuse everything not listed below |
+| `outpost-allow-worker-core`, `outpost-allow-core-worker` | A worker may reach the core's gateway on TCP 8443 |
+| `outpost-allow-core-jump` | The core may reach a worker's SSH port, for the job and owner access |
+| `outpost-allow-operator-iap` | Identity-Aware Proxy may reach the core's SSH port |
 
-The policy's `DEFAULT_REGISTRIES` lists the initial approved download hosts.
-The worker must send DNS lookups only to the core resolver at `core_ip` and
-registry/model traffic only through the core. A cloud core deployment must call
-`CloudPolicy.resolve`, `CloudPolicy.registry_request`/`download` and
-`CloudPolicy.authorize_model`, including redirect, size and pin checks, before
-fetching or forwarding anything. This repository provides the policy and
-storage primitives and their offline tests; wiring those calls into the live
-core and proving them on a real VM belong to the phase 2 cloud canary. Do not
-describe this manual guide as proof that direct DNS, public ingress or direct
-outbound connections already fail.
+No VM has a public address. Cloud NAT serves only the core subnet. Worker VMs
+have no service account. The core's service account has a custom role that can
+create, inspect and delete VMs in this project, and nothing else.
 
 ## Persistent core storage
 
-Keep the core's only durable data on a dedicated persistent disk, never on the
-boot disk. Attach it to the core VM at `/var/lib/outpost` and mount it by
-filesystem UUID in `/etc/fstab`. Create a dedicated unprivileged core service
-user; the mounted directory is owned by that user with mode `0700`, and the
-core runs as that user, never as root. No worker mounts it.
-
-```sh
-gcloud compute disks create outpost-core-data \
-  --zone="$zone" --type=pd-balanced --size=20GB
-gcloud compute instances create outpost-core \
-  --zone="$zone" --network=outpost --subnet=outpost-core \
-  --private-network-ip="$core_ip" --no-address \
-  --no-service-account --no-scopes --tags=outpost-core \
-  --disk=name=outpost-core-data,device-name=outpost-core-data,mode=rw,boot=no,auto-delete=no
-```
-
-On the empty data disk (formatting destroys its contents), run the privileged
-disk commands with `sudo`, then give the mounted directory to the core user:
-
-```sh
-core_user=outpost
-sudo useradd --system --home-dir /var/lib/outpost --no-create-home \
-  --shell /usr/sbin/nologin "$core_user"
-device=/dev/disk/by-id/google-outpost-core-data
-sudo mkfs.ext4 -m 0 "$device"
-uuid=$(sudo blkid -s UUID -o value "$device")
-sudo mkdir -m 700 /var/lib/outpost
-printf 'UUID=%s /var/lib/outpost ext4 defaults 0 2\n' "$uuid" | sudo tee -a /etc/fstab
-sudo findmnt --verify
-sudo mount -a
-sudo chown "$core_user:$core_user" /var/lib/outpost
-sudo chmod 700 /var/lib/outpost
-```
+The core's only durable data is on a dedicated disk mounted at
+`/var/lib/outpost`, never on the boot disk. At first boot the guest service
+formats the blank disk attached as `outpost-core-data`, mounts it and gives it to the unprivileged `outpost`
+user with mode `0700`. No worker mounts it. The canary deletes this disk with
+the core.
 
 After reboot, verify `/var/lib/outpost` is still the mounted data disk before
 starting the core. Run the core and `CoreStorage.open` as the same unprivileged
-core user, with `HOME=/var/lib/outpost` and a writable cache/venv on that disk;
-do not run the core as root. `CoreStorage.open` requires `/var/lib/outpost` to
+core user, never as root. `CoreStorage.open` requires `/var/lib/outpost` to
 be owned by the process user. Start a cloud core with
 `CoreStorage.open(Path("/var/lib/outpost"), require_mount=True)`; it refuses a
 path that is not a mount point, so a missing disk cannot silently create a new
@@ -154,9 +123,8 @@ incomplete or damaged identity files. It retains these files across restart:
 | `gateway/cert`, `gateway/key` | Persistent TLS identity, mode `0600` |
 
 The first `CoreStorage.open` creates the gateway identity with OpenSSL and
-returns its SHA-256 DER pin. Put that pin in the worker bootstrap configuration
-for the worker compute layer in phase 2; workers check the certificate digest
-directly and carry no core private key. Restarting the core reuses the same
+returns its SHA-256 DER pin. Pass that pin to `CloudSetup`. Workers check the
+certificate digest directly and carry no core private key. Restarting the core reuses the same
 files and pin. If the identity is incomplete, damaged, missing beside existing
 task data, or its key does not match the certificate, startup refuses instead
 of silently rotating the pin. Rotating it later requires updating every
@@ -170,29 +138,11 @@ automatically. If rotation is interrupted with `gateway/` missing and a
 retry rotation explicitly; a later successful open removes stale temporary and
 backup copies. Do not copy `gateway/key` off the core.
 
-Print the pin from an Outpost checkout the core user can read, using the
-absolute `uv` path and a writable home, cache and virtual environment on the
-data disk (run the core with the same environment):
-
-```sh
-uv_bin=$(command -v uv)
-sudo -u "$core_user" env HOME=/var/lib/outpost \
-  UV_CACHE_DIR=/var/lib/outpost/.cache \
-  UV_PROJECT_ENVIRONMENT=/var/lib/outpost/.venv \
-  "$uv_bin" run --locked --extra core python -c \
-  'from pathlib import Path; from outpost.features.registry import CoreStorage; print(CoreStorage.open(Path("/var/lib/outpost"), require_mount=True).identity.pin)'
-```
+## Owner access
 
 The core's owner listener stays on loopback. Expose it only through Tailscale
-Serve on a tailnet restricted to the owner; never enable Tailscale Funnel or
-bind the owner listener to a public interface. On the core VM, configure the
-private route to the owner port printed or chosen at startup:
-
-```sh
-owner_port=8080
-tailscale serve --bg --https=443 "http://127.0.0.1:${owner_port}"
-tailscale serve status
-```
+Serve on a tailnet restricted to the owner. Never enable Tailscale Funnel or
+bind the owner listener to a public interface.
 
 Serve injects `Tailscale-User-Login` and `Tailscale-Headers-Info` after
 removing any client-supplied copies. The cloud launcher must construct
@@ -210,60 +160,8 @@ with `GET /tasks/<number>/access/session` before opening a channel; a session
 ID alone grants no access. Live agent, shell and single-port forwarding
 requests go through the core jump host to the session's private RFC 1918
 worker address and are torn down when the session closes. The local
-`outpost serve --live` path does not enable `PrivateAccess`. This repository
-keeps the Serve and jump-host transports injected and fake until the phase 2
-cloud canary supplies and verifies real ones; do not treat these checks as a
-live route. Do not expose the worker listener through Serve or allow non-owner
-tailnet access. Offline checks are in [the access spec](../spec/access.md); the
-phase 2 cloud canary must still prove the actual private route and refusals on
-a real VM.
-
-Worker VMs belong to `outpost-workers`, have tag `outpost-worker`, no external
-IP and no service account. Launch them with the core's private address and
-persisted pin; phase 2 worker compute owns their lifecycle and reconciliation
-of interrupted launches.
-
-## Teardown
-
-Stop the core before touching its disk. Delete only resources named for this
-installation; do not delete a disk, snapshot or project you have not checked.
-
-1. Revoke the GitHub App installation/key, OpenRouter key and any Tailscale
-   access configured for this deployment; remove worker VMs through the phase 2
-   worker compute and reconciliation paths.
-2. Delete the core VM, then its data disk. Deleting the disk destroys the
-   database, mirrors, handoff artifacts and gateway identity. Keep a snapshot
-   only if you need a private backup, and protect or delete it with the data.
-
-   ```sh
-   gcloud compute instances delete outpost-core --zone="$zone"
-   gcloud compute disks delete outpost-core-data --zone="$zone"
-   ```
-
-3. Delete the firewall rules, router/NAT, subnets and VPC. Delete each rule
-   you created; omit `outpost-allow-operator-iap` if you already removed it for
-   startup scripts:
-
-   ```sh
-   gcloud compute firewall-rules delete \
-     outpost-deny-worker-egress outpost-allow-worker-core \
-     outpost-deny-worker-ingress outpost-deny-core-ingress \
-     outpost-allow-core-worker outpost-allow-operator-iap
-   gcloud compute routers nats delete outpost-core-nat \
-     --router=outpost-core-router --region="$region"
-   gcloud compute routers delete outpost-core-router --region="$region"
-   gcloud compute networks subnets delete outpost-workers outpost-core \
-     --region="$region"
-   gcloud compute networks delete outpost
-   ```
-
-4. If the project exists only for Outpost, delete it. Never run these commands
-   against a shared project or a resource you did not create for this
-   installation.
-
-Provisioning automation in [roadmap phase 4](../product/roadmap.md#4-make-installation-repeatable)
-replaces these steps with previewed, idempotent provisioning and scoped
-teardown. Until then, verify the inventory by hand after teardown.
+`outpost serve --live` path does not enable `PrivateAccess`. Do not expose the
+worker listener through Serve or allow non-owner tailnet access.
 
 ## Residual risk
 
@@ -284,14 +182,16 @@ teardown. Until then, verify the inventory by hand after teardown.
 - **Model traffic.** Approved prompt and answer content crosses the core to the
   zero-retention provider selected by the gateway policy. Network rules limit
   the destination and model, not the content inside an approved request.
-- **Manual configuration drift.** Until roadmap phase 4 automates setup,
-  firewall, DNS, mount and pin mistakes are possible. The phase 2 cloud canary
-  must repeat the live refusal and restart checks after every manual change;
-  this repository's offline tests do not prove real VM isolation or live
-  wiring.
+- **Unproven until it runs.** Offline tests use doubles for `gcloud`, the
+  Compute Engine API and SSH. Only a passing `--live` run is evidence of VM
+  isolation, and only for that commit and project.
 - **Guest metadata and DNS path.** GCP firewall rules do not filter the
-  link-local metadata/DNS address `169.254.169.254`, which is also the default
-  resolver on the guest image. Unless the guest configuration points DNS only
-  at the core and blocks metadata/link-local traffic, a worker can resolve
-  names or read metadata outside the core policy; the phase 2 canary must
-  prove this is closed on a real VM.
+  link-local metadata and DNS address `169.254.169.254`. The guest drops that
+  traffic itself, so root on a worker VM could restore it. Session code runs
+  in a container with no network and no such right. A worker VM has no service
+  account, so its metadata server holds no credential.
+- **Core identity.** The core can create and delete any VM in its project.
+  Use a project that holds nothing else.
+- **Secure Boot.** The canary asks for Shielded VM settings. Google states that
+  not every Arm image supports Secure Boot. An image that does not would stop
+  the run, not weaken it.

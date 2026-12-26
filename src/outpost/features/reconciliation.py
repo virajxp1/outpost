@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from pydantic import SecretStr
@@ -257,3 +258,26 @@ class Reconciler:
                         machine.session_id, self._installation_id
                     )
         return True
+
+
+@dataclass(frozen=True)
+class CloudSetup:
+    """What a core needs to run sessions on cloud machines instead of locally."""
+
+    adapter: CloudAdapter
+    address: str
+    port: int
+    pin: str
+    live_model: str | None = None
+
+    def compose(self, engine: TaskEngine) -> tuple[CloudCompute, Reconciler]:
+        """Both parts must share the core's one engine."""
+        compute = CloudCompute(
+            engine,
+            self.adapter,
+            address=self.address,
+            port=self.port,
+            pin=self.pin,
+            live_model=self.live_model,
+        )
+        return compute, Reconciler(engine, self.adapter)

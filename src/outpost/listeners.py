@@ -8,7 +8,7 @@ from hashlib import sha256
 from http.client import HTTPSConnection
 from ipaddress import IPv4Address
 from pathlib import Path
-from socket import socket
+from socket import SO_REUSEADDR, SOL_SOCKET, socket
 from threading import Event
 from typing import Protocol
 
@@ -109,6 +109,9 @@ def serve(
         if not cert.is_file() or not key.is_file():
             raise ValueError("TLS certificate and key files required")
         with socket() as local, socket() as private, ThreadPoolExecutor(4) as pool:
+            for sock in (local, private):
+                # A restart must not wait for old connections in TIME_WAIT.
+                sock.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
             local.bind(("127.0.0.1", owner_port))
             private.bind((address, worker_port))
             servers = [_server(owner), _server(worker, cert, key)]
