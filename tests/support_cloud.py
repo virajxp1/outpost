@@ -64,9 +64,11 @@ class CloudDouble:
     t2a: int = 8
     calls: list[list[str]] = field(default_factory=list[list[str]])
     fail: dict[str, str] = field(default_factory=dict[str, str])
+    unreachable: set[str] = field(default_factory=set[str])  # Kinds in a zone outage.
     recover: float = float("inf")  # When the failures above end.
     released: float = float("inf")  # When the router's address disappears.
     hook: Callable[[str], None] = lambda _: None
+    late_lock: tuple[float, Row] | None = None  # A creation that Google still runs.
     late: list[tuple[float, str, Row]] = field(
         default_factory=list[tuple[float, str, Row]]
     )
@@ -100,6 +102,14 @@ class CloudDouble:
                 assert flags["project"] == self.project
                 if kind != "service" and not (self.enabled and self.active()):
                     raise Refused("API has not been used in project before")
+            if verb == "list" and kind in self.unreachable:
+                # By default gcloud leaves these out, warns and still exits with 0.
+                if (
+                    options["env"].get("CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR")
+                    == "false"
+                ):
+                    raise Refused("zone unreachable")
+                return subprocess.CompletedProcess(command, 0, "[]", "WARNING: partial")
             value = self.act(kind, verb, words[size + 1 :], flags)
             self.hook(" ".join(words))
         except Refused as error:
@@ -115,6 +125,9 @@ class CloudDouble:
         """Google removes a VM at its own deadline."""
         if self.clock.now >= self.released:
             self.rows["address"].clear()
+        if self.late_lock is not None and self.clock.now >= self.late_lock[0]:
+            self.rows["network"]["outpost-canary-lock"] = self.late_lock[1]
+            self.late_lock = None
         for due, name, row in list(self.late):
             if self.clock.now >= due:
                 self.late.remove((due, name, row))
@@ -271,7 +284,8 @@ class CloudDouble:
 
     def _operation_list(self, names: list[str], flags: dict[str, str]) -> list[Row]:
         if flags["filter"] == "status!=DONE":
-            return [{"status": "RUNNING", "operationType": "insert"} for _ in self.late]
+            running = len(self.late) + (self.late_lock is not None)
+            return [{"status": "RUNNING", "operationType": "insert"}] * running
         name = flags["filter"].rsplit("/", 1)[1].removesuffix("$")
         rows = self.rows["operation"].values()
         return [row for row in rows if row["target"] == name]

@@ -612,6 +612,52 @@ def test_failed_or_stopped_reservation_removes_only_a_new_project() -> None:
             with pytest.raises((CHECK.CloudError, CHECK.Interrupted)):
                 go(double, "--delete-project")
             assert double.active() == retained
+            if retained:
+                assert leftovers(double) == {"network": ["default"]}
+
+
+# CLOUD-8
+def test_stopped_reservation_removes_a_late_lock_but_never_another_runs() -> None:
+    for owner in ("this run", "another run"):
+        double = cloud()
+        site(double).project(create=True, billing=None)
+
+        def stop(words: str, double: CloudDouble = double, owner: str = owner) -> None:
+            if words != f"compute networks create {CHECK.LOCK_NETWORK}":
+                return
+            double.hook = lambda _: None
+            lock = double.rows["network"].pop(CHECK.LOCK_NETWORK)
+            if owner == "another run":
+                site(double).acquire()
+            else:
+                double.late_lock = (double.clock.now + 25, lock)
+            raise CHECK.Interrupted("stopped")
+
+        double.hook = stop
+        with pytest.raises(CHECK.Interrupted):
+            go(double)
+        double.clock.now += 100
+        double.expire()
+        kept = CHECK.LOCK_NETWORK in double.rows["network"]
+        assert kept == (owner == "another run")
+
+
+# CLOUD-8
+def test_unreachable_zone_is_not_an_empty_one() -> None:
+    double = cloud()
+    target = site(double)
+    target.project(create=True, billing=None)
+    double.rows["disk"]["paid"] = {
+        "name": "paid",
+        "zone": "zones/us-central1-a",
+        "labels": {INSTALLATION_LABEL: target.id},
+    }
+    double.unreachable = {"disk"}
+    with pytest.raises(CHECK.CloudError, match="zone unreachable"):
+        CHECK.finish(target, None, delete_project=False)
+    double.unreachable.clear()
+    CHECK.finish(target, None, delete_project=False)
+    assert not double.rows["disk"]
 
 
 # CLOUD-8

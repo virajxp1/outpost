@@ -24,6 +24,7 @@ from tarfile import open as open_tar
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
+from outpost.adapters.compute.gce_live import published_key
 from outpost.adapters.compute.ssh import PYTHON, Ssh, SshError
 from outpost.features.canary import (
     CAPS,
@@ -106,6 +107,8 @@ class Gcloud:
         environment = os.environ | {
             "CLOUDSDK_CORE_DISABLE_PROMPTS": "1",
             "CLOUDSDK_CORE_SHOULD_PROMPT_TO_ENABLE_API": "false",
+            # By default a list leaves out an unreachable zone and still succeeds.
+            "CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR": "false",
         }
         try:
             done = self._run(
@@ -227,15 +230,15 @@ class Site:
         self.account = f"{ACCOUNT}@{plan.project}.iam.gserviceaccount.com"
         self.zone = f"--zone={plan.zone}"
         self.made = self.gone = False
-        self.creation = None
-        self.reserving = self.has_lock = False
+        self.run = token_hex(16)  # Tells this run's project and lock from others.
+        self.creating = self.reserving = self.has_lock = False
         self.role = None  # Known once it exists.
 
     def owned(self, row, *, by_description=False):
         """Networks, rules, routers and IAM have no labels, only a description."""
         labels = row.get("labels") or {}
         if by_description:
-            return row.get("description") == self.mark
+            return (row.get("description") or "").partition(" run=")[0] == self.mark
         return labels.get(INSTALLATION_LABEL) == self.id
 
     def owns_resource(self, kind, row):
@@ -255,7 +258,7 @@ class Site:
         try:
             self.cloud(
                 *("compute", "networks", "create", LOCK_NETWORK),
-                *("--subnet-mode=custom", f"--description={self.mark}"),
+                *("--subnet-mode=custom", f"--description={self._lock_mark}"),
             )
         except CloudError as error:
             if "already exists" not in str(error):
@@ -265,6 +268,40 @@ class Site:
                 "was killed. If none is active, use --teardown"
             ) from error
         self.has_lock = True
+
+    @property
+    def _lock_mark(self):
+        return f"{self.mark} run={self.run}"
+
+    def _lock(self):
+        """Return the lock network, whichever run holds it."""
+        kind = KIND["network"]
+        rows = kind.rows(self.cloud)
+        return next((row for row in rows if kind.key(row) == LOCK_NETWORK), None)
+
+    def withdraw(self):
+        """A stopped reservation can still complete. Remove it, but only our own."""
+        if not self.reserving:
+            return
+        idle = 0
+        for _ in range(12):
+            pending = self.pending()  # Before the lookup, which then sees its result.
+            if (row := self._lock()) is not None:
+                if row.get("description") == self._lock_mark:
+                    KIND["network"].delete(self.cloud, row)
+                return
+            idle = 0 if pending else idle + 1
+            if idle == 2:
+                return
+            self.cloud.pause(5)
+        raise CloudError("Google is still creating the lock network")
+
+    def pending(self):
+        """Operations that can still create something."""
+        found = self.cloud.read(
+            "compute", "operations", "list", "--filter=status!=DONE"
+        )
+        return len(found or [])
 
     def release(self):
         if self.has_lock:
@@ -303,10 +340,10 @@ class Site:
                     f"Project {project} is not visible. Add --create-project"
                 )
             billing = billing or self._only_billing_account()
-            self.creation = token_hex(16)
+            self.creating = True
             cloud(
                 *("projects", "create", project, f"--name={project}"),
-                f"--labels={self.mark},outpost-create-attempt={self.creation}",
+                f"--labels={self.mark},outpost-create-attempt={self.run}",
                 scoped=False,
             )
             self.made = True
@@ -332,7 +369,7 @@ class Site:
 
     def abandon_project(self):
         """Setup failed. Remove the project if it exists and is ours."""
-        if self.creation is None:
+        if not self.creating:
             return
         try:
             row = self._describe()
@@ -340,22 +377,22 @@ class Site:
             if self.made:
                 raise
             return  # The project was never created, or belongs to someone else.
-        if not self.reserving and self._reserved():
+        if self._reserved():
             print(f"Another run uses {self.plan.project}, so it stays", flush=True)
             return
         if (
             self.owned(row)
-            and (row.get("labels") or {}).get("outpost-create-attempt") == self.creation
+            and (row.get("labels") or {}).get("outpost-create-attempt") == self.run
         ):
             self.delete_project()
 
     def _reserved(self):
-        """A project without a working network API holds no reservation."""
+        """Say whether another run holds the lock."""
         try:
-            rows = KIND["network"].rows(self.cloud)
+            row = self._lock()
         except CloudError:
-            return False
-        return LOCK_NETWORK in map(KIND["network"].key, rows)
+            return False  # Without a working network API there is no lock.
+        return row is not None and row.get("description") != self._lock_mark
 
     def _describe(self):
         project = self.plan.project
@@ -667,11 +704,13 @@ class Site:
         print("PASS core VM: private, provider deadline", flush=True)
 
     def host_key(self, name):
-        rows = self.cloud.read(
-            *("compute", "instances", "get-guest-attributes", name, self.zone),
-            "--query-path=hostkeys/",
+        return published_key(
+            self.cloud.read(
+                *("compute", "instances", "get-guest-attributes", name, self.zone),
+                "--query-path=hostkeys/",
+            )
+            or []
         )
-        return next((r["value"] for r in rows if r["key"] == "ssh-ed25519"), None)
 
     def public_checks(self):
         """No address outside the project's own ranges may lead to a VM."""
@@ -753,10 +792,7 @@ class Site:
                     found += 1
                     failures.append(str(error))
             try:
-                pending = self.cloud.read(
-                    "compute", "operations", "list", "--filter=status!=DONE"
-                )
-                found += len(pending or [])
+                found += self.pending()
             except CloudError as error:
                 found += 1
                 failures.append(str(error))
@@ -1045,9 +1081,14 @@ def live(site, args, shell, packed, notify=print):
     except InUse:  # The project may belong to a competing run. Leave it alone.
         raise
     except BaseException:
-        if args.delete_project:
-            with uninterrupted():
+        with uninterrupted():
+            if args.delete_project:
                 site.abandon_project()
+            if not site.gone:
+                try:
+                    site.withdraw()
+                except CloudError as error:
+                    notify(f"{error}. Run --teardown for {site.plan.project}")
         raise
     failure = None
     try:
