@@ -144,6 +144,11 @@ The core's owner listener stays on loopback. Expose it only through Tailscale
 Serve on a tailnet restricted to the owner. Never enable Tailscale Funnel or
 bind the owner listener to a public interface.
 
+On a phone signed in to the same tailnet as the owner, open the HTTPS address
+that `tailscale serve status` prints. It shows the
+[control panel](../spec/mobile.md). Sign in once with the owner token. Save the
+token in the phone's password manager instead of a note or a message.
+
 Serve injects `Tailscale-User-Login` and `Tailscale-Headers-Info` after
 removing any client-supplied copies. The cloud launcher must construct
 `PrivateAccess(owner_login, JumpHost(...))` with that same owner login, enable

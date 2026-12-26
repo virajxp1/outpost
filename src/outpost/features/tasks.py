@@ -4,6 +4,7 @@ import logging
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import partial
 from io import BytesIO, FileIO
 from math import floor
 from pathlib import Path
@@ -52,6 +53,7 @@ from outpost.kernel.tasks import (
     timeout,
     within,
 )
+from outpost.kernel.text import continuation_prompt, task_name
 from outpost.kernel.validation import SHA1_ID
 
 _CLOCK_BACKSTEP = 5.0
@@ -266,12 +268,11 @@ def _ledger(db: Session, repository: str) -> dict[str, tuple[str, ...]]:
 
 
 def _released(
-    db: Session, parent: Task, files: Path, checked: dict[int, bool]
+    db: Session, parent: Task, damaged: Callable[[Session, Task], bool]
 ) -> list[Task]:
     """Return later attempts whose damaged checkpoint no longer holds the branch.
 
-    Refuse while any other may still move, or has moved, the branch. `checked`
-    remembers which checkpoint files are damaged.
+    Refuse while any other may still move, or has moved, the branch.
     """
     root = parent.root_number or parent.number
     later = db.exec(
@@ -285,9 +286,7 @@ def _released(
     )
     released: list[Task] = []
     for task in later:
-        if task.recovery_digest and task.number not in checked:
-            checked[task.number] = _damaged(db, task, files)
-        if not checked.get(task.number):
+        if not (task.recovery_digest and damaged(db, task)):
             raise TaskConflict(f"Branch already continued by task {task.number}")
         released.append(task)
     if released:
@@ -346,15 +345,6 @@ def _saved(
     return (assigned, record) if assigned and record else None
 
 
-def _damaged(db: Session, task: Task, files: Path) -> bool:
-    """True only if the pinned checkpoint is gone for good, not just unreadable."""
-    saved = _saved(db, task, final=False)
-    try:
-        return saved is not None and handoff.load(files, *saved) is None
-    except OSError:
-        return False
-
-
 def next_step(task: Task, *, damaged: bool = False) -> str:
     """What the owner can do when this task cannot be continued."""
     pinned = task.recovery_digest is not None
@@ -393,6 +383,7 @@ class TaskEngine:
         self._admit = admit
         self._continue_base = continue_base
         self.retries = Retries(clock)
+        self._damage_hints = handoff.DamageHints()
         # Serialize checkpoint delivery with owner verification and submission.
         self.continuation_lock = Lock()
         self._block_lock = Lock()
@@ -429,8 +420,7 @@ class TaskEngine:
         combined = TaskRequest.model_validate(
             {
                 **request.model_dump(),
-                "prompt": f"Owner-approved context:\n{context}\n\n"
-                f"New request:\n{request.prompt}",
+                "prompt": continuation_prompt(context, request.prompt),
             }
         )
         with self.continuation_lock:
@@ -472,7 +462,7 @@ class TaskEngine:
                 if _day_spent(db, _daily_budget(db) or 0, self._clock()):
                     raise TaskConflict("No daily budget remaining")
                 root = parent.root_number or parent.number
-                for lost in _released(db, parent, self._queue.work, {}):
+                for lost in _released(db, parent, self._damaged):
                     # Give up delivery. Keep the digest as evidence of a prior push.
                     lost.recovered = True
                 task.parent_number = parent.number
@@ -827,12 +817,22 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _total_cents(db, _on_day(self._clock()))
 
-    def _branch_is_free(
-        self, db: Session, task: Task, checked: dict[int, bool]
-    ) -> bool:
+    def _damaged(self, db: Session, task: Task, *, hint: bool = False) -> bool:
+        """True only if the pinned checkpoint is gone for good, not just unreadable.
+
+        A hint reads an unchanged file only once.
+        """
+        damaged = self._damage_hints.damaged if hint else handoff.damaged
+        saved = _saved(db, task, final=False)
+        try:
+            return saved is not None and damaged(self._queue.work, *saved)
+        except OSError:
+            return False
+
+    def _branch_is_free(self, db: Session, task: Task) -> bool:
         """Answer as the write would. Read files only if a checkpoint decides."""
         try:
-            _released(db, task, self._queue.work, checked)
+            _released(db, task, partial(self._damaged, hint=True))
         except TaskConflict:
             return False
         return True
@@ -843,11 +843,10 @@ class TaskEngine:
         now = self._clock()
         with Session(self._queue.engine) as db:
             rows = index.page(db, _day(now), now, before, limit)
-            checked: dict[int, bool] = {}
             held = {
                 task.number
                 for task, *_, possible, pinned in rows[:limit]
-                if possible and pinned and not self._branch_is_free(db, task, checked)
+                if possible and pinned and not self._branch_is_free(db, task)
             }
         tasks: list[dict[str, object]] = []
         for (
@@ -874,6 +873,9 @@ class TaskEngine:
             tasks.append(
                 dict(
                     **view.model_dump(),
+                    name=task_name(
+                        task.request.prompt, continued=task.parent_number is not None
+                    ),
                     created_at=created,
                     ended_at=last if task.state in FINAL else None,
                     elapsed_seconds=elapsed,

@@ -11,10 +11,11 @@ from outpost.kernel.chat import unique_fields
 MAX_BYTES = 1 << 20
 MAX_TASK_BYTES = 16 << 20
 MAX_TASK_FILES = 256
+FILE_NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}"
 
 
 def valid_name(name: str) -> bool:
-    return re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", name) is not None
+    return re.fullmatch(FILE_NAME, name) is not None
 
 
 def listing(data: bytes) -> dict[str, int]:

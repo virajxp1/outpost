@@ -118,6 +118,9 @@ Without `--wait`, submit returns at once. Run `status NUMBER --wait` later to
 get the link. See the [CLI rules](docs/spec/cli.md) for errors. A core must be
 stopped before you change its daily budget.
 
+Open the core's address in Chrome or Firefox to use the
+[control panel](docs/spec/mobile.md) instead. Paste the owner token to sign in.
+
 ## Try a real task
 
 `outpost serve` connects the same core to GitHub and OpenRouter. It spends
