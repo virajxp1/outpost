@@ -16,10 +16,11 @@ from outpost.adapters.github import (
 from outpost.db.queue import Task
 from outpost.features.ancestry import verify
 from outpost.features.handoff import Work
+from outpost.features.index import continuation_artifact
 from outpost.features.installation import Installation, InstallationHalted
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.tasks import TaskEngine
-from outpost.kernel.tasks import FINAL, State, TaskConflict
+from outpost.kernel.tasks import State, TaskConflict
 
 # With the retry schedule this spans about 8.5 minutes, so a short outage that
 # surfaces as an unexpected type does not fail accepted work.
@@ -61,14 +62,11 @@ class Publisher:
         return work.tip, draft
 
     def _finished_work(self, task: Task) -> Work:
-        recovering = task.state in (State.LOST, State.EXPIRED) and not task.recovered
-        if task.state not in FINAL or recovering:
-            raise TaskConflict(f"Task {task.number} is not finished. Try again later.")
+        final = continuation_artifact(task)
         work = None
-        # A failed delivery may still have pushed the accepted result.
-        if task.state in (State.SUCCEEDED, State.FAILED):
+        if final:
             work = self.engine.accepted_work(task.number)
-        elif task.recovery_digest:
+        elif final is False:
             work = self.engine.checkpoint(task.number)
         if not work:
             raise _unpublished(task)

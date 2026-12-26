@@ -7,7 +7,7 @@ from sqlmodel import Session
 
 from outpost.features.tasks import TaskEngine, TaskNotFound
 from outpost.kernel.files import MAX_TASK_BYTES, MAX_TASK_FILES
-from outpost.kernel.tasks import ACTIVE_STATES, FINAL, State, TaskConflict
+from outpost.kernel.tasks import FINAL, TaskConflict, accepts_files
 
 _MARKS = ",".join("?" for _ in FINAL)
 MAX_FILES = 4096
@@ -77,7 +77,7 @@ class Files:
     def put(self, number: int, worker: Worker, name: str, data: bytes) -> None:
         with self.engine.file_access(number, worker) as (db, task, now):
             assert task is not None
-            if task.state != State.QUEUED and task.state not in ACTIVE_STATES:
+            if not accepts_files(task.state):
                 raise TaskConflict("task no longer accepts files")
             self._expire(db, now)
             conn = db.connection()
