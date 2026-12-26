@@ -7,6 +7,7 @@ from itertools import chain, islice
 
 from outpost.features.workflow_yaml import Invalid, Node, parse
 
+_FOLDER = ".github/workflows"
 _MAX_PROBLEMS = 1000
 # Exact standard hosted labels from GitHub's runner reference. Others may be
 # self-hosted or larger runners.
@@ -30,6 +31,7 @@ _RUNNERS = {
     "macos-15-intel",
     "macos-26",
     "macos-26-intel",
+    "xcode-27",
 }
 _EXCLUDED = {"issues", "schedule", "workflow_call"}
 _CHECKED = {
@@ -183,11 +185,12 @@ def _parse_files(
 ) -> dict[str, Node]:
     roots: dict[str, Node] = {}
     for path, data in sorted(files.items()):
-        # A path is untrusted text, so never repeat an unprintable one.
+        # A path is untrusted text, so never repeat an unprintable or long one.
         if not path.isprintable() or not re.fullmatch(
             r"\.github/workflows/[^/]{1,250}\.ya?ml", path
         ):
-            problems.append(Problem(".github/workflows", None, 1, "path", _FIX["path"]))
+            shown = path if path.isprintable() and len(path) <= 250 else _FOLDER
+            problems.append(Problem(shown, None, 1, "path", _FIX["path"]))
             continue
         try:
             root = parse(data)
@@ -205,15 +208,14 @@ def _parse_files(
     return roots
 
 
-def _target(call: Node, roots: dict[str, Node], active: set[str]) -> str | None:
+def _target(call: Node, callable_paths: set[str], active: set[str]) -> str | None:
     # GitHub resolves both prefixes at the caller's commit.
     text = call.text or ""
     target = text[2:]
     if (
         not text.startswith(("./", "$/"))
-        or target not in roots
+        or target not in callable_paths
         or target in active
-        or "workflow_call" not in _events(roots[target])
     ):
         return None
     return target
@@ -224,9 +226,7 @@ def check_workflows(files: Mapping[str, bytes]) -> Report:
     jobs: list[tuple[str, str]] = []
     problems: list[Problem] = []
     if len(files) > 100 or sum(map(len, files.values())) > 2 * 1024 * 1024:
-        return Report(
-            (), (Problem(".github/workflows", None, 1, "limit", _FIX["limit"]),)
-        )
+        return Report((), (Problem(_FOLDER, None, 1, "limit", _FIX["limit"]),))
     roots = _parse_files(files, problems)
     return _inspect(roots, jobs, problems)
 
@@ -236,6 +236,9 @@ def _inspect(
 ) -> Report:
     visited: set[str] = set()
     active: set[str] = set()
+    callable_paths = {
+        p for p, root in roots.items() if "workflow_call" in _events(root)
+    }
 
     def visit(path: str) -> None:
         if path in visited:
@@ -249,19 +252,19 @@ def _inspect(
             valid = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,99}", name))
             label = name if valid else "<invalid>"
             jobs.append((path, label))
-            reasons = list(_rules(root, job))
-            if not valid:
-                reasons.append(("shape", job.line))
+            reasons = [] if valid else [("shape", job.line)]
             if call := job.fields.get("uses"):
-                target = _target(call, roots, active)
+                target = _target(call, callable_paths, active)
                 if target is None:
                     reasons.append(("call", call.line))
                 else:
                     visit(target)
+            # Rules are lazy: a full report stops the scan, not just the output.
+            found = chain(shared, _rules(root, job), reasons)
             room = max(0, _MAX_PROBLEMS + 1 - len(problems))
             problems.extend(
                 Problem(path, label, line, rule, _FIX[rule])
-                for rule, line in islice(chain(shared, reasons), room)
+                for rule, line in islice(found, room)
             )
         active.remove(path)
 
@@ -271,8 +274,7 @@ def _inspect(
             for name, config in _events(root).items()
         ):
             visit(path)
+    unique = list(dict.fromkeys(problems[:_MAX_PROBLEMS]))
     if len(problems) > _MAX_PROBLEMS:
-        problems[_MAX_PROBLEMS:] = [
-            Problem(".github/workflows", None, 1, "limit", _FIX["limit"])
-        ]
-    return Report(tuple(jobs), tuple(problems))
+        unique.append(Problem(_FOLDER, None, 1, "limit", _FIX["limit"]))
+    return Report(tuple(jobs), tuple(unique))

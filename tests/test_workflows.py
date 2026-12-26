@@ -1,3 +1,6 @@
+import sys
+from types import FrameType
+
 import pytest
 
 from outpost.features.workflows import check_workflows
@@ -130,8 +133,10 @@ def test_defaults() -> None:
 
 @pytest.mark.parametrize(
     "runner",
-    ["ubuntu-24.04-arm", "ubuntu-26.04", "ubuntu-slim", "windows-11-arm"]
-    + ["windows-2025-vs2026", "macos-15-intel", "macos-26-intel"],
+    "ubuntu-slim ubuntu-latest ubuntu-22.04 ubuntu-24.04 ubuntu-26.04 "
+    "ubuntu-22.04-arm ubuntu-24.04-arm ubuntu-26.04-arm windows-latest windows-2022 "
+    "windows-2025 windows-2025-vs2026 windows-11-arm windows-11-vs2026-arm "
+    "macos-latest macos-15 macos-15-intel macos-26 macos-26-intel xcode-27".split(),
 )
 def test_standard_runners(runner: str) -> None:
     assert not check_workflows({FILE: workflow(job=f"runs-on: {runner}")}).problems
@@ -321,21 +326,64 @@ def test_long_directive() -> None:
 
 
 @pytest.mark.parametrize(
-    "path",
+    ("path", "shown"),
     [
-        "build.yml",
-        ".github/workflows/README.md",
-        ".github/workflows/nested/build.yml",
-        ".github/workflows/a\nb.yml",
-        f".github/workflows/{'a' * 252}.yml",
-        ".github/workflows/a\u202eb.yml",
+        ("build.yml", "build.yml"),
+        (".github/workflows/README.md", ".github/workflows/README.md"),
+        (".github/workflows/x/a.yml", ".github/workflows/x/a.yml"),
+        (".github/workflows/a\nb.yml", ".github/workflows"),
+        (f".github/workflows/{'a' * 252}.yml", ".github/workflows"),
+        (".github/workflows/a\u202eb.yml", ".github/workflows"),
     ],
 )
-def test_paths(path: str) -> None:
+def test_paths(path: str, shown: str) -> None:
     result = check_workflows({path: workflow()})
-    assert [(p.file, p.rule) for p in result.problems] == [
-        (".github/workflows", "path")
-    ]
+    assert [(p.file, p.rule) for p in result.problems] == [(shown, "path")]
+
+
+def test_same_line() -> None:
+    field = "env: {A: '${{ secrets.A }}', B: '${{ secrets.B }}'}"
+    data = workflow(job=f"runs-on: ubuntu-latest\n    {field}")
+    assert [p.rule for p in check_workflows({FILE: data}).problems] == ["secret"]
+
+
+def work(files: dict[str, bytes]) -> int:
+    count = 0
+
+    def trace(frame: FrameType, event: str, _arg: object):
+        nonlocal count
+        frame.f_trace_opcodes = True
+        count += event == "opcode"
+        return trace
+
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        check_workflows(files)
+    finally:
+        sys.settrace(before)
+    return count
+
+
+def test_shared_work_is_not_repeated_per_job() -> None:
+    def permissions(jobs: int, width: int) -> dict[str, bytes]:
+        names = "".join(f"  j{i}: {{runs-on: ubuntu-latest}}\n" for i in range(jobs))
+        bad = ", ".join(f"p{i}: write" for i in range(width))
+        return {FILE: f"on: push\njobs:\n{names}permissions: {{{bad}}}".encode()}
+
+    def calls(jobs: int, width: int) -> dict[str, bytes]:
+        names = "".join(f"  j{i}: {{uses: ./{OTHER}}}\n" for i in range(jobs))
+        return {
+            FILE: f"on: push\npermissions: {{}}\njobs:\n{names}".encode(),
+            OTHER: workflow(f"[workflow_call{', issues' * width}]"),
+        }
+
+    for build in (permissions, calls):
+        work(build(1, 1))  # Fill regular expression caches before counting.
+        # Widening the shared part must cost the same for one job as for many.
+        one = work(build(1, 200)) - work(build(1, 100))
+        many = work(build(400, 200)) - work(build(400, 100))
+        assert many < one * 1.5
 
 
 def test_total_size() -> None:
