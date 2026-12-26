@@ -107,7 +107,11 @@ def inspect_agent(agent, scenario):
     assert details["Config"]["Image"] == docker.ALPINE
     (mount,) = [m for m in details["Mounts"] if m["Type"] != "tmpfs"]
     assert mount["Type"] == "image" and not mount["RW"]
-    assert mount["Name"] == docker.OPENCODE_IMAGE
+    pinned = docker._call(
+        *("--host", worker.host, "image", "inspect", "--format={{.Id}}"),
+        docker.OPENCODE_IMAGE,
+    )
+    assert len(mount["Name"]) == 32 and pinned.startswith("sha256:" + mount["Name"])
     executable = worker.run(("readlink", f"/proc/{agent.pid}/exe")).decode().strip()
     assert executable == EXECUTABLE
     environment = worker.run(("cat", f"/proc/{agent.pid}/environ"))

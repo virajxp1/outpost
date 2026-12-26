@@ -74,9 +74,12 @@ def test_session(monkeypatch: pytest.MonkeyPatch):
 # DEV-3
 def test_opencode_mount(monkeypatch: pytest.MonkeyPatch):
     calls: list[tuple[str, ...]] = []
+    image = "sha256:" + "0123456789abcdef" * 4
 
     def call(*args: str, **kwargs: object) -> str:
         calls.append(args)
+        if "inspect" in args:
+            return image
         return "a" * 64 if "run" in args else ""
 
     monkeypatch.setenv("DOCKER_HOST", "unix:///fake")
@@ -87,12 +90,15 @@ def test_opencode_mount(monkeypatch: pytest.MonkeyPatch):
     calls.clear()
     with docker.Docker().devcontainer(opencode=True) as _:
         pass
-    (mount,) = [arg for arg in calls[0] if "mount" in arg]
+    lookup, started = calls[:2]
     digest = "d5863713d6f656a7901a7778ad3a955f206075e0c4a46494db8ba302d2571478"
-    assert mount == (
-        "--mount=type=image,source=ghcr.io/anomalyco/opencode@sha256:"
-        f"{digest},target=/opt/opencode"
-    )
+    assert lookup[2:4] == ("image", "inspect")
+    assert lookup[-1] == f"ghcr.io/anomalyco/opencode@sha256:{digest}"
+    (mount,) = [arg for arg in started if "mount" in arg]
+    source = "0123456789abcdef" * 2
+    assert mount == f"--mount=type=image,source={source},target=/opt/opencode"
+    # Docker 29.1 names the mount's folder like this. A name has 255 bytes at most.
+    assert len(f"{'a' * 64},src={source},dst=/opt/opencode".encode().hex()) <= 255
     # Only the pinned image and the two transfer mounts may differ.
     expected = [a for a in plain if "label" not in a]
     start = expected.index("--entrypoint=/bin/sleep")
@@ -101,7 +107,12 @@ def test_opencode_mount(monkeypatch: pytest.MonkeyPatch):
         "--tmpfs=/inbox:rw,noexec,nosuid,nodev,size=17m,mode=0755",
         "--tmpfs=/outbox:rw,noexec,nosuid,nodev,size=17m,mode=1777,nr_inodes=1024",
     ]
-    assert [a for a in calls[0] if "label" not in a] == expected
+    assert [a for a in started if "label" not in a] == expected
+    image = "unexpected"
+    calls.clear()
+    with pytest.raises(docker.DockerError), docker.Docker().devcontainer(opencode=True):
+        pytest.fail("started without the pinned image")
+    assert not any("run" in args for args in calls)
 
 
 # DEV-3
