@@ -22,6 +22,7 @@ def workflow(event: str = "push", job: str = "runs-on: ubuntu-latest") -> bytes:
         "{push: {branches: ['outpost/1']}}",
         "{push: {branches: ['feat/**']}}",
         "{push: {branches-ignore: [main]}}",
+        "{push: {tags: [v1], branches-ignore: [main]}}",
         "{push: {branches: [refs/heads/outpost/1]}}",
         "{push: {branches: [refs/heads/main]}}",
         "{push: {branches: [heads/outpost/1]}}",
@@ -90,6 +91,7 @@ def test_reasons() -> None:
         ("runs-on: ${{ inputs.os }}", "runner"),
         ("runs-on: custom", "runner"),
         ("permissions: read-all", "permissions"),
+        ("permissions: {issues: read}", "permissions"),
         ("permissions: {id-token: write}", "permissions"),
         ("secrets: inherit", "secret"),
         ("if: toJSON(SeCrEtS)", "secret"),
@@ -101,6 +103,20 @@ def test_policy(field: str, rule: str) -> None:
     assert rule in {
         p.rule for p in check_workflows({FILE: workflow(job=field)}).problems
     }
+
+
+def test_true_is_not_on() -> None:
+    data = workflow().replace(b"on:", b"true:", 1)
+    assert {p.rule for p in check_workflows({FILE: data}).problems} == {
+        "shape",
+        "trigger",
+    }
+
+
+def test_job_shape() -> None:
+    for job in (b"build: {}", b"a b: {runs-on: ubuntu-latest}"):
+        data = b"on: push\npermissions: {}\njobs:\n  " + job
+        assert "shape" in {p.rule for p in check_workflows({FILE: data}).problems}
 
 
 def test_defaults() -> None:
@@ -198,6 +214,27 @@ def test_self_reference() -> None:
     assert [p.rule for p in check_workflows(files).problems] == ["call"]
 
 
+def test_call_target() -> None:
+    call = f"uses: ./{OTHER}"
+    # A file without workflow_call is not callable, even if it looks safe.
+    files = {FILE: workflow(job=call), OTHER: workflow("issues")}
+    assert [p.rule for p in check_workflows(files).problems] == ["call"]
+    files[OTHER] = workflow("workflow_call")
+    for field in ("runs-on: self-hosted", "steps: []"):
+        files[FILE] = workflow(job=f"{call}\n    {field}")
+        assert [p.rule for p in check_workflows(files).problems] == ["runner"]
+
+
+def test_call_permissions() -> None:
+    files = {
+        FILE: workflow(job=f"uses: ./{OTHER}"),
+        OTHER: b"on: workflow_call\njobs: {a: {runs-on: ubuntu-latest}}",
+    }
+    assert [(p.file, p.rule) for p in check_workflows(files).problems] == [
+        (OTHER, "permissions")
+    ]
+
+
 def test_calls() -> None:
     files = {
         FILE: workflow("push", f"uses: ./{OTHER}"),
@@ -219,7 +256,6 @@ def test_calls() -> None:
     [
         b"on: [",
         b"\xff",
-        b"true: push\njobs: {}",
         workflow() + b"on: issues",
         workflow() + b"ON: issues",
         workflow() + b"env: &a {X: x}\nname: *a",
@@ -229,10 +265,28 @@ def test_calls() -> None:
         workflow() + b"#" * 300000,
         workflow() + b"---\non: issues",
         workflow() + b"env: {a: x, a: y}",
+        workflow() + b"env: {a: x, A: y}",
+        workflow() + b"env: {<<: x}",
+        workflow() + b"env: {'': x}",
+        workflow() + b"env: {[a]: x}",
+        workflow() + "#\u0085env: {}".encode(),
+        workflow() + "#\u2028env: {}".encode(),
+        workflow() + "#\u2029env: {}".encode(),
+        workflow() + "name: a\ufeffb".encode(),
+        b"%YAML 1.2\n---\n" + workflow(),
+        b"%TAG !e! tag:example.com,2000:\n---\n" + workflow(),
+        b"",
+        workflow() + b"env: " + b"[" * 40 + b"]" * 40,
     ],
 )
 def test_invalid(data: bytes) -> None:
-    assert check_workflows({FILE: data}).problems
+    result = check_workflows({FILE: data})
+    assert [(p.job, p.rule) for p in result.problems] == [(None, "yaml")]
+
+
+def test_depth() -> None:
+    data = workflow() + b"env: " + b"[" * 39 + b"]" * 39
+    assert not check_workflows({FILE: data}).problems
 
 
 @pytest.mark.parametrize(
@@ -248,12 +302,15 @@ def test_bad_escape(suffix: bytes) -> None:
 
 
 def test_limits() -> None:
-    assert check_workflows({str(i): workflow() for i in range(101)}).problems
+    names = [f".github/workflows/{i}.yml" for i in range(101)]
+    assert not check_workflows(dict.fromkeys(names[1:], workflow())).problems
+    result = check_workflows(dict.fromkeys(names, workflow()))
+    assert [p.rule for p in result.problems] == ["limit"]
     many = b"on: push\njobs:\n" + b"".join(
         f"  j{i}: {{runs-on: ubuntu-latest, permissions: {{}}}}\n".encode()
         for i in range(501)
     )
-    assert check_workflows({FILE: many}).problems
+    assert [p.rule for p in check_workflows({FILE: many}).problems] == ["limit"]
 
 
 # FLOW-4

@@ -34,7 +34,7 @@ dev = [
     "playwright>=1.60,<2",
     "pytest>=9,<10",
     "ruff>=0.14,<1",
-    "types-pyyaml>=6.0.12.20261226",
+    "types-pyyaml>=6.0.12",
 ]
 
 [tool.ruff.lint]

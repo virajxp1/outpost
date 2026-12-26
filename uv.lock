@@ -314,7 +314,7 @@ dev = [
     { name = "playwright", specifier = ">=1.60,<2" },
     { name = "pytest", specifier = ">=9,<10" },
     { name = "ruff", specifier = ">=0.14,<1" },
-    { name = "types-pyyaml", specifier = ">=6.0.12.20261226" },
+    { name = "types-pyyaml", specifier = ">=6.0.12" },
 ]
 
 [[package]]

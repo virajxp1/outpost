@@ -3,6 +3,7 @@
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from itertools import chain, islice
 
 from outpost.features.workflow_yaml import Invalid, Node, parse
 
@@ -83,7 +84,7 @@ _FIX = {
     "runner": "Set runs-on to a standard hosted label such as ubuntu-latest.",
     "call": "Call a local workflow with workflow_call and remove cycles.",
     "limit": "Reduce the snapshot to 100 workflows, 2 MiB total, "
-    "500 jobs and 100 shared findings per file, and 1000 findings in total.",
+    "500 jobs per file and 1000 findings in total.",
 }
 
 
@@ -204,11 +205,6 @@ def _parse_files(
     return roots
 
 
-def _shared(root: Node) -> list[tuple[str, int]]:
-    shared = list(_triggers(root))
-    return shared if len(shared) <= 100 else [("limit", 1)]
-
-
 def _target(call: Node, roots: dict[str, Node], active: set[str]) -> str | None:
     # GitHub resolves both prefixes at the caller's commit.
     text = call.text or ""
@@ -247,7 +243,7 @@ def _inspect(
         visited.add(path)
         active.add(path)
         root = roots[path]
-        shared = _shared(root)
+        shared = list(_triggers(root))
 
         for name, job in root.fields["jobs"].fields.items():
             valid = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,99}", name))
@@ -265,7 +261,7 @@ def _inspect(
             room = max(0, _MAX_PROBLEMS + 1 - len(problems))
             problems.extend(
                 Problem(path, label, line, rule, _FIX[rule])
-                for rule, line in (shared + reasons)[:room]
+                for rule, line in islice(chain(shared, reasons), room)
             )
         active.remove(path)
 
