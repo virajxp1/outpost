@@ -16,7 +16,7 @@ from outpost.adapters.github import (
 from outpost.db.queue import Task
 from outpost.features.ancestry import verify
 from outpost.features.handoff import Work
-from outpost.features.index import continuation_artifact
+from outpost.features.index import continuation_artifact, saved_artifact
 from outpost.features.installation import Installation, InstallationHalted
 from outpost.features.repositories import RepositoryNotAllowed, RepositoryPolicy
 from outpost.features.tasks import TaskEngine, next_step
@@ -71,14 +71,13 @@ class Publisher:
 
     def _finished_work(self, task: Task) -> Work:
         # Diagnose damaged files before reporting that recovery or shipping is pending.
-        work = None
-        if task.state in (State.SHIPPING, State.SUCCEEDED, State.FAILED):
-            work = self.engine.saved_work(task.number, final=True)
-        elif task.recovered or task.recovery_digest:
-            work = self.engine.saved_work(task.number, final=False)
-        if continuation_artifact(task) is None:
-            work = None
-        if not work:
+        source = saved_artifact(task)
+        work = (
+            self.engine.saved_work(task.number, final=source)
+            if source is not None
+            else None
+        )
+        if continuation_artifact(task) is None or work is None:
             raise _unpublished(task)
         return work
 

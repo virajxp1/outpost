@@ -18,19 +18,32 @@ def holds_branch():
 def blockers():
     return (
         select(func.max(Task.number).label("latest"), col(Task.root_number))
-        .where(col(Task.root_number).is_not(None), holds_branch())
+        # A pinned checkpoint may be abandoned at submission if its file is
+        # damaged. Keep the action available for that authoritative check.
+        .where(
+            col(Task.root_number).is_not(None),
+            holds_branch(),
+            col(Task.recovery_digest).is_(None),
+        )
         .group_by(col(Task.root_number))
     )
 
 
-def continuation_artifact(task: Task) -> bool | None:
+def saved_artifact(task: Task) -> bool | None:
     """True selects final work, False selects a checkpoint."""
+    if task.state in (State.SHIPPING, State.SUCCEEDED, State.FAILED):
+        return True
+    if task.state in (State.LOST, State.EXPIRED):
+        return False
+    return None
+
+
+def continuation_artifact(task: Task) -> bool | None:
     recovering = task.state in (State.LOST, State.EXPIRED) and not task.recovered
     if task.state not in FINAL or recovering:
         raise TaskConflict(f"Task {task.number} is not finished. Try again later.")
-    if task.state in (State.SUCCEEDED, State.FAILED):
-        return True
-    return False if task.recovery_digest else None
+    source = saved_artifact(task)
+    return None if source is False and not task.recovery_digest else source
 
 
 def charges():

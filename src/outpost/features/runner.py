@@ -191,17 +191,18 @@ class Runner:
                 self._cleanup(task)
 
     def _deliver(self, number: int, digest: str) -> None:
-        work = self.engine.checkpoint(number)
-        if work is None or work.digest != digest:
-            _log.warning("Selected checkpoint unavailable for task %d", number)
-            return
-        try:
-            with self.engine.blocking():
-                self.backend.recover(work)
-        except OSError:
-            _log.warning("Recovery pending for task %d", number)
-            return
-        self.engine.mark_recovered(number)
+        with self.engine.continuation_lock:
+            work = self.engine.checkpoint(number)
+            if work is None or work.digest != digest:
+                _log.warning("Selected checkpoint unavailable for task %d", number)
+                return
+            try:
+                with self.engine.blocking():
+                    self.backend.recover(work)
+            except OSError:
+                _log.warning("Recovery pending for task %d", number)
+                return
+            self.engine.mark_recovered(number)
 
     def _cleanup(self, task: Task) -> None:
         assert task.session_id is not None

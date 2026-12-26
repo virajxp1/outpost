@@ -351,6 +351,8 @@ class TaskEngine:
         self._admit = admit
         self._continue_base = continue_base
         self.retries = Retries(clock)
+        # Serialize checkpoint delivery with owner verification and submission.
+        self.continuation_lock = Lock()
         self._block_lock = Lock()
         self._block_depth: dict[int, int] = {}
         self._block_heartbeat: tuple[ThreadEvent, Thread] | None = None
@@ -382,7 +384,6 @@ class TaskEngine:
             raise TaskConflict("Require matching repository and approved context")
         if not self._continue_base:
             raise TaskConflict("Cannot verify branch")
-        _, draft = self._continue_base(number)
         combined = TaskRequest.model_validate(
             {
                 **request.model_dump(),
@@ -390,9 +391,11 @@ class TaskEngine:
                 f"New request:\n{request.prompt}",
             }
         )
-        return self._submit(
-            combined, probe=False, origin=origin, parent_number=number, draft=draft
-        )
+        with self.continuation_lock:
+            _, draft = self._continue_base(number)
+            return self._submit(
+                combined, probe=False, origin=origin, parent_number=number, draft=draft
+            )
 
     def _submit(
         self,

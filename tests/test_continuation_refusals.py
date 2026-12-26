@@ -2,11 +2,13 @@
 
 import sqlite3
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import closing
 from dataclasses import replace
 from functools import partial
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from typing import cast
 
 import pytest
@@ -30,6 +32,8 @@ from typer.testing import CliRunner
 
 from outpost.adapters.git import GitUnavailable
 from outpost.app import Core
+from outpost.features.handoff import Work
+from outpost.features.publication import Publisher
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State
 from outpost.surfaces.cli import app
@@ -61,7 +65,7 @@ def restarted(path: Path, remote: Review) -> tuple[Core, Fake, TestClient]:
     return wired(path / "db", remote)
 
 
-# CONT-4
+# CONT-4 INDEX-3
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
@@ -367,7 +371,7 @@ def lose(ready: Ready, path: Path, clock: Clock) -> str:
     return work.tip
 
 
-# CONT-5
+# CONT-5 INDEX-4
 @pytest.mark.parametrize("damage", DAMAGE)
 def test_damaged_checkpoint_releases_branch(
     ready: Ready, tmp_path: Path, clock: Clock, damage: Callable[[Path], None]
@@ -387,6 +391,10 @@ def test_damaged_checkpoint_releases_branch(
         "detail": "Saved checkpoint for task 2 is missing or damaged. "
         "Continue task 1 instead or submit a new task."
     }
+    parent = next(
+        task for task in owner.get("/tasks").json()["tasks"] if task["number"] == 1
+    )
+    assert "continue" in parent["actions"]
     # A refused request must not give up the delivery either.
     remote.pulls[0] = replace(remote.pulls[0], draft=False)
     assert owner.post(CONTINUE, json=FOLLOW).status_code == 409
@@ -397,6 +405,42 @@ def test_damaged_checkpoint_releases_branch(
     core.runner.tick()
     assert backend.launches[-1][0].base == example_bundle()[1]
     assert remote.writes == ["push", "draft"]
+
+
+# CONT-5
+def test_recovery_and_parent_retry_are_serialized(
+    ready: Ready, tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    core, _, owner, remote = ready
+    tip = lose(ready, tmp_path, clock)
+    delivering = Event()
+    resume = Event()
+    attempt = Publisher._attempt
+
+    def pause(publisher: Publisher, work: Work, *, final: bool) -> str | None:
+        assert not final
+        delivering.set()
+        assert resume.wait(10)
+        return attempt(publisher, work, final=final)
+
+    monkeypatch.setattr(Publisher, "_attempt", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        delivery = pool.submit(core.runner.tick)
+        try:
+            assert delivering.wait(10)
+            bundle_file(tmp_path, 2).unlink()
+            retry = pool.submit(owner.post, CONTINUE, json=FOLLOW)
+            try:
+                reply = retry.result(timeout=1)
+            except TimeoutError:
+                pass
+            else:
+                assert reply.status_code == 409, reply.text
+        finally:
+            resume.set()
+        delivery.result(timeout=10)
+        assert retry.result(timeout=10).status_code == 409
+    assert remote.refs()[REF]["sha"] == tip
 
 
 # CONT-5
@@ -427,6 +471,10 @@ def test_damage_before_selection_releases_branch(
     bundle_file(tmp_path, 2).unlink()
     core.runner.tick()
     assert owner.post(CONTINUE, json=FOLLOW).status_code == 409
+    assert (
+        "Saved checkpoint for task 2 is missing or damaged"
+        in owner.post("/tasks/2/continue", json=FOLLOW).json()["detail"]
+    )
     clock.now += 60
     core.runner.tick()
     assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {
