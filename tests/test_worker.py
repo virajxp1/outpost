@@ -4,7 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 from threading import Event
 from time import sleep
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from support_chat import TRACE
@@ -275,6 +275,33 @@ def test_files_independent() -> None:
     worker.output.assert_called_once_with("ok")
     request.assert_called_with("put/ok", b"\xff")
     assert labels == [b"file transfer incomplete"] * 2
+
+
+# FILE-7
+@pytest.mark.parametrize("timed_out", [True, False])
+def test_inbox_deadline(timed_out: bool) -> None:
+    labels: list[bytes] = []
+    worker = MagicMock()
+    clock = MagicMock(return_value=0)
+    entries = b'[{"name":"a","size":1},{"name":"b","size":1}]'
+
+    def receive(action: str, data: bytes) -> bytes:
+        if action == "files":
+            return entries
+        if action == "files/a" and clock.return_value == 0:
+            clock.return_value = 31
+            if timed_out:
+                raise TimeoutError
+        return b"x"
+
+    request = MagicMock(side_effect=receive)
+    exchange = Exchange(worker, request, labels.append)
+    with patch("outpost.worker.exchange.monotonic", clock):
+        exchange.refresh()
+        assert request.call_args_list == [call("files", b""), call("files/a", b"")]
+        exchange.refresh()
+    assert worker.stage.call_args_list == [call("a", b"x"), call("b", b"x")]
+    assert labels == [b"file transfer incomplete"]
 
 
 # FILE-7 FILE-8

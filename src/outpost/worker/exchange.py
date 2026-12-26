@@ -10,12 +10,13 @@ from outpost.kernel.files import (
     MAX_BYTES,
     MAX_TASK_BYTES,
     MAX_TASK_FILES,
-    collection_deadline,
     listing,
+    transfer_deadline,
     valid_name,
 )
 
 _FAILURE = (ValueError, ComputeError, OSError, RecursionError)
+_TRANSFER_SECONDS = 30
 
 
 @dataclass
@@ -26,18 +27,29 @@ class Exchange:
     staged: set[str] = field(default_factory=set)
 
     def refresh(self) -> None:
+        deadline = monotonic() + _TRANSFER_SECONDS
+        token = transfer_deadline.set(deadline)
+        try:
+            failed = self._refresh(deadline)
+        finally:
+            transfer_deadline.reset(token)
+        if failed:
+            self.progress(b"file transfer incomplete")
+
+    def _refresh(self, deadline: float) -> bool:
         try:
             entries = listing(self.request("files", b""))
         except PermissionError:
             raise
         except _FAILURE:
-            self.progress(b"file transfer incomplete")
-            return
+            return True
         failed = False
         for name, size in entries.items():
             try:
                 if name in self.staged:
                     continue
+                if monotonic() >= deadline:
+                    return True
                 data = self.request("files/" + name, b"")
                 if len(data) != size:
                     raise ValueError
@@ -45,20 +57,21 @@ class Exchange:
                 self.staged.add(name)
             except PermissionError:
                 raise
+            except TimeoutError:
+                return True
             except _FAILURE:
                 failed = True
-        if failed:
-            self.progress(b"file transfer incomplete")
+        return failed
 
     def collect(self) -> None:
-        deadline = monotonic() + 30
-        token = collection_deadline.set(deadline)
+        deadline = monotonic() + _TRANSFER_SECONDS
+        token = transfer_deadline.set(deadline)
         try:
             failed = self._collect(deadline)
         except (ComputeError, TimeoutError):
             failed = True
         finally:
-            collection_deadline.reset(token)
+            transfer_deadline.reset(token)
         if failed:
             self.progress(b"file transfer incomplete")
 

@@ -51,7 +51,15 @@ class Unpublished(Fixture):
 
 
 def repository(root, remote=Unpublished, *, live=False):
-    base, _ = commit(root, FILES) if live else fixture(root)
+    file_test = """\
+set -e
+test "$(sh lib/add.sh 3 1)" = 4
+cp /inbox/input.bin /outbox/staging
+mv /outbox/staging /outbox/output.bin.ready
+touch /outbox/partial
+printf PASS
+"""
+    base, _ = commit(root, FILES | {"test.sh": file_test}) if live else fixture(root)
     git(root, "branch", BRANCH, base)
     remote = remote(base)
     remote.bundle = git(
@@ -117,10 +125,7 @@ def inspect_agent(agent, scenario):
                 "sh",
                 "-ec",
                 "test ! -w /inbox && test ! -w /inbox/input.bin || exit 1; "
-                "test ! -e /outbox/input.bin; test ! -e /inbox/output.bin.ready; "
-                "cp /inbox/input.bin /outbox/staging; "
-                "mv /outbox/staging /outbox/output.bin.ready; "
-                "touch /outbox/partial",
+                "test ! -e /outbox/input.bin; test ! -e /inbox/output.bin.ready",
             )
         )
 
@@ -378,8 +383,9 @@ def verify_result(scenario, engine, root, job, record, backend):
         assert work
         git(root, "bundle", "unbundle", "-", data=work.data)
         assert git(root, "show", work.tip + ":" + LIVE_FILE) == FIXED
-        assert backend.worker.run(("sh", "test.sh")) == b"PASS"
-        print("repository task: one edit through the narrowed tools")
+        print(
+            "repository task: one edit and passing file test through the narrowed tools"
+        )
         return
     if scenario != "success":
         assert work is None

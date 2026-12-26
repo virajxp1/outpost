@@ -38,15 +38,15 @@ def listing(data: bytes) -> dict[str, int]:
     return result
 
 
-# One collection spans multiple Docker and HTTPS calls. Keep the shared
+# Each refresh or collection spans multiple Docker and HTTPS calls. Keep its
 # deadline local to the calling context so heartbeats are unaffected.
-collection_deadline: ContextVar[float | None] = ContextVar(
-    "collection_deadline", default=None
+transfer_deadline: ContextVar[float | None] = ContextVar(
+    "transfer_deadline", default=None
 )
 
 
 def timeout(default: float) -> float:
-    deadline = collection_deadline.get()
+    deadline = transfer_deadline.get()
     if deadline is None:
         return default
     remaining = deadline - monotonic()
