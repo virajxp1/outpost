@@ -190,3 +190,22 @@ def _repo(root: Path, before: bytes, after: bytes) -> Path:
     )
     proposal(repo, git(repo, "rev-parse", "HEAD").decode().strip(), after, "a")
     return repo
+
+
+def test_hunk_heading(tmp_path: Path) -> None:
+    import json
+
+    from outpost.worker import activity
+
+    reports: list[bytes] = []
+
+    def post(action: str, data: bytes) -> bytes:
+        reports.append(data)
+        return b""
+
+    context = b"x" * 70 + b" sk-abcdefghijklmnop\n\n\n\n"
+    before = context + b"old\n" + b"\n" * 4 + context + b"old\n"
+    activity.edit(post, "a", _repo(tmp_path, before, before.replace(b"old", b"new")))
+    diff = json.loads(reports[0])["diff"]
+    assert "sk-" not in diff
+    assert diff.count("@@ -") == diff.count("-old\n+new") == 2

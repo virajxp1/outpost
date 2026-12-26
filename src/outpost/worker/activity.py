@@ -1,6 +1,7 @@
 """Optional diagnostics from the worker's one edit and clean test run."""
 
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -52,8 +53,12 @@ def edit(request: Sender, name: str, repo: Path) -> None:
     _, marker, body = patch.partition("\n@@ ")
     if not marker:
         return
-    lines = body.split("\n")[1:]
-    diff = f"--- a/{name}\n+++ b/{name}\n@@ {body}"
+    # Git can shorten function headings mid-token before we can redact them.
+    hunks = re.sub(
+        r"^(@@ [^@\n]+ @@).*", r"\1", marker.lstrip("\n") + body, flags=re.MULTILINE
+    )
+    lines = hunks.split("\n")
+    diff = f"--- a/{name}\n+++ b/{name}\n{hunks}"
     name = clean(name)
     fields: dict[str, object] = {
         "kind": "edit",
