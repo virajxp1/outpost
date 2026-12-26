@@ -1,0 +1,56 @@
+name: Docker
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  docker:
+    name: Real Docker
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.33"
+          require-checksums: true
+          enable-cache: false
+      - name: Run isolated Docker checks
+        shell: bash
+        run: |
+          check() {
+            local label=$1
+            shift
+            echo "Running $label"
+            if ! "$@" 2>&1 | tee "$RUNNER_TEMP/check.log"; then
+              echo "::error::Failed $label"
+              {
+                echo "### Failed $label"
+                echo
+                tail -20 "$RUNNER_TEMP/check.log" | sed 's/^/    /'
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+          }
+
+          check "docker version" docker version
+          check "uv sync --locked --extra core" uv sync --locked --extra core
+          check "Pull pinned images" uv run --no-sync python -c '
+          import subprocess
+          from outpost.adapters.compute.docker import ALPINE, CODE_IMAGE, OPENCODE_IMAGE
+          for image in (ALPINE, CODE_IMAGE, OPENCODE_IMAGE):
+              subprocess.run(["docker", "pull", image], check=True)
+          '
+          check check_local.py uv run --locked --extra core python scripts/check_local.py
+          check check_worker.py uv run --locked --extra core python scripts/check_worker.py
+          check check_devcontainer.py uv run --locked --extra core python scripts/check_devcontainer.py

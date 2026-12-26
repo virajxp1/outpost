@@ -173,13 +173,6 @@ def test_task_share(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 # FILE-5
 def test_retention(tmp_path: Path) -> None:
-    from pydantic import SecretStr
-    from test_repositories import POLICY
-    from test_runner import Fake
-
-    from outpost.app import Core
-    from outpost.features.files import FileLimits
-
     path = tmp_path / "db"
     owner, worker, route = clients(path)
     assert worker.put(route + "/x", content=b"abc").is_success
@@ -187,16 +180,8 @@ def test_retention(tmp_path: Path) -> None:
     assert owner.get(ROOT + "/x").content == b"abc"
 
     def reopen(days: int) -> TestClient:
-        core = Core(
-            path,
-            SecretStr("a" * 32),
-            POLICY,
-            Remote().app(),
-            Fake(),
-            {},
-            file_limits=FileLimits(retention_days=days, total_bytes=3),
-        )
-        return TestClient(core.owner, headers=dict(owner.headers))
+        limits = files.FileLimits(retention_days=days, total_bytes=3)
+        return wired(path, Remote(), file_limits=limits)[2]
 
     client = reopen(7)
     assert client.put("/tasks/2/files/x", content=b"x").status_code == 507
@@ -208,18 +193,17 @@ def test_retention(tmp_path: Path) -> None:
 # FILE-5
 @pytest.mark.parametrize("sweep", [True, False])
 def test_default_week(tmp_path: Path, sweep: bool) -> None:
-    from time import time
-
     path = tmp_path / "db"
     owner, worker, route = clients(path)
     core, _, _ = wired(path, Remote())
     assert worker.put(route + "/x", content=b"data").is_success
     assert owner.post("/tasks/1/cancel").is_success
+    now = core.runner.engine.history(1)[-1].at
     with closing(sqlite3.connect(path)) as db:
         for days, status in [(6, 200), (7, 404)]:
             db.execute(
                 "UPDATE event SET at=? WHERE number=1 AND state='CANCELLED'",
-                (time() - days * 86400,),
+                (now - days * 86400,),
             )
             db.commit()
             if sweep:

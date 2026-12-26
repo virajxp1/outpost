@@ -2,7 +2,8 @@ import json
 import signal
 import subprocess
 from base64 import urlsafe_b64decode
-from datetime import UTC, datetime, timedelta
+from collections.abc import Generator
+from datetime import timedelta
 from http.client import IncompleteRead
 from pathlib import Path
 from threading import Event
@@ -14,9 +15,11 @@ from pydantic import SecretStr
 from support_chat import request as chat
 from support_live import (
     KEY,
+    KEY_NOW,
     GitHub,
     Reply,
     Socket,
+    key_clock,
     key_info,
     offline,
     script,
@@ -68,12 +71,13 @@ def routes(**change: object) -> bytes:
 
 
 @pytest.fixture
-def paid(tmp_path: Path) -> list[str]:
+def paid(tmp_path: Path) -> Generator[list[str]]:
     path = tmp_path / "key"
     path.touch(mode=0o600)
     path.write_text(KEY)
     out = str(tmp_path / "reply.sse")
-    return ["model", "--live", "--key-file", str(path), "--out", out]
+    with key_clock():
+        yield ["model", "--live", "--key-file", str(path), "--out", out]
 
 
 # SMOKE-1
@@ -230,7 +234,7 @@ def test_existing_output_symlink_is_refused(paid: list[str], tmp_path: Path) -> 
         {"expires_at": "2999-01-01T00:00:00Z"},
         {"expires_at": "2000-01-01T00:00:00Z"},
         {"expires_at": "2999-01-01T00:00:00"},
-        {"expires_at": (datetime.now(UTC) + timedelta(hours=25)).isoformat()},
+        {"expires_at": (KEY_NOW + timedelta(hours=25)).isoformat()},
     ],
 )
 def test_uncapped_key(paid: list[str], change: dict[str, object]) -> None:

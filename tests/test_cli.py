@@ -85,7 +85,7 @@ def test_task_errors(tmp_path: Path) -> None:
 def test_shipping_status(tmp_path: Path) -> None:
     path = tmp_path / "queue.db"
     assert run_task(path, *SUBMIT, prompt="test").returncode == 0
-    engine = core(path, capacity=1)
+    engine = core(path, capacity=1, clock=Clock())
     task = engine.claim()
     assert task and task.session_id
     engine.signal(1, task.session_id, Signal.READY)

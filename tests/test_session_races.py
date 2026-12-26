@@ -8,7 +8,7 @@ from threading import Barrier
 
 import pytest
 from sqlalchemy.exc import IntegrityError
-from support import core
+from support import Clock, core
 
 from outpost.features.tasks import SessionDenied
 from outpost.kernel.tasks import Signal, State, TaskRequest
@@ -26,14 +26,14 @@ def request() -> TaskRequest:
 @pytest.mark.parametrize("action", ["cancel", "revoke", "rotate"])
 def test_contact_races_revocation(tmp_path: Path, action: str) -> None:
     path = tmp_path / "tasks.sqlite"
-    owner = core(path, capacity=1)
+    owner = core(path, capacity=1, clock=Clock())
     owner.submit(request())
     claimed = owner.claim()
     assert claimed is not None and claimed.session_id is not None
     number, session_id = claimed.number, claimed.session_id
     token = owner.issue_token(number, session_id).get_secret_value()
-    worker = core(path, capacity=1)
-    controller = core(path, capacity=1)
+    worker = core(path, capacity=1, clock=Clock())
+    controller = core(path, capacity=1, clock=Clock())
     gate = Barrier(3, timeout=10)
 
     def contact() -> State | None:
@@ -77,7 +77,7 @@ def test_contact_races_revocation(tmp_path: Path, action: str) -> None:
 
 def test_cancel_event_abort_rolls_back_token_revocation(tmp_path: Path) -> None:
     path = tmp_path / "tasks.sqlite"
-    engine = core(path, capacity=1)
+    engine = core(path, capacity=1, clock=Clock())
     engine.submit(request())
     claimed = engine.claim()
     assert claimed is not None and claimed.session_id is not None
@@ -92,7 +92,7 @@ def test_cancel_event_abort_rolls_back_token_revocation(tmp_path: Path) -> None:
     with pytest.raises(IntegrityError, match="injected cancellation failure"):
         engine.cancel(claimed.number)
 
-    reopened = core(path, capacity=1)
+    reopened = core(path, capacity=1, clock=Clock())
     assert reopened.get(claimed.number).state is State.STARTING
     assert (
         reopened.worker_contact(
