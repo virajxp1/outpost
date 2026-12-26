@@ -70,5 +70,7 @@ def parse(data: bytes) -> Node:
     except yaml.MarkedYAMLError as error:
         mark = error.problem_mark
         raise Invalid(mark.line + 1 if mark else 1) from None
-    except (yaml.YAMLError, UnicodeError, StopIteration, OverflowError, RecursionError):
+    except Invalid:
+        raise
+    except (yaml.YAMLError, ValueError, StopIteration, OverflowError, RecursionError):
         raise Invalid() from None

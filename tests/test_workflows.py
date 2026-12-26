@@ -160,3 +160,10 @@ def test_limits() -> None:
         for i in range(501)
     )
     assert check_workflows({FILE: many}).problems
+
+
+# FLOW-4
+def test_long_directive() -> None:
+    assert check_workflows(
+        {FILE: b"%YAML " + b"1" * 5000 + b".1\n---\n" + workflow()}
+    ).problems
