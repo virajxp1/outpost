@@ -357,12 +357,13 @@ def _damaged(db: Session, task: Task, files: Path) -> bool:
 
 def next_step(task: Task, *, damaged: bool = False) -> str:
     """What the owner can do when this task cannot be continued."""
-    # These hold the branch, so its parent cannot be continued either.
-    held = task.state in (State.SHIPPING, State.SUCCEEDED) or (
-        task.recovery_digest is not None and not damaged
-    )
+    pinned = task.recovery_digest is not None
+    held = index.task_holds_branch(task) and not (pinned and damaged)
     if task.parent_number and not held:
         return f"Continue task {task.parent_number} instead or submit a new task."
+    if task.parent_number and damaged and task.state in (State.LOST, State.EXPIRED):
+        parent = task.parent_number
+        return f"Continue task {parent} after recovery ends or submit a new task."
     return "Submit a new task."
 
 
@@ -815,7 +816,7 @@ class TaskEngine:
         with Session(self._queue.engine) as db:
             return _total_cents(db, _on_day(self._clock()))
 
-    def _released_by_all(
+    def _branch_is_free(
         self, db: Session, task: Task, checked: dict[int, bool]
     ) -> bool:
         """Answer as the write would. Read files only if a checkpoint decides."""
@@ -835,7 +836,7 @@ class TaskEngine:
             held = {
                 task.number
                 for task, *_, possible, pinned in rows[:limit]
-                if possible and pinned and not self._released_by_all(db, task, checked)
+                if possible and pinned and not self._branch_is_free(db, task, checked)
             }
         tasks: list[dict[str, object]] = []
         for (

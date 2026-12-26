@@ -15,6 +15,14 @@ def holds_branch():
     return ~unpublished
 
 
+def task_holds_branch(task: Task) -> bool:
+    """Apply the rule of holds_branch to one loaded task. Keep both the same."""
+    return not (
+        task.state in (State.CANCELLED, State.FAILED)
+        or (task.recovered and task.recovery_digest is None)
+    )
+
+
 def blockers():
     """Only an attempt with a pinned checkpoint can release a branch it holds."""
     pinned = col(Task.recovery_digest).is_not(None)

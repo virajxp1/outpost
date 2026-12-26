@@ -619,10 +619,11 @@ def test_damage_before_selection_releases_branch(
     bundle_file(tmp_path, 2).unlink()
     core.runner.tick()
     assert owner.post(CONTINUE, json=FOLLOW).status_code == 409
-    assert (
-        "Saved checkpoint for task 2 is missing or damaged"
-        in owner.post("/tasks/2/continue", json=FOLLOW).json()["detail"]
-    )
+    # The attempt holds the branch until recovery ends.
+    assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {
+        "detail": "Saved checkpoint for task 2 is missing or damaged. "
+        "Continue task 1 after recovery ends or submit a new task."
+    }
     clock.now += 60
     core.runner.tick()
     assert owner.post("/tasks/2/continue", json=FOLLOW).json() == {
