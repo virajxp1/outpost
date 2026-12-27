@@ -114,6 +114,7 @@ def owner_replies() -> dict[str, Any]:
         f"{ROOT}/commits/{BASE}/check-suites": {"total_count": 0, "check_suites": []},
         f"{ROOT}/commits/{BASE}/statuses": [],
         f"{ROOT}/deployments": [],
+        f"{ROOT}/tags": [],
         f"{ROOT}/collaborators": [account()],
         f"{ROOT}/hooks": [],
     }

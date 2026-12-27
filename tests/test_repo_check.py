@@ -773,8 +773,12 @@ def test_manual_pages_warning(folder: Path) -> None:
     (fault,) = refused(sample(), folder)
     digest = sha256(PAGES).hexdigest()
     path = f"{FOLDER}/pages.yml"
-    assert "write access" in fault and f'"{path}" to "{digest}"' in fault
-    configure(folder, accepted_workflows={path: digest})
+    assert (
+        "write access" in fault
+        and f'add "{digest}" to the list repo_check.accepted_workflows "{path}"'
+        in fault
+    )
+    configure(folder, accepted_workflows={path: [digest]})
     assert run(sample(), folder)[0] == 0
     # A changed file asks again.
     (fault,) = refused(sample(PAGES + b"# new\n"), folder)
@@ -789,10 +793,10 @@ def test_acceptance_covers_only_the_warning(folder: Path) -> None:
         PAGES.replace(b"workflow_dispatch", b"[workflow_dispatch, push]"),
         PAGES + b"    env: {K: '${{ secrets.K }}'}\n",
     ):
-        configure(folder, accepted_workflows={path: sha256(data).hexdigest()})
+        configure(folder, accepted_workflows={path: [sha256(data).hexdigest()]})
         assert refused(Sample(files={"pages.yml": data}), folder)
     # The environment is open to every branch, so its approval does not count.
-    configure(folder, accepted_workflows={path: sha256(PAGES).hexdigest()})
+    configure(folder, accepted_workflows={path: [sha256(PAGES).hexdigest()]})
     open_pages = Sample(files={"pages.yml": PAGES})
     open_pages.environment("github-pages", None, 0)
     (fault,) = refused(open_pages, folder)
@@ -904,7 +908,7 @@ def test_default_and_branch_are_both_named(folder: Path) -> None:
 # RCHECK-7, RCHECK-12
 def test_accepted_file_counts_on_every_branch(folder: Path) -> None:
     path = f"{FOLDER}/pages.yml"
-    configure(folder, accepted_workflows={path: sha256(PAGES).hexdigest()})
+    configure(folder, accepted_workflows={path: [sha256(PAGES).hexdigest()]})
 
     def sample(data: bytes) -> Sample:
         made = Sample()
@@ -915,11 +919,11 @@ def test_accepted_file_counts_on_every_branch(folder: Path) -> None:
     assert run(sample(PAGES), folder)[0] == 0
     (fault,) = refused(sample(PAGES + b"# new\n"), folder)
     assert " on branch pages: " in fault and "Delete each named branch" in fault
-    # One path holds one accepted version, so do not offer to replace it.
-    assert "accepted_workflows" not in fault
-    configure(folder)
-    (fault,) = refused(sample(PAGES), folder)
-    assert "accepted_workflows" in fault
+    # Both versions can be accepted, so an update on a branch need not block.
+    both = [sha256(data).hexdigest() for data in (PAGES, PAGES + b"# new\n")]
+    assert f'add "{both[1]}"' in fault
+    configure(folder, accepted_workflows={path: both})
+    assert run(sample(PAGES + b"# new\n"), folder)[0] == 0
 
 
 # RCHECK-12
@@ -1042,7 +1046,7 @@ def test_unusable_settings(folder: Path) -> None:
         assert done.exit_code == 1 and text in done.output
         assert SECRET not in done.output
 
-    configure(folder, accepted_workflows={"a": SECRET})
+    configure(folder, accepted_workflows={"a": [SECRET]})
     fails("Check live.json: repo_check.accepted_workflows.a")
     configure(folder, confirmed_apps={"render": "yes"})
     fails("Check live.json: repo_check.confirmed_apps.render")
@@ -1109,7 +1113,7 @@ def test_change_asks_again_for_a_changed_file() -> None:
     path = f"{FOLDER}/pages.yml"
     options: dict[str, Any] = {
         "environments": frozenset({"github-pages"}),
-        "accepted": {path: sha256(PAGES).hexdigest()},
+        "accepted": {path: [sha256(PAGES).hexdigest()]},
     }
     same = {path: PAGES}
     assert change(same, same, same, **options) == ()
@@ -1159,10 +1163,73 @@ def test_broken_default_does_not_hide_a_branch(folder: Path) -> None:
     assert "differs from" not in output
 
 
-# RCHECK-12
-def test_only_the_default_version_is_offered(folder: Path) -> None:
-    sample = Sample(files={"pages.yml": PAGES})
+RELEASE = PAGES.replace(b"workflow_dispatch", b"release").replace(
+    b"    environment: github-pages\n", b""
+)
+
+
+def add_tag(sample: Sample, name: str, sha: str, files: dict[str, bytes]) -> None:
+    sample.owner[f"{ROOT}/tags"].append({"name": name, "commit": {"sha": sha}})
+    sample.commit(sha, files)
+
+
+# RCHECK-13
+def test_release_workflow_only_at_a_tag(folder: Path) -> None:
+    def sample() -> Sample:
+        made = Sample()
+        add_tag(made, "v1", OTHER, {"release.yml": RELEASE})
+        add_tag(made, "v2", "d" * 40, {"release.yml": RELEASE})
+        return made
+
+    (fault,) = refused(sample(), folder)
+    path, digest = f"{FOLDER}/release.yml", sha256(RELEASE).hexdigest()
+    assert " on tags v1, v2: " in fault and "Delete each named tag" in fault
+    assert f'add "{digest}"' in fault and "stolen Outpost token" in fault
+    assert "Set permissions" not in fault  # The file at a tag cannot change.
+    configure(folder, accepted_workflows={path: [digest]})
+    assert run(sample(), folder)[0] == 0
+
+
+# RCHECK-13: the tag ruleset stops the App from starting anything else there.
+def test_only_releases_count_at_a_tag(folder: Path) -> None:
+    sample = Sample()
+    add_tag(sample, "v1", OTHER, {"ci.yml": WIDE, "pages.yml": PAGES})
+    assert run(sample, folder)[0] == 0
+
+
+# RCHECK-13
+def test_broken_tag_is_named(folder: Path) -> None:
+    sample = Sample()
+    add_tag(sample, "v1", OTHER, {"ci.yml": WORKFLOW})
+    sample.owner[f"{ROOT}/git/trees/{OTHER}"]["truncated"] = True
+    (fault,) = refused(sample, folder)
+    assert fault.startswith("[A2] Tag v1: ") and "delete the tag" in fault
+
+
+# RCHECK-11: a change to an accepted file must have a setting that passes.
+def test_change_can_accept_both_versions() -> None:
+    path, new = f"{FOLDER}/pages.yml", PAGES + b"#"
+    both = [sha256(data).hexdigest() for data in (PAGES, new)]
+    options: dict[str, Any] = {
+        "environments": frozenset({"github-pages"}),
+        "accepted": {path: both},
+    }
+    assert change({path: PAGES}, {path: new}, {path: new}, **options) == ()
+
+
+# RCHECK-7
+def test_environment_names_ignore_case(folder: Path) -> None:
+    data = PAGES.replace(b"pages: write, id-token: write", b"")
+    data = data.replace(b"github-pages", b"GitHub-Pages").replace(b", }", b"}")
+    sample = Sample(files={"pages.yml": data})
     sample.environment("github-pages", MAIN_ONLY, 0)
-    add_branch(sample, "old", OTHER, {"pages.yml": PAGES + b"# old\n"})
-    first, second = refused(sample, folder)
-    assert "accepted_workflows" in first and "accepted_workflows" not in second
+    assert run(sample, folder)[0] == 0
+
+
+# RCHECK-7
+@pytest.mark.parametrize("kind", ["actions", "dependabot", "codespaces"])
+def test_only_actions_secrets_fit_an_environment(folder: Path, kind: str) -> None:
+    sample = Sample()
+    FAULTS[f"{kind}-secret"][0](sample)
+    (fault,) = refused(sample, folder)
+    assert ("environment" in fault) == (kind == "actions")

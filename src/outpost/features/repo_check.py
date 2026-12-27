@@ -7,7 +7,7 @@ incomplete counts as a failed rule.
 
 import asyncio
 import json
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -47,9 +47,9 @@ class Approvals(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
     repository_id: int = Field(gt=0)
-    # A workflow path and the SHA-256 of the exact file the owner accepted.
+    # A workflow path and the SHA-256 of each exact version the owner accepted.
     accepted_workflows: dict[
-        str, Annotated[str, StringConstraints(pattern=f"^{HEX64}$")]
+        str, list[Annotated[str, StringConstraints(pattern=f"^{HEX64}$")]]
     ] = Field(default_factory=dict)
     # For outpost/* branches, the app builds nothing or holds no real secret.
     confirmed_apps: dict[str, Literal["builds-off", "no-secrets"]] = Field(
@@ -383,6 +383,9 @@ class Revision:
     files: Mapping[str, bytes]
 
 
+Accepted = Mapping[str, Sequence[str]]
+
+
 def _digest(data: bytes) -> str:
     return sha256(data).hexdigest()
 
@@ -391,27 +394,27 @@ def _workflow_faults(
     label: str,
     files: Mapping[str, bytes],
     environments: frozenset[str],
-    accepted: Mapping[str, str],
-    offered: Callable[[str], bool] = lambda path: True,
+    accepted: Accepted,
+    starts: frozenset[str] | None = None,
+    remedy: Callable[[Problem], str] = lambda problem: problem.fix,
 ) -> Iterator[Fault]:
-    """`offered` says for which files the owner may accept this version."""
     asked: set[str] = set()
-    for problem in check_workflows(files, environments).problems:
-        what, fix = _place(label, problem), problem.fix
+    for problem in check_workflows(files, environments, starts).problems:
+        what, fix = _place(label, problem), remedy(problem)
         if problem.acceptable:
             digest = _digest(files[problem.file])
-            if accepted.get(problem.file) == digest:
+            if digest in accepted.get(problem.file, ()):
                 continue
             if problem.file in accepted:
                 what += " The file changed since you accepted it."
             if problem.remote:
                 fix += " A stolen Outpost token could also start this job."
-            if problem.file not in asked and offered(problem.file):
+            if problem.file not in asked:
                 asked.add(problem.file)
                 fix += (
-                    " Or read the file and accept it: in live.json set "
-                    f"repo_check.accepted_workflows {json.dumps(problem.file)} to "
-                    f'"{digest}".'
+                    f' Or read the file and accept it: in live.json add "{digest}" to '
+                    "the list repo_check.accepted_workflows "
+                    f"{json.dumps(problem.file)}."
                 )
         yield Fault("A2", what, fix)
 
@@ -425,7 +428,7 @@ def _place(label: str, problem: Problem) -> str:
 def _revisions(
     revisions: Mapping[str, Revision | None],
     environments: frozenset[str],
-    accepted: Mapping[str, str],
+    accepted: Accepted,
 ) -> tuple[Fault, ...]:
     faults: list[Fault] = []
     checked: list[Mapping[str, bytes]] = []
@@ -447,7 +450,7 @@ async def check_change(
     candidate: Revision | None,
     merged: Revision | None,
     environments: frozenset[str],
-    accepted: Mapping[str, str],
+    accepted: Accepted,
 ) -> tuple[Fault, ...]:
     """Apply A2 to a change before it is pushed. Pass None for a failed read.
 
@@ -537,11 +540,16 @@ def _repository_secrets(owner: OwnerView, repository: str) -> Iterator[Fault]:
         rows = _counted(owner, f"repos/{repository}/{kind}/secrets", gh.Secrets)
         if rows:
             names = ", ".join(sorted(_shown(row.name) for row in rows))
+            # Only Actions can read a secret from an environment.
+            move = (
+                " or move each into an environment limited to the default branch"
+                if kind == "actions"
+                else ""
+            )
             yield Fault(
                 "A2",
                 f"Repository-level {kind} secrets: {names}",
-                "Delete them, or move each into an environment limited to the default "
-                "branch, at "
+                f"Delete them{move}, at "
                 f"https://github.com/{repository}/settings/secrets/{kind}.",
             )
 
@@ -549,7 +557,7 @@ def _repository_secrets(owner: OwnerView, repository: str) -> Iterator[Fault]:
 def _all_revisions(
     owner: OwnerView, repository: str, tips: Mapping[str, str]
 ) -> dict[str, Revision | Unreadable]:
-    """Read the workflows on every branch. One bad branch must not hide others."""
+    """Read the workflows at every tip. One bad tip must not hide the others."""
 
     def read(commit: str) -> Revision | Unreadable:
         try:
@@ -566,65 +574,63 @@ def _ci(
     owner: OwnerView,
     repository: str,
     branch: str,
-    revisions: Mapping[str, Revision | Unreadable],
-    accepted: Mapping[str, str],
+    branches: Mapping[str, Revision | Unreadable],
+    tags: Mapping[str, Revision | Unreadable],
+    accepted: Accepted,
 ) -> Iterator[Fault]:
     limited: set[str] = set()
     yield from _guarded("A2", _limited_environments(owner, repository, branch, limited))
     environments = frozenset(limited)
-    default = revisions[branch]
+    default = branches[branch]
+    known = None
     if isinstance(default, Unreadable):
         yield Fault("A2", _shown(str(default)), default.fix or _READ_FIX)
     else:
-        yield from _workflow_faults(
-            _shown(branch), default.files, environments, accepted
-        )
-    yield from _other_branches(revisions, branch, environments, accepted)
+        known = default.files
+        yield from _workflow_faults(_shown(branch), known, environments, accepted)
+    # A stolen token could start these by pointing an outpost/ branch at them.
+    others = {name: found for name, found in branches.items() if name != branch}
+    yield from _elsewhere("branch", others, known, environments, accepted)
+    # It could also publish a release at any tag, which runs that tag's files.
+    yield from _elsewhere("tag", tags, known, environments, accepted)
 
 
-def _other_branches(
+def _elsewhere(
+    kind: Literal["branch", "tag"],
     revisions: Mapping[str, Revision | Unreadable],
-    branch: str,
+    known: Mapping[str, bytes] | None,
     environments: frozenset[str],
-    accepted: Mapping[str, str],
+    accepted: Accepted,
 ) -> Iterator[Fault]:
-    """A stolen token could start these by pointing an outpost/ branch at them."""
-    default = revisions[branch]
-    known: Mapping[str, bytes] = (
-        {} if isinstance(default, Unreadable) else default.files
-    )
+    """Check other branches or tags, once for all that hold the same files."""
     groups: list[tuple[Mapping[str, bytes], list[str]]] = []
     for name, revision in revisions.items():
-        if name == branch:
-            continue
         if isinstance(revision, Unreadable):
             yield Fault(
                 "A2",
-                f"Branch {_shown(name)}: {_shown(str(revision))}",
-                f"{revision.fix or _READ_FIX} Or delete the branch.",
+                f"{kind.capitalize()} {_shown(name)}: {_shown(str(revision))}",
+                f"{revision.fix or _READ_FIX} Or delete the {kind}.",
             )
-        elif isinstance(default, Unreadable) or revision.files != known:
+        elif revision.files != known:
             for files, names in groups:
                 if files == revision.files:
                     names.append(_shown(name))
                     break
             else:
                 groups.append((revision.files, [_shown(name)]))
+
+    def remedy(problem: Problem) -> str:
+        if kind == "tag":
+            return "Delete each named tag. The files at a tag cannot be corrected."
+        return f"Delete each named branch or correct the file there. {problem.fix}"
+
+    plural = "es" if kind == "branch" else "s"
+    starts = frozenset({"release"}) if kind == "tag" else None
     for files, names in groups:
-        label = f"branch{'es' if len(names) > 1 else ''} {', '.join(names)}"
-        # The settings hold one accepted version of a file. Keep the default's.
-        for fault in _workflow_faults(
-            label,
-            files,
-            environments,
-            accepted,
-            lambda path: path not in known and path not in accepted,
-        ):
-            yield Fault(
-                fault.rule,
-                fault.what,
-                "Delete each named branch or correct the file there. " + fault.fix,
-            )
+        label = f"{kind}{plural if len(names) > 1 else ''} {', '.join(names)}"
+        yield from _workflow_faults(
+            label, files, environments, accepted, starts, remedy
+        )
 
 
 # --- A4 -----------------------------------------------------------------------
@@ -866,10 +872,18 @@ def check_repository(
     faults += _guarded("A1", _app_side(source, repository, repo.id, seen), app_fix)
     faults += _guarded("A1", _bypass_actors(owner, repository, source.app_id, seen))
     faults += _guarded("A2", _repository_secrets(owner, repository))
-    revisions = _all_revisions(_remembering(owner), repository, tips)
-    faults += _guarded(
-        "A2", _ci(owner, repository, branch, revisions, known.accepted_workflows)
-    )
+    objects = _remembering(owner)
+    revisions = _all_revisions(objects, repository, tips)
+    try:
+        found = _rows(owner, f"{root}/tags", gh.Branch)
+        tags = _all_revisions(
+            objects, repository, {item.name: item.commit.sha for item in found}
+        )
+    except Unreadable as error:
+        faults.append(Fault("A2", _shown(str(error)), error.fix or _READ_FIX))
+        tags = {}
+    accepted = known.accepted_workflows
+    faults += _guarded("A2", _ci(owner, repository, branch, revisions, tags, accepted))
     faults += _guarded("A4", _runners(owner, repository))
     faults += _guarded("A4", _apps(owner, repository, source.app_id, known))
     try:

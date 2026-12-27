@@ -185,7 +185,8 @@ def _permission_lines(node: Node) -> Iterator[tuple[int, bool]]:
 
 def _confirmed(job: Node, environments: frozenset[str]) -> bool:
     setting = job.fields.get("environment", Node(0))
-    return setting.fields.get("name", setting).text in environments
+    name = setting.fields.get("name", setting).text
+    return name is not None and name.casefold() in environments
 
 
 def _rules(
@@ -281,7 +282,9 @@ def _target(call: Node, callable_paths: set[str], active: set[str]) -> str | Non
     return target
 
 
-def _reaching(roots: dict[str, Node]) -> dict[str, set[str]]:
+def _reaching(
+    roots: dict[str, Node], starts: frozenset[str] | None
+) -> dict[str, set[str]]:
     """The events that can start each file, directly or through local calls."""
     calls = {
         path: {
@@ -296,7 +299,9 @@ def _reaching(roots: dict[str, Node]) -> dict[str, set[str]]:
         events = {
             name
             for name, config in _events(root).items()
-            if name not in _EXCLUDED and not (name == "push" and _excluded_push(config))
+            if (starts is None or name in starts)
+            and name not in _EXCLUDED
+            and not (name == "push" and _excluded_push(config))
         }
         pending, seen = [path] if events else [], set[str]()
         while pending:
@@ -309,18 +314,22 @@ def _reaching(roots: dict[str, Node]) -> dict[str, set[str]]:
 
 
 def check_workflows(
-    files: Mapping[str, bytes], environments: frozenset[str] = frozenset()
+    files: Mapping[str, bytes],
+    environments: frozenset[str] = frozenset(),
+    starts: frozenset[str] | None = None,
 ) -> Report:
     """Supply repo-relative paths and committed bytes. Any problem blocks.
 
     Name only environments whose live settings admit the default branch alone.
+    Pass `starts` when no other event can start a workflow at this commit.
     """
     jobs: list[tuple[str, str]] = []
     problems: list[Problem] = []
     if len(files) > 100 or sum(map(len, files.values())) > 2 * 1024 * 1024:
         return Report((), (Problem(_FOLDER, None, 1, "limit", _FIX["limit"]),))
     roots = _parse_files(files, problems)
-    return _inspect(roots, jobs, problems, environments)
+    folded = frozenset(name.casefold() for name in environments)
+    return _inspect(roots, jobs, problems, folded, _reaching(roots, starts))
 
 
 def _inspect(
@@ -328,8 +337,8 @@ def _inspect(
     jobs: list[tuple[str, str]],
     problems: list[Problem],
     environments: frozenset[str],
+    reaching: dict[str, set[str]],
 ) -> Report:
-    reaching = _reaching(roots)
     visited: set[str] = set()
     active: set[str] = set()
     callable_paths = {
