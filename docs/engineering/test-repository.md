@@ -143,12 +143,14 @@ uv run --locked python scripts/sandbox_rules.py virajxp1/outpost-sandbox --live
 The owner installs both rulesets before moving the classic rule to an unused
 pattern. Only repository admins are exempt. The owner temporarily enables
 all merge methods and auto-merge and pushes a synthetic workflow to main.
-The App tries Git refs, file contents, GraphQL commits and refs, and merges.
-It opens a draft and then an ordinary PR for the merge attempts. GitHub
-accepts asynchronous merges before it checks rules, so the script waits for
-each outcome. Agent-managed merges and issue-linked branches are not probed.
-Nor is deleting main, which GitHub refuses for any default branch. Closed
-PRs, commit statuses and Actions history remain public.
+The App tries Git refs, file contents, GraphQL commits and refs, a branch
+rename, a release that creates a tag, and merges. It opens a draft and then
+an ordinary PR for the merge attempts. GitHub accepts asynchronous merges
+before it checks rules, so the script waits for each outcome. The proof
+covers only these routes. It does not probe `git push`, updating a PR's head
+branch, reverting a PR, issue-linked branches or agent-managed merges. Nor
+does it try to delete main, which GitHub refuses for any default branch.
+Closed PRs, commit statuses and Actions history remain public.
 
 Auto-merge runs last. A third ruleset requires a commit status on main that
 only the owner posts. The control has the owner enable auto-merge and post
@@ -172,7 +174,7 @@ to finish. It retries each failed step for about two minutes.
 Uninstall the App after the experiment. If restoration fails, first remove
 App access. Close the named PRs, remove the `-check` ruleset, verify the
 recorded fixture SHAs, restore the original main tip and delete only the
-named test refs. Restore merge options and the classic rule pattern before
-removing the other two named rulesets. Check the snapshot again. A lost
-token issuance reply cannot be revoked by token value. Uninstall immediately
-on a transport failure.
+named test refs. Delete the named release if one exists. Restore merge
+options and the classic rule pattern before removing the other two named
+rulesets. Check the snapshot again. A lost token issuance reply cannot be
+revoked by token value. Uninstall immediately on a transport failure.

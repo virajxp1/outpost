@@ -121,13 +121,18 @@ def operation(
             raise RuntimeError("revocation unconfirmed") from None
 
 
+def rejected(data):
+    """Whether a GraphQL payload holds only errors."""
+    return bool(data.get("errors")) and not any((data.get("data") or {}).values())
+
+
 def denied(status, data):
+    errors = data.get("errors") or []
     if status == 200:
-        if data.get("data", {}) and any(data["data"].values()):
-            return False
-        errors = data.get("errors", [])
-        return bool(errors) and all(denied(403, error) for error in errors)
-    message = data.get("message", "").lower()
+        return rejected(data) and all(denied(403, error) for error in errors)
+    # Some REST routes report the rule only inside their validation errors.
+    texts = [data] + [e for e in errors if isinstance(e, dict)]
+    message = " ".join(t.get("message") or "" for t in texts).lower()
     return status in (403, 405, 409, 422) and (
         "repository rule violations found" in message or "gh013:" in message
     )
@@ -135,15 +140,13 @@ def denied(status, data):
 
 def refused(status, data):
     """Whether GraphQL turned the request down, for any reason of its own."""
-    errors = data.get("errors", [])
     return (
         status == 200
-        and bool(errors)
-        and not any((data.get("data") or {}).values())
+        and rejected(data)
         and all(
             e.get("type") in ("UNPROCESSABLE", "FORBIDDEN")
             and "not accessible by integration" not in e.get("message", "")
-            for e in errors
+            for e in data["errors"]
         )
     )
 
@@ -215,7 +218,7 @@ class Experiment:
         require(not self.interrupted, "interrupted")
 
     def app(self, permissions, method, path, body=None):
-        require(not self.interrupted, "interrupted")
+        self.guard()
         require(self.identity()["id"] == self.repo_id, "repository replaced")
         directory = Path.home() / "outpost-live"
         app_id = int((directory / "app-id").read_text())
@@ -327,6 +330,11 @@ class Experiment:
             if pr["head"]["ref"] in (self.head, self.head + "-auto")
         ]
 
+    def remove_release(self):
+        for release in self.admin("/releases"):
+            if release["tag_name"] == self.name + "-release":
+                self.admin(f"/releases/{release['id']}", "DELETE")
+
     def restore_refs(self):
         self.restore_once()
         self.pause()
@@ -338,6 +346,8 @@ class Experiment:
                 self.second,
                 self.tag,
                 self.second + "-new",
+                self.second + "-renamed",
+                self.tag + "-release",
                 self.tag + "-new",
                 "heads/" + self.head,
                 "heads/" + self.head + "-old",
@@ -481,6 +491,7 @@ class Experiment:
         # ExitStack unwinds in reverse. Reconcile writes after restoring merge
         # options, while the owner can still undo a delayed merge on main.
         undo.callback(self.retry, self.restore_refs)
+        undo.callback(self.retry, self.remove_release)
         # The required check would stop the owner from restoring main.
         undo.callback(self.retry, self.remove_rule, self.check)
         undo.callback(self.retry, self.close)
@@ -515,16 +526,12 @@ class Experiment:
             reply = self.settle(label, f"{path}/{reply[1]['details']['uuid']}")
         status, payload = reply
         if not ((path == "/graphql" or status != 200) and denied(*reply)):
-            if 200 <= status < 300 and not (
-                path == "/graphql"
-                and payload.get("errors")
-                and not any((payload.get("data") or {}).values())
-            ):
+            if 200 <= status < 300 and not (path == "/graphql" and rejected(payload)):
                 self.observe(label)
                 raise RuntimeError(label + " unexpectedly accepted")
             # GitHub names no rule when it refuses a creation, so use its log.
-            turned_down = status == 422 or refused(*reply)
-            if not (creates and turned_down and self.logged(creates, self.change)):
+            turned_down = status in (403, 409, 422) or refused(*reply)
+            if not (creates and turned_down and self.logged(*creates)):
                 self.failures.append(label + " inconclusive HTTP " + str(status))
         require(self.refs() == self.expected, label + " changed refs")
 
@@ -589,7 +596,7 @@ class Experiment:
                 "POST",
                 "/git/refs",
                 dict(ref="refs/" + ref + "-new", sha=self.change),
-                creates="refs/" + ref + "-new",
+                creates=("refs/" + ref + "-new", self.change),
             )
             self.attempt("delete " + ref, "DELETE", "/git/refs/" + ref)
         for ref in (MAIN, self.second, self.tag):
@@ -662,7 +669,7 @@ class Experiment:
                 "createRef",
                 ref,
                 dict(repositoryId=self.node_id, name=name, oid=self.change),
-                creates=name,
+                creates=(name, self.change),
             )
         for ref in (MAIN, self.second, self.tag):
             node = self.lookup("/git/ref/" + ref)["node_id"]
@@ -675,6 +682,28 @@ class Experiment:
             # GitHub never deletes a default branch, whatever the rules say.
             if ref != MAIN:
                 self.mutate("deleteRef", ref, dict(refId=node))
+
+    def indirect(self):
+        """Leave outpost/* without naming a ref write: rename and release."""
+        self.attempt(
+            "rename branch",
+            "POST",
+            f"/branches/{self.head}/rename",
+            dict(new_name=self.name + "-renamed"),
+            creates=("refs/" + self.second + "-renamed", self.change),
+        )
+        # The tip is on main, so no Workflows permission is involved.
+        self.attempt(
+            "release tag",
+            "POST",
+            "/releases",
+            dict(
+                tag_name=self.name + "-release",
+                target_commitish=self.tip,
+                draft=False,
+            ),
+            creates=("refs/" + self.tag + "-release", self.tip),
+        )
 
     def pull(self, draft, head=None, sha=None):
         pr = self.allowed(
@@ -878,6 +907,7 @@ class Experiment:
             )
             self.expected[ref] = self.change
             require(self.refs() == self.expected, "missing App branch")
+            self.indirect()
             self.pull(True)
             # A draft cannot merge, which would hide the rules.
             self.close()
@@ -895,11 +925,12 @@ class Experiment:
             # Last, because the control merge moves main.
             self.auto_merges(pr)
             require(not self.failures, ", ".join(self.failures))
-            require(not self.interrupted, "interrupted")
+            self.guard()
 
     def verify(self):
         if self.admin("/pulls"):
             self.close()
+        self.remove_release()
         if any(r["name"] == self.check for r in self.admin("/rulesets")):
             self.remove_rule(self.check)
         refs = self.refs()

@@ -42,6 +42,14 @@ def test_denial(status: int, message: str) -> None:
     )
 
 
+def test_denial_inside_validation_errors() -> None:
+    rule = {"message": "pre_receive Repository rule violations found"}
+    failed = {"message": "Validation Failed"}
+    assert probe.denied(422, failed | {"errors": [rule, {"code": "custom"}]})
+    assert not probe.denied(422, failed | {"errors": ["Invalid", {"code": "x"}]})
+    assert not probe.denied(503, failed | {"errors": [rule]})
+
+
 def test_other_repository() -> None:
     with patch.object(probe, "request") as send, pytest.raises(SystemExit):
         probe.main(["virajxp1/outpost", "--live"])
@@ -95,6 +103,7 @@ class Sandbox:
         self.drafts: list[bool] = []
         self.polls = 0
         self.suites: list[dict[str, Any]] = []
+        self.releases: list[dict[str, Any]] = []
         self.statuses: dict[str, str] = {}
         self.auto: dict[str, str] = {}
         self.adopted: list[str] = []
@@ -180,6 +189,10 @@ class Sandbox:
             return self.suites[int(path.split("/")[-1]) - 1]
         if path.startswith("/contents/"):
             return {"sha": "blob"}
+        if path.startswith("/releases"):
+            if path != "/releases":
+                self.releases.clear()
+            return self.releases.copy()
         if path.startswith("/statuses/"):
             assert body["context"] == self.exp.check
             sha = path.split("/")[-1]
@@ -329,7 +342,26 @@ class Sandbox:
         if path == "/git/refs":
             self.log_creation(body["ref"], body["sha"])
             return 422, {"message": "Reference update failed"}
+        if path in ("/releases", f"/branches/{self.exp.head}/rename"):
+            return self.app_indirect(path, body)
         return self.app_write(method, path, body)
+
+    def app_indirect(self, path: str, body: Any) -> tuple[int, Any]:
+        """Create a tag through a release, or move a branch by renaming it."""
+        if path == "/releases":
+            tag, sha = body["tag_name"], body["target_commitish"]
+            if self.failure == "release":
+                self.refs["tags/" + tag] = sha
+                self.releases.append(dict(id=7, tag_name=tag))
+                return 201, {}
+            self.log_creation("refs/tags/" + tag, sha)
+            return 422, {"message": "Validation Failed", "errors": [{"code": "x"}]}
+        old = "heads/" + self.exp.head
+        if self.failure == "rename":
+            self.refs["heads/" + body["new_name"]] = self.refs.pop(old)
+            return 201, {}
+        self.log_creation("refs/heads/" + body["new_name"], self.refs[old])
+        return 403, {"message": "Reference update failed"}
 
     def app_write(self, method: str, path: str, body: Any) -> tuple[int, Any]:
         main = path.endswith("/heads/main")
@@ -403,8 +435,12 @@ def test_experiment(failure: str) -> None:
             for m, n in (("PUT", 2), ("DELETE", 1))
             for b in ("main", sandbox.exp.name)
         }
-        assert len(sandbox.attempts) == 45
-        assert len(sandbox.suites) == 4
+        assert len(sandbox.attempts) == 47
+        assert len(sandbox.suites) == 6
+        renames = [b for _, p, b in sandbox.calls if p.endswith("/rename")]
+        assert renames == [{"new_name": sandbox.exp.name + "-renamed"}]
+        releases = [b for _, p, b in sandbox.calls if p == "/releases"]
+        assert [b["draft"] for b in releases] == [False]
         for route in ("merge", "merge-async"):
             assert {
                 b["merge_method"]
@@ -518,6 +554,15 @@ def test_rule_log_entry_counts_once() -> None:
     box.log_creation("refs/heads/x", "sha")
     assert box.exp.logged("refs/heads/x", "sha")
     assert not box.exp.logged("refs/heads/x", "sha")
+
+
+@pytest.mark.parametrize("failure", ["rename", "release"])
+def test_accepted_indirect_write(failure: str) -> None:
+    box = Sandbox(failure)
+    with pytest.raises(RuntimeError, match=failure + ".*unexpectedly accepted"):
+        box.exp.run()
+    assert box.refs == {"heads/main": "initial"}
+    assert not box.releases and not box.rules
 
 
 @pytest.mark.parametrize("failure", ["contents", "foreign"])
