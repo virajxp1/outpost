@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import yaml
 from yaml import events as ev
+from yaml.reader import ReaderError
 
 
 @dataclass
@@ -23,16 +25,23 @@ class Invalid(ValueError):
         self.line = line
 
 
+def _line(source: str, position: int) -> int:
+    return len(re.findall(r"\r\n?|\n", source[:position])) + 1
+
+
+def _event_line(event: ev.Event) -> int:
+    return event.start_mark.line + 1 if event.start_mark else 1
+
+
 def _read(events: Iterator[ev.Event], event: ev.Event, depth: int) -> Node:
-    line = event.start_mark.line + 1 if event.start_mark else 1
+    line = _event_line(event)
     if depth > 40 or not isinstance(event, (ev.ScalarEvent, ev.CollectionStartEvent)):
         raise Invalid(line)
     if event.anchor is not None or event.tag is not None:
         raise Invalid(line)
     if isinstance(event, ev.ScalarEvent):
-        if "\x00" in event.value:
+        if re.search(r"[\x00\ud800-\udfff]", event.value):
             raise Invalid(line)
-        event.value.encode("utf-8")
         return Node(line, event.value)
     node = Node(line, mapping=isinstance(event, ev.MappingStartEvent))
     seen: set[str] = set()
@@ -54,24 +63,31 @@ def _read(events: Iterator[ev.Event], event: ev.Event, depth: int) -> Node:
 def parse(data: bytes) -> Node:
     if len(data) > 256 * 1024:
         raise Invalid()
+    data = data.removeprefix(b"\xef\xbb\xbf")
     try:
-        source = data.decode("utf-8-sig")
-        if any(c in source for c in "\u0085\u2028\u2029\ufeff"):
-            raise Invalid()
+        source = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        before = data[: error.start].decode("utf-8")
+        raise Invalid(_line(before, len(before))) from None
+    # Other parsers disagree on whether these characters end a line.
+    if odd := re.search("[\u0085\u2028\u2029\ufeff]", source):
+        raise Invalid(_line(source, odd.start()))
+    try:
         events = yaml.parse(source, Loader=yaml.BaseLoader)
         next(events)
         start = next(events)
         if not isinstance(start, ev.DocumentStartEvent) or start.version or start.tags:
-            raise Invalid()
+            raise Invalid(_event_line(start))
         root = _read(events, next(events), 1)
-        if not isinstance(next(events), ev.DocumentEndEvent) or not isinstance(
-            next(events), ev.StreamEndEvent
-        ):
-            raise Invalid()
+        next(events)
+        if not isinstance(extra := next(events), ev.StreamEndEvent):
+            raise Invalid(_event_line(extra))
         return root
     except yaml.MarkedYAMLError as error:
         mark = error.problem_mark
         raise Invalid(mark.line + 1 if mark else 1) from None
+    except ReaderError as error:
+        raise Invalid(_line(source, error.position)) from None
     except Invalid:
         raise
     except (yaml.YAMLError, ValueError, StopIteration, OverflowError, RecursionError):

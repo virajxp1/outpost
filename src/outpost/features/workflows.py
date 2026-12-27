@@ -73,15 +73,17 @@ _JOB = {
     "secrets",
 }
 _FIX = {
-    "yaml": "Use one simple UTF-8 YAML mapping under 256 KiB and 40 levels. "
-    "Remove tags, anchors, aliases and duplicate keys.",
-    "path": "Keep only .yml and .yaml files with printable names under 250 "
-    "characters directly in .github/workflows.",
+    "yaml": "Use one simple UTF-8 YAML document under 256 KiB and 40 levels. "
+    "Remove tags, anchors, aliases, directives, duplicate keys and control or "
+    "special line-break characters.",
+    "path": "Keep only .yml and .yaml files directly in .github/workflows, "
+    "with printable paths of at most 250 characters.",
     "shape": "Define at least one job, use literal job IDs up to 100 characters "
     "and remove empty jobs and unsupported or miscased fields.",
     "trigger": "Remove the privileged or unsupported event or correct its filters.",
     "permissions": "Set permissions to {} or give only contents read access.",
-    "secret": "Remove secret references and forwarding. Use only secrets.GITHUB_TOKEN.",
+    "secret": "Remove secret references and forwarding. Use only secrets.GITHUB_TOKEN, "
+    "in capitals.",
     "environment": "Remove the job environment.",
     "runner": "Set runs-on to a standard hosted label such as ubuntu-latest.",
     "call": "Call a local workflow with workflow_call and remove cycles.",
@@ -186,10 +188,8 @@ def _parse_files(
     roots: dict[str, Node] = {}
     for path, data in sorted(files.items()):
         # A path is untrusted text, so never repeat an unprintable or long one.
-        if not path.isprintable() or not re.fullmatch(
-            r"\.github/workflows/[^/]{1,250}\.ya?ml", path
-        ):
-            shown = path if path.isprintable() and len(path) <= 250 else _FOLDER
+        shown = path if path.isprintable() and len(path) <= 250 else _FOLDER
+        if not re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", shown):
             problems.append(Problem(shown, None, 1, "path", _FIX["path"]))
             continue
         try:

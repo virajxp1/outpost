@@ -104,6 +104,7 @@ def test_reasons() -> None:
         ("permissions: {issues: read}", "permissions"),
         ("permissions: {id-token: write}", "permissions"),
         ("secrets: inherit", "secret"),
+        ("if: secrets.github_token", "secret"),
         ("if: toJSON(SeCrEtS)", "secret"),
         ("uses: org/repo/.github/workflows/a.yml@main", "call"),
         ("uses: ./.github/workflows/missing.yml", "call"),
@@ -401,6 +402,49 @@ def test_invalid_line() -> None:
     for suffix in (b"env: ]", b"env: {a: x,\n  a: y}"):
         result = check_workflows({FILE: workflow() + b"name: x\n" + suffix})
         assert [p.line for p in result.problems] == [7 + suffix.count(b"\n")]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        b'name: "\\uD800"',
+        b'name: "\\x00"',
+        b"name: \x01",
+        b"name: \xff",
+        "name: \u2028".encode(),
+        "name: \ufeff".encode(),
+        b"---\non: issues",
+        b"name: !custom x",
+    ],
+)
+def test_refused_text_line(bad: bytes) -> None:
+    for newline in (b"\n", b"\r\n", b"\r"):
+        data = (workflow() + b"# note\n" + bad).replace(b"\n", newline)
+        result = check_workflows({FILE: data})
+        assert [(p.rule, p.line) for p in result.problems] == [("yaml", 7)]
+
+
+def test_byte_order_mark() -> None:
+    mark = b"\xef\xbb\xbf"
+    assert not check_workflows({FILE: mark + workflow()}).problems
+    data = mark + workflow() + "name: \u00e9\u00e9".encode() + b"\xff"
+    result = check_workflows({FILE: data})
+    assert [(p.rule, p.line) for p in result.problems] == [("yaml", 6)]
+
+
+def test_directive_line() -> None:
+    result = check_workflows({FILE: b"# note\n%YAML 1.2\n---\n" + workflow()})
+    assert [(p.rule, p.line) for p in result.problems] == [("yaml", 2)]
+
+
+def test_longest_path() -> None:
+    folder = ".github/workflows/"
+    path = folder + "a" * (250 - len(folder) - 4) + ".yml"
+    assert not check_workflows({path: workflow()}).problems
+    result = check_workflows({path.replace(".yml", "a.yml"): workflow()})
+    assert [(p.file, p.rule) for p in result.problems] == [
+        (".github/workflows", "path")
+    ]
 
 
 def test_depth() -> None:
