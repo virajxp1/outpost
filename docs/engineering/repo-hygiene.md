@@ -13,9 +13,10 @@ job, including on cancellation or timeout (15 minutes). Docker failure fails
 the job. See the run summary for the failed command and its last 20 lines.
 A second job runs the same checks after replacing Docker with Ubuntu's
 `docker.io` package, which the cloud image installs. A third job runs
-[check_image.py](../../scripts/check_image.py). It builds the cloud image in an
-Ubuntu container and boots it as a core and as a worker. Run it locally only
-with 8 GB of free disk.
+[check_image.py](../../scripts/check_image.py) with a 20-minute limit. It builds
+the cloud image in an Ubuntu container and boots it as a core and as a worker.
+Its log shows the failure, and the script lists what it does not cover. Run it
+locally only with 8 GB of free disk. Docker keeps the base image and build cache.
 
 To reproduce on Arm64 with Docker 28 or newer, pull the
 [images](../../README.md) and run the checks in order. The model and GitHub

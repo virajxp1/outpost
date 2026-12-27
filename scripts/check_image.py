@@ -2,11 +2,17 @@
 
 Runs cloud_image.sh as the builder does, then starts the result as a core and as
 a worker. A fake metadata server and a loop device replace Google's. It costs
-nothing. It does not cover Google's kernel, network card, DHCP or Secure Boot.
+nothing. It does not cover:
+
+- Google's kernel, network card, DHCP or Secure Boot.
+- cloud-init and its first-boot apt jobs, or waiting for the network. Both are off.
+- The real disk type. lsblk is told to call a loop device a disk.
+- The package versions in Google's own image. These come from Ubuntu's archive.
 """
 
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
@@ -96,6 +102,8 @@ LOGIN = (
     "ssh -T -F /dev/null -i /fake/key -o BatchMode=yes -o IdentitiesOnly=yes "
     "-o UserKnownHostsFile=/fake/known -o StrictHostKeyChecking=yes "
 )
+# With several units, is-active passes once any of them is active.
+ACTIVE = "for unit in ssh docker outpost-guest; do systemctl is-active $unit; done"
 # The same container and image mount that every task uses.
 CONTAINER = (
     "/opt/outpost/.venv/bin/python -c 'from outpost.adapters.compute.docker import "
@@ -129,16 +137,27 @@ class Box:
                 raise AssertionError(f"{what} did not happen\n{log}")
             sleep(1)
 
+    def detach(self):
+        """Free the loop device once unmounted. It outlives its container."""
+        script = "losetup -nO NAME -j /fake/disk | xargs -r losetup -d"
+        return self.sh(script, check=False)
+
     def boot(self, role):
         self.sh(f"echo {role} > /fake/role; rm -f /fake/host-key")
+        self.detach()
         run("docker", "stop", "--time=150", self.name, timeout=180)
         run("docker", "start", self.name)
-        self.wait(f"{role} boot", "systemctl is-active ssh docker outpost-guest", 120)
+        self.wait(f"{role} boot", ACTIVE, 120)
         self.sh('echo "localhost ssh-ed25519 $(cat /fake/host-key)" > /fake/known')
         assert self.sh(f"{LOGIN} outpost@localhost id -un") == "outpost"
         assert self.sh(f"{LOGIN} root@localhost true", check=False), "root can log in"
         self.sh(f'{LOGIN} outpost@localhost "$(cat)"', data=CONTAINER, timeout=120)
         print(f"PASS {role} boot: SSH as outpost only, Docker mounts work", flush=True)
+
+
+def committed(*args):
+    command = ["git", "-C", str(ROOT), *args]
+    return subprocess.run(command, check=True, capture_output=True).stdout
 
 
 def build(box, folder):
@@ -164,12 +183,9 @@ def build(box, folder):
         "echo core > /fake/role; echo 10.42.0.2 > /fake/core"
     )
     box.sh("cat /fake/key.pub | cut -d' ' -f1,2 > /fake/k; mv /fake/k /fake/key.pub")
-    archive = subprocess.run(
-        ["git", "-C", str(ROOT), "archive", "HEAD"], check=True, capture_output=True
-    ).stdout
     for path, data in (
-        ("/tmp/outpost.tar", archive),
-        ("/tmp/cloud_image.sh", (ROOT / "scripts/cloud_image.sh").read_bytes()),
+        ("/tmp/outpost.tar", committed("archive", "HEAD")),
+        ("/tmp/cloud_image.sh", committed("show", "HEAD:scripts/cloud_image.sh")),
     ):
         command = ["docker", "exec", "-i", box.name, "sh", "-c", f"cat > {path}"]
         subprocess.run(command, input=data, check=True)
@@ -195,13 +211,20 @@ def core(box):
 
 
 def worker(box):
+    # A worker starts from the image, without what the core's boots added.
+    sudoers = "/etc/sudoers.d/outpost-tailscale"
+    box.sh(f"rm /etc/ssh/ssh_host_* {sudoers}")
     box.boot("worker")
+    assert box.sh(f"test -e {sudoers}", check=False), "a worker has core rights"
+    assert not box.sh("losetup -nO NAME -j /fake/disk"), "a loop device is left"
     metadata = "curl -sm3 http://169.254.169.254/computeMetadata/v1/instance/"
     assert box.sh(metadata, check=False), "metadata is reachable"
     assert box.sh("systemctl is-active systemd-resolved", check=False)
     assert "nameserver 10.42.0.2" in box.sh("cat /etc/resolv.conf")
     assert box.sh("findmnt /var/lib/outpost", check=False), "a worker has core data"
-    print("PASS worker: no metadata, no DNS but the core's", flush=True)
+    print(
+        "PASS worker: no metadata from the VM itself, no DNS but the core's", flush=True
+    )
 
 
 def main():
@@ -214,8 +237,12 @@ def main():
     except (AssertionError, subprocess.SubprocessError) as error:
         sys.exit(f"FAIL {error}")
     finally:
-        run("docker", "rm", "-fv", box.name, check=False)
-        run("docker", "rmi", "-f", box.name, check=False)
+        with suppress(subprocess.SubprocessError):
+            box.detach()
+        try:
+            run("docker", "rm", "-fv", box.name, check=False)
+        finally:
+            run("docker", "rmi", "-f", box.name, check=False)
 
 
 if __name__ == "__main__":
