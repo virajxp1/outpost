@@ -130,7 +130,7 @@ class Box:
 
     def boot(self, role):
         self.sh(f"echo {role} > /fake/role; rm -f /fake/host-key")
-        run("docker", "stop", self.name)
+        run("docker", "stop", "--time=150", self.name, timeout=180)
         run("docker", "start", self.name)
         self.wait(f"{role} boot", "systemctl is-active ssh docker outpost-guest", 120)
         self.sh('echo "localhost ssh-ed25519 $(cat /fake/host-key)" > /fake/known')
@@ -153,6 +153,7 @@ def build(box, folder):
     run("docker", "build", "-q", "-t", box.name, str(folder), timeout=600)
     run(
         *("docker", "run", "-d", "--name", box.name, "--privileged"),
+        "--stop-signal=SIGRTMIN+3",  # An orderly shutdown for systemd.
         *("--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock"),
         *("-v", "/var/lib/docker", "-v", "/var/lib/containerd", box.name),
     )
@@ -172,9 +173,17 @@ def build(box, folder):
         subprocess.run(command, input=data, check=True)
     out = box.sh("sh /tmp/cloud_image.sh", timeout=900)
     assert out.endswith("PASS image prepared"), out[-2000:]
-    run("docker", "wait", box.name)  # The script powers the machine off.
+    # The script powers the machine off. The canary waits 300 seconds for that.
+    began = monotonic()
+    run("docker", "wait", box.name, timeout=300)
+    took = f"{monotonic() - began:.0f} seconds"
+    log = (
+        "journalctl -b -1 -o short-monotonic --no-pager | grep -v containerd | tail -40"
+    )
     run("docker", "start", box.name)
-    print("PASS image built and powered off", flush=True)
+    box.wait("restart", "journalctl -b -1 -n 1", 30)
+    print(box.sh(log))
+    print(f"PASS image built, powered off in {took}", flush=True)
 
 
 def core(box):
