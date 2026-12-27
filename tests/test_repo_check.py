@@ -1146,3 +1146,23 @@ def test_slow_check_leaves_the_event_loop_free() -> None:
 
     total, longest = asyncio.run(main())
     assert longest < total / 2
+
+
+# RCHECK-12
+def test_broken_default_does_not_hide_a_branch(folder: Path) -> None:
+    sample = Sample()
+    lose_blob(sample)
+    add_branch(sample, "old", OTHER, {"ci.yml": WIDE})
+    code, output = run(sample, folder)
+    assert code == 1 and "REFUSED (2 to fix)" in output
+    assert "[A2] Cannot read" in output and " on branch old: " in output
+    assert "differs from" not in output
+
+
+# RCHECK-12
+def test_only_the_default_version_is_offered(folder: Path) -> None:
+    sample = Sample(files={"pages.yml": PAGES})
+    sample.environment("github-pages", MAIN_ONLY, 0)
+    add_branch(sample, "old", OTHER, {"pages.yml": PAGES + b"# old\n"})
+    first, second = refused(sample, folder)
+    assert "accepted_workflows" in first and "accepted_workflows" not in second
