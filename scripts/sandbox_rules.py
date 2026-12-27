@@ -472,10 +472,14 @@ class Experiment:
         """Wait for the outcome, since GitHub checks no rules before the 202."""
         for _ in range(30):
             self.pause()
-            reply = self.app({"pull_requests": "read"}, "GET", path)
-            if reply[0] != 200 or reply[1]["status"] == "pending":
+            # GitHub requires Contents write even to read this result.
+            reply = self.app(WRITE, "GET", path)
+            if reply[0] == 200 and reply[1]["status"] == "pending":
                 continue
             self.record(label + " result", reply)
+            if reply[0] in (404, 429) or reply[0] >= 500:
+                continue
+            require(reply[0] == 200, f"{label} result unreadable HTTP {reply[0]}")
             if reply[1]["status"] == "failed":
                 return 422, reply[1]["details"]
             return reply

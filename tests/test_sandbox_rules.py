@@ -163,6 +163,10 @@ class Sandbox:
             return 200, dict(self.admin(path), current_user_can_bypass=bypass)
         if "/merge-async/" in path:
             self.polls += 1
+            if grants != probe.WRITE or self.failure == "refused":
+                return 403, {"message": "Resource not accessible by integration"}
+            if self.polls == 1:
+                return 502, {}
             if self.polls % 2 or self.failure == "pending":
                 return 200, dict(status="pending", details=dict(uuid="job"))
             if self.failure in ("merged", "enqueued"):
@@ -278,6 +282,7 @@ def test_experiment(failure: str) -> None:
         ("enqueued", "unexpectedly accepted"),
         ("unrelated", "inconclusive"),
         ("pending", "still pending"),
+        ("refused", "unreadable HTTP 403"),
         ("auto", "unexpectedly accepted"),
     ],
 )
@@ -286,6 +291,8 @@ def test_merge_outcome(failure: str, reason: str) -> None:
     with pytest.raises(RuntimeError, match=reason):
         box.exp.run()
     assert box.drafts == [True, False]
+    if failure == "refused":
+        assert "not accessible by integration" in box.exp.log.getvalue()
     if failure == "auto":
         assert '"auto MERGE effect", {"refs changed": false}' in box.exp.log.getvalue()
     assert box.refs == {"heads/main": "initial"}
