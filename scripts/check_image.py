@@ -23,6 +23,7 @@ DOCKERFILE = f"""
 FROM ubuntu:24.04
 RUN apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q -y install \\
     --no-install-recommends {PACKAGES} && touch /etc/cloud/cloud-init.disabled \\
+    && mkdir -p /var/log/journal \\
     && systemctl mask systemd-networkd-wait-online.service
 COPY fake.py fake.sh /fake/
 COPY fake.service /etc/systemd/system/
@@ -80,7 +81,8 @@ class Metadata(BaseHTTPRequestHandler):
 
     def do_GET(self):
         value = VALUES.get(self.path.rsplit("/", 1)[-1])
-        self.reply(200, value.read_bytes()) if value else self.reply(404)
+        found = value and value.exists()
+        self.reply(200, value.read_bytes()) if found else self.reply(404)
 
     def do_PUT(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -159,7 +161,8 @@ def build(box, folder):
     )
     box.wait("systemd", "systemctl is-active dbus", 60)
     box.sh(
-        "ssh-keygen -q -t ed25519 -N '' -C '' -f /fake/key; echo 10.42.0.2 > /fake/core"
+        "ssh-keygen -q -t ed25519 -N '' -C '' -f /fake/key; "
+        "echo core > /fake/role; echo 10.42.0.2 > /fake/core"
     )
     box.sh("cat /fake/key.pub | cut -d' ' -f1,2 > /fake/k; mv /fake/k /fake/key.pub")
     archive = subprocess.run(
