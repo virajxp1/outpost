@@ -662,6 +662,17 @@ def test_views_stay_separate(folder: Path) -> None:
         assert not any(settings in path for path in app_paths)
 
 
+# RCHECK-5: as an App with Metadata read received them in the live sandbox run.
+def test_app_view_has_the_live_shape(folder: Path) -> None:
+    sample = Sample()
+    for number in (1, 2):
+        rule = sample.app[f"{ROOT}/rulesets/{number}"]
+        assert "bypass_actors" not in rule
+        assert rule["current_user_can_bypass"] == "never"
+        assert rule["conditions"] and rule["rules"]
+    assert run(sample, folder)[0] == 0
+
+
 # RCHECK-5
 @pytest.mark.parametrize(
     "issued",

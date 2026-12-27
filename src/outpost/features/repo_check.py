@@ -195,7 +195,7 @@ def _apply(repository: str, name: str, number: int | None = None) -> str:
 
 
 def bypass_fault(rule: gh.Ruleset) -> str | None:
-    """Unproven: whether GitHub tells an App its own bypass state. Never guess."""
+    """Read the App's own state from the App's view. Never guess a missing one."""
     if rule.current_user_can_bypass is None:
         return "GitHub does not say whether the App can bypass it"
     if rule.current_user_can_bypass != "never":
@@ -281,7 +281,7 @@ def _app_rulesets(app: AppView, repository: str, repo_id: int) -> Iterator[Fault
 
 
 def _bypass_actors(owner: OwnerView, repository: str, app_id: int) -> Iterator[Fault]:
-    """GitHub shows the bypass list only to people who may edit the ruleset."""
+    """GitHub leaves this list out of the App's view. Missing is not empty."""
     for name in (BRANCHES, TAGS):
         rule = _named(owner, repository, name)
         if rule is None:

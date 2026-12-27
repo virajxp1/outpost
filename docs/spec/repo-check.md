@@ -12,7 +12,7 @@ the [disposable repository](../engineering/test-repository.md).
 | RCHECK-2 | Send only GET requests as the owner. As the App, also create one token and revoke it. Write no file. Never print a key, a token, a webhook address or GitHub's error text. | [test_ready_twice, test_lists_what_the_owner_must_judge, test_system_error_is_not_quoted](../../tests/test_repo_check.py) |
 | RCHECK-3 | A0: require a public repository that is not archived, disabled or a fork, belongs to the personal account signed in to the GitHub CLI and is listed in the settings by name and numeric ID. Refuse Outpost itself and an unlisted name without contacting GitHub. | [test_each_fault_refuses, test_settings_must_name_the_repository, test_outpost_is_refused_without_contact](../../tests/test_repo_check.py) |
 | RCHECK-4 | A1: require the active rulesets `outpost-branches` and `outpost-tags` with exactly the printed conditions and at least the printed rules. No rule may cover `outpost/1`. If one is missing or wrong, print the command that creates or replaces it. Refuse a default branch under `outpost/`. | [test_each_fault_refuses, test_fix_holds_the_exact_ruleset, test_update_rule_without_parameters, test_default_branch_under_outpost](../../tests/test_repo_check.py) |
-| RCHECK-5 | A1: read the rulesets and the App's own bypass state only with an App token limited to Metadata read on this repository. Refuse any state but `never`, a missing one included. Read the list of exempt actors only with the owner's login. It must hold the admin role and otherwise only other apps, each as `exempt`. Require the installation to be active, on selected repositories and to hold exactly the agreed permissions. | [test_each_fault_refuses, test_views_stay_separate, test_exempt_bot_is_allowed, test_wider_token_is_revoked_unused, test_unrevoked_token_refuses](../../tests/test_repo_check.py) |
+| RCHECK-5 | A1: read the rulesets and the App's own bypass state only with an App token limited to Metadata read on this repository. Refuse any state but `never`, a missing one included. Read the list of exempt actors only with the owner's login. It must hold the admin role and otherwise only other apps, each as `exempt`. Require the installation to be active, on selected repositories and to hold exactly the agreed permissions. | [test_each_fault_refuses, test_views_stay_separate, test_app_view_has_the_live_shape, test_exempt_bot_is_allowed, test_wider_token_is_revoked_unused, test_unrevoked_token_refuses](../../tests/test_repo_check.py) |
 | RCHECK-6 | A2: apply the [workflow policy](workflows.md) to every workflow file at the default branch's tip. Verify each file against its Git ID. Refuse a truncated listing, a link, a subfolder or a file that did not arrive whole. Accept an absent folder only when a complete listing shows it. | [test_partial_workflows_refuse, test_no_workflows_is_safe, test_each_fault_refuses](../../tests/test_repo_check.py) |
 | RCHECK-7 | A2: refuse repository-level secrets, and environments that hold secrets but admit anything except the default branch. Refuse a FLOW-5 warning until the settings hold the file's path and SHA-256. A changed file asks again. Nothing else can be accepted. | [test_each_fault_refuses, test_manual_pages_warning, test_acceptance_covers_only_the_warning, test_manual_secret_in_limited_environment](../../tests/test_repo_check.py) |
 | RCHECK-8 | A4: refuse any self-hosted runner. Refuse each app seen in the last 100 deployments, or in checks and statuses on the last ten commits and pull requests, until the settings confirm it. Name a person who set a status or deployment as `@login`. GitHub Actions and the Outpost App need no confirmation. List people with access, webhooks and workflows on other branches for the owner to judge. | [test_each_fault_refuses, test_confirmed_apps, test_apps_on_pull_requests, test_lists_what_the_owner_must_judge](../../tests/test_repo_check.py) |
@@ -26,9 +26,10 @@ The owner's login can read settings that the App must never reach. Only the
 App can report what the App may bypass: for the same ruleset GitHub tells an
 exempt owner `exempt`. The [adapter](../../src/outpost/adapters/github_reads.py)
 gives each view its own type, so a function cannot take the wrong one. The
-App's bypass state passes through `bypass_fault` alone. GitHub documents the
-field but no run has shown that an App receives it. If it does not, no
-repository passes.
+App's bypass state passes through `bypass_fault` alone. In a live sandbox run
+an App with Metadata read received both rulesets in full with its own bypass
+state, but without `bypass_actors`. GitHub leaves that list out for a caller
+who may not edit the ruleset, so a missing list is unknown, never empty.
 
 ## Settings
 
@@ -53,7 +54,9 @@ hold no real secret (`no-secrets`). The core stops if the file is invalid.
 GitHub does not list a repository's installed apps to its owner through this
 API, so an app without recent activity stays unseen. A classic branch
 protection rule that covers `outpost/*` is not detected. It can only block a
-push. Settings can change after the check. The
+push. The sandbox run saw GitHub refuse the App's direct merges, updates,
+deletions, tag moves and new branches and tags under these rules. It did not
+prove that they stop auto-merge. Settings can change after the check. The
 [stand-ins](../../tests/support_repo.py) are compared with a reduced copy of
 [GitHub's published schemas](../../tests/fixtures/github/schemas.json), not
 with live replies.
