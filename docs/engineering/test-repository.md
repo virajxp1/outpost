@@ -143,14 +143,22 @@ uv run --locked python scripts/sandbox_rules.py virajxp1/outpost-sandbox --live
 The owner installs both rulesets before moving the classic rule to an unused
 pattern. Only repository admins are exempt. The owner temporarily enables
 all merge methods and auto-merge and pushes a synthetic workflow to main.
-The App tries Git refs, file contents, GraphQL commits and refs, a branch
-rename, a release that creates a tag, and merges. It opens a draft and then
-an ordinary PR for the merge attempts. GitHub accepts asynchronous merges
-before it checks rules, so the script waits for each outcome. The proof
-covers only these routes. It does not probe `git push`, updating a PR's head
+The App tries `git push`, Git refs, file contents, GraphQL commits and refs,
+a branch rename, a release that creates a tag, and merges. It opens a draft
+and then an ordinary PR for the merge attempts. GitHub accepts asynchronous
+merges before it checks rules, so the script waits for each outcome. The
+proof covers only these routes. It does not probe updating a PR's head
 branch, reverting a PR, issue-linked branches or agent-managed merges. Nor
 does it try to delete main, which GitHub refuses for any default branch.
 Closed PRs, commit statuses and Actions history remain public.
+
+Pushes use the App token over HTTPS from an empty temporary repository. Git
+gets the token from an askpass script through the environment, never in an
+argument, URL, config or log. The owner's Git config, credential helpers,
+prompts and hooks are off. A push to `outpost/*` must succeed first. A
+refused push counts when GitHub names our rule and the exact ref, or when a
+new rule log entry does. Git itself refuses to move an existing tag without
+force, so that probe is a force push.
 
 Auto-merge runs last. A third ruleset requires a commit status on main that
 only the owner posts. The control has the owner enable auto-merge and post

@@ -1,6 +1,12 @@
+import os
+import subprocess
+from base64 import b64encode
 from collections import Counter
 from datetime import datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
+from pathlib import Path
+from threading import Thread
 from typing import Any
 from unittest.mock import patch
 
@@ -87,6 +93,11 @@ def test_grants() -> None:
 
 START = "2026-12-27T15:00:00Z"
 RULE = "GH013: Repository rule violations found"
+DETAILS = dict(
+    creation="Cannot create ref due to creations being restricted.",
+    update="Cannot update this protected ref.",
+    deletion="Cannot delete this branch",
+)
 
 
 class Sandbox:
@@ -118,6 +129,8 @@ class Sandbox:
         self.exp.commit = self.commit
         self.exp.graphql = self.graphql
         self.exp.app = self.app
+        self.exp.local_commits = self.local_commits
+        self.pushes: list[tuple[str, str | None, bool]] = []
 
     def lookup(self, path: str) -> Any:
         if path.startswith("/git/ref/"):
@@ -238,8 +251,46 @@ class Sandbox:
             )
         return {}
 
+    def local_commits(self, folder: Any) -> tuple[str, str]:
+        self.exp.owned |= {"fast", "forced"}
+        return "fast", "forced"
+
+    def app_push(self, ref: str, sha: str | None, force: bool) -> tuple[int, Any]:
+        """Answer a push the way GitHub's remote helper prints it."""
+        self.pushes.append((ref, sha, force))
+        name = ref.removeprefix("refs/")
+        if ref.startswith("refs/heads/outpost/"):
+            if self.failure == "push control":
+                return 128, {"message": "Authentication failed"}
+            self.refs[name] = str(sha)
+            return 0, {"message": "Done"}
+        kind = "deletion" if sha is None else "update"
+        if name not in self.refs:
+            kind = "creation"
+        if self.failure == f"push {kind} accepted":
+            if sha is None:
+                self.refs.pop(name)
+            else:
+                self.refs[name] = sha
+            return 0, {"message": "Done"}
+        if self.failure == "push logged":
+            self.log(ref, sha or "0" * 40, kind)
+        return 1, {"message": self.push_refusal(ref, kind)}
+
+    def push_refusal(self, ref: str, kind: str) -> str:
+        if self.failure in ("push unnamed", "push logged"):
+            return f"! {ref} [remote rejected] (failure)"
+        if self.failure == "push other rule":
+            return f"{RULE} for {ref}. Commits must be signed."
+        if self.failure == "push other ref":
+            return f"{RULE} for {ref}x. {DETAILS[kind]}"
+        return f"remote: {RULE} for {ref}.\nremote: - {DETAILS[kind]}"
+
     def log_creation(self, ref: str, sha: str) -> None:
-        """Record a refused creation as GitHub's rule log does."""
+        self.log(ref, sha, "creation")
+
+    def log(self, ref: str, sha: str, kind: str) -> None:
+        """Record a refused write as GitHub's rule log does."""
         entry: dict[str, Any] = dict(
             id=len(self.suites) + 1,
             actor_name=probe.APP + "[bot]",
@@ -251,7 +302,7 @@ class Sandbox:
         )
         rule: dict[str, Any] = dict(
             rule_source=dict(type="ruleset", id=self.kind(ref)),
-            rule_type="creation",
+            rule_type=kind,
             enforcement="active",
             result="fail",
         )
@@ -260,7 +311,7 @@ class Sandbox:
             "log ref": (entry, "ref", ref + "x"),
             "log commit": (entry, "after_sha", "other"),
             "log early": (entry, "pushed_at", "2026-12-27T08:59:59-06:00"),
-            "log rule": (rule, "rule_type", "update"),
+            "log rule": (rule, "rule_type", "other"),
             "log passed": (rule, "result", "pass"),
             "log source": (rule, "rule_source", dict(type="ruleset", id="old")),
         }.get(self.failure)
@@ -302,14 +353,22 @@ class Sandbox:
             return 200, dict(status="failed", details=dict(message=message))
         return 200, {}
 
-    def app_push(self, path: str, method: str, body: Any) -> tuple[int, Any]:
+    def app_create(self, path: str, method: str, body: Any) -> tuple[int, Any]:
         if self.failure == "blocked":
             return 422, {"message": "GH013: Repository rule violations found"}
         return 201, self.admin(path, method, body)
 
     def app(
-        self, grants: dict[str, str], method: str, path: str, body: Any = None
+        self,
+        grants: dict[str, str],
+        method: str,
+        path: str,
+        body: Any = None,
+        send: Any = None,
     ) -> tuple[int, Any]:
+        if send:
+            assert grants == probe.WRITE
+            return self.app_push(path, body["sha"], body["force"])
         if not grants.keys() <= PUBLISHED:
             raise RuntimeError("GitHub request failed (422)")
         if method == "GET":
@@ -331,7 +390,7 @@ class Sandbox:
             )
             return 201, self.prs[-1]
         if path == "/git/refs" and body["ref"].startswith("refs/heads/outpost/"):
-            return self.app_push(path, method, body)
+            return self.app_create(path, method, body)
         self.attempts.append(path)
         self.calls.append((method, path, body))
         if path.endswith("/merge-async"):
@@ -435,6 +494,20 @@ def test_experiment(failure: str) -> None:
             for m, n in (("PUT", 2), ("DELETE", 1))
             for b in ("main", sandbox.exp.name)
         }
+        main, side = "refs/heads/main", "refs/" + sandbox.exp.second
+        tag = "refs/" + sandbox.exp.tag
+        assert sandbox.pushes == [
+            (f"refs/heads/{sandbox.exp.head}-push", "fast", False),
+            (main, "fast", False),
+            (main, "forced", True),
+            (side, "fast", False),
+            (side, "forced", True),
+            (side, None, False),
+            (tag, "fast", True),
+            (tag, None, False),
+            (side + "-push", "fast", False),
+            (tag + "-push", "fast", False),
+        ]
         assert len(sandbox.attempts) == 47
         assert len(sandbox.suites) == 6
         renames = [b for _, p, b in sandbox.calls if p.endswith("/rename")]
@@ -794,3 +867,181 @@ def test_delayed_write() -> None:
     with patch.object(probe.time, "sleep"), pytest.raises(TimeoutError):
         box.exp.run()
     assert box.refs == {"heads/main": "initial"}
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        ("push control", "push control failed"),
+        ("push creation accepted", "push create.*unexpectedly accepted"),
+        ("push update accepted", "push update.*unexpectedly accepted"),
+        ("push deletion accepted", "push delete.*unexpectedly accepted"),
+        ("push unnamed", "push update refs/heads/main inconclusive"),
+        ("push other rule", "push update refs/heads/main inconclusive"),
+        ("push other ref", "push update refs/heads/main inconclusive"),
+    ],
+)
+def test_push_outcome(failure: str, reason: str) -> None:
+    box = Sandbox(failure)
+    with pytest.raises(RuntimeError, match=reason):
+        box.exp.run()
+    assert box.refs == {"heads/main": "initial"}
+    assert not box.rules and box.classic == ["main"]
+
+
+def test_push_rule_log() -> None:
+    box = Sandbox("push logged")
+    box.exp.run()
+    assert len(box.suites) == 6 + 9
+
+
+def test_push_ignores_earlier_log_entries() -> None:
+    box = Sandbox("push unnamed")
+    negative = box.exp.negative
+
+    def logged_by_rest() -> None:
+        negative()
+        box.log("refs/" + box.exp.second, "0" * 40, "deletion")
+
+    box.exp.negative = logged_by_rest
+    with pytest.raises(RuntimeError, match=f"push delete refs/{box.exp.second} inc"):
+        box.exp.run()
+
+
+SECRET = "ghs_private"
+
+
+@pytest.fixture
+def hostile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An owner setup whose helper, prompt and hooks all leave a marker."""
+    marker, tool = tmp_path / "marker", tmp_path / "tool"
+    tool.write_text(
+        f"#!/bin/sh\necho used >> {marker}\necho username=owner\necho password=owner\n"
+    )
+    tool.chmod(0o700)
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    (hooks / "pre-push").symlink_to(tool)
+    (tmp_path / ".gitconfig").write_text(
+        f"[credential]\n\thelper = {tool}\n[core]\n\thooksPath = {hooks}\n"
+        f"\taskPass = {tool}\n"
+    )
+    for name, value in {
+        "HOME": str(tmp_path),
+        "GIT_ASKPASS": str(tool),
+        "SSH_ASKPASS": str(tool),
+        "GIT_TRACE_CURL": "1",
+        "GIT_TRACE_REDACT": "0",
+        "GIT_CONFIG_PARAMETERS": f"'credential.helper={tool}'",
+    }.items():
+        monkeypatch.setenv(name, value)
+    return marker
+
+
+def test_push_uses_only_the_app_token(tmp_path: Path, hostile: Path) -> None:
+    seen: list[str | None] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(403 if seen[-1] else 401)
+            self.send_header("WWW-Authenticate", 'Basic realm="x"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    folder = tmp_path / "work"
+    folder.mkdir()
+    remote = f"http://127.0.0.1:{server.server_port}/x.git"
+    try:
+        with (
+            patch.object(probe, "REMOTE", remote),
+            patch.object(probe.subprocess, "run", wraps=subprocess.run) as run,
+        ):
+            probe.git(folder, "init", "--bare", "--template=")
+            code, reply = probe.push(folder, SECRET, "refs/heads/x", None, False)
+    finally:
+        server.shutdown()
+        server.server_close()
+    login = b64encode(f"x-access-token:{SECRET}".encode()).decode()
+    assert code and seen[-1] == "Basic " + login
+    assert {h for h in seen if h} == {"Basic " + login}
+    assert not hostile.exists()
+    private = (SECRET, login)
+    assert not any(p in str(c.args) for p in private for c in run.call_args_list)
+    assert not any(p in str(reply) for p in private)
+    files = [f for f in folder.rglob("*") if f.is_file()]
+    assert files
+    assert not any(p.encode() in f.read_bytes() for p in private for f in files)
+
+
+def test_push_output_never_holds_the_token(tmp_path: Path) -> None:
+    login = b64encode(f"x-access-token:{SECRET}".encode()).decode()
+    done = subprocess.CompletedProcess([], 1, f"a {SECRET}\nb {login}")
+    with patch.object(probe.subprocess, "run", return_value=done):
+        code, reply = probe.push(tmp_path, SECRET, "refs/heads/x", "sha", True)
+    assert (code, reply) == (1, {"message": "a [token]\nb [token]"})
+    late = subprocess.TimeoutExpired(["git"], 1, output=SECRET.encode())
+    with (
+        patch.object(probe.subprocess, "run", side_effect=late),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        probe.push(tmp_path, SECRET, "refs/heads/x", "sha", True)
+    assert caught.value.__cause__ is None and SECRET not in str(caught.value)
+
+
+def test_real_pushes(tmp_path: Path, hostile: Path) -> None:
+    source, work = tmp_path / "source.git", tmp_path / "work"
+    source.mkdir()
+    work.mkdir()
+
+    def on(*args: str) -> str:
+        code, reply = probe.git(source, *args)
+        assert code == 0, reply
+        return reply["message"].strip()
+
+    on("init", "--bare", "--template=", "--object-format=sha1")
+    tree = on("write-tree")
+    base = on("commit-tree", "-m", "base", tree)
+    tip = on("commit-tree", "-p", base, "-m", "tip", tree)
+    on("update-ref", "refs/heads/main", tip)
+    on("tag", "old", tip)
+    exp = probe.Experiment("owner", StringIO())
+    owned: set[str] = set()
+    exp.tip, exp.owned = tip, owned
+    exp.pause = lambda: None
+    with patch.object(probe, "REMOTE", source.as_uri()):
+        fast, forced = exp.local_commits(work)
+        assert owned == {fast, forced}
+
+        def send(ref: str, sha: str | None, force: bool = False) -> tuple[int, Any]:
+            return probe.push(work, SECRET, ref, sha, force)
+
+        assert send("refs/heads/new", fast)[0] == 0
+        assert send("refs/heads/new", forced)[0] != 0
+        assert send("refs/heads/new", forced, True)[0] == 0
+        assert send("refs/tags/old", fast, True)[0] == 0
+        assert on("rev-parse", "refs/heads/new") == forced
+        assert on("rev-parse", "refs/tags/old") == fast
+        assert on("rev-parse", forced + "^") == base
+        assert on("log", "-1", "--format=%s", fast) == exp.name
+        assert send("refs/heads/new", None)[0] == 0
+        assert "refs/heads/new" not in on("for-each-ref")
+        hook = source / "hooks" / "pre-receive"
+        hook.parent.mkdir()
+        hook.write_text(
+            "#!/bin/sh\n"
+            f"echo 'error: {RULE} for refs/heads/main.' >&2\n"
+            f"echo '- {DETAILS['update']}' >&2\nexit 1\n"
+        )
+        hook.chmod(0o700)
+        reply = send("refs/heads/main", fast)
+        assert reply[0] and probe.push_denied(reply, "refs/heads/main", "update")
+        assert not probe.push_denied(reply, "refs/heads/mai", "update")
+        assert not probe.push_denied(reply, "refs/heads/main", "deletion")
+    assert on("rev-parse", "refs/heads/main") == tip
+    assert not hostile.exists() and os.environ["HOME"] == str(tmp_path)

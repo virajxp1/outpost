@@ -3,6 +3,8 @@
 import argparse
 import base64
 import json
+import os
+import re
 import signal
 import subprocess
 import sys
@@ -12,11 +14,14 @@ from contextlib import ExitStack
 from datetime import datetime
 from http.client import HTTPSConnection
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 from outpost.adapters.github_live import _jwt
 
 REPO = "virajxp1/outpost-sandbox"
 APP = "outpost-sandbox-67feee94"
+REMOTE = f"https://github.com/{REPO}.git"
 MAIN = "heads/main"
 WRITE = {"contents": "write"}
 PULL = {"contents": "read", "pull_requests": "write"}
@@ -32,6 +37,11 @@ jobs:
     steps:
       - run: echo sandbox
 """
+PUSH_RULES = {
+    "creation": "cannot create ref due to creations being restricted",
+    "update": "cannot update this protected ref",
+    "deletion": "cannot delete this",
+}
 # Seconds the control merge may take, and the longer wait after each App try.
 CONTROL = 60
 WATCH = 120
@@ -77,6 +87,77 @@ def request(token, method, path, body=None):
         conn.close()
 
 
+def git(folder, *args, token=None):
+    """Run Git with none of the owner's settings, helpers, prompts or hooks."""
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(folder),
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ALLOW_PROTOCOL": urlsplit(REMOTE).scheme,
+        "GIT_AUTHOR_NAME": "outpost-sandbox",
+        "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+        "GIT_COMMITTER_NAME": "outpost-sandbox",
+        "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+    }
+    if token:
+        # Git asks this script, which reads the token from its own environment.
+        ask = folder / "askpass"
+        ask.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in Username*) echo x-access-token ;;\n'
+            "*) printf '%s\\n' \"$SANDBOX_TOKEN\" ;; esac\n"
+        )
+        ask.chmod(0o700)
+        env |= {"GIT_ASKPASS": str(ask), "SANDBOX_TOKEN": token}
+    try:
+        done = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "http.followRedirects=false",
+                *args,
+            ],
+            cwd=folder,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("git timed out") from None
+    output = done.stdout
+    if token:
+        login = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        output = output.replace(token, "[token]").replace(login, "[token]")
+    return done.returncode, {"message": output}
+
+
+def push(folder, token, ref, sha, force):
+    flags = ["--porcelain", "--no-verify"] + ["--force"] * force
+    return git(folder, "push", *flags, REMOTE, f"{sha or ''}:{ref}", token=token)
+
+
+def push_denied(reply, ref, kind):
+    """Whether the remote names this ref and the rule that we set for it."""
+    text = reply[1]["message"].lower()
+    found = "gh013: repository rule violations found for " + re.escape(ref)
+    return (
+        reply[0] != 0
+        and re.search(found + r"(?![\w/-])", text) is not None
+        and PUSH_RULES[kind] in text
+    )
+
+
 def checked(reply, label="GitHub request"):
     status, data = reply
     require(
@@ -88,7 +169,15 @@ def checked(reply, label="GitHub request"):
 
 
 def operation(
-    jwt, installation, permissions, repo_id, method, path, body=None, guard=lambda: None
+    jwt,
+    installation,
+    permissions,
+    repo_id,
+    method,
+    path,
+    body=None,
+    guard=lambda: None,
+    send=None,
 ):
     guard()
     scope = {"permissions": permissions}
@@ -109,7 +198,7 @@ def operation(
                 "unexpected token repository",
             )
         guard()
-        return request(token, method, path, body)
+        return (send or request)(token, method, path, body)
     finally:
         try:
             checked(request(token, "DELETE", "/installation/token"))
@@ -217,7 +306,7 @@ class Experiment:
     def guard(self):
         require(not self.interrupted, "interrupted")
 
-    def app(self, permissions, method, path, body=None):
+    def app(self, permissions, method, path, body=None, send=None):
         self.guard()
         require(self.identity()["id"] == self.repo_id, "repository replaced")
         directory = Path.home() / "outpost-live"
@@ -251,7 +340,7 @@ class Experiment:
             and [r["id"] for r in inventory["repositories"]] == [self.repo_id],
             "need sandbox only",
         )
-        endpoint = path if path == "/graphql" else self.root + path
+        endpoint = path if send or path == "/graphql" else self.root + path
         return operation(
             jwt,
             install["id"],
@@ -261,6 +350,7 @@ class Experiment:
             endpoint,
             body,
             self.guard,
+            send,
         )
 
     def refs(self):
@@ -352,6 +442,9 @@ class Experiment:
                 "heads/" + self.head,
                 "heads/" + self.head + "-old",
                 "heads/" + self.head + "-auto",
+                "heads/" + self.head + "-push",
+                self.second + "-push",
+                self.tag + "-push",
             ):
                 pending.callback(self.delete_ref, ref)
             self.restore_main()
@@ -560,12 +653,14 @@ class Experiment:
                 break
         self.record(label + " effect", {"refs changed": changed})
 
-    def logged(self, ref, sha):
-        """Find GitHub's own record that our rule refused this creation."""
-        path = "/rulesets/rule-suites"
+    def suites(self):
+        return self.admin("/rulesets/rule-suites?time_period=day&per_page=100")
+
+    def logged(self, ref, sha, kind="creation"):
+        """Find GitHub's own record that our rule refused this write."""
         ours = set(self.rule_ids.values())
         for _ in range(10):
-            for suite in self.admin(path + "?time_period=day&per_page=100"):
+            for suite in self.suites():
                 if (
                     suite["id"] in self.seen
                     or suite["actor_name"] != APP + "[bot]"
@@ -575,9 +670,9 @@ class Experiment:
                     or datetime.fromisoformat(suite["pushed_at"]) < self.began
                 ):
                     continue
-                detail = self.admin(f"{path}/{suite['id']}")
+                detail = self.admin(f"/rulesets/rule-suites/{suite['id']}")
                 if any(
-                    e["rule_type"] == "creation"
+                    e["rule_type"] == kind
                     and e["result"] == "fail"
                     and e["enforcement"] == "active"
                     and e["rule_source"].get("id") in ours
@@ -682,6 +777,80 @@ class Experiment:
             # GitHub never deletes a default branch, whatever the rules say.
             if ref != MAIN:
                 self.mutate("deleteRef", ref, dict(refId=node))
+
+    def local_commits(self, folder):
+        """Build commits that GitHub first sees when the App pushes them."""
+
+        def run(*args):
+            code, reply = git(folder, *args)
+            require(code == 0, "git " + args[0] + " failed")
+            return reply["message"].strip()
+
+        run("init", "--bare", "--template=", "--object-format=sha1")
+        for _ in range(5):
+            # The repository is public, so reading it needs no login.
+            run("fetch", "--no-tags", REMOTE, "refs/heads/main")
+            if run("rev-parse", "FETCH_HEAD") == self.tip:
+                break
+            self.pause()
+        else:
+            raise RuntimeError("fetched main is stale")
+        made = [
+            run("commit-tree", "-p", parent, "-m", self.name, parent + "^{tree}")
+            for parent in (self.tip, self.tip + "^")
+        ]
+        self.owned.update(made)
+        return made
+
+    def pushes(self):
+        """Push with the App token, the most direct way to write a ref."""
+        with TemporaryDirectory() as name:
+            folder = Path(name)
+            fast, forced = self.local_commits(folder)
+
+            def send(ref, sha, force=False):
+                return self.app(
+                    WRITE,
+                    "PUSH",
+                    ref,
+                    dict(sha=sha, force=force),
+                    send=lambda token, _, ref, body: push(folder, token, ref, **body),
+                )
+
+            # The control shows that the login and the commits are good.
+            allowed = "heads/" + self.head + "-push"
+            reply = send("refs/" + allowed, fast)
+            self.record("push control", reply)
+            require(reply[0] == 0, "push control failed")
+            self.expected[allowed] = fast
+            require(self.refs() == self.expected, "push control changed other refs")
+            main, side, tag = ("refs/" + ref for ref in (MAIN, self.second, self.tag))
+            for action, kind, ref, sha, force in (
+                ("update", "update", main, fast, False),
+                ("force", "update", main, forced, True),
+                ("update", "update", side, fast, False),
+                ("force", "update", side, forced, True),
+                ("delete", "deletion", side, None, False),
+                # Git itself refuses to move an existing tag without force.
+                ("force", "update", tag, fast, True),
+                ("delete", "deletion", tag, None, False),
+                ("create", "creation", side + "-push", fast, False),
+                ("create", "creation", tag + "-push", fast, False),
+            ):
+                label = f"push {action} {ref}"
+                # Entries from earlier attempts must not vouch for this one.
+                self.seen.update(suite["id"] for suite in self.suites())
+                reply = send(ref, sha, force)
+                self.record(label, reply)
+                if reply[0] == 0:
+                    self.observe(label)
+                    raise RuntimeError(label + " unexpectedly accepted")
+                if not (
+                    push_denied(reply, ref, kind)
+                    or self.logged(ref, sha or "0" * 40, kind)
+                ):
+                    self.failures.append(label + " inconclusive")
+                require(self.refs() == self.expected, label + " changed refs")
 
     def indirect(self):
         """Leave outpost/* without naming a ref write: rename and release."""
@@ -897,6 +1066,7 @@ class Experiment:
             self.negative()
             self.files()
             self.graphql_refs()
+            self.pushes()
             ref = "heads/" + self.head
             self.allowed(
                 "create outpost branch",
