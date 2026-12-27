@@ -26,6 +26,7 @@ RUN apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q -y install \\
     && systemctl mask systemd-networkd-wait-online.service
 COPY fake.py fake.sh /fake/
 COPY fake.service /etc/systemd/system/
+COPY lsblk /usr/local/bin/
 RUN systemctl enable fake.service
 CMD ["/sbin/init"]
 """
@@ -54,6 +55,10 @@ if [ "$(cat /fake/role)" = core ]; then
     ln -sf "$disk" /dev/disk/by-id/google-outpost-core-data
 fi
 exec python3 /fake/fake.py
+"""
+# Loop devices have their own type. Google's disk is a plain one.
+LSBLK = """#!/bin/sh
+/usr/bin/lsblk "$@" | sed 's/"type": *"loop"/"type":"disk"/'
 """
 SERVER = """
 import subprocess
@@ -140,9 +145,11 @@ def build(box, folder):
         ("Dockerfile", DOCKERFILE),
         ("fake.service", UNIT),
         ("fake.sh", SETUP),
+        ("lsblk", LSBLK),
         ("fake.py", SERVER),
     ):
         (folder / name).write_text(text)
+        (folder / name).chmod(0o755 if name == "lsblk" else 0o644)
     run("docker", "build", "-q", "-t", box.name, str(folder), timeout=600)
     run(
         *("docker", "run", "-d", "--name", box.name, "--privileged"),
