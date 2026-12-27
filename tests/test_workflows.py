@@ -33,6 +33,7 @@ def workflow(event: str = "push", job: str = "runs-on: ubuntu-latest") -> bytes:
         "{push: {branches: [Outpost/1]}}",
         "{push: {branches: [main, '*']}}",
         "{push: {branches: main}}",
+        "{push: {branches: [{a: b}]}}",
         "{push: {branches: [], tags: [v1]}}",
         "{push: {paths: [docs]}}",
         "{pull_request: {branches: [main], paths: [docs]}}",
@@ -53,6 +54,9 @@ def test_events(event: str) -> None:
         "[schedule, issues, workflow_call]",
         "{push: {branches: [main, stable]}}",
         "{push: {tags: ['v*']}}",
+        "{push: {tags-ignore: [v1]}}",
+        "{push: {tags: [v1], paths: [docs]}}",
+        "{push: {tags: [v1], tags-ignore: [v2], paths-ignore: [docs]}}",
     ],
 )
 def test_excluded(event: str) -> None:
@@ -94,6 +98,9 @@ def test_reasons() -> None:
         ("runs-on: ${{ inputs.os }}", "runner"),
         ("runs-on: custom", "runner"),
         ("permissions: read-all", "permissions"),
+        ("permissions: {contents: write}", "permissions"),
+        ("permissions: {contents: admin}", "permissions"),
+        ("permissions: {contents: }", "permissions"),
         ("permissions: {issues: read}", "permissions"),
         ("permissions: {id-token: write}", "permissions"),
         ("secrets: inherit", "secret"),
@@ -114,6 +121,62 @@ def test_true_is_not_on() -> None:
         "shape",
         "trigger",
     }
+
+
+def test_supported_fields() -> None:
+    result = check_workflows(
+        {
+            FILE: b"""name: CI
+run-name: CI
+on: push
+permissions: {}
+env: {A: b}
+defaults: {run: {shell: bash}}
+concurrency: ci
+jobs:
+  first:
+    runs-on: ubuntu-latest
+  build:
+    name: Build
+    needs: first
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {contents: read}
+    concurrency: build
+    outputs: {a: b}
+    env: {A: b}
+    defaults: {run: {shell: bash}}
+    timeout-minutes: 5
+    strategy: {matrix: {a: [1, 2]}}
+    continue-on-error: true
+    container: node:22
+    services: {db: {image: postgres}}
+    steps: [{run: make}]
+  call:
+    uses: ./.github/workflows/other.yaml
+    with: {a: b}
+""",
+            OTHER: workflow("workflow_call"),
+        }
+    )
+    assert len(result.jobs) == 4
+    assert not result.problems
+
+
+def test_blames_only_the_unsafe_job() -> None:
+    data = workflow(job="runs-on: ubuntu-latest") + (
+        b"  bad: {runs-on: ubuntu-latest, if: secrets.A}\n  empty: {name: x}\n"
+    )
+    result = check_workflows({FILE: data})
+    assert [(p.job, p.rule) for p in result.problems] == [
+        ("bad", "secret"),
+        ("empty", "runner"),
+    ]
+
+
+def test_event_list_must_be_text() -> None:
+    result = check_workflows({FILE: workflow("[{push: x}]")})
+    assert [p.rule for p in result.problems] == ["trigger"]
 
 
 def test_job_shape() -> None:
@@ -200,6 +263,33 @@ def test_no_jobs(jobs: bytes) -> None:
     assert [(p.job, p.rule) for p in result.problems] == [(None, "shape")]
 
 
+def test_step_secrets() -> None:
+    result = check_workflows(
+        {
+            FILE: b"""on: push
+permissions: {contents: none}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: {token: "${{ secrets.GITHUB_TOKEN }}"}
+      - uses: ./action
+        with:
+          key: ${{ secrets.A }}
+      - run: echo ${{ secrets.B }}
+      - if: secrets.C
+        run: echo
+"""
+        }
+    )
+    assert [(p.rule, p.line) for p in result.problems] == [
+        ("secret", 11),
+        ("secret", 12),
+        ("secret", 13),
+    ]
+
+
 def test_unknown_fields() -> None:
     data = workflow(job="runs-on: ubuntu-latest\n    snapshot: x") + b"future: x"
     result = check_workflows({FILE: data})
@@ -228,6 +318,23 @@ def test_call_target() -> None:
     for field in ("runs-on: self-hosted", "steps: []"):
         files[FILE] = workflow(job=f"{call}\n    {field}")
         assert [p.rule for p in check_workflows(files).problems] == ["runner"]
+
+
+@pytest.mark.parametrize("target", [f"ab{OTHER}", OTHER, "{a: b}", "", f".//{OTHER}"])
+def test_call_syntax(target: str) -> None:
+    files = {FILE: workflow(job=f"uses: {target}"), OTHER: workflow("workflow_call")}
+    assert [p.rule for p in check_workflows(files).problems] == ["call"]
+
+
+def test_shared_target_is_listed_once() -> None:
+    first = workflow(job=f"uses: ./{OTHER}")
+    files = {
+        FILE: first + f"  again: {{uses: ./{OTHER}}}\n".encode(),
+        OTHER: workflow("workflow_call", "runs-on: self-hosted"),
+    }
+    result = check_workflows(files)
+    assert result.jobs == ((FILE, "build"), (OTHER, "build"), (FILE, "again"))
+    assert [(p.file, p.rule) for p in result.problems] == [(OTHER, "runner")]
 
 
 def test_call_permissions() -> None:
@@ -281,12 +388,19 @@ def test_calls() -> None:
         b"%YAML 1.2\n---\n" + workflow(),
         b"%TAG !e! tag:example.com,2000:\n---\n" + workflow(),
         b"",
+        workflow() + b"name: \x01",
         workflow() + b"env: " + b"[" * 40 + b"]" * 40,
     ],
 )
 def test_invalid(data: bytes) -> None:
     result = check_workflows({FILE: data})
     assert [(p.job, p.rule) for p in result.problems] == [(None, "yaml")]
+
+
+def test_invalid_line() -> None:
+    for suffix in (b"env: ]", b"env: {a: x,\n  a: y}"):
+        result = check_workflows({FILE: workflow() + b"name: x\n" + suffix})
+        assert [p.line for p in result.problems] == [7 + suffix.count(b"\n")]
 
 
 def test_depth() -> None:
