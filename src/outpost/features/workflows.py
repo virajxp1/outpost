@@ -33,10 +33,12 @@ _RUNNERS = {
     "macos-26-intel",
     "xcode-27",
 }
-_EXCLUDED = {"issues", "schedule", "workflow_call"}
+_EXCLUDED = {"schedule", "workflow_call"}
 _CHECKED = {
     "push",
     "pull_request",
+    # Linking a draft PR can change an issue's status, which starts these.
+    "issues",
     "workflow_dispatch",
     "repository_dispatch",
     "release",
@@ -157,15 +159,16 @@ def _permission_lines(node: Node) -> Iterator[int]:
             yield value.line
 
 
-def _rules(root: Node, job: Node) -> Iterator[tuple[str, int]]:
+def _rules(job: Node, inherited: list[int] | None) -> Iterator[tuple[str, int]]:
     fields = job.fields
     if not fields:
         yield "shape", job.line
     for key, value in fields.items():
         if key not in _JOB:
             yield "shape", value.line
-    permissions = fields.get("permissions", root.fields.get("permissions"))
-    for line in _permission_lines(permissions) if permissions else [job.line]:
+    if own := fields.get("permissions"):
+        inherited = list(_permission_lines(own))
+    for line in [job.line] if inherited is None else inherited:
         yield "permissions", line
     for line in _secret_lines(job):
         yield "secret", line
@@ -254,7 +257,12 @@ def _inspect(
         visited.add(path)
         active.add(path)
         root = roots[path]
-        shared = list(_triggers(root))
+        # Distinct lines only, found once, so many jobs cannot repeat the scan.
+        shared = list(dict.fromkeys(_triggers(root)))
+        permissions = root.fields.get("permissions")
+        inherited = (
+            list(dict.fromkeys(_permission_lines(permissions))) if permissions else None
+        )
 
         for name, job in root.fields["jobs"].fields.items():
             valid = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,99}", name))
@@ -267,13 +275,13 @@ def _inspect(
                     reasons.append(("call", call.line))
                 else:
                     visit(target)
-            # Rules are lazy: a full report stops the scan, not just the output.
-            found = chain(shared, _rules(root, job), reasons)
-            room = max(0, _MAX_PROBLEMS + 1 - len(problems))
-            problems.extend(
-                Problem(path, label, line, rule, _FIX[rule])
-                for rule, line in islice(found, room)
-            )
+            # A full report stops the scan, not just the output.
+            if room := max(0, _MAX_PROBLEMS + 1 - len(problems)):
+                found = dict.fromkeys(chain(shared, _rules(job, inherited), reasons))
+                problems.extend(
+                    Problem(path, label, line, rule, _FIX[rule])
+                    for rule, line in islice(found, room)
+                )
         active.remove(path)
 
     for path, root in roots.items():
@@ -282,7 +290,6 @@ def _inspect(
             for name, config in _events(root).items()
         ):
             visit(path)
-    unique = list(dict.fromkeys(problems[:_MAX_PROBLEMS]))
     if len(problems) > _MAX_PROBLEMS:
-        unique.append(Problem(_FOLDER, None, 1, "limit", _FIX["limit"]))
-    return Report(tuple(jobs), tuple(unique))
+        problems[_MAX_PROBLEMS:] = [Problem(_FOLDER, None, 1, "limit", _FIX["limit"])]
+    return Report(tuple(jobs), tuple(problems))

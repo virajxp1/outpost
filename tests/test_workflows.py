@@ -22,6 +22,9 @@ def workflow(event: str = "push", job: str = "runs-on: ubuntu-latest") -> bytes:
     [
         "push",
         "[issues, pull_request]",
+        "issues",
+        "{issues: {types: [opened]}}",
+        "{schedule: [{cron: '0 0 * * *'}], issues: {types: [status_changed]}}",
         "{push: {branches: ['outpost/1']}}",
         "{push: {branches: ['feat/**']}}",
         "{push: {branches-ignore: [main]}}",
@@ -61,7 +64,7 @@ def test_events(event: str) -> None:
 @pytest.mark.parametrize(
     "event",
     [
-        "[schedule, issues, workflow_call]",
+        "[schedule, workflow_call]",
         "{push: {branches: [main, stable]}}",
         "{push: {tags: ['v*']}}",
         "{push: {tags-ignore: [v1]}}",
@@ -516,6 +519,17 @@ def test_long_directive() -> None:
 def test_paths(path: str, shown: str) -> None:
     result = check_workflows({path: workflow()})
     assert [(p.file, p.rule) for p in result.problems] == [(shown, "path")]
+
+
+def test_repeats_do_not_hide_other_jobs() -> None:
+    secrets = ", ".join(["'${{ secrets.A }}'"] * 1100)
+    data = workflow(job=f"runs-on: ubuntu-latest\n    steps: [{secrets}]") + (
+        b"  last: {runs-on: self-hosted}\n"
+    )
+    assert [(p.job, p.rule) for p in check_workflows({FILE: data}).problems] == [
+        ("build", "secret"),
+        ("last", "runner"),
+    ]
 
 
 def test_same_line() -> None:
