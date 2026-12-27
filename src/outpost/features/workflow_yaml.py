@@ -26,7 +26,7 @@ class Invalid(ValueError):
 
 
 def _line(source: str, position: int) -> int:
-    return len(re.findall(r"\r\n?|\n", source[:position])) + 1
+    return source.count("\n", 0, position) + 1
 
 
 def _event_line(event: ev.Event) -> int:
@@ -70,7 +70,7 @@ def parse(data: bytes) -> Node:
         before = data[: error.start].decode("utf-8")
         raise Invalid(_line(before, len(before))) from None
     # Other parsers disagree on whether these characters end a line.
-    if odd := re.search("[\u0085\u2028\u2029\ufeff]", source):
+    if odd := re.search("[\u0085\u2028\u2029\ufeff]|\r(?!\n)", source):
         raise Invalid(_line(source, odd.start()))
     try:
         events = yaml.parse(source, Loader=yaml.BaseLoader)

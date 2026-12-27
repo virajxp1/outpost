@@ -74,8 +74,9 @@ _JOB = {
 }
 _FIX = {
     "yaml": "Use one simple UTF-8 YAML document under 256 KiB and 40 levels. "
-    "Remove tags, anchors, aliases, directives, duplicate keys and control or "
-    "special line-break characters.",
+    "Fix syntax errors. Remove tags, anchors, aliases, merge keys, directives, "
+    "empty or duplicate keys, tabs in plain text and control or special line-break "
+    "characters.",
     "path": "Keep only .yml and .yaml files directly in .github/workflows, "
     "with printable paths of at most 250 characters.",
     "shape": "Define at least one job, use literal job IDs up to 100 characters "
@@ -111,16 +112,23 @@ def _excluded_push(config: Node) -> bool:
     fields = config.fields
     if fields.keys() - {"branches", "tags", "tags-ignore", "paths", "paths-ignore"}:
         return False
-    if "branches" in fields:
-        branches = fields["branches"].items
-        return bool(branches) and all(
-            b.text
-            and re.fullmatch(r"[a-zA-Z0-9_./-]+", b.text)
-            and not b.text.startswith("refs/")
-            and "outpost/" not in b.text.lower()
-            for b in branches
-        )
-    return any(fields[k].items for k in ("tags", "tags-ignore") if k in fields)
+    filters = {
+        key: [item.text or "" for item in fields[key].items]
+        for key in ("branches", "tags", "tags-ignore")
+        if key in fields
+    }
+    if not filters or not all(names and all(names) for names in filters.values()):
+        return False
+    if {"tags", "tags-ignore"} <= filters.keys():
+        return False
+    if "tags" in filters and all(tag.startswith("!") for tag in filters["tags"]):
+        return False
+    return all(
+        re.fullmatch(r"[a-zA-Z0-9_./-]+", branch)
+        and not branch.startswith("refs/")
+        and "outpost/" not in branch.lower()
+        for branch in filters.get("branches", [])
+    )
 
 
 def _events(root: Node) -> dict[str, Node]:

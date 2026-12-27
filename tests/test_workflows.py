@@ -35,6 +35,16 @@ def workflow(event: str = "push", job: str = "runs-on: ubuntu-latest") -> bytes:
         "{push: {branches: main}}",
         "{push: {branches: [{a: b}]}}",
         "{push: {branches: [], tags: [v1]}}",
+        "{push: {tags: ['']}}",
+        "{push: {tags: [{a: b}]}}",
+        "{push: {tags: [v1, [v2]]}}",
+        "{push: {tags: ['!v1']}}",
+        "{push: {tags: []}}",
+        "{push: {tags: v1}}",
+        "{push: {tags-ignore: ['']}}",
+        "{push: {tags-ignore: []}}",
+        "{push: {tags: [v1], tags-ignore: [v2]}}",
+        "{push: {branches: [main], tags: ['']}}",
         "{push: {paths: [docs]}}",
         "{pull_request: {branches: [main], paths: [docs]}}",
         "workflow_dispatch",
@@ -56,7 +66,9 @@ def test_events(event: str) -> None:
         "{push: {tags: ['v*']}}",
         "{push: {tags-ignore: [v1]}}",
         "{push: {tags: [v1], paths: [docs]}}",
-        "{push: {tags: [v1], tags-ignore: [v2], paths-ignore: [docs]}}",
+        "{push: {tags: [v1], paths-ignore: [docs]}}",
+        "{push: {tags: [v1, '!v1.0']}}",
+        "{push: {branches: [main], tags: [v1]}}",
     ],
 )
 def test_excluded(event: str) -> None:
@@ -418,7 +430,7 @@ def test_invalid_line() -> None:
     ],
 )
 def test_refused_text_line(bad: bytes) -> None:
-    for newline in (b"\n", b"\r\n", b"\r"):
+    for newline in (b"\n", b"\r\n"):
         data = (workflow() + b"# note\n" + bad).replace(b"\n", newline)
         result = check_workflows({FILE: data})
         assert [(p.rule, p.line) for p in result.problems] == [("yaml", 7)]
@@ -430,6 +442,13 @@ def test_byte_order_mark() -> None:
     data = mark + workflow() + "name: \u00e9\u00e9".encode() + b"\xff"
     result = check_workflows({FILE: data})
     assert [(p.rule, p.line) for p in result.problems] == [("yaml", 6)]
+
+
+def test_lone_carriage_return() -> None:
+    # Some parsers read the permissions as part of the comment.
+    data = workflow().replace(b"permissions:", b"# note\rpermissions:")
+    result = check_workflows({FILE: data})
+    assert [(p.rule, p.line) for p in result.problems] == [("yaml", 2)]
 
 
 def test_directive_line() -> None:
