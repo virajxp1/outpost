@@ -14,8 +14,8 @@ GROUPS = (
     "ancestry bundles check_gates continuation github_live handoff owner_events "
     "owner_index opencode_contract repositories router_cost router_stream "
     "sessions task_queue task_rules upgrades",
-    "chat ci_skip_policy cli extension live_worker publication runner session_races "
-    "spending task_lifecycle task_races worker_repository",
+    "chat ci_skip_policy cli extension live_worker publication repo_check runner "
+    "session_races spending task_lifecycle task_races worker_repository",
 )
 
 

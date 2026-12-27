@@ -6,7 +6,7 @@ import os
 import subprocess
 import time
 from base64 import b64encode, urlsafe_b64encode
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from http.client import HTTPException, HTTPSConnection
@@ -213,9 +213,58 @@ def installation_token(
 ) -> Generator[SecretStr]:
     """Mint one token for an exactly scoped installation. Revoke it on exit."""
     installed_scope(installation_id, app_id, key, repository)
+
+    def verify(token: SecretStr, issued: dict[str, Any]) -> None:
+        if issued.get("permissions") != GRANTS:
+            raise InstallationStop("GATE-2: unexpected token permissions")
+        check_repositories(token, repository)
+
+    with _minted(installation_id, app_id, key, None, verify) as token:
+        yield token
+
+
+@contextmanager
+def metadata_token(
+    installation_id: int, app_id: int, key: Path, repository_id: int
+) -> Generator[SecretStr]:
+    """Mint a token that can only read one repository's metadata."""
+    grants = {"metadata": "read"}
+
+    def verify(token: SecretStr, issued: dict[str, Any]) -> None:
+        rows = issued.get("repositories")
+        if (
+            issued.get("permissions") != grants
+            or not isinstance(rows, list)
+            or len(cast(list[Any], rows)) != 1
+            or not isinstance(row := cast(list[Any], rows)[0], dict)
+            or cast(dict[str, Any], row).get("id") != repository_id
+        ):
+            raise InstallationStop("GitHub issued a token with other access")
+
+    body: dict[str, object] = {
+        "permissions": grants,
+        "repository_ids": [repository_id],
+    }
+    with _minted(installation_id, app_id, key, body, verify) as token:
+        yield token
+
+
+def read_installation(installation_id: int, app_id: int, key: Path) -> object:
+    """Return the App's own unverified view of one installation."""
+    return request(_jwt(app_id, key), f"/app/installations/{installation_id}")
+
+
+@contextmanager
+def _minted(
+    installation_id: int,
+    app_id: int,
+    key: Path,
+    body: dict[str, object] | None,
+    verify: Callable[[SecretStr, dict[str, Any]], None],
+) -> Generator[SecretStr]:
     path = f"/app/installations/{installation_id}/access_tokens"
     try:
-        issued = request(_jwt(app_id, key), path, "POST")
+        issued = request(_jwt(app_id, key), path, "POST", body)
     except (OSError, KeyboardInterrupt):
         logging.getLogger(__name__).error(
             "GitHub token reply was lost. Uninstall the App or wait one hour"
@@ -224,14 +273,12 @@ def installation_token(
     if not isinstance(issued, dict):
         raise InstallationStop("GATE-2: malformed token reply")
     issued_data = cast(dict[str, Any], issued)
-    value, permissions = issued_data.get("token"), issued_data.get("permissions")
+    value = issued_data.get("token")
     if not isinstance(value, str) or not value:
         raise InstallationStop("GATE-2: malformed token reply")
     token = SecretStr(value)
     try:
-        if permissions != GRANTS:
-            raise InstallationStop("GATE-2: unexpected token permissions")
-        check_repositories(token, repository)
+        verify(token, issued_data)
         yield token
     except BaseException:
         try:

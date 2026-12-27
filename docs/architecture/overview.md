@@ -23,8 +23,9 @@ to the trusted object directory. The optional scripted repair
 connects these checks. The [service](../../src/outpost/service.py) runs one
 core that starts local workers and returns drafts to the CLI. The
 [live core](../spec/live.md#live-core) connects it to GitHub and OpenRouter
-for one disposable test repository. It and the owner-run smoke checks are the
-only code that calls either service. No cloud deployment runs yet. The
+for one disposable test repository. It, the owner-run smoke checks and the
+read-only [setup check](../spec/repo-check.md) are the only code that calls
+either service. No cloud deployment runs yet. The
 [cloud boundary](#cloud-deployment-boundary) defines its first network and
 persistent storage policy. Installing and testing the command requires no
 GitHub App, cloud project or paid model access. The

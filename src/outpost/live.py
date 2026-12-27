@@ -28,6 +28,7 @@ from pydantic import (
 from outpost.adapters.compute.docker import DockerError, require_images
 from outpost.adapters.github import RepositoryDenied
 from outpost.adapters.github_live import installation, refuse_outpost
+from outpost.adapters.github_reads import AppAccess, OwnerView, read_as_owner
 from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
 from outpost.db.lock import CoreRunning, core_lock
@@ -35,6 +36,7 @@ from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.identity import IdentityDenied, create_gateway_identity
 from outpost.features.installation import stop_marker
 from outpost.features.local import LocalCompute
+from outpost.features.repo_check import Approvals, Result, check_repository
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import unique_fields
@@ -100,6 +102,8 @@ class Settings(BaseModel):
     daily_cents: Amount
     files: FileLimits = DEFAULT_LIMITS
     discord: DiscordSettings | None = None
+    # Only `outpost repo check` reads this so far.
+    repo_check: Approvals | None = None
 
     @field_validator("model")
     @classmethod
@@ -156,6 +160,17 @@ def load(root: Path) -> Settings:
     if not private_directory(root):
         raise SetupError(f"Only you may have access to {root.name} (chmod 700)")
     return Settings.model_validate(_json(root / "live.json"))
+
+
+def check(root: Path, repository: str) -> Result:
+    """Check one repository against the core's settings. Change nothing."""
+    config = load(root)
+    _key(root / APP_KEY)
+    app = AppAccess(config.installation_id, config.app_id, root / APP_KEY)
+    owner = OwnerView(read_as_owner)
+    return check_repository(
+        repository, config.repository, config.repo_check, owner, app
+    )
 
 
 def _evidence(root: Path, policy: RepositoryPolicy) -> dict[str, Any]:

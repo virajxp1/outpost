@@ -7,9 +7,7 @@ read most of them, and must not get the permission to.
 import argparse
 import json
 import os
-import re
 import secrets
-import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -17,25 +15,11 @@ from urllib.parse import quote
 
 from outpost.adapters.git import protected_path
 from outpost.adapters.github_live import GRANTS
+from outpost.adapters.github_reads import read_as_owner as read
 from outpost.features.repositories import RepositoryDenied, RepositoryPolicy
 
 _PAGE = 100
-_STATUS = re.compile(r"\(HTTP (\d+)\)\s*$")
 _BYPASS_ERROR = "GATE-3: in the branch protection rule, cannot read bypass allowances"
-
-
-def read(path):
-    """GET only. Report the path and HTTP status, never the reply."""
-    command = ["gh", "api", "--method", "GET", "--hostname", "github.com", path]
-    try:
-        done = subprocess.run(command, capture_output=True, text=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        raise RepositoryDenied(f"Cannot read {path} (no answer)") from None
-    if done.returncode:
-        match = _STATUS.search(done.stderr)
-        status = f"HTTP {match.group(1)}" if match else "no status"
-        raise RepositoryDenied(f"Cannot read {path} ({status})")
-    return json.loads(done.stdout)
 
 
 def rows(path):

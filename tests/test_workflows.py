@@ -603,3 +603,119 @@ def test_job_names() -> None:
     assert {p.job for p in result.problems} == {"<invalid>"}
     longest = workflow().replace(b"build", b"J" * 100)
     assert not check_workflows({FILE: longest}).problems
+
+
+# FLOW-1
+@pytest.mark.parametrize("null", ["null", "~", "Null", "NULL", ""])
+@pytest.mark.parametrize(
+    "field", ["branches", "branches-ignore", "tags", "tags-ignore", "paths"]
+)
+def test_null_filter(field: str, null: str) -> None:
+    config = f"\n  push:\n    tags: [v1]\n    {field}:\n      - {null}\n"
+    if field == "tags":
+        config = config.replace("    tags: [v1]\n", "", 1)
+    data = workflow(config)
+    (problem,) = check_workflows({FILE: data}).problems
+    assert (problem.rule, problem.acceptable) == ("trigger", False)
+    assert data.decode().splitlines()[problem.line - 1].strip() == f"- {null}".strip()
+
+
+def test_quoted_null_is_a_name() -> None:
+    result = check_workflows({FILE: workflow("{push: {tags: ['null', '~']}}")})
+    assert not result.jobs and not result.problems
+
+
+# FLOW-5
+WRITES = "runs-on: ubuntu-latest\n    permissions: {pages: write, id-token: write}"
+SECRET = "runs-on: ubuntu-latest\n    env: {K: '${{ secrets.K }}'}"
+LIMITED = "\n    environment: {name: github-pages, url: 'https://example.org'}"
+MANUAL = "workflow_dispatch"
+BOTH = "[workflow_dispatch, release]"
+
+
+@pytest.mark.parametrize(
+    ("event", "job", "expected"),
+    [
+        (MANUAL, WRITES, {("permissions", True)}),
+        ("{workflow_dispatch: , schedule: [{cron: '0 0 * * *'}]}", WRITES, None),
+        ("release", WRITES, {("permissions", True)}),
+        ("repository_dispatch", WRITES, {("permissions", True)}),
+        ("[workflow_dispatch, push]", WRITES, {("permissions", False)}),
+        ("[workflow_dispatch, issues]", WRITES, {("permissions", False)}),
+        (MANUAL, WRITES + LIMITED, {("permissions", True)}),
+        ("push", WRITES + LIMITED, {("permissions", False), ("environment", False)}),
+        (MANUAL, SECRET, {("secret", False)}),
+        (MANUAL, SECRET + LIMITED, set[object]()),
+        (MANUAL, SECRET + "\n    environment: github-pages", set[object]()),
+        (
+            MANUAL,
+            SECRET + "\n    environment: other",
+            {("secret", False), ("environment", False)},
+        ),
+        (
+            MANUAL,
+            SECRET + "\n    environment: ${{ inputs.name }}",
+            {("secret", False), ("environment", False)},
+        ),
+        ("release", SECRET, {("secret", True)}),
+        ("repository_dispatch", SECRET, {("secret", True)}),
+        ("release", SECRET + LIMITED, {("secret", True)}),
+        (BOTH, SECRET, {("secret", False)}),
+        (BOTH, SECRET + LIMITED, {("secret", True)}),
+        (MANUAL, "runs-on: custom", {("runner", False)}),
+        (MANUAL, WRITES.replace("{pages: write, id-token: write}", "write-all"), 0),
+        (MANUAL, WRITES.replace("pages: write", "pages: admin"), 0),
+    ],
+)
+def test_owner_started(event: str, job: str, expected: object) -> None:
+    result = check_workflows({FILE: workflow(event, job)}, frozenset({"github-pages"}))
+    found = {(p.rule, p.acceptable) for p in result.problems}
+    if expected is None:
+        expected = {("permissions", True)}
+    if expected == 0:
+        assert ("permissions", False) in found
+    else:
+        assert found == expected
+
+
+def test_manual_job_needs_permissions() -> None:
+    data = workflow(MANUAL).replace(b"permissions: {contents: read}\n", b"")
+    (problem,) = check_workflows({FILE: data}).problems
+    assert (problem.rule, problem.acceptable) == ("permissions", False)
+
+
+def test_environments_start_unconfirmed() -> None:
+    result = check_workflows({FILE: workflow(MANUAL, SECRET + LIMITED)})
+    assert {(p.rule, p.acceptable) for p in result.problems} == {
+        ("secret", False),
+        ("environment", False),
+    }
+
+
+# A called file is only as safe as the least trusted event that can reach it.
+@pytest.mark.parametrize("name", ["a", "z"])
+@pytest.mark.parametrize(
+    ("event", "acceptable"), [("release", True), ("pull_request", False)]
+)
+def test_called_from_owner_started(event: str, acceptable: bool, name: str) -> None:
+    call = f"permissions: {{contents: read}}\n    uses: ./{END}"
+    files = {
+        FILE: workflow(MANUAL, call),
+        f".github/workflows/{name}.yml": workflow(event, call),
+        END: workflow("workflow_call", WRITES),
+    }
+    (problem,) = check_workflows(files).problems
+    assert (problem.file, problem.acceptable) == (END, acceptable)
+
+
+def test_reach_passes_through_calls() -> None:
+    def call(target: str) -> str:
+        return f"permissions: {{contents: read}}\n    uses: ./{target}"
+
+    files = {
+        FILE: workflow("push", call(OTHER)),
+        OTHER: workflow("workflow_call", call(END)),
+        END: workflow("[workflow_call, workflow_dispatch]", WRITES),
+    }
+    (problem,) = check_workflows(files).problems
+    assert (problem.file, problem.acceptable) == (END, False)
