@@ -60,6 +60,7 @@ class CloudDouble:
         default_factory=set[tuple[str, str, str]]
     )
     billed: bool = False
+    unbilled: tuple[tuple[float, float], ...] = ()  # When a link is not visible.
     enabled: bool = False
     t2a: int = 8
     calls: list[list[str]] = field(default_factory=list[list[str]])
@@ -218,6 +219,14 @@ class CloudDouble:
         assert wanted == self.project
         return [self.rows["project"][wanted]] if self.active() else []
 
+    def _project_create(self, names: list[str], flags: dict[str, str]) -> str:
+        self.create("project", names[0], flags)
+        return self._project_update(names, flags)
+
+    def _project_update(self, names: list[str], flags: dict[str, str]) -> str:
+        self.rows["project"][names[0]]["name"] = flags["name"]
+        return ""
+
     def _project_delete(self, names: list[str], flags: dict[str, str]) -> str:
         if not self.active():
             raise Refused("project is not active")
@@ -263,7 +272,8 @@ class CloudDouble:
         return list(self.rows["account"].values())
 
     def _billing_describe(self, names: list[str], flags: dict[str, str]) -> Row:
-        return {"billingEnabled": self.billed}
+        hidden = any(start <= self.clock.now < end for start, end in self.unbilled)
+        return {"billingEnabled": self.billed and not hidden}
 
     def _billing_link(self, names: list[str], flags: dict[str, str]) -> str:
         self.billed = True

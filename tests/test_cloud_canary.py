@@ -82,9 +82,7 @@ def use(monkeypatch: pytest.MonkeyPatch, double: CloudDouble) -> None:
 
 
 def arguments(*more: str) -> Any:
-    return CHECK.options(
-        ["--live", "--project", PROJECT, "--create-project", "--skip-tailnet", *more]
-    )
+    return CHECK.options(["--live", "--project", PROJECT, "--skip-tailnet", *more])
 
 
 class ShellDouble:
@@ -140,6 +138,8 @@ def quiet(_: str) -> None:
 def go(
     double: CloudDouble, *more: str, during: Callable[[], None] = lambda: None
 ) -> ShellDouble:
+    if PROJECT not in double.rows["project"]:
+        CHECK.prepare(site(double), None)
     target = site(double)
     shell = ShellDouble(double, target.mark, during)
     CHECK.live(target, arguments(*more), shell, (COMMIT, b"tar"), quiet)
@@ -171,6 +171,9 @@ def leftovers(double: CloudDouble) -> dict[str, list[str]]:
         ["--live", "--skip-tailnet"],
         ["--live", "--project", PROJECT],
         ["--live", "--plan", "--project", PROJECT],
+        ["--live", "--prepare", "--project", PROJECT, "--skip-tailnet"],
+        ["--live", "--project", PROJECT, "--skip-tailnet", "--billing-account=A"],
+        ["--prepare", "--project", PROJECT, "--delete-project"],
         ["--live", "--project", PROJECT, "--tailnet-key-file", "key"],
         ["--live", "--project", PROJECT, "--skip-tailnet", "--workers=99"],
     ],
@@ -278,8 +281,8 @@ INSTANCE_CREATE = ["compute", "instances", "create"]
 def test_setup_is_repeatable() -> None:
     double = cloud()
     target = site(double)
+    target.create(None)
     for _ in range(2):
-        target.project(create=True, billing=None)
         target.network()
         target.identity()
     assert len(double.rows["firewall rule"]) == 7
@@ -290,22 +293,142 @@ def test_setup_is_repeatable() -> None:
     assert [rule["flags"]["action"] for rule in rules] == ["DENY"] * 3 + ["ALLOW"] * 4
 
 
-# CLOUD-7
-def test_kept_project_can_run_again() -> None:
-    """Google blocks the ID of a deleted role for weeks, so each run needs its own."""
+# CLOUD-11
+def test_project_can_be_launched_in_only_once() -> None:
+    """Restoring a deleted project brings back what was in it."""
     double = cloud()
-    for _ in range(2):
+    go(double, "--delete-project")
+    double.rows["project"][PROJECT]["lifecycleState"] = "ACTIVE"
+    seen = len(double.calls)
+    with pytest.raises(CHECK.CloudError, match="not fresh from --prepare"):
+        go(double, "--delete-project")
+    assert double.active() and only_reads(double.calls[seen:])
+    with pytest.raises(CHECK.CloudError, match="already exists. Choose a new ID"):
+        CHECK.prepare(site(double), None)
+    assert double.active() and only_reads(double.calls[seen:])
+
+
+# CLOUD-11
+@pytest.mark.parametrize("step", ["", "projects update"])
+def test_deleted_project_cannot_be_restored_for_a_launch(step: str) -> None:
+    double = cloud()
+    CHECK.prepare(site(double), None)
+    if step:  # The launch fails to mark the project, then deletes it.
+        double.fail[step] = "503"
+        double.recover = double.clock.now + 5
+        with pytest.raises(CHECK.CloudError, match="503"):
+            go(double, "--delete-project")
+    else:
+        CHECK.finish(site(double), None, True)
+    double.rows["project"][PROJECT]["lifecycleState"] = "ACTIVE"
+    with pytest.raises(CHECK.CloudError, match="not fresh from --prepare"):
         go(double)
-        assert leftovers(double) == {"network": ["default"]}
-        assert not double.bindings
-    assert len(double.rows["role"]) == 2
+
+
+# CLOUD-11
+def test_prepare_survives_a_failed_mark() -> None:
+    double = cloud()
+
+    def fail_once(words: str) -> None:
+        if words == f"projects update {PROJECT}":
+            double.hook = lambda _: None
+            raise CHECK.CloudError("503")
+
+    double.hook = fail_once
+    go(double)
+
+
+# CLOUD-11
+def test_prepare_waits_until_billing_is_settled() -> None:
+    double = cloud()
+    double.unbilled = ((0, 60), (75, 120))  # It can also disappear again.
+    CHECK.prepare(site(double), None)
+    assert double.clock.now >= 140
+    assert leftovers(double) == {"network": ["default"]}
+
+
+# CLOUD-11
+def test_billing_link_waits_for_a_new_project_and_hides_the_account() -> None:
+    double = cloud()
+    double.fail["billing projects link"] = f"denied for {BILLING}"
+    double.recover = 25
+    CHECK.prepare(site(double), None)
+    double = cloud()
+    double.fail["billing projects link"] = f"denied for {BILLING}"
+    with pytest.raises(CHECK.CloudError, match="denied for billingAccounts/<account>"):
+        CHECK.prepare(site(double), None)
+    assert not double.active()
+
+
+# CLOUD-11
+def test_unsettled_project_is_removed_and_never_launched() -> None:
+    double = cloud()
+    double.unbilled = ((0, 1000),)
+    with pytest.raises(CHECK.CloudError, match="Billing is not active"):
+        CHECK.prepare(site(double), None)
+    assert not double.active()
+    double.clock.now = 1000
+    double.rows["project"][PROJECT]["lifecycleState"] = "ACTIVE"
+    with pytest.raises(CHECK.CloudError, match="not fresh from --prepare"):
+        go(double)
+
+
+# CLOUD-11
+def test_killed_prepare_does_not_leave_a_project_to_launch_in() -> None:
+    double = cloud()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(CHECK.Site, "ready", failure(CHECK.Interrupted("killed")))
+        patch.setattr(CHECK.Site, "abandon_project", quiet)
+        with pytest.raises(BaseException):  # noqa: B017
+            CHECK.prepare(site(double), None)
+    assert double.active() and double.billed
+    with pytest.raises(CHECK.CloudError, match="not fresh from --prepare"):
+        go(double)
+
+
+# CLOUD-11
+def test_launch_refuses_unless_the_project_is_ready() -> None:
+    def unbill(double: CloudDouble) -> None:
+        double.billed = False
+
+    def lock(double: CloudDouble) -> None:
+        site(double).acquire()
+
+    def pending(double: CloudDouble) -> None:
+        double.late_lock = (1e9, {})
+
+    def image(double: CloudDouble) -> None:
+        double.create("image", "old", {"labels": site(double).mark})
+
+    def address(double: CloudDouble) -> None:
+        double.create("address", "other", {})
+
+    for change, reason in (
+        (unbill, "Billing is not active"),
+        (lock, f"network {CHECK.LOCK_NETWORK}"),
+        (pending, "still changing"),
+        (image, "image old"),
+        (address, "address other"),
+    ):
+        double = cloud()
+        CHECK.prepare(site(double), None)
+        change(double)
+        kept, seen = leftovers(double), len(double.calls)
+        with pytest.raises(CHECK.CloudError, match=reason):
+            go(double, "--delete-project")
+        assert double.active() and leftovers(double) == kept
+        assert only_reads(double.calls[seen:])
+
+
+def only_reads(calls: list[list[str]]) -> bool:
+    return all({"list", "describe"} & set(call) for call in calls)
 
 
 # CLOUD-7
 def test_firewall_leaves_workers_one_route() -> None:
     double = cloud()
     target = site(double)
-    target.project(create=True, billing=None)
+    target.create(None)
     target.network()
     workers = {
         name: rule["flags"]
@@ -344,7 +467,7 @@ def test_foreign_project_is_never_used() -> None:
 def test_description_alone_does_not_own_a_labelable_resource() -> None:
     double = cloud()
     target = site(double)
-    target.project(create=True, billing=None)
+    target.create(None)
     double.rows["disk"]["unrelated"] = {
         "name": "unrelated",
         "zone": "zones/us-central1-a",
@@ -355,10 +478,11 @@ def test_description_alone_does_not_own_a_labelable_resource() -> None:
 
 
 # CLOUD-8
-def test_missing_project_needs_permission_to_create() -> None:
+def test_launch_never_creates_a_project() -> None:
     double = cloud()
-    with pytest.raises(CHECK.CloudError, match="--create-project"):
-        site(double).project(create=False, billing=None)
+    target = site(double)
+    with pytest.raises(CHECK.CloudError, match="Run --prepare first"):
+        CHECK.live(target, arguments(), ShellDouble(double, ""), (COMMIT, b""), quiet)
     assert not double.rows["project"]
 
 
@@ -375,7 +499,7 @@ def test_ambiguous_billing_account_stops_before_creation() -> None:
 def test_foreign_resources_survive_and_stop_setup() -> None:
     double = cloud()
     target = site(double)
-    target.project(create=True, billing=None)
+    target.create(None)
     foreign: dict[str, Any] = {"zone": "zones/z", "region": "regions/r"}
     for kind in CHECK.KINDS:
         name = "outpost" if kind.name == "network" else f"foreign-{kind.name}"
@@ -388,8 +512,11 @@ def test_foreign_resources_survive_and_stop_setup() -> None:
             "description": f"{INSTALLATION_LABEL}=canary-other",
         }
     kept = leftovers(double)
-    with pytest.raises(CHECK.CloudError, match="network outpost exists but is not"):
+    with pytest.raises(CHECK.CloudError, match="is not empty"):
         go(double)
+    with pytest.raises(CHECK.CloudError, match="network outpost exists but is not"):
+        target.network()
+    target.teardown()
     assert leftovers(double) == kept
 
 
@@ -452,7 +579,7 @@ def test_cleanup_continues_without_a_terminal(
 def test_teardown_removes_another_logins_binding() -> None:
     double = cloud()
     target = site(double)
-    target.project(create=True, billing=None)
+    target.create(None)
     target.identity()
     role = "roles/iap.tunnelResourceAccessor"
     foreign = {
@@ -471,6 +598,9 @@ def test_teardown_removes_another_logins_binding() -> None:
     assert double.bindings == foreign
 
 
+LAST_RULE = "compute firewall-rules create outpost-allow-operator-iap"
+
+
 # CLOUD-7
 @pytest.mark.parametrize(
     "change",
@@ -487,10 +617,12 @@ def test_teardown_removes_another_logins_binding() -> None:
 )
 def test_changed_firewall_rule_stops_the_run(change: dict[str, Any]) -> None:
     double = cloud()
-    target = site(double)
-    target.project(create=True, billing=None)
-    target.network()
-    double.rows["firewall rule"]["outpost-deny-worker-egress"] |= change
+
+    def alter(words: str) -> None:
+        if words == LAST_RULE:
+            double.rows["firewall rule"]["outpost-deny-worker-egress"] |= change
+
+    double.hook = alter
     with pytest.raises(AssertionError, match="outpost-deny-worker-egress"):
         go(double)
     assert not double.rows["operation"]
@@ -499,15 +631,14 @@ def test_changed_firewall_rule_stops_the_run(change: dict[str, Any]) -> None:
 # CLOUD-7
 def test_extra_firewall_rule_stops_the_run() -> None:
     double = cloud()
-    target = site(double)
-    target.project(create=True, billing=None)
-    target.network()
-    double.act(
-        "firewall rule",
-        "create",
-        ["surprise"],
-        double.rows["firewall rule"]["outpost-allow-core-jump"]["flags"],
-    )
+
+    def add(words: str) -> None:
+        if words == LAST_RULE:
+            rules = double.rows["firewall rule"]
+            flags = rules["outpost-allow-core-jump"]["flags"]
+            double.act("firewall rule", "create", ["surprise"], flags)
+
+    double.hook = add
     with pytest.raises(AssertionError, match="surprise"):
         go(double)
 
@@ -569,14 +700,20 @@ def test_project_is_deleted_even_when_cleanup_fails() -> None:
 def test_second_run_cannot_enter_before_the_first_creates_vms() -> None:
     double = cloud()
 
+    def both_passed(_: object) -> dict[str, set[str]]:
+        return {}
+
     def run_competing_canary(words: str) -> None:
-        if words != f"compute regions describe {site(double).plan.region}":
+        if words != f"projects update {PROJECT}":
             return
         double.hook = lambda _: None
-        with pytest.raises(CHECK.CloudError, match="already exists"):
-            go(double, "--delete-project")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(CHECK.Site, "ready", both_passed)
+            with pytest.raises(CHECK.InUse, match="already exists"):
+                go(double, "--delete-project")
         assert double.active()
 
+    CHECK.prepare(site(double), None)
     double.hook = run_competing_canary
     go(double)
     assert double.active()
@@ -585,7 +722,7 @@ def test_second_run_cannot_enter_before_the_first_creates_vms() -> None:
 # CLOUD-8
 def test_failed_preflight_preserves_a_retained_project() -> None:
     double = cloud()
-    site(double).project(create=True, billing=None)
+    site(double).create(None)
     double.fail["instances list"] = "unavailable"
     with pytest.raises(CHECK.CloudError, match="unavailable"):
         go(double, "--delete-project")
@@ -593,34 +730,31 @@ def test_failed_preflight_preserves_a_retained_project() -> None:
 
 
 # CLOUD-8
-def test_failed_or_stopped_reservation_removes_only_a_new_project() -> None:
+def test_failed_or_stopped_reservation_leaves_an_empty_project() -> None:
     stops: list[Callable[[], None]] = [
         failure(CHECK.CloudError("unavailable")),
         failure(CHECK.Interrupted("stopped")),
     ]
     for stop in stops:
-        for retained in (False, True):
-            double = cloud()
-            if retained:
-                site(double).project(create=True, billing=None)
+        double = cloud()
+        CHECK.prepare(site(double), None)
 
-            def reserve(words: str, stop: Callable[[], None] = stop) -> None:
-                if words == f"compute networks create {CHECK.LOCK_NETWORK}":
-                    stop()
+        def reserve(words: str, stop: Callable[[], None] = stop) -> None:
+            if words == f"compute networks create {CHECK.LOCK_NETWORK}":
+                stop()
 
-            double.hook = reserve
-            with pytest.raises((CHECK.CloudError, CHECK.Interrupted)):
-                go(double, "--delete-project")
-            assert double.active() == retained
-            if retained:
-                assert leftovers(double) == {"network": ["default"]}
+        double.hook = reserve
+        with pytest.raises((CHECK.CloudError, CHECK.Interrupted)):
+            go(double, "--delete-project")
+        assert double.active()
+        assert leftovers(double) == {"network": ["default"]}
 
 
 # CLOUD-8
 def test_stopped_reservation_removes_a_late_lock_but_never_another_runs() -> None:
     for owner in ("this run", "another run"):
         double = cloud()
-        site(double).project(create=True, billing=None)
+        site(double).create(None)
 
         def stop(words: str, double: CloudDouble = double, owner: str = owner) -> None:
             if words != f"compute networks create {CHECK.LOCK_NETWORK}":
@@ -646,7 +780,7 @@ def test_stopped_reservation_removes_a_late_lock_but_never_another_runs() -> Non
 def test_unreachable_zone_is_not_an_empty_one() -> None:
     double = cloud()
     target = site(double)
-    target.project(create=True, billing=None)
+    target.create(None)
     double.rows["disk"]["paid"] = {
         "name": "paid",
         "zone": "zones/us-central1-a",
@@ -768,10 +902,11 @@ def test_teardown_passes_once_an_unready_project_is_deleted(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     double = cloud()
-    double.fail["billing projects link"] = "refused"
+    double.fail |= {"billing projects link": "refused", "projects delete": "refused"}
     with pytest.raises(CHECK.CloudError, match="refused"):
         go(double)
     assert double.active() and not double.enabled
+    double.fail.clear()
     CHECK.finish(site(double), None, True)
     assert not double.active()
     assert "shut down" in capsys.readouterr().out
@@ -812,9 +947,9 @@ def test_worker_must_outlive_the_core() -> None:
 def test_leftover_machine_blocks_a_new_run() -> None:
     double = cloud()
     target = site(double)
-    target.project(create=True, billing=None)
+    target.create(None)
     ShellDouble(double, target.mark).worker()
-    with pytest.raises(CHECK.CloudError, match="Use --teardown"):
+    with pytest.raises(CHECK.CloudError, match="use --teardown"):
         go(double, "--delete-project")
     assert double.active()  # Another run may be using it.
 
@@ -823,9 +958,10 @@ def test_leftover_machine_blocks_a_new_run() -> None:
 def test_quota_and_machine_cap_stop_before_a_machine() -> None:
     double = cloud()
     double.t2a = 1
-    with pytest.raises(CHECK.CloudError, match="Request more quota"):
-        go(double)
-    assert not double.rows["operation"]
+    for _ in range(2):  # First --prepare refuses, then --live.
+        with pytest.raises(CHECK.CloudError, match="Request more quota"):
+            go(double)
+        assert leftovers(double) == {"network": ["default"]} and double.active()
     target = site(double)
     for name in ("one", "two"):
         double.rows["instance"][name] = {"name": name, "due": 1e9}
@@ -1070,10 +1206,13 @@ def test_inventory_names_what_is_left() -> None:
 # CLOUD-9
 def test_run_fails_if_a_caller_deletes_the_worker() -> None:
     double = cloud()
+    gone: list[float] = []
 
     def later(words: str) -> None:
-        core_gone = "outpost-core" not in double.rows["instance"]
-        if core_gone and double.clock.now > 0 and WORKER_VM in double.rows["instance"]:
+        if "instances delete outpost-core" in words:
+            gone.append(double.clock.now)
+        waiting = gone and double.clock.now > gone[0]
+        if waiting and WORKER_VM in double.rows["instance"]:
             double.delete("instance", WORKER_VM)
 
     double.hook = later
@@ -1092,6 +1231,7 @@ def test_failure_shows_each_console_before_cleanup(
     out = capsys.readouterr().out
     for name in ("outpost-core", WORKER_VM):
         assert f"Guest setup failed on {name} for <account>" in out
+    double = cloud()
     double.fail["get-serial-port-output outpost-core"] = "denied"
     with pytest.raises(SshError):
         go(double, during=failure(SshError("unreachable")))
@@ -1116,10 +1256,10 @@ def test_leftover_data_disk_blocks_a_new_run() -> None:
     """Its files would mix with those of the new run."""
     double = cloud()
     target = site(double)
-    target.project(create=True, billing=None)
+    target.create(None)
     flags = {"labels": target.mark, "zone": "us-central1-b"}
     double.create("disk", "outpost-core-data", flags)
-    with pytest.raises(CHECK.CloudError, match="Use --teardown"):
+    with pytest.raises(CHECK.CloudError, match="use --teardown"):
         go(double)
     assert not double.rows["operation"] and "outpost" not in double.rows["network"]
 
@@ -1222,7 +1362,7 @@ def test_image_script_cannot_be_swallowed_by_its_commands(tmp_path: Path) -> Non
 def test_public_address_or_forwarding_rule_fails() -> None:
     double = cloud()
     target = site(double)
-    target.project(create=True, billing=None)
+    target.create(None)
     double.rows["address"]["nat"] = {"name": "nat", "purpose": "NAT_AUTO"}
     target.public_checks()
     for kind, row in (
@@ -1365,7 +1505,7 @@ def test_core_controls_every_outside_target(monkeypatch: pytest.MonkeyPatch) -> 
 def test_public_checks_survive_a_failed_lookup(step: str) -> None:
     double = cloud()
     target = site(double)
-    target.project(create=True, billing=None)
+    target.create(None)
     double.fail[step] = "503"
     double.recover = double.clock.now + 25
     target.public_checks()
