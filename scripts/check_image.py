@@ -23,7 +23,6 @@ DOCKERFILE = f"""
 FROM ubuntu:24.04
 RUN apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q -y install \\
     --no-install-recommends {PACKAGES} && touch /etc/cloud/cloud-init.disabled \\
-    && mkdir -p /var/log/journal \\
     && systemctl mask systemd-networkd-wait-online.service
 COPY fake.py fake.sh /fake/
 COPY fake.service /etc/systemd/system/
@@ -97,7 +96,7 @@ LOGIN = (
     "ssh -T -F /dev/null -i /fake/key -o BatchMode=yes -o IdentitiesOnly=yes "
     "-o UserKnownHostsFile=/fake/known -o StrictHostKeyChecking=yes "
 )
-# The bundle export starts a container and bind-mounts files, as every task does.
+# The same container and image mount that every task uses.
 CONTAINER = (
     "/opt/outpost/.venv/bin/python -c 'from outpost.adapters.compute.docker import "
     "Docker\nwith Docker().devcontainer(opencode=True): pass'"
@@ -182,11 +181,6 @@ def build(box, folder):
     took = f"{monotonic() - began:.0f} seconds"
     run("docker", "start", box.name)
     box.wait("restart", "systemctl is-active outpost-guest", 120)
-    print(
-        box.sh(
-            "journalctl --merge -o short-iso-precise --no-pager | grep -iE 'power|Stopp|timed out|SIGKILL|abort' | tail -60"
-        )
-    )
     print(f"PASS image built, powered off in {took}", flush=True)
 
 
