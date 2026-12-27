@@ -7,6 +7,7 @@ nothing. It does not cover:
 - Google's kernel, network card, DHCP or Secure Boot.
 - cloud-init and its first-boot apt jobs, or waiting for the network. Both are off.
 - The real disk type. lsblk is told to call a loop device a disk.
+- AppArmor profiles.
 - The package versions in Google's own image. These come from Ubuntu's archive.
 """
 
@@ -25,11 +26,16 @@ PACKAGES = (
     "openssh-server google-guest-agent google-compute-engine google-osconfig-agent "
     "snapd unattended-upgrades iproute2 curl sudo"
 )
+# At shutdown these would clear the Docker host's own table of emulators.
+BINFMT = (
+    "systemd-binfmt.service proc-sys-fs-binfmt_misc.automount "
+    "proc-sys-fs-binfmt_misc.mount"
+)
 DOCKERFILE = f"""
 FROM ubuntu:24.04
 RUN apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q -y install \\
     --no-install-recommends {PACKAGES} && touch /etc/cloud/cloud-init.disabled \\
-    && systemctl mask systemd-networkd-wait-online.service
+    && systemctl mask systemd-networkd-wait-online.service {BINFMT}
 COPY fake.py fake.sh /fake/
 COPY fake.service /etc/systemd/system/
 COPY lsblk /usr/local/bin/
@@ -98,9 +104,14 @@ server = HTTPServer(("169.254.169.254", 80), Metadata)
 subprocess.run(["systemd-notify", "--ready"], check=True)
 server.serve_forever()
 """
+VERSIONS = "docker.io containerd runc openssh-server nftables systemd util-linux"
 LOGIN = (
     "ssh -T -F /dev/null -i /fake/key -o BatchMode=yes -o IdentitiesOnly=yes "
     "-o UserKnownHostsFile=/fake/known -o StrictHostKeyChecking=yes "
+)
+METADATA = (
+    "curl -fsm3 http://169.254.169.254/computeMetadata/v1/instance/attributes/"
+    "outpost-role"
 )
 # With several units, is-active passes once any of them is active.
 ACTIVE = "for unit in ssh docker outpost-guest; do systemctl is-active $unit; done"
@@ -138,7 +149,7 @@ class Box:
             sleep(1)
 
     def detach(self):
-        """Free the loop device once unmounted. It outlives its container."""
+        """Free the loop device, which outlives its container. Needs a running one."""
         script = "losetup -nO NAME -j /fake/disk | xargs -r losetup -d"
         return self.sh(script, check=False)
 
@@ -170,7 +181,17 @@ def build(box, folder):
     ):
         (folder / name).write_text(text)
         (folder / name).chmod(0o755 if name == "lsblk" else 0o644)
-    run("docker", "build", "-q", "-t", box.name, str(folder), timeout=600)
+    run(
+        "docker",
+        "build",
+        "-q",
+        "--pull",
+        "--no-cache",
+        "-t",
+        box.name,
+        str(folder),
+        timeout=600,
+    )
     run(
         *("docker", "run", "-d", "--name", box.name, "--privileged"),
         "--stop-signal=SIGRTMIN+3",  # An orderly shutdown for systemd.
@@ -191,6 +212,7 @@ def build(box, folder):
         subprocess.run(command, input=data, check=True)
     out = box.sh("sh /tmp/cloud_image.sh", timeout=900)
     assert out.endswith("PASS image prepared"), out[-2000:]
+    print(box.sh(f"dpkg-query -W {VERSIONS}"), flush=True)
     # The script powers the machine off. The canary waits 300 seconds for that.
     began = monotonic()
     run("docker", "wait", box.name, timeout=300)
@@ -202,6 +224,7 @@ def build(box, folder):
 
 def core(box):
     box.boot("core")
+    assert box.sh(METADATA) == "core"  # So a refusal on the worker means something.
     data = "findmnt -no FSTYPE /var/lib/outpost; stat -c '%U %a' /var/lib/outpost"
     assert box.sh(data) == "ext4\noutpost 700"
     box.sh("echo kept > /var/lib/outpost/file")
@@ -217,8 +240,7 @@ def worker(box):
     box.boot("worker")
     assert box.sh(f"test -e {sudoers}", check=False), "a worker has core rights"
     assert not box.sh("losetup -nO NAME -j /fake/disk"), "a loop device is left"
-    metadata = "curl -sm3 http://169.254.169.254/computeMetadata/v1/instance/"
-    assert box.sh(metadata, check=False), "metadata is reachable"
+    assert box.sh(METADATA, check=False), "metadata is reachable"
     assert box.sh("systemctl is-active systemd-resolved", check=False)
     assert "nameserver 10.42.0.2" in box.sh("cat /etc/resolv.conf")
     assert box.sh("findmnt /var/lib/outpost", check=False), "a worker has core data"
