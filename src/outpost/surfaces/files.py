@@ -9,9 +9,11 @@ from starlette.concurrency import run_in_threadpool
 from outpost.features.files import Files, Full, Worker
 from outpost.kernel.files import MAX_BYTES, valid_name
 
-INERT_HEADERS = {
+PRIVATE_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
+}
+INERT_HEADERS = PRIVATE_HEADERS | {
     "Content-Security-Policy": "default-src 'none'; sandbox; frame-ancestors 'none'",
 }
 

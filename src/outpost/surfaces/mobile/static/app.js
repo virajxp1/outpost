@@ -4,6 +4,7 @@
 import { $, bytes, clock, el, icon, limitMoney, money, span, text, utc } from './dom.js'
 import { Denied, SignedOut, get, getText } from './api.js'
 import { discard, hasUnfinished, show, signIn } from './dialogs.js'
+import { REPORTS, report, review } from './reports.js'
 import * as actions from './actions.js'
 
 const POLL = 3000
@@ -33,13 +34,12 @@ let turn = 0
 let failures = 0
 let timer = 0
 const lines = new Map()
+const reports = new Map() // The report on screen of each kind.
 const sent = new Map()
 
 // ---- Activity ----
 
-// Each kind of activity entry, first match wins. To show richer data that the
-// core provides, such as changed files or test results, add a kind here whose
-// body returns text or elements.
+// Each kind of event, first match wins. The worker's reports are in reports.js.
 const KINDS = [
   { kind: 'limit', matches: event => event.added_seconds != null, body: event => ['+' + span(event.added_seconds)] },
   { kind: 'log', matches: event => event.log != null && event.state !== 'FAILED', body: event => [event.log] },
@@ -52,7 +52,7 @@ const KINDS = [
 function entry(event) {
   const { kind, body } = KINDS.find(({ matches }) => matches(event))
   const at = utc(event.at)
-  return el('li', { class: 'event', 'data-kind': kind },
+  return el('li', { class: 'event', 'data-kind': kind, 'data-log': event.log },
     el('time', { datetime: at, title: at.slice(0, 10) }, at.slice(11, 19)),
     el('i'), el('small', {}, kind.toUpperCase()), el('div', {}, ...body(event).filter(Boolean)))
 }
@@ -65,7 +65,44 @@ function addEvents(events) {
   for (const event of events) {
     if (event.sequence <= cursor) continue
     cursor = event.sequence
-    $('feed').append(entry(event))
+    $('feed').insertBefore(entry(event), $('feed').querySelector('.unplaced'))
+  }
+  toNewest()
+}
+
+// Keep an unchanged report in place, so polling never closes one being read.
+function drawReports({ entries, dropped, expired }, task) {
+  const known = entries.filter(({ kind }) => Object.hasOwn(REPORTS, kind))
+  for (const [kind, { node }] of reports) {
+    if (known.some(entry => entry.kind === kind)) continue
+    node.remove()
+    reports.delete(kind)
+  }
+  for (const entry of known) {
+    const signature = JSON.stringify(entry)
+    const old = reports.get(entry.kind)
+    if (old?.signature !== signature) {
+      const node = report(entry, old ? old.node.querySelector('details').open : wide.matches)
+      old?.node.remove()
+      reports.set(entry.kind, { signature, node })
+    }
+    const { node } = reports.get(entry.kind)
+    const step = [...$('feed').children].findLast(item => item.dataset.log === REPORTS[entry.kind].after)
+    node.classList.toggle('unplaced', !step) // Stays after later events.
+    if (step ? step.nextSibling !== node : !node.isConnected) step ? step.after(node) : $('feed').append(node)
+  }
+  const note = $('report-note')
+  note.hidden = !expired && !dropped
+  if (expired) text(note, 'Any worker reports for this task have expired.')
+  else if (dropped && !note.querySelector('.review')) {
+    note.replaceChildren('Some worker reports were not kept. ', el('span', { class: 'review' }))
+  }
+  // The draft can arrive while a report is being read, so change only this line.
+  const target = JSON.stringify([draft(task), task.ended_at != null])
+  for (const line of document.querySelectorAll('#activity .review')) {
+    if (line.dataset.shown === target) continue
+    line.dataset.shown = target
+    line.replaceChildren(...review(draft(task), task.ended_at != null))
   }
   toNewest()
 }
@@ -218,7 +255,7 @@ async function preview(number, file) {
     text(content, value.includes('\0') ? 'This is not a text file. Download it to inspect it.' : value)
     save.hidden = false
   } catch (error) {
-    text(content, error instanceof Denied ? 'This file has expired.' : 'Could not load this file. Close it and try again.')
+    text(content, error instanceof Denied && error.status === 404 ? 'This file has expired.' : 'Could not load this file. Close it and try again.')
   }
 }
 
@@ -242,6 +279,8 @@ function clearTask(number) {
   $('task').dataset.number = number
   $('task').hidden = true
   $('feed').replaceChildren()
+  reports.clear()
+  $('report-note').hidden = true
   $('activity').scrollTop = $('files').scrollTop = 0
   cursor = 0
   follow = true
@@ -320,8 +359,9 @@ async function refresh() {
     drawToday(today)
     const number = selected()
     const task = number && await one(number, found)
-    const [log, received] = task ? await Promise.all([
+    const [log, received, reported] = task ? await Promise.all([
       get(`tasks/${number}/events?after=${cursor}`), get(`tasks/${number}/files`),
+      get(`tasks/${number}/activity`),
     ]) : []
     if (mine !== turn) return
     if (task) {
@@ -329,6 +369,7 @@ async function refresh() {
       files = received
       reveal(task)
       addEvents(log.events)
+      drawReports(reported, task)
     } else if (current) return missing()
     lines.forEach(({ node }, row) => node.setAttribute('aria-current', row === number))
     failures = 0
@@ -339,7 +380,8 @@ async function refresh() {
     if (error instanceof SignedOut) return signedOut()
     failures += 1
     // One lost poll is common when a phone wakes. Two mean the core is gone.
-    if (failures > 1 || app.hidden) unreachable()
+    if (error instanceof Denied && error.status === 403) notOwner() // Only the identity check refuses a read.
+    else if (failures > 1 || app.hidden) unreachable()
     else text($('link-text'), 'Reconnecting')
     if (!document.hidden) timer = setTimeout(refresh, failures > 1 ? POLL : 500)
   }
@@ -362,6 +404,7 @@ function connected() {
   if (app.hidden) {
     app.hidden = false
     if (!current) $('list').scrollTop = listScroll
+    toNewest() // A hidden page cannot scroll.
   }
 }
 
@@ -375,6 +418,11 @@ function gate(title, ...body) {
 
 function unreachable() {
   gate('Core unreachable', 'Task status and spend unavailable.')
+  $('retry').hidden = false
+}
+
+function notOwner() {
+  gate('Not the owner’s device', 'Tailscale does not identify this device as the owner’s. Check its Tailscale account.')
   $('retry').hidden = false
 }
 
@@ -401,9 +449,13 @@ $('upload').onclick = () => {
     refresh()
   })
 }
-$('activity').onscroll = ({ target: box }) => {
+function noteScroll() {
+  const box = $('activity')
   if (box.clientHeight) follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 8
 }
+$('activity').onscroll = noteScroll
+// Opening a report grows the feed without a scroll. This event does not bubble.
+$('activity').addEventListener('toggle', noteScroll, true)
 $('back').onclick = () => {
   if (opened) history.back()
   else missing()

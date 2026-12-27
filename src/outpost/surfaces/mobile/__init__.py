@@ -23,7 +23,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from outpost.kernel.files import FILE_NAME, MAX_BYTES
 from outpost.kernel.routes import JSON_LIMIT
 from outpost.kernel.validation import TASK_NUMBER_PATTERN
-from outpost.surfaces.files import INERT_HEADERS
+from outpost.surfaces.files import INERT_HEADERS, PRIVATE_HEADERS
 
 STATIC = Path(__file__).parent / "static"
 COOKIE = "__Host-outpost"
@@ -40,11 +40,7 @@ _TYPES = {
     ".js": "text/javascript",
     ".svg": "image/svg+xml",
 }
-_PRIVATE = {
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "Cross-Origin-Resource-Policy": "same-origin",
-}
+_PRIVATE = PRIVATE_HEADERS | {"Cross-Origin-Resource-Policy": "same-origin"}
 _PAGE = _PRIVATE | {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; "
     "style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; "
@@ -60,7 +56,7 @@ _FILE = f"{_TASK}/files/{FILE_NAME}"
 # Everything the panel may ask of the owner API. Live session access is not here.
 _ALLOWED = {
     "GET": re.compile(
-        rf"tasks|repositories|spend/today|{_TASK}/(?:events|files)|{_FILE}(?:/text)?"
+        rf"tasks|repositories|spend/today|{_TASK}/(?:events|activity|files)|{_FILE}(?:/text)?"
     ),
     "POST": re.compile(rf"tasks|{_TASK}/(?:cancel|extend|continue)"),
     "PUT": re.compile(_FILE),

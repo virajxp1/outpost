@@ -16,7 +16,7 @@ TEST = dict(
 )
 
 
-# ACT-1 ACT-2
+# ACT-1 ACT-2 PANEL-12
 def test_activity(tmp_path: Path) -> None:
     path = tmp_path / "db"
     owner, worker, route = clients(path)
@@ -32,6 +32,8 @@ def test_activity(tmp_path: Path) -> None:
         "source": "worker",
         "entries": [EDIT, TEST],
         "limited": False,
+        "dropped": False,
+        "expired": False,
     }
     assert owner.get("/tasks/2/activity").json()["entries"] == []
     assert owner.get("/tasks/1/events").json() == before
@@ -39,7 +41,15 @@ def test_activity(tmp_path: Path) -> None:
     assert worker.post(url, json=TEST).status_code == 401
     assert wired(path, Remote())[2].get(ROOT).json() == response.json()
     reopened = wired(path, Remote(), file_limits=FileLimits(retention_days=0))[2]
-    assert reopened.get(ROOT).json()["entries"] == []
+    assert reopened.get(ROOT).json() == {
+        "source": "worker",
+        "entries": [],
+        "limited": False,
+        "dropped": False,
+        "expired": True,
+    }
+    # Task 2 never ran and has not ended, so nothing of it can have expired.
+    assert reopened.get("/tasks/2/activity").json()["expired"] is False
 
 
 # ACT-1
@@ -76,6 +86,8 @@ def test_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "source": "worker",
         "entries": [EDIT],
         "limited": True,
+        "dropped": True,
+        "expired": False,
     }
 
 

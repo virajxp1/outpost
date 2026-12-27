@@ -1,14 +1,16 @@
 # Worker-reported activity
 
-The private owner panel can poll `GET /tasks/{number}/activity` on the
-owner listener. Replace the feed with each response. Entries appear in
-receipt order. A missing entry means no report is available. Keep polling
-the existing events route separately for task state.
+The private [owner panel](mobile.md) polls `GET /tasks/{number}/activity` on
+the owner listener. Replace the feed with each response. Entries appear in
+receipt order. A missing entry means no report is available. `expired` means
+the retention interval has passed, so any reports are gone. `dropped` means a
+report or a conflicting update was not kept. `limited` also covers truncated
+entries. Keep polling the existing events route separately for task state.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
 | ACT-1 | Only the authenticated owner reads reports. Accept strict, bounded JSON from the active task session only. Remove terminal controls and redact recognized tokens. Leave events unchanged. | [test_activity, test_reject, test_controls, test_marker](../../tests/test_activity.py) |
-| ACT-2 | Keep one edit and one test per task. Retries are idempotent. Flag clipped entries or dropped reports. Expire reports with the file retention interval. Losing reports cannot block submission. | [test_activity, test_full, test_truncated](../../tests/test_activity.py), [test_session](../../tests/test_worker.py) |
+| ACT-2 | Keep one edit and one test per task. Retries are idempotent. Flag clipped entries or dropped reports. Expire reports with the file retention interval, then set `expired`. Losing reports cannot block submission. | [test_activity, test_full, test_truncated](../../tests/test_activity.py), [test_session](../../tests/test_worker.py) |
 
 Example response after one edit and the clean snapshot test
 
@@ -16,6 +18,8 @@ Example response after one edit and the clean snapshot test
 {
   "source": "worker",
   "limited": false,
+  "dropped": false,
+  "expired": false,
   "entries": [
     {
       "kind": "edit", "path": "answer.txt", "added": 1, "removed": 1,

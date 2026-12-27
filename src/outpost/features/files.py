@@ -10,7 +10,12 @@ from outpost.features.tasks import TaskEngine, TaskNotFound
 from outpost.kernel.files import MAX_TASK_BYTES, MAX_TASK_FILES
 from outpost.kernel.tasks import FINAL, TaskConflict, accepts_files
 
-_MARKS = ",".join("?" for _ in FINAL)
+# Follows a table whose alias f holds task numbers. Takes Files._ended values.
+_ENDED = f"""
+    JOIN task t ON t.number=f.number
+    JOIN event e ON e.number=t.number AND e.state=t.state
+    WHERE t.state IN ({",".join("?" for _ in FINAL)}) AND e.at <= ?
+"""
 MAX_FILES = 4096
 type Worker = tuple[str, str] | None
 
@@ -33,6 +38,10 @@ class Files:
     engine: TaskEngine
     limits: FileLimits
 
+    def _ended(self, now: float) -> tuple[str | float, ...]:
+        """Final states, and the latest end whose retention interval has passed."""
+        return *FINAL, now - self.limits.retention_days * 86400
+
     def expire(
         self,
         db: Session,
@@ -42,13 +51,21 @@ class Files:
         db.connection().exec_driver_sql(
             f"""
             DELETE FROM {table} WHERE number IN (
-                SELECT DISTINCT f.number FROM {table} f
-                JOIN task t ON t.number=f.number
-                JOIN event e ON e.number=t.number AND e.state=t.state
-                WHERE t.state IN ({_MARKS}) AND e.at <= ?
+                SELECT DISTINCT f.number FROM {table} f {_ENDED}
             )
         """,
-            (*FINAL, now - self.limits.retention_days * 86400),
+            self._ended(now),
+        )
+
+    def expired(self, db: Session, number: int, now: float) -> bool:
+        """Whether expire has removed anything this task may have stored."""
+        return bool(
+            db.connection()
+            .exec_driver_sql(
+                f"SELECT EXISTS(SELECT 1 FROM (SELECT ? AS number) f {_ENDED})",
+                (number, *self._ended(now)),
+            )
+            .scalar_one()
         )
 
     def reap(self) -> None:

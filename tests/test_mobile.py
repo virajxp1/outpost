@@ -311,6 +311,7 @@ def test_adapter_routes(core: Core) -> None:
         == 201
     )
     assert client.get(base + "/files").json() == []
+    assert client.get(base + "/activity").json()["entries"] == []
     assert client.get("/panel/api/tasks?limit=0").status_code == 422
     assert client.post(base + "/cancel", headers=write(3)).json()["state"] == (
         "CANCELLED"
@@ -529,7 +530,16 @@ def core_request(
     [
         ("Fix the flaky test", "Fix the flaky test"),
         ("Fix it\nwith private detail", "Fix it"),
-        ("  Fix\tthe \x1b[31mtest\x00  ", "Fix the [31mtest"),
+        ("  Fix\tthe \x1b[31mtest\x00  ", "Fix the test"),
+        ("\x1b[31msk-abcdefgh12345\x1b[0m go", "<redacted> go"),
+        ("KEY\x1b[31msk-abcdefgh12345", "KEY<redacted>"),
+        ("KEY\x1b[31msk-ab\x1b[0mcdefgh12345", "KEY<redacted>"),
+        ("KEY=\x1b[1msk-or-v1-abc\x1b[0mdef0123456789", "KEY=<redacted>"),
+        ("KEY\u200bsk-ab\u200bcdefgh12345", "KEY<redacted>"),
+        ("Update the risk-assessment page", "Update the risk-assessment page"),
+        ("Fix \U0001f469\u200d\U0001f4bb risk-assessment", "Fix 👩💻 risk-assessment"),
+        ("\U0001f469\u200dsk-ab\u200dcdefgh12345", "👩<redacted>"),
+        ("\x1b[1mKEY\x1b[0msk-abcdefgh12345", "KEY<redacted>"),
         ("Fix\u202e the\u200b test\u2028hidden", "Fix the test"),
         ("Use sk-abcdefgh12345 now", "Use <redacted> now"),
         ("Use sk-abcd\u200befgh12345 now", "Use <redacted> now"),

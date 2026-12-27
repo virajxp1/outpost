@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -42,7 +43,35 @@ STARTING = Lock()
 KEY = "synthetic-owner-token-0123456789"
 PHONE = {"width": 390, "height": 844}
 DESKTOP = {"width": 1280, "height": 740}
+DIFF = """--- a/src/billing/checkout.py
++++ b/src/billing/checkout.py
+@@ -41,7 +41,8 @@
+ def charge(cart, client):
+-    reply = client.post("/charge", cart)
+-    sleep(1)
++    reply = client.post("/charge", cart, timeout=30)
++    wait_until(reply.settled, seconds=5)
++    log.info("charged %s", cart.id)
+     return reply.total
+--- old comment
+"""
+EDIT = {
+    "kind": "edit",
+    "path": "src/billing/checkout.py",
+    "added": 3,
+    "removed": 3,
+    "diff": DIFF,
+    "truncated": False,
+}
+TEST = {
+    "kind": "test",
+    "command": "sh test.sh",
+    "passed": True,
+    "output": "PASS",
+    "truncated": False,
+}
 ATTACK = "<img src=/x onerror=window.hacked=1><script>window.hacked=1</script>"
+LINK = "https://evil.example/ [x](javascript:window.hacked=1)"
 LABELS = {state: state.capitalize() for state in State} | {State.RUNNING: "Working"}
 BUTTONS = {
     "cancel": "Cancel",
@@ -243,8 +272,14 @@ def lifecycle(browser, site):
         site.worker("POST", "ready")
         site.worker("POST", "log", b"checkout")
         site.worker("POST", "log", ATTACK.encode())
+        site.worker("POST", "log", b"editing")
+        site.worker("POST", "activity", json.dumps(EDIT).encode())
         expect(page.locator("#state")).to_have_text("Working")
-        expect(page.locator(".event").last).to_contain_text("[redacted]")
+        expect(page.locator(".event[data-kind=log]").nth(1)).to_have_text(
+            re.compile(re.escape("[redacted]"))
+        )
+        expect(page.locator("#feed summary")).to_contain_text(EDIT["path"])
+        expect(page.locator("#feed .review")).to_have_text("No GitHub draft yet.")
 
         tap(page.get_by_role("button", name="Extend time"))
         page.get_by_label("Minutes").fill("99")
@@ -270,7 +305,7 @@ def files(page, site):
     site.worker("PUT", "files/data.bin", b"\0\1")
     tap(page.get_by_role("button", name="Files"))
     tap(page.get_by_role("button", name="page.html"))
-    expect(page.locator("pre")).to_have_text(ATTACK)
+    expect(page.locator("dialog pre")).to_have_text(ATTACK)
     link = page.get_by_role("link", name="Download")
     if page.context.browser.browser_type.name == "webkit":
         # Its download process rejects the synthetic certificate.
@@ -282,7 +317,7 @@ def files(page, site):
         assert Path(download.value.path()).read_bytes() == ATTACK.encode()
     tap(page.get_by_role("button", name="Close"))
     tap(page.get_by_role("button", name="data.bin"))
-    expect(page.locator("pre")).to_contain_text("not a text file")
+    expect(page.locator("dialog pre")).to_contain_text("not a text file")
     tap(page.get_by_role("button", name="Close"))
 
     def upload():
@@ -663,12 +698,31 @@ def hostile(browser, site):
         elif "/events" in route.request.url:
             for event in body["events"]:
                 event["log"] = ATTACK
+        elif route.request.url.endswith("/activity"):
+            attack = {"path": ATTACK, "diff": f"@@\n+{ATTACK}\n-{ATTACK}\n{ATTACK}"}
+            attack |= {"command": ATTACK, "output": ATTACK, "truncated": True}
+            extra = {"kind": ATTACK, "added": ATTACK, "removed": ATTACK}
+            body["entries"] = [
+                EDIT | attack | {"added": ATTACK, "removed": ATTACK},
+                TEST | attack | {"passed": ATTACK},
+                extra | attack,
+            ]
         elif route.request.url.endswith("/files"):
             body = [{"name": ATTACK, "size": 1}]
         route.fulfill(response=reply, body=json.dumps(body))
 
     # Also store it for real, past the core's own redaction.
     site.sql("update event set log=? where log is not null", ATTACK)
+    site.sql("delete from activity where number=1")
+    for entry in (
+        EDIT | {"path": ATTACK, "diff": f"@@ -1 +1 @@\n+{ATTACK}\n-{LINK}"},
+        TEST | {"command": ATTACK, "output": f"{ATTACK}\n{LINK}", "passed": False},
+    ):
+        site.sql(
+            "insert into activity(number,kind,data) values(1,?,?)",
+            entry["kind"],
+            json.dumps(entry).encode(),
+        )
     for viewport in (PHONE, DESKTOP):
         with visit(browser, site, viewport) as page:
             for tampered in (False, True):
@@ -679,7 +733,16 @@ def hostile(browser, site):
                 for _ in range(2):
                     page.reload()
                     expect(page.locator("#feed")).to_contain_text(ATTACK)
+                    expect(page.locator("#feed details")).to_have_count(2)
+                    if viewport is PHONE:
+                        for summary in page.locator("#feed summary").all():
+                            tap(summary)
+                    for report in page.locator("#feed details").all():
+                        expect(report.locator("summary")).to_contain_text(ATTACK)
+                        expect(report.locator("pre")).to_contain_text(ATTACK)
+                    fits(page)
                     inert(page)
+                    assert page.locator("#task a[href*=evil]").count() == 0
             expect(page.locator("#reason")).to_have_text(ATTACK)
             expect(page.locator("#name")).to_have_text(ATTACK)
             expect(page.locator("#received")).to_contain_text(ATTACK)
@@ -692,7 +755,7 @@ def hostile(browser, site):
                 """() => { try { document.body.innerHTML = '<b>x</b>'; return false }
                 catch { return true } }"""
             )
-    step("names, logs, files, reasons and links stay text after refresh")
+    step("names, logs, reports, files, reasons and links stay text after refresh")
 
 
 # Number, repository, state, active seconds, cents, latest log, name.
@@ -764,6 +827,11 @@ def seed(_, site):
             "insert into transfer(number,outbox,name,data) values(42,1,?,?)",
             ("results.txt", b"Failed 18 tests <unit>\n"),
         )
+        for entry in (EDIT, TEST):
+            db.execute(
+                "insert into activity(number,kind,data) values(48,?,?)",
+                (entry["kind"], json.dumps(entry).encode()),
+            )
 
 
 def looks(browser, site, shots):
@@ -781,10 +849,24 @@ def looks(browser, site, shots):
             if width == 390:
                 shot(page, "phone-list")
             tap(page.locator("#row-48"))
-            expect(page.locator(".event")).to_have_count(6)
+            expect(page.locator(".event")).to_have_count(8)
+            # Each report follows the step it belongs to.
+            kinds = page.locator(".event > small").all_text_contents()
+            assert kinds == ["STATE"] * 3 + ["LOG", "LOG", "EDIT", "LOG", "TEST"]
+            box = page.locator("#activity")
+            gap = "b => b.scrollHeight - b.clientHeight - b.scrollTop"
+            assert abs(box.evaluate(gap)) < 9, "Open at the newest entry"
+            opened = page.locator("#feed details[open]")
+            expect(opened).to_have_count(0 if width < 960 else 2)
             fits(page)
             if name:
                 shot(page, f"{name}-task")
+            if width == 390:
+                for summary in page.locator("#feed summary").all():
+                    tap(summary)
+                page.locator("#feed summary").first.scroll_into_view_if_needed()
+                shot(page, "phone-report")
+            fits(page)
             if width < 960:
                 expect(page.locator("#files")).to_be_hidden()
                 tap(page.get_by_role("button", name="Files"))
@@ -803,6 +885,102 @@ def looks(browser, site, shots):
                 shot(page, f"{name}-new")
                 tap(page.get_by_role("button", name="Close"))
     step("phone, tablet and desktop layouts without sideways scrolling")
+
+
+def reports(browser, site):
+    """Read reports on a phone. Say what is missing and where to review."""
+    with visit(browser, site, PHONE) as page:
+        page.goto(site.url + "/panel/#48")
+        first = page.locator("#feed details").first
+        expect(first.locator("summary")).to_contain_text("+3")
+        expect(first.locator("summary")).to_contain_text("−3")
+        expect(first.locator("summary")).to_contain_text("Reported by worker")
+        tap(first.locator("summary"))
+        assert first.locator("pre").text_content() == DIFF
+        added = first.locator("pre .added")
+        removed = first.locator("pre .removed")
+        assert all(t.startswith("+") for t in added.all_text_contents())
+        # A removed line that starts with dashes is not a file heading.
+        assert removed.all_text_contents()[-1] == "--- old comment\n"
+        assert (added.count(), removed.count()) == (3, 3)
+        expect(first).to_contain_text("no GitHub draft to review")
+        # Polling must neither close the report nor scroll away from it.
+        page.locator("#activity").evaluate("box => { box.scrollTop = 40 }")
+        page.evaluate("document.querySelector('#feed details').dataset.kept = 1")
+        sleep(3.5)
+        expect(page.locator("#feed details[data-kept][open]")).to_have_count(1)
+        assert page.locator("#activity").evaluate("box => box.scrollTop") == 40
+
+        def store(number, entry):
+            site.sql(
+                "insert or replace into activity(number,kind,data) values(?,?,?)",
+                number,
+                entry["kind"],
+                json.dumps(entry).encode(),
+            )
+
+        # A draft that arrives must not disturb the report being read.
+        pre = page.locator("#feed details[data-kept] pre")
+        pre.evaluate("p => { p.style.maxHeight = '80px'; p.scrollTop = 30 }")
+        site.sql(
+            "update task set state='SUCCEEDED',draft_url=? where number=48",
+            f"https://github.com/{REPO}/pull/127",
+        )
+        expect(first.get_by_role("link", name="GitHub draft")).to_be_visible()
+        assert pre.evaluate("p => p.scrollTop") == 30
+        fits(page)
+
+        store(46, EDIT | {"truncated": True})
+        store(46, TEST | {"passed": False, "output": "", "truncated": False})
+        page.goto(site.url + "/panel/#46")
+        expect(page.locator("#where")).to_contain_text("#46 ")
+        expect(page.locator("#feed details")).to_have_count(2)
+        cut, failed = page.locator("#feed details").all()
+        expect(cut.locator("summary")).to_contain_text("Cut off")
+        tap(cut.locator("summary"))
+        expect(cut).to_contain_text("Part of this report was cut off")
+        link = cut.get_by_role("link", name="GitHub draft")
+        expect(link).to_have_attribute("href", f"https://github.com/{REPO}/pull/126")
+        expect(failed.locator("summary")).to_contain_text("Failed")
+        expect(failed.locator("summary")).not_to_contain_text("Cut off")
+        expect(page.locator("#report-note")).to_be_hidden()
+        site.sql("update task set activity_limited=1 where number=46")
+        note = page.locator("#report-note:visible")
+        expect(note).to_contain_text("not kept")
+        expect(note.get_by_role("link", name="GitHub draft")).to_be_visible()
+        # Without its step a report stays last, also when more events arrive.
+        store(45, TEST)
+        page.goto(site.url + "/panel/#45")
+        last = page.locator(".event").last
+        expect(last).to_have_attribute("data-kind", "test")
+        count = page.locator(".event").count()
+        site.sql("insert into event(number,state,at,log) values(45,'RUNNING',1,'x')")
+        expect(page.locator(".event")).to_have_count(count + 1)
+        expect(last).to_have_attribute("data-kind", "test")
+        page.goto(site.url + "/panel/#46")
+        expect(page.locator("#where")).to_contain_text("#46 ")
+        # Eight days later the core deletes them, also while the page is open.
+        site.clock.now += 8 * 86400
+        expect(note).to_contain_text("expired")
+        expect(page.locator("#feed details")).to_have_count(0)
+        site.clock.now -= 8 * 86400
+
+        text = "**/files/results.txt/text"
+        page.goto(site.url + "/panel/#48/files")
+        for status, words in ((403, "Could not load"), (404, "has expired")):
+            page.route(text, partial(answer, status, ""))
+            tap(page.get_by_role("button", name="results.txt"))
+            expect(page.locator("dialog pre")).to_contain_text(words)
+            tap(page.get_by_role("button", name="Close"))
+            page.unroute(text)
+
+        guard = "**/panel/api/tasks?*"
+        page.route(guard, lambda route: route.fulfill(status=403))
+        expect(page.locator("#gate-title")).to_have_text("Not the owner’s device")
+        page.unroute(guard)
+        tap(page.get_by_role("button", name="Retry"))
+        expect(page.locator("#link-text")).to_have_text("Core connected")
+    step("reports open, stay open, show what is cut off or expired, and cite the draft")
 
 
 def paging(browser, site):
@@ -836,7 +1014,7 @@ def paging(browser, site):
             page.evaluate(f"location.hash = '#{number}/files'")
             expect(page.locator("#where")).to_contain_text(f"#{number} ")
             tap(page.get_by_role("button", name="results.txt"))
-            expect(page.locator("pre")).to_contain_text(word)
+            expect(page.locator("dialog pre")).to_contain_text(word)
             tap(page.get_by_role("button", name="Close"))
         page.goto(site.url + "/panel/#9999")
         expect(page.locator(".row").first).to_be_visible()
@@ -891,7 +1069,7 @@ def main():
                 run,
                 root / "sample",
                 options.browser,
-                (seed, partial(looks, shots=options.shots), paging),
+                (seed, partial(looks, shots=options.shots), paging, reports),
             ),
         ]
         for job in jobs:

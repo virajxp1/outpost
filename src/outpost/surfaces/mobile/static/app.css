@@ -97,6 +97,25 @@ progress.high::-moz-progress-bar{background:var(--apricot)}
 .event>small{font:11px var(--mono);letter-spacing:.6px}
 .event>div{overflow-wrap:anywhere;padding-bottom:12px}
 .event[data-kind=log]>div{font-family:var(--mono)}
+.added{color:var(--ice)}.removed{color:var(--apricot)}
+.report{color:var(--paper)!important}
+.report>i:before{background:var(--ice);top:16px}.report:not(:last-child)>i:after{top:28px}
+.event:has(+.report)>i:after{bottom:-12px}
+.report>details{min-width:0;margin-bottom:14px;padding:0}
+summary{min-height:44px;padding:8px 32px 8px 12px;position:relative;cursor:pointer;list-style:none;background:#293d4e;border:1px solid #516474;border-radius:3px;overflow-wrap:anywhere}
+summary::-webkit-details-marker{display:none}
+summary:after{content:"";position:absolute;right:14px;top:16px;width:8px;height:8px;border:solid var(--ice);border-width:0 2px 2px 0;transform:rotate(45deg)}
+[open]>summary:after{top:20px;transform:rotate(225deg)}
+summary .what{display:block;font:13px/1.5 var(--mono)}
+summary small{display:block}
+/* On a phone an open report uses the full width, over the timeline's line. */
+.report pre,.report details p{margin:10px 0 0 -164px;position:relative}
+.report pre{max-height:50dvh;font-size:12px}
+.report pre span{display:block}
+.report pre .added{background:#a9ddff1f}.report pre .removed{background:#ffba871f}
+.report details p{padding:0 0 2px;background:var(--feed);font-size:13px}
+.review a{display:inline-flex;align-items:center;min-height:44px}
+#report-note{font-size:13px;margin-top:6px}
 
 #extend{color:var(--ice)}
 #files button{width:100%;margin:0 0 10px;color:var(--ice)}
@@ -130,7 +149,7 @@ dialog p{margin:10px 0;overflow-wrap:anywhere}
 dialog .bar.end{justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
 pre{margin:12px 0;padding:12px;max-height:60dvh;overflow:auto;background:var(--foot);font:13px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
 
-@media(max-width:365px){.row{gap:3px 6px;padding-inline:12px}.event{gap:0 7px}.metric b{font-size:14px}#limits,#activity,#files{padding-inline:12px}}
+@media(max-width:365px){.row{gap:3px 6px;padding-inline:12px}.event{gap:0 7px}.report pre,.report details p{margin-left:-149px}.metric b{font-size:14px}#limits,#activity,#files{padding-inline:12px}}
 /* A short window, such as a phone with its keyboard open, scrolls as one page. */
 @media(max-height:480px) and (max-width:959px){#app{height:auto;min-height:100dvh}#task{grid-template-rows:auto auto auto auto auto}}
 @media(min-width:960px){
@@ -150,6 +169,7 @@ footer{grid-column:1/-1}
 #files{overflow:visible}
 #activity{padding:20px 24px}
 .event{grid-template-columns:72px 8px 66px minmax(0,1fr);gap:0 16px}
+.report pre,.report details p{margin-left:0}
 #actions{justify-content:flex-end;background:none}
 #actions>*{flex:0 1 auto;padding:0 18px}
 .row{min-height:59px;padding-block:8px}
