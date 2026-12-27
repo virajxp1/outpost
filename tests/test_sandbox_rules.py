@@ -8,8 +8,8 @@ from support_live import script
 probe = script("sandbox_rules")
 
 # Repository names in the app-permissions schema that GitHub publishes for REST
-# API version 2026-03-10 in github/rest-api-description. A name missing here
-# cannot be granted to an App or requested for a token.
+# API version 2026-03-10 in github/rest-api-description. The docs also name a
+# Rulesets permission, but the schema and the App settings page do not have it.
 PUBLISHED = set(
     """
     actions administration artifact_metadata attestations checks code_quality
@@ -113,6 +113,7 @@ class Sandbox:
         self.exp.flags = self.flags.copy()
         self.exp.protection = {}
         self.exp.repo_id = 1
+        self.exp.node_id = "repo"
 
     def admin(self, path: str = "", method: str = "GET", body: Any = None) -> Any:
         if path == "":
@@ -179,6 +180,11 @@ class Sandbox:
             return 200, dict(status="failed", details=dict(message=message))
         return 200, {}
 
+    def app_push(self, path: str, method: str, body: Any) -> tuple[int, Any]:
+        if self.failure == "blocked":
+            return 422, {"message": "GH013: Repository rule violations found"}
+        return 201, self.admin(path, method, body)
+
     def app(
         self, grants: dict[str, str], method: str, path: str, body: Any = None
     ) -> tuple[int, Any]:
@@ -199,7 +205,7 @@ class Sandbox:
             )
             return 201, self.prs[0]
         if path == "/git/refs" and body["ref"].startswith("refs/heads/outpost/"):
-            return 201, self.admin(path, method, body)
+            return self.app_push(path, method, body)
         self.attempts.append(path)
         self.calls.append((method, path, body))
         if path.endswith("/merge-async"):
@@ -235,7 +241,8 @@ def test_experiment(failure: str) -> None:
         sandbox.exp.run()
         assert sandbox.drafts == [True, False]
         assert "enablePullRequestAutoMerge" in sandbox.calls[-1][2]["query"]
-        assert len(sandbox.attempts) == 23
+        assert len(sandbox.attempts) == 24
+        assert sum("mergeBranch(" in str(b) for _, _, b in sandbox.calls) == 1
         assert (
             sum(
                 "mergePullRequest(" in b["query"]
@@ -251,7 +258,9 @@ def test_experiment(failure: str) -> None:
                 if m == "PUT" and p == "/pulls/1/" + route
             } == {"merge", "squash", "rebase"}
         assert {
-            b["variables"]["method"] for _, p, b in sandbox.calls if p == "/graphql"
+            b["variables"]["method"]
+            for _, p, b in sandbox.calls
+            if p == "/graphql" and "method" in b["variables"]
         } == {"MERGE", "SQUASH", "REBASE"}
         for ref in ("heads/main", sandbox.exp.second, sandbox.exp.tag):
             assert {
@@ -316,6 +325,27 @@ def test_outage_past_retries() -> None:
     assert sum(call.args[0] for call in sleep.call_args_list) > 60
     assert box.refs == {"heads/main": "initial"}
     assert not box.rules and box.classic == ["main"]
+
+
+def test_blocked_branch() -> None:
+    box = Sandbox("blocked")
+    with pytest.raises(RuntimeError, match="create outpost branch"):
+        box.exp.run()
+    assert "GH013" in box.exp.log.getvalue()
+    assert box.refs == {"heads/main": "initial"} and not box.rules
+
+
+@pytest.mark.parametrize("status", [200, 502])
+def test_unreadable_body(status: int) -> None:
+    with patch.object(probe, "HTTPSConnection") as connect:
+        response = connect.return_value.getresponse.return_value
+        response.status = status
+        response.read.return_value = b"<html>"
+        if status == 200:
+            with pytest.raises(ValueError):
+                probe.request("fake", "GET", "/user")
+        else:
+            assert probe.request("fake", "GET", "/user") == (502, {})
 
 
 def test_stop_signals() -> None:

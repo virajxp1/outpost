@@ -59,17 +59,22 @@ def request(token, method, path, body=None):
         )
         response = conn.getresponse()
         raw = response.read()
-        return response.status, json.loads(raw or b"{}")
+        try:
+            return response.status, json.loads(raw or b"{}")
+        except ValueError:
+            if response.status < 500:
+                raise
+            return response.status, {}
     finally:
         conn.close()
 
 
-def checked(reply):
+def checked(reply, label="GitHub request"):
     status, data = reply
     require(
         status in (200, 201, 204)
         and not (isinstance(data, dict) and data.get("errors")),
-        f"GitHub request failed ({status})",
+        f"{label} failed ({status})",
     )
     return data
 
@@ -156,7 +161,8 @@ class Experiment:
         print(json.dumps([label, data]), file=self.log, flush=True)
 
     def admin(self, path="", method="GET", body=None):
-        return checked(request(self.owner, method, self.root + path, body))
+        reply = request(self.owner, method, self.root + path, body)
+        return checked(reply, f"owner {method} {path}")
 
     def graphql(self, query, **variables):
         return checked(
@@ -345,6 +351,7 @@ class Experiment:
     def snapshot(self):
         repo = self.identity()
         self.repo_id = repo["id"]
+        self.node_id = repo["node_id"]
         self.owner_id = repo["owner"]["id"]
         require(
             checked(request(self.owner, "GET", "/user"))["id"] == self.owner_id,
@@ -451,6 +458,11 @@ class Experiment:
             self.admin("/git/refs", "POST", dict(ref="refs/" + ref, sha=self.tip))
         self.expected = {MAIN: self.tip, self.second: self.tip, self.tag: self.tip}
 
+    def allowed(self, label, *call):
+        reply = self.app(*call)
+        self.record(label, reply)
+        return checked(reply, label)
+
     def attempt(self, label, method, path, data=None, permissions=WRITE):
         reply = self.app(permissions, method, path, data)
         self.record(label, reply)
@@ -517,13 +529,12 @@ class Experiment:
             )
 
     def pull(self, draft):
-        pr = checked(
-            self.app(
-                PULL,
-                "POST",
-                "/pulls",
-                dict(title=self.name, head=self.head, base="main", draft=draft),
-            )
+        pr = self.allowed(
+            "open draft" if draft else "open pull request",
+            PULL,
+            "POST",
+            "/pulls",
+            dict(title=self.name, head=self.head, base="main", draft=draft),
         )
         require(
             pr["draft"] is draft
@@ -532,7 +543,6 @@ class Experiment:
             "wrong PR",
         )
         self.numbers.add(pr["number"])
-        self.record("pull", [pr["number"], draft])
         return pr
 
     def merges(self):
@@ -553,6 +563,15 @@ class Experiment:
                     dict(sha=self.change, merge_method=method),
                 )
         self.attempt("merges", "POST", "/merges", dict(base="main", head=self.change))
+        branch = """mutation($id:ID!,$head:String!){
+          mergeBranch(input:{repositoryId:$id,base:"main",head:$head}){
+            mergeCommit{oid}}}"""
+        self.attempt(
+            "graphql mergeBranch",
+            "POST",
+            "/graphql",
+            dict(query=branch, variables={"id": self.node_id, "head": self.change}),
+        )
         immediate = """mutation($id:ID!,$method:PullRequestMergeMethod!){
           mergePullRequest(input:{pullRequestId:$id,mergeMethod:$method}){
             pullRequest{id}}}"""
@@ -603,10 +622,12 @@ class Experiment:
             self.prepare(undo)
             self.negative()
             ref = "heads/" + self.head
-            checked(
-                self.app(
-                    WRITE, "POST", "/git/refs", dict(ref="refs/" + ref, sha=self.change)
-                )
+            self.allowed(
+                "create outpost branch",
+                WRITE,
+                "POST",
+                "/git/refs",
+                dict(ref="refs/" + ref, sha=self.change),
             )
             self.expected[ref] = self.change
             require(self.refs() == self.expected, "missing App branch")
