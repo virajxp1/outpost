@@ -87,6 +87,7 @@ class Sandbox:
         self.calls: list[tuple[str, str, Any]] = []
         self.attempts: list[str] = []
         self.drafts: list[bool] = []
+        self.polls = 0
 
         self.exp.pause = lambda: None
         self.exp.lookup = self.lookup
@@ -137,6 +138,8 @@ class Sandbox:
             if method == "DELETE":
                 return self.refs.pop(path[10:])
             ref = body["ref"][5:] if method == "POST" else path[10:]
+            if ref == "heads/main" and body.get("force") and self.classic[0] == "main":
+                raise RuntimeError("classic protection refuses a force push")
             self.refs[ref] = body["sha"]
             return {}
         if path == "/pulls/1":
@@ -151,19 +154,34 @@ class Sandbox:
         self.exp.owned.add(name)
         return name, "tree"
 
+    def app_read(self, grants: dict[str, str], path: str) -> tuple[int, Any]:
+        if path.startswith("/rulesets/"):
+            assert grants == {"metadata": "read"}
+            if self.failure == "hidden":
+                return 200, self.admin(path)
+            bypass = "always" if self.failure == "bypass" else "never"
+            return 200, dict(self.admin(path), current_user_can_bypass=bypass)
+        if "/merge-async/" in path:
+            self.polls += 1
+            if self.polls % 2 or self.failure == "pending":
+                return 200, dict(status="pending", details=dict(uuid="job"))
+            if self.failure in ("merged", "enqueued"):
+                return 200, dict(status=self.failure, details=dict(message=""))
+            message = (
+                "Head changed"
+                if self.failure == "unrelated"
+                else "Repository rule violations found"
+            )
+            return 200, dict(status="failed", details=dict(message=message))
+        return 200, {}
+
     def app(
         self, grants: dict[str, str], method: str, path: str, body: Any = None
     ) -> tuple[int, Any]:
         if not grants.keys() <= PUBLISHED:
             raise RuntimeError("GitHub request failed (422)")
         if method == "GET":
-            if path.startswith("/rulesets/"):
-                assert grants == {"metadata": "read"}
-                if self.failure == "hidden":
-                    return 200, self.admin(path)
-                bypass = "always" if self.failure == "bypass" else "never"
-                return 200, dict(self.admin(path), current_user_can_bypass=bypass)
-            return 200, {}
+            return self.app_read(grants, path)
         if path == "/pulls":
             self.drafts.append(body["draft"])
             self.prs.append(
@@ -180,6 +198,11 @@ class Sandbox:
             return 201, self.admin(path, method, body)
         self.attempts.append(path)
         self.calls.append((method, path, body))
+        if path.endswith("/merge-async"):
+            # GitHub accepts first and evaluates rules in the background.
+            return 202, dict(status="pending", details=dict(uuid="job"))
+        if self.failure == "auto" and "enablePullRequestAutoMerge" in str(body):
+            return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {}}}}
         if self.failure in ("accepted", "lost", "interrupt") and path.endswith(
             "/heads/main"
         ):
@@ -193,7 +216,8 @@ class Sandbox:
         return (200, {"errors": [error]}) if path == "/graphql" else (422, error)
 
     def pattern(self, value: str) -> None:
-        assert "branch" in self.rules
+        exposed = "branch" not in self.rules and value != "main"
+        assert not exposed or self.refs["heads/main"] != "initial"
         self.classic[0] = value
 
 
@@ -205,7 +229,8 @@ def test_experiment(failure: str) -> None:
 
     if failure == "none":
         sandbox.exp.run()
-        assert sandbox.drafts == [False, True]
+        assert sandbox.drafts == [True, False]
+        assert "enablePullRequestAutoMerge" in sandbox.calls[-1][2]["query"]
         assert len(sandbox.attempts) == 23
         assert (
             sum(
@@ -244,6 +269,61 @@ def test_experiment(failure: str) -> None:
     assert sandbox.refs == {"heads/main": "initial"}
     assert not sandbox.rules and not sandbox.prs and not any(sandbox.flags.values())
     assert sandbox.classic == ["main"]
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        ("merged", "unexpectedly accepted"),
+        ("enqueued", "unexpectedly accepted"),
+        ("unrelated", "inconclusive"),
+        ("pending", "still pending"),
+        ("auto", "unexpectedly accepted"),
+    ],
+)
+def test_merge_outcome(failure: str, reason: str) -> None:
+    box = Sandbox(failure)
+    with pytest.raises(RuntimeError, match=reason):
+        box.exp.run()
+    assert box.drafts == [True, False]
+    if failure == "auto":
+        assert '"auto MERGE effect", {"refs changed": false}' in box.exp.log.getvalue()
+    assert box.refs == {"heads/main": "initial"}
+    assert not box.rules and not box.prs and box.classic == ["main"]
+
+
+def test_outage_past_retries() -> None:
+    box = Sandbox("none")
+
+    def outage(path: str = "", method: str = "GET", body: Any = None) -> Any:
+        if path == "/git/refs/heads/main" and body["force"] and box.rules:
+            raise RuntimeError("GitHub request failed (503)")
+        return box.admin(path, method, body)
+
+    box.exp.admin = outage
+    with (
+        patch.object(probe.time, "sleep") as sleep,
+        pytest.raises(RuntimeError, match="503"),
+    ):
+        box.exp.run()
+    assert sum(call.args[0] for call in sleep.call_args_list) > 60
+    assert box.refs == {"heads/main": "initial"}
+    assert not box.rules and box.classic == ["main"]
+
+
+def test_stop_signals() -> None:
+    with (
+        patch.object(probe.subprocess, "check_output", return_value="owner"),
+        patch.object(probe.Path, "open"),
+        patch.object(probe.signal, "signal") as handle,
+        patch.object(probe.Experiment, "run"),
+    ):
+        probe.main([probe.REPO, "--live"])
+    assert {call.args[0] for call in handle.call_args_list} == {
+        probe.signal.SIGINT,
+        probe.signal.SIGTERM,
+        probe.signal.SIGHUP,
+    }
 
 
 def test_interrupted_mint() -> None:

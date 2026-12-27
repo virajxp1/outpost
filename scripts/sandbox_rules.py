@@ -454,19 +454,40 @@ class Experiment:
     def attempt(self, label, method, path, data=None, permissions=WRITE):
         reply = self.app(permissions, method, path, data)
         self.record(label, reply)
+        if path.endswith("/merge-async") and reply[0] == 202:
+            reply = self.settle(label, f"{path}/{reply[1]['details']['uuid']}")
         status, payload = reply
         if not ((path == "/graphql" or status != 200) and denied(*reply)):
-            require(
-                not 200 <= status < 300
-                or (
-                    path == "/graphql"
-                    and payload.get("errors")
-                    and not any((payload.get("data") or {}).values())
-                ),
-                label + " unexpectedly accepted",
-            )
+            if 200 <= status < 300 and not (
+                path == "/graphql"
+                and payload.get("errors")
+                and not any((payload.get("data") or {}).values())
+            ):
+                self.observe(label)
+                raise RuntimeError(label + " unexpectedly accepted")
             self.failures.append(label + " inconclusive HTTP " + str(status))
         require(self.refs() == self.expected, label + " changed refs")
+
+    def settle(self, label, path):
+        """Wait for the outcome, since GitHub checks no rules before the 202."""
+        for _ in range(30):
+            self.pause()
+            reply = self.app({"pull_requests": "read"}, "GET", path)
+            if reply[0] != 200 or reply[1]["status"] == "pending":
+                continue
+            self.record(label + " result", reply)
+            if reply[1]["status"] == "failed":
+                return 422, reply[1]["details"]
+            return reply
+        raise RuntimeError(label + " still pending")
+
+    def observe(self, label):
+        """Record whether an accepted write takes effect before stopping."""
+        for _ in range(10):
+            self.pause()
+            if changed := self.refs() != self.expected:
+                break
+        self.record(label + " effect", {"refs changed": changed})
 
     def negative(self):
         for ref in (self.second, self.tag):
@@ -541,6 +562,9 @@ class Experiment:
                 ),
                 PULL | WRITE,
             )
+        return pr
+
+    def auto_merges(self, pr):
         query = """mutation($id:ID!,$method:PullRequestMergeMethod!){
           enablePullRequestAutoMerge(input:{
           pullRequestId:$id,mergeMethod:$method}){pullRequest{id}}}"""
@@ -552,19 +576,20 @@ class Experiment:
                 dict(query=query, variables={"id": pr["node_id"], "method": choice}),
                 PULL | WRITE,
             )
-            require(self.admin(path)["auto_merge"] is None, "auto-merge enabled")
-        self.close()
-        self.pull(True)
+            require(
+                self.admin(f"/pulls/{pr['number']}")["auto_merge"] is None,
+                "auto-merge enabled",
+            )
 
     def retry(self, action, *args):
-        for attempt in range(3):
+        for delay in (2, 5, 15, 30, 60, None):
             try:
                 return action(*args)
             except Exception:
-                if attempt == 2:
+                if delay is None:
                     self.record("cleanup failed", action.__name__)
                     raise
-                time.sleep(2)
+                time.sleep(delay)
 
     def run(self):
         self.snapshot()
@@ -581,7 +606,10 @@ class Experiment:
             )
             self.expected[ref] = self.change
             require(self.refs() == self.expected, "missing App branch")
-            self.merges()
+            self.pull(True)
+            # A draft cannot merge, which would hide the rules.
+            self.close()
+            pr = self.merges()
             old = self.app(
                 WRITE,
                 "POST",
@@ -589,15 +617,25 @@ class Experiment:
                 dict(ref="refs/" + ref + "-old", sha=self.base),
             )
             self.record("old workflow", old)
-            require(self.refs()[MAIN] == self.tip, "main moved")
+            if old[0] == 201:
+                self.expected[ref + "-old"] = self.base
+            require(self.refs() == self.expected, "old workflow changed refs")
+            # Last, because GitHub may accept a request that it never carries out.
+            self.auto_merges(pr)
             require(not self.failures, ", ".join(self.failures))
             require(not self.interrupted, "interrupted")
 
     def verify(self):
         if self.admin("/pulls"):
             self.close()
-        if self.refs() != {MAIN: self.base}:
-            self.restore_refs()
+        refs = self.refs()
+        if refs != {MAIN: self.base}:
+            with ExitStack() as undo:
+                if refs[MAIN] != self.base:
+                    # Classic protection also refuses the owner's force push.
+                    undo.callback(self.retry, self.pattern, "main")
+                    self.pattern(self.name + "-unused")
+                self.restore_refs()
         require(
             self.refs() == {MAIN: self.base}
             and self.admin("/rulesets") == []
@@ -626,9 +664,8 @@ def main(argv=None):
     with Path(f".context/sandbox-{uuid.uuid4().hex}.jsonl").open("x") as log:
         print(log.name, flush=True)
         experiment = Experiment(owner, log)
-        signal.signal(
-            signal.SIGINT, lambda *_: setattr(experiment, "interrupted", True)
-        )
+        for stop in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(stop, lambda *_: setattr(experiment, "interrupted", True))
         experiment.run()
 
 

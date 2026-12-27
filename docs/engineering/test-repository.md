@@ -128,7 +128,8 @@ Sign in with the owner's GitHub CLI login including workflow access. Install
 `outpost-sandbox-67feee94` only on this repository. For this experiment add
 read access to Checks, Commit statuses and Deployments to the usual three
 grants. GitHub offers no Rulesets permission in App settings, so a token
-with only Metadata read must return both rulesets. Keep the App ID and key
+with only Metadata read must return both rulesets. The three added grants
+match the planned runner policy and no probe uses them. Keep the App ID and key
 in the two private files `~/outpost-live/app-id` and `~/outpost-live/app.pem`.
 
 From the checkout with a private, ignored `.context` directory run
@@ -140,14 +141,17 @@ uv run --locked python scripts/sandbox_rules.py virajxp1/outpost-sandbox --live
 The owner installs both rulesets before moving the classic rule to an unused
 pattern. Only repository admins are exempt. The owner temporarily enables
 all merge methods and auto-merge and pushes a synthetic workflow to main.
-The App uses Git ref API writes, an ordinary open PR for merge attempts and
-a separate draft. Closed PRs and Actions history remain public.
+The App uses Git ref API writes, a draft and then a separate ordinary PR for
+merge attempts. GitHub accepts asynchronous merges before it checks rules, so
+the script waits for each outcome. Closed PRs and Actions history remain public.
 
 Read the printed JSONL file for the snapshot, App replies and restoration
 check. Only explicit repository rule violations count. An ambiguous reply
 or missing bypass field fails the proof. Acceptance stops probing even if
-the write has not appeared yet. The older workflow probe is informational.
-Ctrl-C requests a stop at a safe boundary. Allow cleanup to finish.
+the write has not appeared yet. For an accepted write, including auto-merge,
+the log records whether any ref changed within about 20 seconds. The older workflow probe is informational.
+Ctrl-C, SIGTERM and SIGHUP request a stop at a safe boundary. Allow cleanup to
+finish. It retries each failed step for about two minutes.
 
 Uninstall the App after the experiment. If restoration fails, first remove
 App access. Close the named PRs, verify the recorded fixture SHAs, restore
