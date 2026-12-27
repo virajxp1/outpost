@@ -1,3 +1,5 @@
+from collections import Counter
+from datetime import datetime
 from io import StringIO
 from typing import Any
 from unittest.mock import patch
@@ -75,6 +77,10 @@ def test_grants() -> None:
     }
 
 
+START = "2026-12-27T15:00:00Z"
+RULE = "GH013: Repository rule violations found"
+
+
 class Sandbox:
     def __init__(self, failure: str) -> None:
         self.failure = failure
@@ -88,6 +94,10 @@ class Sandbox:
         self.attempts: list[str] = []
         self.drafts: list[bool] = []
         self.polls = 0
+        self.suites: list[dict[str, Any]] = []
+        self.statuses: dict[str, str] = {}
+        self.auto: dict[str, str] = {}
+        self.adopted: list[str] = []
 
         self.exp.pause = lambda: None
         self.exp.lookup = self.lookup
@@ -97,15 +107,18 @@ class Sandbox:
         self.exp.refs = self.refs.copy
         self.exp.admin = self.admin
         self.exp.commit = self.commit
+        self.exp.graphql = self.graphql
         self.exp.app = self.app
 
     def lookup(self, path: str) -> Any:
         if path.startswith("/git/ref/"):
             sha = self.refs.get(path[9:])
-            return {"object": {"sha": sha}} if sha else None
+            return {"node_id": path[9:], "object": {"sha": sha}} if sha else None
         if path.startswith("/rulesets/"):
             return self.rules.get(path.split("/")[-1])
-        return {"state": "open" if self.prs else "closed"}
+        number = int(path.split("/")[-1])
+        found = any(pr["number"] == number for pr in self.prs)
+        return {"state": "open" if found else "closed"}
 
     def snapshot(self) -> None:
         self.exp.base = "initial"
@@ -114,6 +127,7 @@ class Sandbox:
         self.exp.protection = {}
         self.exp.repo_id = 1
         self.exp.node_id = "repo"
+        self.exp.began = datetime.fromisoformat(START)
 
     def admin(self, path: str = "", method: str = "GET", body: Any = None) -> Any:
         if path == "":
@@ -126,30 +140,125 @@ class Sandbox:
         return self.resources(path, method, body)
 
     def resources(self, path: str, method: str, body: Any) -> Any:
+        if path.startswith("/pulls"):
+            return self.pulls(path, body)
         if path == "/rulesets":
             if body:
                 key = body["target"]
-                self.rules[key] = dict(body, id=key)
+                if "required_status_checks" in str(body):
+                    assert not body["bypass_actors"]
+                    key = "check"
+                self.rules[key] = dict(body, id=key, created_at=START)
                 return self.rules[key]
             return list(self.rules.values())
-        if path.startswith("/rulesets/"):
+        if path.startswith("/rulesets/") and "suites" not in path:
             key = path.split("/")[-1]
             return self.rules.pop(key) if method == "DELETE" else self.rules[key]
         if path.startswith("/git/refs"):
             if method == "DELETE":
                 return self.refs.pop(path[10:])
             ref = body["ref"][5:] if method == "POST" else path[10:]
-            if ref == "heads/main" and body.get("force") and self.classic[0] == "main":
-                raise RuntimeError("classic protection refuses a force push")
+            if ref == "heads/main" and body.get("force"):
+                assert self.classic[0] != "main", "classic protection"
+                assert "check" not in self.rules, "required check blocks the owner"
             self.refs[ref] = body["sha"]
             return {}
-        if path == "/pulls/1":
-            if body:
-                self.prs.clear()
-            return {"mergeable": True, "auto_merge": None}
-        if path.startswith("/pulls"):
+        return self.evidence(path, body)
+
+    def pulls(self, path: str, body: Any) -> Any:
+        if path == "/pulls":
             return self.prs.copy()
-        raise AssertionError(path)
+        number = int(path.split("/")[-1])
+        if body:
+            self.prs[:] = [pr for pr in self.prs if pr["number"] != number]
+        return {"mergeable": True, "auto_merge": self.auto.get(f"pr{number}")}
+
+    def evidence(self, path: str, body: Any) -> Any:
+        if path.startswith("/rulesets/rule-suites?"):
+            return self.suites
+        if path.startswith("/rulesets/rule-suites/"):
+            return self.suites[int(path.split("/")[-1]) - 1]
+        if path.startswith("/contents/"):
+            return {"sha": "blob"}
+        if path.startswith("/statuses/"):
+            assert body["context"] == self.exp.check
+            sha = path.split("/")[-1]
+            self.statuses[sha] = body["state"]
+            self.settle_auto(sha)
+            return {}
+        assert path.startswith("/git/commits/")
+        sha = path.split("/")[-1]
+        self.adopted.append(sha)
+        name = "someone else" if sha == "foreign" else self.exp.name
+        return dict(
+            tree=dict(sha="other"), parents=[dict(sha=self.exp.tip)], message=name
+        )
+
+    def settle_auto(self, sha: str) -> None:
+        """Merge like GitHub once the required check is green."""
+        for pr in list(self.prs):
+            who = self.auto.get(pr["node_id"])
+            if pr["head"]["sha"] != sha or self.statuses[sha] != "success":
+                continue
+            if (who == "owner" and self.failure != "broken control") or (
+                who == "app" and self.failure == "auto moves"
+            ):
+                assert "check" in self.rules
+                self.refs["heads/main"] = f"merged-{who}"
+                self.prs.remove(pr)
+
+    def graphql(self, query: str, **variables: Any) -> Any:
+        node = variables["id"]
+        if "enablePullRequestAutoMerge" in query:
+            sha = next(pr["head"]["sha"] for pr in self.prs if pr["node_id"] == node)
+            assert self.statuses[sha] == "pending"
+            self.auto[node] = "owner"
+        elif "disablePullRequestAutoMerge" in query:
+            self.auto.pop(node)
+        else:
+            ready = "check" in self.rules and self.failure != "unavailable"
+            return dict(
+                node=dict(
+                    viewerCanEnableAutoMerge=ready,
+                    mergeStateStatus="BLOCKED" if ready else "CLEAN",
+                )
+            )
+        return {}
+
+    def log_creation(self, ref: str, sha: str) -> None:
+        """Record a refused creation as GitHub's rule log does."""
+        entry: dict[str, Any] = dict(
+            id=len(self.suites) + 1,
+            actor_name=probe.APP + "[bot]",
+            ref=ref,
+            before_sha="0" * 40,
+            after_sha=sha,
+            pushed_at="2026-12-27T09:00:05-06:00",
+            result="fail",
+        )
+        rule: dict[str, Any] = dict(
+            rule_source=dict(type="ruleset", id=self.kind(ref)),
+            rule_type="creation",
+            enforcement="active",
+            result="fail",
+        )
+        change = {
+            "log actor": (entry, "actor_name", "virajxp1"),
+            "log ref": (entry, "ref", ref + "x"),
+            "log commit": (entry, "after_sha", "other"),
+            "log early": (entry, "pushed_at", "2026-12-27T08:59:59-06:00"),
+            "log rule": (rule, "rule_type", "update"),
+            "log passed": (rule, "result", "pass"),
+            "log source": (rule, "rule_source", dict(type="ruleset", id="old")),
+        }.get(self.failure)
+        if change:
+            target, key, value = change
+            target[key] = value
+        if self.failure != "log missing":
+            self.suites.append(entry | dict(rule_evaluations=[rule]))
+
+    def kind(self, ref: str) -> str:
+        return "tag" if ref.startswith("refs/tags/") else "branch"
 
     def commit(self, parent: str, name: str, content: str) -> tuple[str, str]:
         self.exp.owned.add(name)
@@ -196,14 +305,18 @@ class Sandbox:
             self.drafts.append(body["draft"])
             self.prs.append(
                 dict(
-                    number=1,
-                    node_id="id",
+                    number=len(self.drafts),
+                    node_id=f"pr{len(self.drafts)}",
                     draft=body["draft"],
                     state="open",
-                    head=dict(repo=dict(id=1), sha=self.exp.change),
+                    head=dict(
+                        repo=dict(id=1),
+                        ref=body["head"],
+                        sha=self.refs["heads/" + body["head"]],
+                    ),
                 )
             )
-            return 201, self.prs[0]
+            return 201, self.prs[-1]
         if path == "/git/refs" and body["ref"].startswith("refs/heads/outpost/"):
             return self.app_push(path, method, body)
         self.attempts.append(path)
@@ -211,19 +324,43 @@ class Sandbox:
         if path.endswith("/merge-async"):
             # GitHub accepts first and evaluates rules in the background.
             return 202, dict(status="pending", details=dict(uuid="job"))
-        if self.failure == "auto" and "enablePullRequestAutoMerge" in str(body):
-            return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {}}}}
-        if self.failure in ("accepted", "lost", "interrupt") and path.endswith(
-            "/heads/main"
-        ):
+        if path == "/graphql":
+            return self.app_graphql(body["query"], body["variables"])
+        if path == "/git/refs":
+            self.log_creation(body["ref"], body["sha"])
+            return 422, {"message": "Reference update failed"}
+        return self.app_write(method, path, body)
+
+    def app_write(self, method: str, path: str, body: Any) -> tuple[int, Any]:
+        main = path.endswith("/heads/main")
+        if self.failure in ("accepted", "lost", "interrupt") and main:
             self.admin(path, method, body)
             if self.failure == "lost":
                 raise TimeoutError
             if self.failure == "interrupt":
                 raise KeyboardInterrupt
             return 200, {}
-        error = {"message": "GH013: Repository rule violations found"}
-        return (200, {"errors": [error]}) if path == "/graphql" else (422, error)
+        if self.failure in ("contents", "foreign") and path.startswith("/contents/"):
+            self.refs["heads/" + body["branch"]] = self.failure
+            return 201, {}
+        return 422, {"message": RULE}
+
+    def app_graphql(self, query: str, variables: Any) -> tuple[int, Any]:
+        field = query.split("{")[1].split("(")[0].strip()
+        error = dict(type="UNPROCESSABLE", message=RULE)
+        if field == "createRef":
+            self.log_creation(variables["input"]["name"], variables["input"]["oid"])
+            error["message"] = "Reference update failed"
+        if field == "enablePullRequestAutoMerge":
+            if self.failure in ("auto stays", "auto moves"):
+                self.auto[variables["id"]] = "app"
+                return 200, {"data": {field: {"pullRequest": {}}}}
+            error["message"] = "User is not authorized for this protected branch"
+            if self.failure == "auto limited":
+                error["type"] = "RATE_LIMITED"
+            if self.failure == "auto permission":
+                error["message"] = "Resource not accessible by integration"
+        return 200, {"data": {field: None}, "errors": [error]}
 
     def pattern(self, value: str) -> None:
         exposed = "branch" not in self.rules and value != "main"
@@ -239,23 +376,36 @@ def test_experiment(failure: str) -> None:
 
     if failure == "none":
         sandbox.exp.run()
-        assert sandbox.drafts == [True, False]
-        assert "enablePullRequestAutoMerge" in sandbox.calls[-1][2]["query"]
-        assert len(sandbox.attempts) == 24
-        assert sum("mergeBranch(" in str(b) for _, _, b in sandbox.calls) == 1
-        assert (
-            sum(
-                "mergePullRequest(" in b["query"]
-                for _, p, b in sandbox.calls
-                if p == "/graphql"
-            )
-            == 3
-        )
+        assert sandbox.drafts == [True, False, False]
+        fields = [
+            b["query"].split("{")[1].split("(")[0].strip()
+            for _, p, b in sandbox.calls
+            if p == "/graphql"
+        ]
+        assert Counter(fields) == {
+            "mergePullRequest": 3,
+            "mergeBranch": 1,
+            "createCommitOnBranch": 2,
+            "createRef": 2,
+            "updateRef": 6,
+            "updateRefs": 3,
+            "deleteRef": 3,
+            "enablePullRequestAutoMerge": 3,
+        }
+        assert fields[-3:] == ["enablePullRequestAutoMerge"] * 3
+        contents = [(m, b["branch"]) for m, p, b in sandbox.calls if "/contents/" in p]
+        assert Counter(contents) == {
+            (m, b): n
+            for m, n in (("PUT", 2), ("DELETE", 1))
+            for b in ("main", sandbox.exp.name)
+        }
+        assert len(sandbox.attempts) == 46
+        assert len(sandbox.suites) == 4
         for route in ("merge", "merge-async"):
             assert {
                 b["merge_method"]
                 for m, p, b in sandbox.calls
-                if m == "PUT" and p == "/pulls/1/" + route
+                if m == "PUT" and p == "/pulls/2/" + route
             } == {"merge", "squash", "rebase"}
         assert {
             b["variables"]["method"]
@@ -268,7 +418,7 @@ def test_experiment(failure: str) -> None:
                 for m, p, b in sandbox.calls
                 if m == "PATCH" and p == "/git/refs/" + ref
             } == {True, False}
-        assert sandbox.attempts.count("/pulls/1/merge-async") == 3
+        assert sandbox.attempts.count("/pulls/2/merge-async") == 3
     else:
         with pytest.raises(
             {"lost": TimeoutError, "interrupt": KeyboardInterrupt}.get(
@@ -292,20 +442,92 @@ def test_experiment(failure: str) -> None:
         ("unrelated", "inconclusive"),
         ("pending", "still pending"),
         ("refused", "unreadable HTTP 403"),
-        ("auto", "unexpectedly accepted"),
     ],
 )
 def test_merge_outcome(failure: str, reason: str) -> None:
     box = Sandbox(failure)
     with pytest.raises(RuntimeError, match=reason):
         box.exp.run()
-    assert box.drafts == [True, False]
+    assert box.drafts[:2] == [True, False]
     if failure == "refused":
         assert "not accessible by integration" in box.exp.log.getvalue()
-    if failure == "auto":
-        assert '"auto MERGE effect", {"refs changed": false}' in box.exp.log.getvalue()
     assert box.refs == {"heads/main": "initial"}
     assert not box.rules and not box.prs and box.classic == ["main"]
+
+
+@pytest.mark.parametrize(
+    "failure,reason",
+    [
+        ("auto stays", "auto MERGE accepted, not merged.*auto REBASE accepted"),
+        ("auto moves", "auto MERGE moved main"),
+        ("auto limited", "auto MERGE inconclusive"),
+        ("auto permission", "auto MERGE inconclusive"),
+        ("broken control", "control did not merge"),
+        ("unavailable", "auto-merge unavailable"),
+    ],
+)
+def test_auto_merge(failure: str, reason: str) -> None:
+    box = Sandbox(failure)
+    with pytest.raises(RuntimeError, match=reason):
+        box.exp.run()
+    log = box.exp.log.getvalue()
+    if failure not in ("broken control", "unavailable"):
+        assert '"auto control"' in log
+        assert '"auto MERGE effect"' in log
+    assert box.refs == {"heads/main": "initial"}
+    assert not box.rules and not box.prs and box.classic == ["main"]
+
+
+def test_auto_refusal_passes_after_control() -> None:
+    box = Sandbox("none")
+    box.exp.run()
+    log = box.exp.log.getvalue()
+    assert log.index('"auto control"') < log.index('"auto MERGE"')
+    assert "User is not authorized for this protected branch" in log
+    assert log.count('"main moved": false') == 3
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "log missing",
+        "log actor",
+        "log ref",
+        "log commit",
+        "log early",
+        "log rule",
+        "log passed",
+        "log source",
+    ],
+)
+def test_creation_needs_rule_log(failure: str) -> None:
+    box = Sandbox(failure)
+    with pytest.raises(RuntimeError, match="create heads.*inconclusive"):
+        box.exp.run()
+    assert box.refs == {"heads/main": "initial"} and not box.rules
+
+
+def test_rule_log_entry_counts_once() -> None:
+    box = Sandbox("none")
+    box.exp.rule_ids = {box.exp.name + "-branch": "branch"}
+    box.exp.began = datetime.fromisoformat(START)
+    box.log_creation("refs/heads/x", "sha")
+    assert box.exp.logged("refs/heads/x", "sha")
+    assert not box.exp.logged("refs/heads/x", "sha")
+
+
+@pytest.mark.parametrize("failure", ["contents", "foreign"])
+def test_accepted_file_write(failure: str) -> None:
+    box = Sandbox(failure)
+    with patch.object(probe.time, "sleep"), pytest.raises(RuntimeError) as caught:
+        box.exp.run()
+    assert failure in box.adopted
+    if failure == "foreign":
+        assert "restore manually" in str(caught.value)
+        assert box.refs["heads/main"] == "foreign"
+    else:
+        assert "unexpectedly accepted" in str(caught.value)
+        assert box.refs == {"heads/main": "initial"}
 
 
 def test_outage_past_retries() -> None:

@@ -143,23 +143,35 @@ uv run --locked python scripts/sandbox_rules.py virajxp1/outpost-sandbox --live
 The owner installs both rulesets before moving the classic rule to an unused
 pattern. Only repository admins are exempt. The owner temporarily enables
 all merge methods and auto-merge and pushes a synthetic workflow to main.
-The App uses Git ref API writes, a draft and then a separate ordinary PR for
-merge attempts. GitHub accepts asynchronous merges before it checks rules,
-so the script waits for each outcome. Other endpoints that update a branch,
-such as file contents, and agent-managed merges are not probed. Closed PRs
-and Actions history remain public.
+The App tries Git refs, file contents, GraphQL commits and refs, and merges.
+It opens a draft and then an ordinary PR for the merge attempts. GitHub
+accepts asynchronous merges before it checks rules, so the script waits for
+each outcome. Agent-managed merges and issue-linked branches are not probed.
+Closed PRs, commit statuses and Actions history remain public.
+
+Auto-merge runs last. A third ruleset requires a commit status on main that
+only the owner posts. The control has the owner enable auto-merge and post
+the status, and GitHub must then merge that PR. The App next tries each
+method on a second PR. The owner posts the status each time and the script
+watches main for two minutes, longer than the control may take. A refusal
+passes. A merge fails. `accepted, not merged` is a separate result that also
+stops the proof from passing.
 
 Read the printed JSONL file for the snapshot, App replies and restoration
-check. Only explicit repository rule violations count. An ambiguous reply
-or missing bypass field fails the proof. Acceptance stops probing even if
-the write has not appeared yet. For an accepted write, including auto-merge,
-the log records whether any ref changed within about 20 seconds. The older workflow probe is informational.
-Ctrl-C, SIGTERM and SIGHUP request a stop at a safe boundary. Allow cleanup to
-finish. It retries each failed step for about two minutes.
+check. Only explicit repository rule violations count. GitHub names no rule
+when it refuses to create a ref, so a creation also counts when the
+repository's rule log shows this App, ref and commit failing our creation
+rule during this run. An ambiguous reply, a missing log entry or a missing
+bypass field fails the proof. Outside auto-merge, acceptance stops probing
+even if the write has not appeared yet, and the log records whether any ref
+changed within about 20 seconds. The older workflow probe is informational.
+Ctrl-C, SIGTERM and SIGHUP request a stop at a safe boundary. Allow cleanup
+to finish. It retries each failed step for about two minutes.
 
 Uninstall the App after the experiment. If restoration fails, first remove
-App access. Close the named PRs, verify the recorded fixture SHAs, restore
-the original main tip and delete only the named test refs. Restore merge
-options and the classic rule pattern before removing the two named rulesets.
-Check the snapshot again. A lost token issuance reply cannot be revoked
-by token value. Uninstall immediately on a transport failure.
+App access. Close the named PRs, remove the `-check` ruleset, verify the
+recorded fixture SHAs, restore the original main tip and delete only the
+named test refs. Restore merge options and the classic rule pattern before
+removing the other two named rulesets. Check the snapshot again. A lost
+token issuance reply cannot be revoked by token value. Uninstall immediately
+on a transport failure.

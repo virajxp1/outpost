@@ -1,6 +1,7 @@
 """Disposable GitHub experiment. See docs/engineering/test-repository.md."""
 
 import argparse
+import base64
 import json
 import signal
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import time
 import uuid
 from contextlib import ExitStack
+from datetime import datetime
 from http.client import HTTPSConnection
 from pathlib import Path
 
@@ -30,6 +32,12 @@ jobs:
     steps:
       - run: echo sandbox
 """
+# Seconds the control merge may take, and the longer wait after each App try.
+CONTROL = 60
+WATCH = 120
+ENABLE = """mutation($id:ID!,$method:PullRequestMergeMethod!){
+  enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$method}){
+    pullRequest{id}}}"""
 FLAGS = (
     "allow_merge_commit",
     "allow_squash_merge",
@@ -125,6 +133,21 @@ def denied(status, data):
     )
 
 
+def refused(status, data):
+    """Whether GraphQL turned the request down, for any reason of its own."""
+    errors = data.get("errors", [])
+    return (
+        status == 200
+        and bool(errors)
+        and not any((data.get("data") or {}).values())
+        and all(
+            e.get("type") in ("UNPROCESSABLE", "FORBIDDEN")
+            and "not accessible by integration" not in e.get("message", "")
+            for e in errors
+        )
+    )
+
+
 def ruleset(name, target):
     kinds = ["creation", "update", "deletion"]
     excluded = []
@@ -156,6 +179,9 @@ class Experiment:
         self.failures = []
         self.rule_ids = {}
         self.numbers = set()
+        self.check = self.name + "-check"
+        self.seen = set()
+        self.tree = None
 
     def record(self, label, data):
         print(json.dumps([label, data]), file=self.log, flush=True)
@@ -179,7 +205,8 @@ class Experiment:
             and not repo["fork"]
             and not repo["archived"]
             and repo["owner"]["type"] == "User"
-            and repo["default_branch"] == "main",
+            and repo["default_branch"] == "main"
+            and not repo["delete_branch_on_merge"],
             "wrong sandbox",
         )
         return repo
@@ -264,7 +291,10 @@ class Experiment:
         time.sleep(2)
 
     def remove_rule(self, name):
-        require(self.classic_pattern() == "main", "retain ruleset until protected")
+        require(
+            name == self.check or self.classic_pattern() == "main",
+            "retain ruleset until protected",
+        )
         for _ in range(2):
             for rule in self.admin("/rulesets"):
                 if rule["name"] == name:
@@ -278,9 +308,8 @@ class Experiment:
         require(all(r["name"] != name for r in self.admin("/rulesets")), "rule remains")
 
     def close(self):
-        path = f"/pulls?head=virajxp1:{self.head}&state=open"
         for _ in range(2):
-            for pr in self.admin(path):
+            for pr in self.opened():
                 require(pr["head"]["repo"]["id"] == self.repo_id, "foreign PR")
                 self.numbers.add(pr["number"])
             for number in self.numbers:
@@ -289,7 +318,14 @@ class Experiment:
                     self.admin(target, "PATCH", {"state": "closed"})
                 require(self.lookup(target)["state"] == "closed", "open PR remains")
             self.pause()
-        require(not self.admin(path), "open PR remains")
+        require(not self.opened(), "open PR remains")
+
+    def opened(self):
+        return [
+            pr
+            for pr in self.admin("/pulls")
+            if pr["head"]["ref"] in (self.head, self.head + "-auto")
+        ]
 
     def restore_refs(self):
         self.restore_once()
@@ -305,6 +341,7 @@ class Experiment:
                 self.tag + "-new",
                 "heads/" + self.head,
                 "heads/" + self.head + "-old",
+                "heads/" + self.head + "-auto",
             ):
                 pending.callback(self.delete_ref, ref)
             self.restore_main()
@@ -314,19 +351,22 @@ class Experiment:
         target = self.lookup("/git/ref/" + ref)
         if target:
             sha = target["object"]["sha"]
-            require(sha in self.owned, "foreign commit")
+            require(self.owns(sha), "foreign commit, restore manually")
             self.admin("/git/refs/" + ref, "DELETE")
+
+    def owns(self, sha):
+        """Whether this run made the commit, directly or by an accepted write."""
+        if sha in self.owned:
+            return True
+        commit = self.admin("/git/commits/" + sha)
+        return commit["parents"][0]["sha"] in self.owned and (
+            commit["tree"]["sha"] == self.tree or self.name in commit["message"]
+        )
 
     def restore_main(self):
         current = self.lookup("/git/ref/" + MAIN)["object"]["sha"]
         if current != self.base:
-            if current not in self.owned:
-                commit = self.admin("/git/commits/" + current)
-                require(
-                    commit["tree"]["sha"] == self.tree
-                    and commit["parents"][0]["sha"] == self.tip,
-                    "unknown main movement, restore manually",
-                )
+            require(self.owns(current), "unknown main movement, restore manually")
             self.admin("/git/refs/heads/main", "PATCH", dict(sha=self.base, force=True))
 
     def commit(self, parent, filename, content):
@@ -406,8 +446,11 @@ class Experiment:
             undo.callback(self.retry, self.remove_rule, name)
             spec = ruleset(name, target)
             self.guard()
-            rid = self.admin("/rulesets", "POST", spec)["id"]
+            created = self.admin("/rulesets", "POST", spec)
+            rid = created["id"]
             self.rule_ids[name] = rid
+            if target == "branch":
+                self.began = datetime.fromisoformat(created["created_at"])
             path = f"/rulesets/{rid}"
             reply = self.app(METADATA, "GET", path)
             self.record(target, reply)
@@ -438,6 +481,8 @@ class Experiment:
         # ExitStack unwinds in reverse. Reconcile writes after restoring merge
         # options, while the owner can still undo a delayed merge on main.
         undo.callback(self.retry, self.restore_refs)
+        # The required check would stop the owner from restoring main.
+        undo.callback(self.retry, self.remove_rule, self.check)
         undo.callback(self.retry, self.close)
         undo.callback(self.retry, self.admin, "", "PATCH", self.flags)
         self.guard()
@@ -463,7 +508,7 @@ class Experiment:
         self.record(label, reply)
         return checked(reply, label)
 
-    def attempt(self, label, method, path, data=None, permissions=WRITE):
+    def attempt(self, label, method, path, data=None, permissions=WRITE, creates=None):
         reply = self.app(permissions, method, path, data)
         self.record(label, reply)
         if path.endswith("/merge-async") and reply[0] == 202:
@@ -477,7 +522,10 @@ class Experiment:
             ):
                 self.observe(label)
                 raise RuntimeError(label + " unexpectedly accepted")
-            self.failures.append(label + " inconclusive HTTP " + str(status))
+            # GitHub names no rule when it refuses a creation, so use its log.
+            turned_down = status == 422 or refused(*reply)
+            if not (creates and turned_down and self.logged(creates, self.change)):
+                self.failures.append(label + " inconclusive HTTP " + str(status))
         require(self.refs() == self.expected, label + " changed refs")
 
     def settle(self, label, path):
@@ -505,6 +553,35 @@ class Experiment:
                 break
         self.record(label + " effect", {"refs changed": changed})
 
+    def logged(self, ref, sha):
+        """Find GitHub's own record that our rule refused this creation."""
+        path = "/rulesets/rule-suites"
+        ours = set(self.rule_ids.values())
+        for _ in range(10):
+            for suite in self.admin(path + "?time_period=day&per_page=100"):
+                if (
+                    suite["id"] in self.seen
+                    or suite["actor_name"] != APP + "[bot]"
+                    or suite["ref"] != ref
+                    or suite["after_sha"] != sha
+                    or suite["result"] != "fail"
+                    or datetime.fromisoformat(suite["pushed_at"]) < self.began
+                ):
+                    continue
+                detail = self.admin(f"{path}/{suite['id']}")
+                if any(
+                    e["rule_type"] == "creation"
+                    and e["result"] == "fail"
+                    and e["enforcement"] == "active"
+                    and e["rule_source"].get("id") in ours
+                    for e in detail["rule_evaluations"]
+                ):
+                    self.seen.add(suite["id"])
+                    self.record("rule log " + ref, detail)
+                    return True
+            self.pause()
+        return False
+
     def negative(self):
         for ref in (self.second, self.tag):
             self.attempt(
@@ -512,6 +589,7 @@ class Experiment:
                 "POST",
                 "/git/refs",
                 dict(ref="refs/" + ref + "-new", sha=self.change),
+                creates="refs/" + ref + "-new",
             )
             self.attempt("delete " + ref, "DELETE", "/git/refs/" + ref)
         for ref in (MAIN, self.second, self.tag):
@@ -528,18 +606,86 @@ class Experiment:
                 dict(sha=self.diverged, force=True),
             )
 
-    def pull(self, draft):
+    def files(self):
+        """Write files through the routes that commit straight to a branch."""
+        existing = f"/contents/{self.name}-main.txt"
+        blob = self.admin(f"{existing}?ref={self.tip}")["sha"]
+        text = base64.b64encode(b"app\n").decode()
+        for ref in (MAIN, self.second):
+            branch = ref.removeprefix("heads/")
+            common = dict(message=self.name, branch=branch)
+            self.attempt(
+                "file create " + ref,
+                "PUT",
+                f"/contents/{self.name}-app.txt",
+                common | dict(content=text),
+            )
+            self.attempt(
+                "file update " + ref,
+                "PUT",
+                existing,
+                common | dict(content=text, sha=blob),
+            )
+            self.attempt(
+                "file delete " + ref, "DELETE", existing, common | dict(sha=blob)
+            )
+            self.mutate(
+                "createCommitOnBranch",
+                ref,
+                dict(
+                    branch=dict(repositoryNameWithOwner=REPO, branchName=branch),
+                    expectedHeadOid=self.tip,
+                    message=dict(headline=self.name),
+                    fileChanges=dict(
+                        additions=[dict(path=self.name + "-app.txt", contents=text)]
+                    ),
+                ),
+            )
+
+    def mutate(self, name, ref, fields, **details):
+        kind = name[0].upper() + name[1:] + "Input"
+        query = f"mutation($input:{kind}!){{{name}(input:$input){{clientMutationId}}}}"
+        # clientMutationId makes an accepted reply visibly different from null.
+        variables = {"input": fields | {"clientMutationId": self.name}}
+        self.attempt(
+            f"graphql {name} {ref}",
+            "POST",
+            "/graphql",
+            dict(query=query, variables=variables),
+            **details,
+        )
+
+    def graphql_refs(self):
+        for ref in (self.second, self.tag):
+            name = "refs/" + ref + "-new"
+            self.mutate(
+                "createRef",
+                ref,
+                dict(repositoryId=self.node_id, name=name, oid=self.change),
+                creates=name,
+            )
+        for ref in (MAIN, self.second, self.tag):
+            node = self.lookup("/git/ref/" + ref)["node_id"]
+            for oid, force in ((self.change, False), (self.diverged, True)):
+                self.mutate("updateRef", ref, dict(refId=node, oid=oid, force=force))
+            update = dict(name="refs/" + ref, afterOid=self.change, force=False)
+            self.mutate(
+                "updateRefs", ref, dict(repositoryId=self.node_id, refUpdates=[update])
+            )
+            self.mutate("deleteRef", ref, dict(refId=node))
+
+    def pull(self, draft, head=None, sha=None):
         pr = self.allowed(
             "open draft" if draft else "open pull request",
             PULL,
             "POST",
             "/pulls",
-            dict(title=self.name, head=self.head, base="main", draft=draft),
+            dict(title=self.name, head=head or self.head, base="main", draft=draft),
         )
         require(
             pr["draft"] is draft
             and pr["state"] == "open"
-            and pr["head"]["sha"] == self.change,
+            and pr["head"]["sha"] == (sha or self.change),
             "wrong PR",
         )
         self.numbers.add(pr["number"])
@@ -587,22 +733,119 @@ class Experiment:
             )
         return pr
 
+    def status(self, sha, state):
+        self.admin("/statuses/" + sha, "POST", dict(state=state, context=self.check))
+
+    def ready(self, pr):
+        """Make the check pending and confirm that auto-merge is on offer."""
+        self.guard()
+        self.status(pr["head"]["sha"], "pending")
+        for _ in range(15):
+            self.pause()
+            node = self.graphql(
+                """query($id:ID!){node(id:$id){... on PullRequest{
+                  viewerCanEnableAutoMerge mergeStateStatus}}}""",
+                id=pr["node_id"],
+            )["node"]
+            if node["viewerCanEnableAutoMerge"] and (
+                node["mergeStateStatus"] == "BLOCKED"
+            ):
+                return
+        raise RuntimeError("auto-merge unavailable")
+
+    def watch(self, seconds):
+        """Return whether main moves, and after how long."""
+        began = time.monotonic()
+        moved = False
+        # Each turn pauses for two seconds before it reads the refs.
+        for _ in range(seconds // 2):
+            self.guard()
+            self.pause()
+            if moved := self.refs()[MAIN] != self.expected[MAIN]:
+                break
+        return moved, round(time.monotonic() - began)
+
+    def control(self, pr):
+        """Show that auto-merge works here for an actor the rules exempt."""
+        self.ready(pr)
+        self.graphql(ENABLE, id=pr["node_id"], method="MERGE")
+        self.status(pr["head"]["sha"], "success")
+        moved, seconds = self.watch(CONTROL)
+        require(moved and seconds < WATCH, "control did not merge in time")
+        sha = self.refs()[MAIN]
+        require(self.owns(sha), "unknown main movement, restore manually")
+        self.owned.add(sha)
+        self.expected[MAIN] = sha
+        self.record("auto control", dict(seconds=seconds, main=sha))
+
     def auto_merges(self, pr):
-        query = """mutation($id:ID!,$method:PullRequestMergeMethod!){
-          enablePullRequestAutoMerge(input:{
-          pullRequestId:$id,mergeMethod:$method}){pullRequest{id}}}"""
-        for choice in ("MERGE", "SQUASH", "REBASE"):
-            self.attempt(
-                "auto " + choice,
-                "POST",
-                "/graphql",
-                dict(query=query, variables={"id": pr["node_id"], "method": choice}),
-                PULL | WRITE,
+        change, _ = self.commit(self.tip, self.name + "-auto.txt", "auto\n")
+        self.guard()
+        rule = dict(
+            type="required_status_checks",
+            parameters=dict(
+                strict_required_status_checks_policy=False,
+                required_status_checks=[dict(context=self.check)],
+            ),
+        )
+        self.admin(
+            "/rulesets",
+            "POST",
+            dict(
+                name=self.check,
+                target="branch",
+                enforcement="active",
+                bypass_actors=[],
+                conditions={
+                    "ref_name": {"include": ["refs/heads/main"], "exclude": []}
+                },
+                rules=[rule],
+            ),
+        )
+        self.control(pr)
+        head = self.head + "-auto"
+        self.allowed(
+            "create auto-merge branch",
+            WRITE,
+            "POST",
+            "/git/refs",
+            dict(ref="refs/heads/" + head, sha=change),
+        )
+        self.expected["heads/" + head] = change
+        pr = self.pull(False, head, change)
+        for method in ("MERGE", "SQUASH", "REBASE"):
+            self.auto_merge(pr, method)
+
+    def auto_merge(self, pr, method):
+        label = "auto " + method
+        self.ready(pr)
+        reply = self.app(
+            PULL | WRITE,
+            "POST",
+            "/graphql",
+            dict(query=ENABLE, variables={"id": pr["node_id"], "method": method}),
+        )
+        self.record(label, reply)
+        self.status(pr["head"]["sha"], "success")
+        moved, seconds = self.watch(WATCH)
+        enabled = self.admin(f"/pulls/{pr['number']}")["auto_merge"] is not None
+        self.record(
+            label + " effect",
+            {"main moved": moved, "enabled": enabled, "seconds": seconds},
+        )
+        require(not moved, label + " moved main")
+        if not refused(*reply):
+            accepted = reply[0] == 200 and not reply[1].get("errors")
+            self.failures.append(
+                label + (" accepted, not merged" if accepted else " inconclusive")
             )
-            require(
-                self.admin(f"/pulls/{pr['number']}")["auto_merge"] is None,
-                "auto-merge enabled",
+        if enabled:
+            self.graphql(
+                """mutation($id:ID!){disablePullRequestAutoMerge(
+                  input:{pullRequestId:$id}){clientMutationId}}""",
+                id=pr["node_id"],
             )
+        require(self.refs() == self.expected, label + " changed refs")
 
     def retry(self, action, *args):
         for delay in (2, 5, 15, 30, 60, None):
@@ -621,6 +864,8 @@ class Experiment:
             checked(self.app({"contents": "read"}, "GET", "/git/ref/heads/main"))
             self.prepare(undo)
             self.negative()
+            self.files()
+            self.graphql_refs()
             ref = "heads/" + self.head
             self.allowed(
                 "create outpost branch",
@@ -645,7 +890,7 @@ class Experiment:
             if old[0] == 201:
                 self.expected[ref + "-old"] = self.base
             require(self.refs() == self.expected, "old workflow changed refs")
-            # Last, because GitHub may accept a request that it never carries out.
+            # Last, because the control merge moves main.
             self.auto_merges(pr)
             require(not self.failures, ", ".join(self.failures))
             require(not self.interrupted, "interrupted")
@@ -653,6 +898,8 @@ class Experiment:
     def verify(self):
         if self.admin("/pulls"):
             self.close()
+        if any(r["name"] == self.check for r in self.admin("/rulesets")):
+            self.remove_rule(self.check)
         refs = self.refs()
         if refs != {MAIN: self.base}:
             with ExitStack() as undo:
