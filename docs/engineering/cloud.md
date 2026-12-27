@@ -42,7 +42,9 @@ and [network pricing](https://cloud.google.com/vpc/network-pricing).
      --prepare --project YOUR_NEW_PROJECT_ID
    ```
 
-   Continue only if the last line starts with `PASS project`.
+   Continue only if the last line starts with `PASS project`. The one exception
+   is missing quota. Then the project stays, so request the quota and continue
+   once you have it.
 
 3. Approve the cost by running with `--live`. It repeats the check and stops if
    the project is not new, billed and empty. Allow about 90 minutes and keep the
@@ -66,7 +68,7 @@ replace `--skip-tailnet` with
 
 With several open billing accounts, add `--billing-account` to `--prepare`. A new project can
 lack quota for T2A CPUs. The script then stops before it creates a VM and names
-the region to request quota in. Then run `--live`. If a zone has no free capacity, run again with
+the region to request quota in. If a zone has no free capacity, run again with
 `--zone us-central1-b` or `--zone us-central1-f`. After a failure, the script
 prints the last console lines of each VM before it deletes them. The scenarios
 use one connection, so losing the network for over a minute ends the run.

@@ -172,6 +172,8 @@ def leftovers(double: CloudDouble) -> dict[str, list[str]]:
         ["--live", "--project", PROJECT],
         ["--live", "--plan", "--project", PROJECT],
         ["--live", "--prepare", "--project", PROJECT, "--skip-tailnet"],
+        ["--live", "--project", PROJECT, "--skip-tailnet", "--billing-account=A"],
+        ["--prepare", "--project", PROJECT, "--delete-project"],
         ["--live", "--project", PROJECT, "--tailnet-key-file", "key"],
         ["--live", "--project", PROJECT, "--skip-tailnet", "--workers=99"],
     ],
@@ -298,7 +300,7 @@ def test_project_can_be_launched_in_only_once() -> None:
     go(double, "--delete-project")
     double.rows["project"][PROJECT]["lifecycleState"] = "ACTIVE"
     seen = len(double.calls)
-    with pytest.raises(CHECK.CloudError, match="was used before"):
+    with pytest.raises(CHECK.CloudError, match="not fresh from --prepare"):
         go(double, "--delete-project")
     assert double.active() and only_reads(double.calls[seen:])
     with pytest.raises(CHECK.CloudError, match="already exists. Choose a new ID"):
@@ -309,9 +311,9 @@ def test_project_can_be_launched_in_only_once() -> None:
 # CLOUD-11
 def test_prepare_waits_until_billing_is_settled() -> None:
     double = cloud()
-    double.billing_lag = 90
+    double.unbilled = ((0, 60), (75, 120))  # It can also disappear again.
     CHECK.prepare(site(double), None)
-    assert double.clock.now >= 90
+    assert double.clock.now >= 140
     assert leftovers(double) == {"network": ["default"]}
 
 
@@ -331,10 +333,27 @@ def test_billing_link_waits_for_a_new_project_and_hides_the_account() -> None:
 # CLOUD-11
 def test_unsettled_project_is_removed_and_never_launched() -> None:
     double = cloud()
-    double.billing_lag = float("inf")
+    double.unbilled = ((0, 1000),)
     with pytest.raises(CHECK.CloudError, match="Billing is not active"):
         CHECK.prepare(site(double), None)
     assert not double.active()
+    double.clock.now = 1000
+    double.rows["project"][PROJECT]["lifecycleState"] = "ACTIVE"
+    with pytest.raises(CHECK.CloudError, match="not fresh from --prepare"):
+        go(double)
+
+
+# CLOUD-11
+def test_killed_prepare_does_not_leave_a_project_to_launch_in() -> None:
+    double = cloud()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(CHECK.Site, "ready", failure(CHECK.Interrupted("killed")))
+        patch.setattr(CHECK.Site, "abandon_project", quiet)
+        with pytest.raises(BaseException):  # noqa: B017
+            CHECK.prepare(site(double), None)
+    assert double.active() and double.billed
+    with pytest.raises(CHECK.CloudError, match="not fresh from --prepare"):
+        go(double)
 
 
 # CLOUD-11
@@ -664,6 +683,7 @@ def test_second_run_cannot_enter_before_the_first_creates_vms() -> None:
                 go(double, "--delete-project")
         assert double.active()
 
+    CHECK.prepare(site(double), None)
     double.hook = run_competing_canary
     go(double)
     assert double.active()

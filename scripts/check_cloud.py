@@ -51,7 +51,8 @@ from outpost.kernel.retry import persist
 ROOT = Path(__file__).resolve().parents[1]
 CORE, BUILDER, DATA = "outpost-core", "outpost-builder", "outpost-core-data"
 ACCOUNT, ROLE = "outpost-core", "outpostCore"
-USED = "Outpost canary used"  # A project's name survives deletion and restoration.
+# A project's display name survives its deletion and restoration.
+READY, USED = "Outpost canary ready", "Outpost canary used"
 LOCK_NETWORK = "outpost-canary-lock"
 TUNNEL = "roles/iap.tunnelResourceAccessor"
 ZONES = ("us-central1-a", "us-central1-b", "us-central1-f")  # Those with T2A.
@@ -345,12 +346,17 @@ class Site:
         cloud.retry(lambda: cloud(*link, scoped=False))
         apis = [f"{name}.googleapis.com" for name in SERVICES]
         cloud.retry(lambda: cloud("services", "enable", *apis))
-        # A new project refuses or forgets things at first. One good reply can be luck.
-        for _ in range(3):
-            cloud.retry(self.ready, 300)
-            cloud.pause(10)
 
-    def ready(self):
+        # A new project refuses or forgets things at first. One good reply can be luck.
+        def settled():
+            for _ in range(3):
+                self.ready(name=project)
+                cloud.pause(10)
+
+        cloud.retry(settled, 600)
+        self.rename(READY)
+
+    def ready(self, name=READY):
         """Change nothing. Refuse any project but a new, billed and empty one."""
         project = self.plan.project
         row = self._project()
@@ -361,8 +367,10 @@ class Site:
                 f"Project {project} lacks the label {self.mark}. This check only uses "
                 "a project that it created"
             )
-        if row["name"] == USED:
-            raise CloudError(f"Project {project} was used before. Prepare a new one")
+        if row["name"] != name:
+            raise CloudError(
+                f"Project {project} is not fresh from --prepare. Prepare a new one"
+            )
         state = self.cloud.read(
             "billing", "projects", "describe", project, scoped=False
         )
@@ -378,10 +386,10 @@ class Site:
             )
         return inventory
 
-    def use_up(self):
-        """Mark the project, so that it cannot be launched in again."""
+    def rename(self, name):
+        """Mark what may still happen in this project."""
         project = self.plan.project
-        self.cloud("projects", "update", project, f"--name={USED}", scoped=False)
+        self.cloud("projects", "update", project, f"--name={name}", scoped=False)
 
     def _project(self):
         rows = self.cloud.read(
@@ -1105,7 +1113,7 @@ def live(site, args, shell, packed, notify=print):
         raise
     failure = None
     try:
-        site.use_up()
+        site.rename(USED)
         notify("Creating the network and the core's identity")
         site.network()
         site.check_rules()
@@ -1230,6 +1238,10 @@ def options(argv):
         "--skip-tailnet", action="store_true", help="leave the Tailscale route unproven"
     )
     args = parser.parse_args(argv)
+    if args.billing_account and not args.prepare:
+        parser.error("--billing-account needs --prepare")
+    if args.delete_project and not (args.live or args.teardown):
+        parser.error("--delete-project needs --live or --teardown")
     args.tailnet_key = ""
     if args.live:
         if args.skip_tailnet == bool(args.tailnet_key_file):
