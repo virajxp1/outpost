@@ -23,6 +23,10 @@ API_VERSION = "2026-03-10"
 class Unreadable(RepositoryDenied):
     """GitHub gave no complete answer. Holds the path and status, never the reply."""
 
+    def __init__(self, reason: str, fix: str | None = None) -> None:
+        self.fix = fix  # Set when reading again cannot help.
+        super().__init__(reason)
+
 
 @dataclass(frozen=True)
 class OwnerView:

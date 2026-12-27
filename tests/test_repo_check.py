@@ -446,13 +446,13 @@ FAULTS: dict[str, tuple[Change, str, str]] = {
     "deployment-app": (
         replace(
             "/deployments",
-            [{"creator": account(), "performed_via_github_app": RENDER}],
+            [{"id": 1, "creator": account(), "performed_via_github_app": RENDER}],
         ),
         "A4",
         "render acts on",
     ),
     "deployment-person": (
-        replace("/deployments", [{"creator": account()}]),
+        replace("/deployments", [{"id": 1, "creator": account()}]),
         "A4",
         "@tester acts on",
     ),
@@ -538,7 +538,7 @@ def test_reads_past_the_first_page(folder: Path) -> None:
     assert "p149" in run(sample, folder)[1]
     sample.owner[f"{ROOT}/collaborators"] = people * 4
     (fault,) = refused(Sample(owner=sample.owner), folder)
-    assert "over 500 entries" in fault
+    assert "500 entries or more" in fault
 
 
 # RCHECK-9
@@ -624,8 +624,7 @@ def test_partial_workflows_refuse(folder: Path, change: Change) -> None:
     sample = Sample()
     change(sample)
     rules = [fault[:4] for fault in refused(sample, folder)]
-    # The listing of workflows on every branch stops at the same broken folder.
-    assert rules in (["[A2]"], ["[A2]", "[A4]"])
+    assert rules == ["[A2]"]
 
 
 # RCHECK-6
@@ -819,7 +818,7 @@ def test_confirmed_apps(folder: Path) -> None:
         "check_suites": [{"app": RENDER}, {"app": actions}],
     }
     sample.owner[f"{ROOT}/deployments"] = [
-        {"creator": account(), "performed_via_github_app": ours}
+        {"id": 1, "creator": account(), "performed_via_github_app": ours}
     ]
     (fault,) = refused(sample, folder)
     assert '"render" to "builds-off" or "no-secrets"' in fault
@@ -836,6 +835,163 @@ def test_apps_on_pull_requests(folder: Path) -> None:
     sample.owner[f"{root}/statuses"] = []
     (fault,) = refused(sample, folder)
     assert "render acts on" in fault
+
+
+# RCHECK-9
+def test_unreadable_answers_get_a_fix_that_works(folder: Path) -> None:
+    login = "Check your GitHub login"
+
+    def only(sample: Sample) -> str:
+        (fault,) = refused(sample, folder)
+        assert login not in fault
+        return fault
+
+    nameless = Sample()
+    nameless.owner[f"{ROOT}/deployments"] = [{"id": 12, "creator": None}]
+    assert f"--method DELETE repos/{REPO}/deployments/12" in only(nameless)
+    status = Sample()
+    status.owner[f"{ROOT}{STATUSES}"] = [{"creator": None}]
+    assert "no longer among the last ten" in only(status)
+    many = Sample()
+    many.owner[f"{ROOT}{STATUSES}"] = [{"creator": account("a[bot]", 9, "Bot")}] * 500
+    assert "no longer among the last ten" in only(many)
+    hooks = Sample()
+    hooks.owner[f"{ROOT}/hooks"] = [{"id": n, "active": True} for n in range(500)]
+    assert "until fewer than 500 remain" in only(hooks)
+    twice = Sample()
+    FAULTS["two-rulesets"][0](twice)
+    assert f"https://github.com/{REPO}/rules" in only(twice)
+    # A read that may work next time still points at the login.
+    lost = Sample()
+    del lost.owner[f"{ROOT}/hooks"]
+    assert login in refused(lost, folder)[0]
+
+
+def add_branch(sample: Sample, name: str, sha: str, files: dict[str, bytes]) -> None:
+    sample.owner[f"{ROOT}/branches"].append(
+        {"name": name, "commit": {"sha": sha}, "protected": False}
+    )
+    sample.commit(sha, files)
+
+
+WIDE = WORKFLOW.replace(b"contents: read", b"contents: write")
+
+
+# RCHECK-12
+def test_unsafe_workflow_on_another_branch(folder: Path) -> None:
+    sample = Sample()
+    add_branch(sample, "old", OTHER, {"ci.yml": WIDE})
+    add_branch(sample, "older", "d" * 40, {"ci.yml": WIDE})
+    add_branch(sample, "same", "e" * 40, {"ci.yml": WORKFLOW})
+    (fault,) = refused(sample, folder)
+    assert fault.startswith(
+        f"[A2] {FOLDER}/ci.yml line 2, job build on branches old, older: "
+        "unsafe permissions."
+    )
+    assert "Fix: Delete each named branch or correct the file there." in fault
+    assert "Set permissions to {}" in fault
+
+
+# RCHECK-12
+def test_default_and_branch_are_both_named(folder: Path) -> None:
+    sample = Sample(files={"ci.yml": WIDE})
+    add_branch(sample, "same", OTHER, {"ci.yml": WIDE})
+    add_branch(sample, "old", "d" * 40, {"ci.yml": WIDE + b"# old\n"})
+    first, second = refused(sample, folder)
+    assert " on main: " in first and " on branch old: " in second
+
+
+# RCHECK-7, RCHECK-12
+def test_accepted_file_counts_on_every_branch(folder: Path) -> None:
+    path = f"{FOLDER}/pages.yml"
+    configure(folder, accepted_workflows={path: sha256(PAGES).hexdigest()})
+
+    def sample(data: bytes) -> Sample:
+        made = Sample()
+        made.environment("github-pages", MAIN_ONLY, 0)
+        add_branch(made, "pages", OTHER, {"ci.yml": WORKFLOW, "pages.yml": data})
+        return made
+
+    assert run(sample(PAGES), folder)[0] == 0
+    (fault,) = refused(sample(PAGES + b"# new\n"), folder)
+    assert " on branch pages: " in fault and "Delete each named branch" in fault
+    # One path holds one accepted version, so do not offer to replace it.
+    assert "accepted_workflows" not in fault
+    configure(folder)
+    (fault,) = refused(sample(PAGES), folder)
+    assert "accepted_workflows" in fault
+
+
+# RCHECK-12
+def test_broken_branch_is_named(folder: Path) -> None:
+    sample = Sample()
+    add_branch(sample, "old", OTHER, {"ci.yml": WORKFLOW})
+    sample.owner[f"{ROOT}/git/trees/{OTHER}"]["tree"][0]["type"] = "blob"
+    add_branch(sample, "wide", "d" * 40, {"ci.yml": WIDE})
+    first, second = refused(sample, folder)
+    assert first.startswith("[A2] Branch old: ") and "is not a folder" in first
+    assert "delete the branch" in first and "GitHub login" not in first
+    assert " on branch wide: " in second
+
+
+# RCHECK-6
+def test_shared_files_are_read_once(folder: Path) -> None:
+    sample = Sample()
+    for number in range(9):
+        add_branch(sample, f"b{number}", str(number) * 40, {"ci.yml": WORKFLOW})
+    assert run(sample, folder)[0] == 0
+    blobs = [call for call in sample.owner_calls if "/git/blobs/" in call]
+    assert len(blobs) < 9
+
+
+# RCHECK-6
+def test_repository_with_sha256_ids(folder: Path) -> None:
+    sample = Sample()
+    blob = sample.owner.pop(f"{ROOT}/git/blobs/{blob_id(WORKFLOW)}")
+    name = sha256(b"blob %d\0" % len(WORKFLOW) + WORKFLOW).hexdigest()
+    sample.owner[f"{ROOT}/git/blobs/{name}"] = blob | {"sha": name}
+    for path, tree in sample.owner.items():
+        if "/git/trees/" in path and tree["tree"][0]["path"] == "ci.yml":
+            tree["tree"][0]["sha"] = name
+    assert run(sample, folder)[0] == 0
+    blob = sample.owner[f"{ROOT}/git/blobs/{name}"]
+    blob["content"] = ""
+    again = Sample()
+    again.owner = sample.owner
+    assert "incomplete" in refused(again, folder)[0]
+
+
+# RCHECK-7
+def test_acceptance_says_who_can_start_it(folder: Path) -> None:
+    stolen = "A stolen Outpost token could also start this job."
+    for event, shown in (
+        (b"workflow_dispatch", False),
+        (b"repository_dispatch", True),
+    ):
+        sample = Sample(files={"p.yml": PAGES.replace(b"workflow_dispatch", event)})
+        sample.environment("github-pages", MAIN_ONLY, 0)
+        (fault,) = refused(sample, folder)
+        assert (stolen in fault) == shown
+
+
+# RCHECK-7
+def test_tag_environment_advice_keeps_releases(folder: Path) -> None:
+    tags = [{"id": 1, "name": "v*", "type": "tag"}]
+    data = PAGES.replace(b"workflow_dispatch", b"release")
+    sample = Sample(files={"release.yml": data})
+    sample.environment("github-pages", tags, 1)
+    faults = refused(sample, folder)
+    advised = [f for f in faults if "nvironment" in f.split("\n")[0]]
+    assert len(advised) == 2
+    assert all("by hand from the default branch" in fault for fault in advised)
+
+
+# RCHECK-3, RCHECK-5: the live core still refuses what this check asks for.
+def test_fixes_protect_the_live_core(folder: Path) -> None:
+    sample = Sample()
+    del sample.installation["permissions"]["checks"]
+    for fault in (*refused(sample, folder), *refused(Sample(), folder, "tester/x")):
+        assert "outpost serve" in fault and "separate" in fault
 
 
 # RCHECK-8
@@ -855,8 +1011,8 @@ def test_lists_what_the_owner_must_judge(folder: Path) -> None:
     assert output.split("For you to judge:\n")[1].splitlines() == [
         "- People with access: friend, tester",
         f"- Webhook (active): https://github.com/{REPO}/settings/hooks/5",
-        "- Workflow on <redacted> that differs from main: old.yml",
-        "- Workflow on 'old\\u202e' that differs from main: old.yml",
+        "- Workflow on <redacted> that differs from main: .github/workflows/old.yml",
+        "- Workflow on 'old\\u202e' that differs from main: .github/workflows/old.yml",
     ]
 
 

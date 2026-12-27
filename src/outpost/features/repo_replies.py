@@ -2,7 +2,7 @@
 
 import binascii
 from base64 import b64decode
-from hashlib import sha1
+from hashlib import sha1, sha256
 from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, RootModel, ValidationError
@@ -119,8 +119,10 @@ class Blob(Reply):
             data = b64decode(self.content.replace("\n", ""), validate=True)
         except binascii.Error:
             data = b""
-        header = b"blob %d\0" % len(data)
-        if sha1(header + data, usedforsecurity=False).hexdigest() != sha:
+        # A repository names its objects with either hash.
+        name = sha256() if len(sha) == 64 else sha1(usedforsecurity=False)
+        name.update(b"blob %d\0" % len(data) + data)
+        if name.hexdigest() != sha:
             raise Unreadable(f"Cannot read {path} (incomplete)")
         return data
 
@@ -205,6 +207,7 @@ class Status(Reply):
 
 
 class Deployment(Status):
+    id: int
     # GitHub publishes this field as optional.
     performed_via_github_app: App | None = None
 

@@ -43,8 +43,9 @@ _CHECKED = {
     "repository_dispatch",
     "release",
 }
-# Only the owner, or a stolen token for the last two, can start these.
-_OWNER_STARTED = {"workflow_dispatch", "repository_dispatch", "release"}
+# Contents write, which the App holds, is enough to start these.
+_TOKEN_STARTED = {"repository_dispatch", "release"}
+_OWNER_STARTED = {"workflow_dispatch"} | _TOKEN_STARTED
 _ROOT = {
     "on",
     "jobs",
@@ -88,11 +89,12 @@ _FIX = {
     "trigger": "Remove the privileged or unsupported event or correct its filters.",
     "permissions": "Set permissions to {} or give only contents read access.",
     "secret": "Remove secret references and forwarding. Use only secrets.GITHUB_TOKEN, "
-    "in capitals. A job that only you start may use the secrets of an environment "
+    "in capitals. A job that you start by hand may use the secrets of an environment "
     "limited to the default branch.",
-    "environment": "Remove the job environment. Only a job in a workflow that you "
-    "start by hand or by release may name one, as literal text, and it must be "
-    "limited to the default branch.",
+    "environment": "Remove the job environment. Only a workflow_dispatch or "
+    "repository_dispatch job may name one, as literal text, and it must be limited "
+    "to the default branch. That limit stops a job started by a release, which runs "
+    "on a tag, so start such a job by hand from the default branch instead.",
     "runner": "Set runs-on to a standard hosted label such as ubuntu-latest.",
     "call": "Call a local workflow with workflow_call and remove cycles.",
     "limit": "Reduce the snapshot to 100 workflows, 2 MiB total, "
@@ -109,6 +111,8 @@ class Problem:
     fix: str
     # The owner may accept this file by name. Until then it blocks.
     acceptable: bool = False
+    # A stolen token could also start this job.
+    remote: bool = False
 
 
 @dataclass(frozen=True)
@@ -191,7 +195,8 @@ def _rules(
     environments: frozenset[str],
 ) -> Iterator[tuple[str, int, bool]]:
     owner = events <= _OWNER_STARTED
-    confirmed = owner and _confirmed(job, environments)
+    # A release runs on its tag, which such an environment refuses.
+    confirmed = owner and "release" not in events and _confirmed(job, environments)
     permissions = inherited
     if own := job.fields.get("permissions"):
         permissions = list(_permission_lines(own))
@@ -356,11 +361,20 @@ def _inspect(
                 else:
                     visit(target)
             # A full report stops the scan, not just the output.
+            remote = bool(reaching[path] & _TOKEN_STARTED)
             if room := max(0, _MAX_PROBLEMS + 1 - len(problems)):
                 rules = _rules(job, inherited, reaching[path], environments)
                 found = dict.fromkeys(chain(shared, rules, reasons))
                 problems.extend(
-                    Problem(path, label, line, rule, _FIX[rule], acceptable)
+                    Problem(
+                        path,
+                        label,
+                        line,
+                        rule,
+                        _FIX[rule],
+                        acceptable,
+                        acceptable and remote,
+                    )
                     for rule, line, acceptable in islice(found, room)
                 )
         active.remove(path)

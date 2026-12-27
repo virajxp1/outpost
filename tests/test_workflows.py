@@ -631,6 +631,7 @@ SECRET = "runs-on: ubuntu-latest\n    env: {K: '${{ secrets.K }}'}"
 LIMITED = "\n    environment: {name: github-pages, url: 'https://example.org'}"
 MANUAL = "workflow_dispatch"
 BOTH = "[workflow_dispatch, release]"
+SECRET_ASKED = {("secret", True)}
 
 
 @pytest.mark.parametrize(
@@ -659,9 +660,13 @@ BOTH = "[workflow_dispatch, release]"
         ),
         ("release", SECRET, {("secret", True)}),
         ("repository_dispatch", SECRET, {("secret", True)}),
-        ("release", SECRET + LIMITED, {("secret", True)}),
+        # A release runs on its tag, which such an environment refuses.
+        ("release", SECRET + LIMITED, {("secret", True), ("environment", False)}),
+        ("repository_dispatch", SECRET + LIMITED, {("secret", True)}),
+        ("repository_dispatch", WRITES + LIMITED, {("permissions", True)}),
         (BOTH, SECRET, {("secret", False)}),
-        (BOTH, SECRET + LIMITED, {("secret", True)}),
+        (BOTH, SECRET + LIMITED, {("secret", False), ("environment", False)}),
+        ("[workflow_dispatch, repository_dispatch]", SECRET + LIMITED, SECRET_ASKED),
         (MANUAL, "runs-on: custom", {("runner", False)}),
         (MANUAL, WRITES.replace("{pages: write, id-token: write}", "write-all"), 0),
         (MANUAL, WRITES.replace("pages: write", "pages: admin"), 0),
@@ -676,6 +681,18 @@ def test_owner_started(event: str, job: str, expected: object) -> None:
         assert ("permissions", False) in found
     else:
         assert found == expected
+
+
+@pytest.mark.parametrize(
+    ("event", "remote"),
+    [(MANUAL, False), ("release", True), ("repository_dispatch", True), (BOTH, True)],
+)
+def test_says_when_a_token_could_start_it(event: str, remote: bool) -> None:
+    (problem,) = {
+        (p.acceptable, p.remote)
+        for p in check_workflows({FILE: workflow(event, WRITES)}).problems
+    }
+    assert problem == (True, remote)
 
 
 def test_manual_job_needs_permissions() -> None:

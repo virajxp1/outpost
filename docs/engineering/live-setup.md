@@ -117,10 +117,10 @@ Run this only after both checks above pass.
    `"files": {"retention_days": 7, "total_bytes": 67108864}`. These are the
    defaults.
 
-   The [repository check](../spec/repo-check.md) also reads this file and adds
-   the optional `repo_check` setting. It expects the App to hold three more
-   read permissions, which the live core refuses for now. Use a separate App
-   and folder for it.
+   The [repository check](../spec/repo-check.md) reads a file of the same form
+   and adds the optional `repo_check` setting. It expects the App to hold three
+   more read permissions, which the live core refuses for now. Use a separate
+   App and a separate folder such as `~/outpost-check` for it.
 
    To start tasks from your phone, complete the
    [Discord setup](discord.md) and add the `discord` setting it prints.

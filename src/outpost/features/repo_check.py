@@ -94,6 +94,16 @@ _READ_FIX = (
 )
 
 
+_RECENT_FIX = (
+    "Open the commit on GitHub to see what set it. The check stops reading it once "
+    "it is no longer among the last ten commits or updated pull requests."
+)
+_SEPARATE = (
+    " If outpost serve uses this folder, make a separate App and folder for this "
+    "check instead, because serve would stop working."
+)
+
+
 def _shown(text: str) -> str:
     """Names on GitHub are untrusted. Keep them on one readable line."""
     return text if text.isprintable() and len(text) <= 250 else ascii(text)[:250]
@@ -105,7 +115,7 @@ def _guarded(rule: str, faults: Iterable[Fault], fix: str = _READ_FIX) -> list[F
     try:
         found.extend(faults)
     except Unreadable as error:
-        found.append(Fault(rule, _shown(str(error)), fix))
+        found.append(Fault(rule, _shown(str(error)), error.fix or fix))
     return found
 
 
@@ -155,17 +165,16 @@ def _identity(
 # --- A1 -----------------------------------------------------------------------
 
 
+def _kinds(name: str) -> list[str]:
+    kinds = ["creation", "update", "deletion"]
+    return [*kinds, "non_fast_forward"] if name == BRANCHES else kinds
+
+
 def ruleset(name: str) -> dict[str, object]:
     """The exact ruleset the owner creates."""
-    kinds: list[dict[str, object]] = [
-        {"type": "creation"},
-        {"type": "update", "parameters": {"update_allows_fetch_and_merge": False}},
-        {"type": "deletion"},
-    ]
-    exclude: list[str] = []
-    if name == BRANCHES:
-        kinds.append({"type": "non_fast_forward"})
-        exclude.append("refs/heads/outpost/*")
+    off = {"parameters": {"update_allows_fetch_and_merge": False}}
+    kinds = [{"type": k} | (off if k == "update" else {}) for k in _kinds(name)]
+    exclude = ["refs/heads/outpost/*"] if name == BRANCHES else []
     admin = {
         "actor_type": "RepositoryRole",
         "actor_id": _ADMIN_ROLE,
@@ -212,10 +221,7 @@ def _ruleset_wrongs(rule: gh.Ruleset, name: str) -> Iterator[str]:
     if rule.conditions != wanted["conditions"]:
         yield "It covers other names than it should"
     found = {item.type for item in rule.rules}
-    required = {"creation", "update", "deletion"}
-    if name == BRANCHES:
-        required.add("non_fast_forward")
-    for missing in sorted(required - found):
+    for missing in sorted(set(_kinds(name)) - found):
         yield f"It lacks the {missing} rule"
     for item in rule.rules:
         # GitHub publishes the parameters as optional, but this one as required
@@ -233,7 +239,10 @@ def _named[V: (OwnerView, AppView)](
     rows = _rows(view, path, gh.RulesetRow, "includes_parents=true")
     numbers = [row.id for row in rows if row.name == name]
     if len(numbers) > 1:
-        raise Unreadable(f"Two rulesets are named {name}. Delete one")
+        raise Unreadable(
+            f"Two rulesets are named {name}",
+            f"Delete one at https://github.com/{repository}/rules.",
+        )
     if not numbers:
         return None
     rule = _read(view, f"{path}/{numbers[0]}", gh.Ruleset)
@@ -353,7 +362,7 @@ def _installation(source: AppSource, account: int) -> Iterator[Fault]:
             f"The App has other permissions than agreed ({'; '.join(detail)})",
             "In the App's settings allow Contents and Pull requests read and write, "
             "Metadata, Checks, Commit statuses and Deployments read-only and "
-            "nothing else. Then accept the change on the installation.",
+            "nothing else. Then accept the change on the installation." + _SEPARATE,
         )
 
 
@@ -383,32 +392,28 @@ def _workflow_faults(
     files: Mapping[str, bytes],
     environments: frozenset[str],
     accepted: Mapping[str, str],
+    offered: Callable[[str], bool] = lambda path: True,
 ) -> Iterator[Fault]:
+    """`offered` says for which files the owner may accept this version."""
     asked: set[str] = set()
     for problem in check_workflows(files, environments).problems:
-        if not problem.acceptable:
-            yield Fault("A2", _place(label, problem), problem.fix)
-            continue
-        digest = _digest(files[problem.file])
-        if accepted.get(problem.file) == digest:
-            continue
-        known = problem.file in accepted
-        entry = (
-            ""
-            if problem.file in asked
-            else (
-                f" Or read the file and accept it: in live.json set "
-                f"repo_check.accepted_workflows {json.dumps(problem.file)} to "
-                f'"{digest}".'
-            )
-        )
-        asked.add(problem.file)
-        yield Fault(
-            "A2",
-            _place(label, problem)
-            + (" The file changed since you accepted it." if known else ""),
-            problem.fix + entry,
-        )
+        what, fix = _place(label, problem), problem.fix
+        if problem.acceptable:
+            digest = _digest(files[problem.file])
+            if accepted.get(problem.file) == digest:
+                continue
+            if problem.file in accepted:
+                what += " The file changed since you accepted it."
+            if problem.remote:
+                fix += " A stolen Outpost token could also start this job."
+            if problem.file not in asked and offered(problem.file):
+                asked.add(problem.file)
+                fix += (
+                    " Or read the file and accept it: in live.json set "
+                    f"repo_check.accepted_workflows {json.dumps(problem.file)} to "
+                    f'"{digest}".'
+                )
+        yield Fault("A2", what, fix)
 
 
 def _place(label: str, problem: Problem) -> str:
@@ -471,7 +476,10 @@ def _workflow_entries(owner: OwnerView, repository: str, commit: str) -> gh.Entr
         if not found:
             return []
         if len(found) > 1 or found[0].type != "tree":
-            raise Unreadable(f"Cannot read {path} ({name} is not a folder)")
+            raise Unreadable(
+                f"Cannot read {path} ({name} is not a folder)",
+                f"Make {name} a normal folder or remove it.",
+            )
         sha = found[0].sha
     return entries
 
@@ -480,12 +488,18 @@ def read_revision(owner: OwnerView, repository: str, commit: str) -> Revision:
     entries = _workflow_entries(owner, repository, commit)
     sizes = [item.size or 0 for item in entries]
     if len(entries) > 100 or sum(sizes) > 2 * 1024 * 1024:
-        raise Unreadable("The workflow folder is over 100 files or 2 MiB")
+        raise Unreadable(
+            "The workflow folder is over 100 files or 2 MiB",
+            "Remove files from .github/workflows until it is within both limits.",
+        )
     files: dict[str, bytes] = {}
     for item in entries:
         path = f".github/workflows/{item.path}"
         if item.type != "blob" or item.mode not in ("100644", "100755"):
-            raise Unreadable(f"{_shown(path)} is not a regular file. Remove it")
+            raise Unreadable(
+                f"{_shown(path)} is not a regular file",
+                "Replace it with a regular file or remove it.",
+            )
         blob = f"repos/{repository}/git/blobs/{item.sha}"
         files[path] = owner_read(owner, blob, gh.Blob).data(item.sha, blob)
     return Revision(files)
@@ -512,7 +526,9 @@ def _limited_environments(
                 "other branches",
                 "Under Deployment branches and tags choose Selected branches and "
                 f"tags and allow only the branch {_shown(branch)}, at "
-                f"https://github.com/{repository}/settings/environments.",
+                f"https://github.com/{repository}/settings/environments. That limit "
+                "stops jobs that run on a release or tag. Start those by hand from "
+                "the default branch instead.",
             )
 
 
@@ -530,15 +546,85 @@ def _repository_secrets(owner: OwnerView, repository: str) -> Iterator[Fault]:
             )
 
 
+def _all_revisions(
+    owner: OwnerView, repository: str, tips: Mapping[str, str]
+) -> dict[str, Revision | Unreadable]:
+    """Read the workflows on every branch. One bad branch must not hide others."""
+
+    def read(commit: str) -> Revision | Unreadable:
+        try:
+            return read_revision(owner, repository, commit)
+        except Unreadable as error:
+            return error
+
+    commits = sorted(set(tips.values()))
+    found = dict(zip(commits, _parallel(read, commits), strict=True))
+    return {name: found[tips[name]] for name in sorted(tips)}
+
+
 def _ci(
-    owner: OwnerView, repository: str, branch: str, commit: str, accepted: Approvals
+    owner: OwnerView,
+    repository: str,
+    branch: str,
+    revisions: Mapping[str, Revision | Unreadable],
+    accepted: Mapping[str, str],
 ) -> Iterator[Fault]:
     limited: set[str] = set()
     yield from _guarded("A2", _limited_environments(owner, repository, branch, limited))
-    revision = read_revision(owner, repository, commit)
-    yield from _revisions(
-        {_shown(branch): revision}, frozenset(limited), accepted.accepted_workflows
+    environments = frozenset(limited)
+    default = revisions[branch]
+    if isinstance(default, Unreadable):
+        yield Fault("A2", _shown(str(default)), default.fix or _READ_FIX)
+    else:
+        yield from _workflow_faults(
+            _shown(branch), default.files, environments, accepted
+        )
+    yield from _other_branches(revisions, branch, environments, accepted)
+
+
+def _other_branches(
+    revisions: Mapping[str, Revision | Unreadable],
+    branch: str,
+    environments: frozenset[str],
+    accepted: Mapping[str, str],
+) -> Iterator[Fault]:
+    """A stolen token could start these by pointing an outpost/ branch at them."""
+    default = revisions[branch]
+    known: Mapping[str, bytes] = (
+        {} if isinstance(default, Unreadable) else default.files
     )
+    groups: list[tuple[Mapping[str, bytes], list[str]]] = []
+    for name, revision in revisions.items():
+        if name == branch:
+            continue
+        if isinstance(revision, Unreadable):
+            yield Fault(
+                "A2",
+                f"Branch {_shown(name)}: {_shown(str(revision))}",
+                f"{revision.fix or _READ_FIX} Or delete the branch.",
+            )
+        elif isinstance(default, Unreadable) or revision.files != known:
+            for files, names in groups:
+                if files == revision.files:
+                    names.append(_shown(name))
+                    break
+            else:
+                groups.append((revision.files, [_shown(name)]))
+    for files, names in groups:
+        label = f"branch{'es' if len(names) > 1 else ''} {', '.join(names)}"
+        # The settings hold one accepted version of a file. Keep the default's.
+        for fault in _workflow_faults(
+            label,
+            files,
+            environments,
+            accepted,
+            lambda path: path not in known and path not in accepted,
+        ):
+            yield Fault(
+                fault.rule,
+                fault.what,
+                "Delete each named branch or correct the file there. " + fault.fix,
+            )
 
 
 # --- A4 -----------------------------------------------------------------------
@@ -559,17 +645,17 @@ def _seen_on(owner: OwnerView, repository: str, commit: str) -> set[str]:
     seen: set[str] = set()
     for suite in _counted(owner, f"{root}/check-suites", gh.CheckSuites):
         if suite.app is None:
-            raise Unreadable(f"A check on commit {commit} names no app")
+            raise Unreadable(f"A check on commit {commit} names no app", _RECENT_FIX)
         seen.add(suite.app.slug)
     for status in _rows(owner, f"{root}/statuses", gh.Status):
-        seen.add(_actor(status.creator, f"A status on commit {commit}"))
+        seen.add(_actor(status.creator, f"A status on commit {commit}", _RECENT_FIX))
     return seen
 
 
-def _actor(creator: gh.Account | None, what: str) -> str:
+def _actor(creator: gh.Account | None, what: str, fix: str) -> str:
     """Name an app by its slug and a person by @login, which no slug can match."""
     if creator is None:
-        raise Unreadable(f"{what} names no creator")
+        raise Unreadable(f"{what} names no creator", fix)
     if creator.type == "Bot":
         return creator.login.removesuffix("[bot]")
     return f"@{creator.login}"
@@ -593,7 +679,12 @@ def _apps(
         app = item.performed_via_github_app
         if app is not None and app.id == app_id:
             continue
-        seen.add(app.slug if app else _actor(item.creator, "A deployment"))
+        remove = (
+            "Mark this deployment inactive, then delete it with gh api --method "
+            f"DELETE {root}/deployments/{item.id}"
+        )
+        what = f"Deployment {item.id}"
+        seen.add(app.slug if app else _actor(item.creator, what, remove))
     for name in sorted(seen - {_ACTIONS} - approvals.confirmed_apps.keys()):
         yield Fault(
             "A4",
@@ -604,17 +695,12 @@ def _apps(
         )
 
 
-def _listed(
-    owner: OwnerView,
-    repository: str,
-    branches: list[gh.Branch],
-    default: str,
-) -> Iterator[str]:
+def _listed(owner: OwnerView, repository: str) -> Iterator[str]:
     """List what only the owner can judge."""
     root = f"repos/{repository}"
     people = _rows(owner, f"{root}/collaborators", gh.Account)
     names = sorted(_shown(item.login) for item in people)
-    yield (f"People with access: {', '.join(names)}")
+    yield f"People with access: {', '.join(names)}"
     for hook in sorted(_rows(owner, f"{root}/hooks", gh.Hook), key=lambda h: h.id):
         # Its address can hold a secret, so link to the settings page instead.
         state = "active" if hook.active else "inactive"
@@ -622,18 +708,22 @@ def _listed(
             f"Webhook ({state}): https://github.com/{repository}/settings/hooks/"
             f"{hook.id}"
         )
-    tips = {item.name: item.commit.sha for item in branches}
-    commits = sorted(set(tips.values()))
-    listing = partial(_workflow_entries, owner, repository)
-    found = dict(zip(commits, _parallel(listing, commits), strict=True))
-    known = {(item.path, item.sha) for item in found[tips[default]]}
-    for name, sha in sorted(tips.items()):
-        for item in found[sha]:
-            if (item.path, item.sha) not in known:
-                yield (
-                    f"Workflow on {_shown(name)} that differs from "
-                    f"{_shown(default)}: {_shown(item.path)}"
-                )
+
+
+def _differing(
+    revisions: Mapping[str, Revision | Unreadable], branch: str
+) -> Iterator[str]:
+    default = revisions[branch]
+    if isinstance(default, Unreadable):
+        return
+    for name, revision in revisions.items():
+        if isinstance(revision, Revision):
+            for path, data in sorted(revision.files.items()):
+                if default.files.get(path) != data:
+                    yield (
+                        f"Workflow on {_shown(name)} that differs from "
+                        f"{_shown(branch)}: {_shown(path)}"
+                    )
 
 
 # --- Reads --------------------------------------------------------------------
@@ -651,6 +741,20 @@ def app_read[M: BaseModel](view: AppView, path: str, model: type[M]) -> M:
     return _read(view, path, model)
 
 
+def _remembering(owner: OwnerView) -> OwnerView:
+    """Read each Git object once. Its ID fixes its content."""
+    objects: dict[str, object] = {}
+
+    def get(path: str) -> object:
+        if "/git/" not in path:
+            return owner.get(path)
+        if path not in objects:
+            objects[path] = owner.get(path)
+        return objects[path]
+
+    return OwnerView(get)
+
+
 _PAGE = 100
 _MAX_PAGES = 5
 
@@ -659,7 +763,13 @@ def _pages(view: OwnerView | AppView, path: str, query: str = "") -> Iterator[ob
     for page in range(1, _MAX_PAGES + 1):
         extra = f"&{query}" if query else ""
         yield view.get(f"{path}?per_page={_PAGE}&page={page}{extra}")
-    raise Unreadable(f"Cannot read {path} (over {_PAGE * _MAX_PAGES} entries)")
+    limit = _PAGE * _MAX_PAGES
+    raise Unreadable(
+        f"Cannot read {path} ({limit} entries or more)",
+        _RECENT_FIX
+        if "/commits/" in path
+        else f"Delete those you no longer need until fewer than {limit} remain.",
+    )
 
 
 def _rows[M: BaseModel](
@@ -719,19 +829,21 @@ def check_repository(
             Fault(
                 "A0",
                 "The core's settings do not list this repository",
-                f'Set "repository" to "{repository}" in live.json.',
+                f'Set "repository" to "{repository}" in live.json.' + _SEPARATE,
             )
         )
     root = f"repos/{repository}"
     try:
         repo = owner_read(owner, root, gh.Repository)
         branches = _rows(owner, f"{root}/branches", gh.Branch)
-        tip = {item.name: item.commit.sha for item in branches}.get(repo.default_branch)
+        tips = {item.name: item.commit.sha for item in branches}
+        tip = tips.get(repo.default_branch)
         if tip is None:
             raise Unreadable("GitHub does not list the default branch")
     except Unreadable as error:
         unchecked = Fault("A1, A2, A4", "Not checked", "Fix A0 first.")
-        return refused(Fault("A0", _shown(str(error)), _READ_FIX), unchecked)
+        fix = error.fix or _READ_FIX
+        return refused(Fault("A0", _shown(str(error)), fix), unchecked)
     known = approvals or Approvals(repository_id=repo.id)
     notes: list[str] = []
     branch = repo.default_branch
@@ -754,13 +866,17 @@ def check_repository(
     faults += _guarded("A1", _app_side(source, repository, repo.id, seen), app_fix)
     faults += _guarded("A1", _bypass_actors(owner, repository, source.app_id, seen))
     faults += _guarded("A2", _repository_secrets(owner, repository))
-    faults += _guarded("A2", _ci(owner, repository, branch, tip, known))
+    revisions = _all_revisions(_remembering(owner), repository, tips)
+    faults += _guarded(
+        "A2", _ci(owner, repository, branch, revisions, known.accepted_workflows)
+    )
     faults += _guarded("A4", _runners(owner, repository))
     faults += _guarded("A4", _apps(owner, repository, source.app_id, known))
     try:
-        notes.extend(_listed(owner, repository, branches, branch))
+        notes.extend(_listed(owner, repository))
     except Unreadable as error:
-        faults.append(Fault("A4", _shown(str(error)), _READ_FIX))
+        faults.append(Fault("A4", _shown(str(error)), error.fix or _READ_FIX))
+    notes.extend(_differing(revisions, branch))
     return Result(repository, branch, tip, tuple(faults), tuple(notes))
 
 

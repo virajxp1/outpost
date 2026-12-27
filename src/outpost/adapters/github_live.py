@@ -153,7 +153,7 @@ def installed_scope(
     installation_id: int, app_id: int, key: Path, repository: str
 ) -> dict[str, Any]:
     """GATE-2: read the actual installation and require the minimum grants."""
-    raw = request(_jwt(app_id, key), f"/app/installations/{installation_id}")
+    raw = read_installation(installation_id, app_id, key)
     if not isinstance(raw, dict):
         raise InstallationStop("GATE-2: malformed installation reply")
     info = cast(dict[str, Any], raw)
