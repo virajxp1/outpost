@@ -629,6 +629,8 @@ def test_quoted_null_is_a_name() -> None:
 WRITES = "runs-on: ubuntu-latest\n    permissions: {pages: write, id-token: write}"
 SECRET = "runs-on: ubuntu-latest\n    env: {K: '${{ secrets.K }}'}"
 LIMITED = "\n    environment: {name: github-pages, url: 'https://example.org'}"
+PYPI = "\n    environment: pypi"
+SAFE = "runs-on: ubuntu-latest"
 MANUAL = "workflow_dispatch"
 BOTH = "[workflow_dispatch, release]"
 SECRET_ASKED = {("secret", True)}
@@ -660,12 +662,15 @@ SECRET_ASKED = {("secret", True)}
         ),
         ("release", SECRET, {("secret", True)}),
         ("repository_dispatch", SECRET, {("secret", True)}),
-        # A release runs on its tag, which such an environment refuses.
-        ("release", SECRET + LIMITED, {("secret", True), ("environment", False)}),
+        ("release", SECRET + LIMITED, {("secret", True)}),
+        ("release", WRITES + PYPI, {("permissions", True), ("environment", True)}),
+        ("release", SAFE + "\n    environment: '${{ x }}'", {("environment", False)}),
+        ("release", SAFE + "\n    environment: {url: x}", {("environment", False)}),
+        (BOTH, SAFE + PYPI, {("environment", False)}),
         ("repository_dispatch", SECRET + LIMITED, {("secret", True)}),
         ("repository_dispatch", WRITES + LIMITED, {("permissions", True)}),
         (BOTH, SECRET, {("secret", False)}),
-        (BOTH, SECRET + LIMITED, {("secret", False), ("environment", False)}),
+        (BOTH, SECRET + LIMITED, {("secret", True)}),
         ("[workflow_dispatch, repository_dispatch]", SECRET + LIMITED, SECRET_ASKED),
         (MANUAL, "runs-on: custom", {("runner", False)}),
         (MANUAL, WRITES.replace("{pages: write, id-token: write}", "write-all"), 0),

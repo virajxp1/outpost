@@ -283,6 +283,8 @@ class Sample:
             _published(SCHEMAS[template(url.path)], reply, path)
         # Return one page, as GitHub does.
         query = parse_qs(url.query)
+        if path.endswith("/pulls"):
+            assert query["state"] == ["all"], "GitHub lists only open pull requests"
         size, page = (int(query.get(k, [d])[0]) for k, d in PAGING)
         cut = slice((page - 1) * size, page * size)
         if isinstance(reply, list):

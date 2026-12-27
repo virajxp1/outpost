@@ -91,10 +91,10 @@ _FIX = {
     "secret": "Remove secret references and forwarding. Use only secrets.GITHUB_TOKEN, "
     "in capitals. A job that you start by hand may use the secrets of an environment "
     "limited to the default branch.",
-    "environment": "Remove the job environment. Only a workflow_dispatch or "
-    "repository_dispatch job may name one, as literal text, and it must be limited "
-    "to the default branch. That limit stops a job started by a release, which runs "
-    "on a tag, so start such a job by hand from the default branch instead.",
+    "environment": "Remove the job environment. A workflow_dispatch or "
+    "repository_dispatch job may name one, as literal text, that is limited to the "
+    "default branch. A job that only a release can start may name any, as literal "
+    "text, once you accept the file.",
     "runner": "Set runs-on to a standard hosted label such as ubuntu-latest.",
     "call": "Call a local workflow with workflow_call and remove cycles.",
     "limit": "Reduce the snapshot to 100 workflows, 2 MiB total, "
@@ -183,10 +183,18 @@ def _permission_lines(node: Node) -> Iterator[tuple[int, bool]]:
             yield value.line, value.text in ("read", "write", "none")
 
 
-def _confirmed(job: Node, environments: frozenset[str]) -> bool:
+def _environment(job: Node) -> str | None:
     setting = job.fields.get("environment", Node(0))
-    name = setting.fields.get("name", setting).text
-    return name is not None and name.casefold() in environments
+    return setting.fields.get("name", setting).text
+
+
+def _confirmed(job: Node, environments: frozenset[str]) -> bool:
+    return (_environment(job) or "").casefold() in environments
+
+
+def _literal(job: Node) -> bool:
+    name = _environment(job)
+    return bool(name) and "${{" not in name
 
 
 def _rules(
@@ -196,8 +204,7 @@ def _rules(
     environments: frozenset[str],
 ) -> Iterator[tuple[str, int, bool]]:
     owner = events <= _OWNER_STARTED
-    # A release runs on its tag, which such an environment refuses.
-    confirmed = owner and "release" not in events and _confirmed(job, environments)
+    confirmed = owner and _confirmed(job, environments)
     permissions = inherited
     if own := job.fields.get("permissions"):
         permissions = list(_permission_lines(own))
@@ -210,7 +217,9 @@ def _rules(
         for line in _secret_lines(job):
             yield "secret", line, acceptable
     if "environment" in job.fields and not confirmed:
-        yield "environment", job.fields["environment"].line, False
+        # A release runs on its tag, so its environment cannot have that limit.
+        acceptable = events == {"release"} and _literal(job)
+        yield "environment", job.fields["environment"].line, acceptable
     for rule, line in _shape(job):
         yield rule, line, False
 

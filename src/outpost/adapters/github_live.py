@@ -30,6 +30,7 @@ from outpost.adapters.openssl import OpenSslError, run_openssl
 from outpost.kernel.validation import TASK_REF
 from outpost.private import private_regular
 
+API_VERSION = "2026-03-10"
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
 _LIMITS = "GATE-2: expected one reviewed branch and exact write grants"
 _SUCCESS = {"GET": 200, "POST": 201, "PUT": 201, "PATCH": 200, "DELETE": 204}
@@ -37,6 +38,10 @@ _REPLY_BYTES = 2 << 20
 # GitHub can take a few seconds to list a change.
 _DELAYS = (0, 1, 2, 4, 8, 8)
 _EMPTY_LISTINGS = 3
+
+
+class Rejected(OSError):
+    """GitHub answered 422 to a write, so this request changed nothing."""
 
 
 def refuse_outpost(repository: str) -> None:
@@ -91,7 +96,7 @@ def request(
                 "User-Agent": "outpost",
                 "Accept": "application/vnd.github+json",
                 "Content-Type": "application/json",
-                "X-GitHub-Api-Version": "2026-03-10",
+                "X-GitHub-Api-Version": API_VERSION,
                 "Authorization": "Bearer " + auth.get_secret_value(),
             },
         )
@@ -116,7 +121,9 @@ def request(
                     b"too many requests",
                 )
             )
-        if status >= 500 or status == 429 or repeated or limited:
+        if repeated:
+            raise Rejected(f"GitHub answered HTTP {status} to {method}")
+        if status >= 500 or status == 429 or limited:
             raise OSError(f"GitHub answered HTTP {status} to {method}")
         if status != _SUCCESS[method]:
             raise InstallationStop(f"GitHub answered HTTP {status} to {method}")
@@ -265,6 +272,8 @@ def _minted(
     path = f"/app/installations/{installation_id}/access_tokens"
     try:
         issued = request(_jwt(app_id, key), path, "POST", body)
+    except Rejected:
+        raise  # GitHub issued no token, so none was lost.
     except (OSError, KeyboardInterrupt):
         logging.getLogger(__name__).error(
             "GitHub token reply was lost. Uninstall the App or wait one hour"

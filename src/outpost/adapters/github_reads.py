@@ -14,10 +14,15 @@ from pathlib import Path
 from typing import cast
 
 from outpost.adapters.github import InstallationStop, RepositoryDenied
-from outpost.adapters.github_live import metadata_token, read_installation, request
+from outpost.adapters.github_live import (
+    API_VERSION,
+    Rejected,
+    metadata_token,
+    read_installation,
+    request,
+)
 
 _STATUS = re.compile(r"\(HTTP (\d+)\)\s*$")
-API_VERSION = "2026-03-10"
 
 
 class Unreadable(RepositoryDenied):
@@ -70,6 +75,12 @@ def _readable(what: str) -> Generator[None]:
         yield
     except Unreadable:
         raise
+    except Rejected:  # Only a token for a repository out of reach gives this.
+        raise Unreadable(
+            "The App is not installed on this repository (HTTP 422)",
+            "Add it under Only select repositories at "
+            "https://github.com/settings/installations.",
+        ) from None
     except InstallationStop as error:
         reason = error.reason  # Without its advice to uninstall the App.
     except OSError as error:

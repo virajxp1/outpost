@@ -236,7 +236,7 @@ def _named[V: (OwnerView, AppView)](
 ) -> gh.Ruleset | None:
     """Read one ruleset in full. The listing leaves out its rules."""
     path = f"repos/{repository}/rulesets"
-    rows = _rows(view, path, gh.RulesetRow, "includes_parents=true")
+    rows = _rows(view, path, gh.RulesetRow)
     numbers = [row.id for row in rows if row.name == name]
     if len(numbers) > 1:
         raise Unreadable(
@@ -398,16 +398,18 @@ def _workflow_faults(
     starts: frozenset[str] | None = None,
     remedy: Callable[[Problem], str] = lambda problem: problem.fix,
 ) -> Iterator[Fault]:
+    at_tag = starts is not None
     asked: set[str] = set()
     for problem in check_workflows(files, environments, starts).problems:
         what, fix = _place(label, problem), remedy(problem)
-        if problem.acceptable:
+        # Nobody can correct a file at a tag, so its exact bytes may be accepted.
+        if problem.acceptable or (at_tag and problem.file in files):
             digest = _digest(files[problem.file])
             if digest in accepted.get(problem.file, ()):
                 continue
             if problem.file in accepted:
                 what += " The file changed since you accepted it."
-            if problem.remote:
+            if problem.remote or (at_tag and problem.job):
                 fix += " A stolen Outpost token could also start this job."
             if problem.file not in asked:
                 asked.add(problem.file)
@@ -587,7 +589,10 @@ def _ci(
         yield Fault("A2", _shown(str(default)), default.fix or _READ_FIX)
     else:
         known = default.files
-        yield from _workflow_faults(_shown(branch), known, environments, accepted)
+        found = [*_workflow_faults(_shown(branch), known, environments, accepted)]
+        yield from found
+        if found:
+            known = None  # Name every other place that holds the same files.
     # A stolen token could start these by pointing an outpost/ branch at them.
     others = {name: found for name, found in branches.items() if name != branch}
     yield from _elsewhere("branch", others, known, environments, accepted)
@@ -602,7 +607,10 @@ def _elsewhere(
     environments: frozenset[str],
     accepted: Accepted,
 ) -> Iterator[Fault]:
-    """Check other branches or tags, once for all that hold the same files."""
+    """Check other branches or tags, once for all that hold the same files.
+
+    `known` holds files that need no second check.
+    """
     groups: list[tuple[Mapping[str, bytes], list[str]]] = []
     for name, revision in revisions.items():
         if isinstance(revision, Unreadable):
@@ -611,13 +619,18 @@ def _elsewhere(
                 f"{kind.capitalize()} {_shown(name)}: {_shown(str(revision))}",
                 f"{revision.fix or _READ_FIX} Or delete the {kind}.",
             )
-        elif revision.files != known:
-            for files, names in groups:
-                if files == revision.files:
-                    names.append(_shown(name))
-                    break
-            else:
-                groups.append((revision.files, [_shown(name)]))
+            continue
+        if revision.files == known:
+            continue
+        held = revision.files
+        if kind == "tag":  # GitHub ignores other files, and nobody can remove them.
+            held = {p: d for p, d in held.items() if p.endswith((".yml", ".yaml"))}
+        for files, names in groups:
+            if files == held:
+                names.append(_shown(name))
+                break
+        else:
+            groups.append((held, [_shown(name)]))
 
     def remedy(problem: Problem) -> str:
         if kind == "tag":
@@ -765,10 +778,9 @@ _PAGE = 100
 _MAX_PAGES = 5
 
 
-def _pages(view: OwnerView | AppView, path: str, query: str = "") -> Iterator[object]:
+def _pages(view: OwnerView | AppView, path: str) -> Iterator[object]:
     for page in range(1, _MAX_PAGES + 1):
-        extra = f"&{query}" if query else ""
-        yield view.get(f"{path}?per_page={_PAGE}&page={page}{extra}")
+        yield view.get(f"{path}?per_page={_PAGE}&page={page}")
     limit = _PAGE * _MAX_PAGES
     raise Unreadable(
         f"Cannot read {path} ({limit} entries or more)",
@@ -779,11 +791,11 @@ def _pages(view: OwnerView | AppView, path: str, query: str = "") -> Iterator[ob
 
 
 def _rows[M: BaseModel](
-    view: OwnerView | AppView, path: str, model: type[M], query: str = ""
+    view: OwnerView | AppView, path: str, model: type[M]
 ) -> list[M]:
     """Read a plain list to its end."""
     rows: list[M] = []
-    for reply in _pages(view, path, query):
+    for reply in _pages(view, path):
         found = gh.parse_rows(model, reply, path)
         rows += found
         if len(found) < _PAGE:
@@ -801,7 +813,7 @@ def _counted[M: BaseModel](
         rows += page.rows
         if len(rows) == page.total_count:
             break
-        if len(page.rows) != _PAGE or len(rows) > page.total_count:
+        if len(page.rows) != _PAGE:
             raise Unreadable(f"Cannot read {path} (incomplete list)")
     return rows
 

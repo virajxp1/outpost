@@ -27,6 +27,7 @@ from support_repo import (
 )
 from typer.testing import CliRunner
 
+from outpost.adapters.github_live import Rejected
 from outpost.features import repo_check
 from outpost.features.repo_check import Revision, check_change, ruleset
 from outpost.surfaces.cli import app
@@ -901,8 +902,9 @@ def test_default_and_branch_are_both_named(folder: Path) -> None:
     sample = Sample(files={"ci.yml": WIDE})
     add_branch(sample, "same", OTHER, {"ci.yml": WIDE})
     add_branch(sample, "old", "d" * 40, {"ci.yml": WIDE + b"# old\n"})
-    first, second = refused(sample, folder)
-    assert " on main: " in first and " on branch old: " in second
+    first, *others = refused(sample, folder)
+    assert " on main: " in first and len(others) == 2
+    assert " on branch old: " in others[0] and " on branch same: " in others[1]
 
 
 # RCHECK-7, RCHECK-12
@@ -985,9 +987,8 @@ def test_tag_environment_advice_keeps_releases(folder: Path) -> None:
     sample = Sample(files={"release.yml": data})
     sample.environment("github-pages", tags, 1)
     faults = refused(sample, folder)
-    advised = [f for f in faults if "nvironment" in f.split("\n")[0]]
-    assert len(advised) == 2
-    assert all("by hand from the default branch" in fault for fault in advised)
+    (advised,) = [f for f in faults if "Environment github-pages" in f]
+    assert "by hand from the default branch" in advised
 
 
 # RCHECK-3, RCHECK-5: the live core still refuses what this check asks for.
@@ -1190,11 +1191,83 @@ def test_release_workflow_only_at_a_tag(folder: Path) -> None:
     assert run(sample(), folder)[0] == 0
 
 
-# RCHECK-13: the tag ruleset stops the App from starting anything else there.
+# RCHECK-13: the Limits section says what this leaves open.
 def test_only_releases_count_at_a_tag(folder: Path) -> None:
     sample = Sample()
-    add_tag(sample, "v1", OTHER, {"ci.yml": WIDE, "pages.yml": PAGES})
+    files = {"ci.yml": WIDE, "pages.yml": PAGES, "README.md": b"Hello"}
+    add_tag(sample, "v1", OTHER, files)
     assert run(sample, folder)[0] == 0
+
+
+# RCHECK-13: nobody can correct a file at a tag, so its exact bytes may be accepted.
+@pytest.mark.parametrize(
+    "data",
+    [
+        RELEASE.replace(b"ubuntu-latest", b"ubuntu-18.04"),
+        RELEASE.replace(b"permissions", b"# permissions"),
+        RELEASE + b"    environment: pypi\n",
+        b"on: &x push\n",
+        b"on: release\n",
+    ],
+)
+def test_any_file_at_a_tag_can_be_accepted(folder: Path, data: bytes) -> None:
+    def sample(where: Callable[..., None]) -> Sample:
+        made = Sample()
+        where(made, "v1", OTHER, {"r.yml": data})
+        return made
+
+    assert "Or read the file and accept it" in refused(sample(add_tag), folder)[0]
+    path = f"{FOLDER}/r.yml"
+    configure(folder, accepted_workflows={path: [sha256(data).hexdigest()]})
+    assert run(sample(add_tag), folder)[0] == 0
+    # On a branch the same acceptance covers only what the owner may accept there.
+    if b"pypi" not in data:
+        assert refused(sample(add_branch), folder)
+
+
+# RCHECK-13: past the limit nobody knows what else the file holds.
+def test_too_much_at_a_tag_cannot_be_accepted(folder: Path) -> None:
+    job = "  j%d: {runs-on: custom, environment: '${{ x }}'}\n"
+    data = ("on: release\njobs:\n" + "".join(job % n for n in range(400))).encode()
+    digest = sha256(data).hexdigest()
+    configure(folder, accepted_workflows={f"{FOLDER}/r.yml": [digest]})
+    sample = Sample()
+    add_tag(sample, "v1", OTHER, {"r.yml": data})
+    (fault,) = refused(sample, folder)
+    assert "unsafe limit" in fault and "accept it" not in fault
+    assert "Delete each named tag" in fault
+
+
+# RCHECK-13: a second run must not reveal a fault that the first one knew.
+def test_same_unsafe_file_is_named_everywhere(folder: Path) -> None:
+    sample = Sample(files={"release.yml": RELEASE})
+    add_tag(sample, "v1", OTHER, {"release.yml": RELEASE})
+    add_branch(sample, "next", "d" * 40, {"release.yml": RELEASE})
+    first, second, third = refused(sample, folder)
+    assert " on main: " in first and " on branch next: " in second
+    assert " on tag v1: " in third
+
+
+# RCHECK-7
+def test_one_file_is_offered_once(folder: Path) -> None:
+    data = RELEASE + RELEASE.split(b"jobs:\n")[1].replace(b"deploy", b"again")
+    faults = refused(Sample(files={"r.yml": data}), folder)
+    assert len(faults) == 2
+    assert sum("accepted_workflows" in fault for fault in faults) == 1
+
+
+# RCHECK-5
+def test_app_not_installed_on_the_repository(
+    folder: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sample = Sample()
+    sample.failures["POST /app/installations/17/access_tokens"] = Rejected(
+        "GitHub answered HTTP 422 to POST"
+    )
+    (fault,) = refused(sample, folder)
+    assert "The App is not installed on this repository" in fault
+    assert "Add it under Only select repositories" in fault
+    assert not caplog.records  # No token exists, so none was lost.
 
 
 # RCHECK-13
