@@ -180,12 +180,13 @@ def build(box, folder):
     began = monotonic()
     run("docker", "wait", box.name, timeout=300)
     took = f"{monotonic() - began:.0f} seconds"
-    log = (
-        "journalctl -b -1 -o short-monotonic --no-pager | grep -v containerd | tail -40"
-    )
     run("docker", "start", box.name)
-    box.wait("restart", "journalctl -b -1 -n 1", 30)
-    print(box.sh(log))
+    box.wait("restart", "systemctl is-active outpost-guest", 120)
+    print(
+        box.sh(
+            "journalctl --merge -o short-iso-precise --no-pager | grep -iE 'power|Stopp|timed out|SIGKILL|abort' | tail -60"
+        )
+    )
     print(f"PASS image built, powered off in {took}", flush=True)
 
 
