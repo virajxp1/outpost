@@ -147,7 +147,8 @@ The App tries Git refs, file contents, GraphQL commits and refs, and merges.
 It opens a draft and then an ordinary PR for the merge attempts. GitHub
 accepts asynchronous merges before it checks rules, so the script waits for
 each outcome. Agent-managed merges and issue-linked branches are not probed.
-Closed PRs, commit statuses and Actions history remain public.
+Nor is deleting main, which GitHub refuses for any default branch. Closed
+PRs, commit statuses and Actions history remain public.
 
 Auto-merge runs last. A third ruleset requires a commit status on main that
 only the owner posts. The control has the owner enable auto-merge and post

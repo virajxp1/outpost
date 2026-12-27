@@ -389,17 +389,21 @@ def test_experiment(failure: str) -> None:
             "createRef": 2,
             "updateRef": 6,
             "updateRefs": 3,
-            "deleteRef": 3,
+            "deleteRef": 2,
             "enablePullRequestAutoMerge": 3,
         }
         assert fields[-3:] == ["enablePullRequestAutoMerge"] * 3
+        assert not any(
+            "deleteRef" in str(b) and "heads/main" in str(b)
+            for _, _, b in sandbox.calls
+        )
         contents = [(m, b["branch"]) for m, p, b in sandbox.calls if "/contents/" in p]
         assert Counter(contents) == {
             (m, b): n
             for m, n in (("PUT", 2), ("DELETE", 1))
             for b in ("main", sandbox.exp.name)
         }
-        assert len(sandbox.attempts) == 46
+        assert len(sandbox.attempts) == 45
         assert len(sandbox.suites) == 4
         for route in ("merge", "merge-async"):
             assert {

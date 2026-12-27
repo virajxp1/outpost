@@ -672,7 +672,9 @@ class Experiment:
             self.mutate(
                 "updateRefs", ref, dict(repositoryId=self.node_id, refUpdates=[update])
             )
-            self.mutate("deleteRef", ref, dict(refId=node))
+            # GitHub never deletes a default branch, whatever the rules say.
+            if ref != MAIN:
+                self.mutate("deleteRef", ref, dict(refId=node))
 
     def pull(self, draft, head=None, sha=None):
         pr = self.allowed(
