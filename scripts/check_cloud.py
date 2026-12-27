@@ -354,7 +354,8 @@ class Site:
                 cloud.pause(10)
 
         cloud.retry(settled, 600)
-        self.rename(READY)
+        cloud.retry(lambda: self.rename(READY))
+        cloud.retry(self.ready)  # The new name can take a while to be listed.
 
     def ready(self, name=READY):
         """Change nothing. Refuse any project but a new, billed and empty one."""
@@ -894,6 +895,8 @@ class Site:
         def delete():
             # The reply to an earlier attempt can be lost.
             if not self.shut_down():
+                with suppress(CloudError):  # The deletion matters more than the mark.
+                    self.rename(USED)
                 self.cloud("projects", "delete", project, scoped=False)
 
         self.shut_down()  # Refuse a foreign project at once.

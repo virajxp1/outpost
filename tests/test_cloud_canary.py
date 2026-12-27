@@ -309,6 +309,36 @@ def test_project_can_be_launched_in_only_once() -> None:
 
 
 # CLOUD-11
+@pytest.mark.parametrize("step", ["", "projects update"])
+def test_deleted_project_cannot_be_restored_for_a_launch(step: str) -> None:
+    double = cloud()
+    CHECK.prepare(site(double), None)
+    if step:  # The launch fails to mark the project, then deletes it.
+        double.fail[step] = "503"
+        double.recover = double.clock.now + 5
+        with pytest.raises(CHECK.CloudError, match="503"):
+            go(double, "--delete-project")
+    else:
+        CHECK.finish(site(double), None, True)
+    double.rows["project"][PROJECT]["lifecycleState"] = "ACTIVE"
+    with pytest.raises(CHECK.CloudError, match="not fresh from --prepare"):
+        go(double)
+
+
+# CLOUD-11
+def test_prepare_survives_a_failed_mark() -> None:
+    double = cloud()
+
+    def fail_once(words: str) -> None:
+        if words == f"projects update {PROJECT}":
+            double.hook = lambda _: None
+            raise CHECK.CloudError("503")
+
+    double.hook = fail_once
+    go(double)
+
+
+# CLOUD-11
 def test_prepare_waits_until_billing_is_settled() -> None:
     double = cloud()
     double.unbilled = ((0, 60), (75, 120))  # It can also disappear again.
