@@ -242,7 +242,9 @@ def _named[V: (OwnerView, AppView)](
     return rule
 
 
-def _app_rulesets(app: AppView, repository: str, repo_id: int) -> Iterator[Fault]:
+def _app_rulesets(
+    app: AppView, repository: str, repo_id: int, seen: set[str]
+) -> Iterator[Fault]:
     """Only the App can say what the App is allowed to do."""
     if app_read(app, f"repos/{repository}", gh.RepositoryId).id != repo_id:
         yield Fault(
@@ -255,6 +257,7 @@ def _app_rulesets(app: AppView, repository: str, repo_id: int) -> Iterator[Fault
         if rule is None:
             yield Fault("A1", f"Ruleset {name} is missing", _apply(repository, name))
             continue
+        seen.add(name)
         if wrongs := list(_ruleset_wrongs(rule, name)):
             yield Fault(
                 "A1",
@@ -280,11 +283,15 @@ def _app_rulesets(app: AppView, repository: str, repo_id: int) -> Iterator[Fault
         )
 
 
-def _bypass_actors(owner: OwnerView, repository: str, app_id: int) -> Iterator[Fault]:
+def _bypass_actors(
+    owner: OwnerView, repository: str, app_id: int, seen: set[str]
+) -> Iterator[Fault]:
     """GitHub leaves this list out of the App's view. Missing is not empty."""
     for name in (BRANCHES, TAGS):
         rule = _named(owner, repository, name)
         if rule is None:
+            if name in seen:
+                raise Unreadable(f"Your login does not see ruleset {name}")
             continue  # The App's view already reports it.
         if rule.bypass_actors is None:
             raise Unreadable(f"GitHub hides the bypass list of ruleset {name}")
@@ -350,9 +357,11 @@ def _installation(source: AppSource, account: int) -> Iterator[Fault]:
         )
 
 
-def _app_side(source: AppSource, repository: str, repo_id: int) -> Iterator[Fault]:
+def _app_side(
+    source: AppSource, repository: str, repo_id: int, seen: set[str]
+) -> Iterator[Fault]:
     with source.view(repo_id) as app:
-        yield from _app_rulesets(app, repository, repo_id)
+        yield from _app_rulesets(app, repository, repo_id, seen)
 
 
 # --- A2 -----------------------------------------------------------------------
@@ -741,8 +750,9 @@ def check_repository(
         "design."
     )
     faults += _guarded("A1", _installation(source, repo.owner.id), app_fix)
-    faults += _guarded("A1", _app_side(source, repository, repo.id), app_fix)
-    faults += _guarded("A1", _bypass_actors(owner, repository, source.app_id))
+    seen: set[str] = set()  # Rulesets that the App can read.
+    faults += _guarded("A1", _app_side(source, repository, repo.id, seen), app_fix)
+    faults += _guarded("A1", _bypass_actors(owner, repository, source.app_id, seen))
     faults += _guarded("A2", _repository_secrets(owner, repository))
     faults += _guarded("A2", _ci(owner, repository, branch, tip, known))
     faults += _guarded("A4", _runners(owner, repository))

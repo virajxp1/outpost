@@ -179,6 +179,7 @@ UPDATE = "It lacks the update rule"
 # Each change alone must refuse, name its rule and say nothing else.
 FAULTS: dict[str, tuple[Change, str, str]] = {
     "private": (owner("", private=True, visibility="private"), "A0", "not public"),
+    "private-flag": (owner("", private=True), "A0", "not public"),
     "internal": (owner("", visibility="internal"), "A0", "not public"),
     "archived": (owner("", archived=True), "A0", "archived"),
     "disabled": (owner("", disabled=True), "A0", "disabled"),
@@ -276,6 +277,19 @@ FAULTS: dict[str, tuple[Change, str, str]] = {
         drop("app", "/rulesets/1", "current_user_can_bypass"),
         "A1",
         "does not say whether the App can bypass",
+    ),
+    "owner-sees-no-ruleset": (
+        lambda s: s.owner[f"{ROOT}/rulesets"].pop(0),
+        "A1",
+        "login does not see ruleset outpost-branches",
+    ),
+    "swapped-ruleset": (app_sees("/rulesets/1", id=8), "A1", "another ruleset"),
+    "nameless-app": (
+        actors(
+            1, {"actor_type": "Integration", "actor_id": None, "bypass_mode": "exempt"}
+        ),
+        "A1",
+        "exempts the wrong actors",
     ),
     "bypass-list-hidden": (
         drop("owner", "/rulesets/2", "bypass_actors"),
@@ -525,6 +539,39 @@ def test_reads_past_the_first_page(folder: Path) -> None:
     sample.owner[f"{ROOT}/collaborators"] = people * 4
     (fault,) = refused(Sample(owner=sample.owner), folder)
     assert "over 500 entries" in fault
+
+
+# RCHECK-9
+def test_longer_list_than_stated_refuses(folder: Path) -> None:
+    sample = Sample()
+    names = [{"name": f"K{n}"} for n in range(100)]
+    sample.owner[f"{ROOT}/actions/secrets"] = {"total_count": 99, "secrets": names}
+    (fault,) = refused(sample, folder)
+    assert "incomplete list" in fault
+
+
+# RCHECK-9
+def test_default_branch_must_be_listed(folder: Path) -> None:
+    sample = Sample()
+    sample.owner[f"{ROOT}/branches"][0]["name"] = "other"
+    first, second = refused(sample, folder)
+    assert "does not list the default branch" in first and "Not checked" in second
+
+
+# RCHECK-6
+def test_too_many_files_refuse(folder: Path) -> None:
+    sample = Sample(files={f"{n}.yml": WORKFLOW for n in range(101)})
+    (fault,) = refused(sample, folder)
+    assert "over 100 files" in fault
+    assert not any("/git/blobs/" in call for call in sample.owner_calls)
+
+
+# RCHECK-6
+def test_same_folder_twice_refuses(folder: Path) -> None:
+    sample = Sample()
+    rows = sample.owner[f"{ROOT}/git/trees/{BASE}"]["tree"]
+    rows.append(sample.folder(".github", "0" * 40))
+    assert "is not a folder" in refused(sample, folder)[0]
 
 
 def cut_blob(sample: Sample) -> None:
