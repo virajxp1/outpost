@@ -1,5 +1,8 @@
 """Rehearse the cloud image and its first boots in one Ubuntu container.
 
+Only for a disposable CI machine: the container is privileged and boots systemd,
+which changes the host's kernel settings, emulators and loop devices.
+
 Runs cloud_image.sh as the builder does, then starts the result as a core and as
 a worker. A fake metadata server and a loop device replace Google's. It costs
 nothing. It does not cover:
@@ -7,13 +10,13 @@ nothing. It does not cover:
 - Google's kernel, network card, DHCP or Secure Boot.
 - cloud-init and its first-boot apt jobs, or waiting for the network. Both are off.
 - The real disk type. lsblk is told to call a loop device a disk.
-- AppArmor profiles.
+- AppArmor profiles, or metadata access from a container on the VM.
 - The package versions in Google's own image. These come from Ubuntu's archive.
 """
 
+import os
 import subprocess
 import sys
-from contextlib import suppress
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
@@ -26,16 +29,11 @@ PACKAGES = (
     "openssh-server google-guest-agent google-compute-engine google-osconfig-agent "
     "snapd unattended-upgrades iproute2 curl sudo"
 )
-# At shutdown these would clear the Docker host's own table of emulators.
-BINFMT = (
-    "systemd-binfmt.service proc-sys-fs-binfmt_misc.automount "
-    "proc-sys-fs-binfmt_misc.mount"
-)
 DOCKERFILE = f"""
 FROM ubuntu:24.04
 RUN apt-get -q update && DEBIAN_FRONTEND=noninteractive apt-get -q -y install \\
     --no-install-recommends {PACKAGES} && touch /etc/cloud/cloud-init.disabled \\
-    && systemctl mask systemd-networkd-wait-online.service {BINFMT}
+    && systemctl mask systemd-networkd-wait-online.service
 COPY fake.py fake.sh /fake/
 COPY fake.service /etc/systemd/system/
 COPY lsblk /usr/local/bin/
@@ -148,14 +146,8 @@ class Box:
                 raise AssertionError(f"{what} did not happen\n{log}")
             sleep(1)
 
-    def detach(self):
-        """Free the loop device, which outlives its container. Needs a running one."""
-        script = "losetup -nO NAME -j /fake/disk | xargs -r losetup -d"
-        return self.sh(script, check=False)
-
     def boot(self, role):
         self.sh(f"echo {role} > /fake/role; rm -f /fake/host-key")
-        self.detach()
         run("docker", "stop", "--time=150", self.name, timeout=180)
         run("docker", "start", self.name)
         self.wait(f"{role} boot", ACTIVE, 120)
@@ -185,8 +177,6 @@ def build(box, folder):
         "docker",
         "build",
         "-q",
-        "--pull",
-        "--no-cache",
         "-t",
         box.name,
         str(folder),
@@ -227,6 +217,8 @@ def core(box):
     assert box.sh(METADATA) == "core"  # So a refusal on the worker means something.
     data = "findmnt -no FSTYPE /var/lib/outpost; stat -c '%U %a' /var/lib/outpost"
     assert box.sh(data) == "ext4\noutpost 700"
+    tailscale = "sudo -n systemctl start tailscaled"
+    box.sh(f"{LOGIN} outpost@localhost {tailscale}")
     box.sh("echo kept > /var/lib/outpost/file")
     box.boot("core")
     assert box.sh("cat /var/lib/outpost/file") == "kept", "the data disk was erased"
@@ -239,7 +231,6 @@ def worker(box):
     box.sh(f"rm /etc/ssh/ssh_host_* {sudoers}")
     box.boot("worker")
     assert box.sh(f"test -e {sudoers}", check=False), "a worker has core rights"
-    assert not box.sh("losetup -nO NAME -j /fake/disk"), "a loop device is left"
     assert box.sh(METADATA, check=False), "metadata is reachable"
     assert box.sh("systemctl is-active systemd-resolved", check=False)
     assert "nameserver 10.42.0.2" in box.sh("cat /etc/resolv.conf")
@@ -250,6 +241,8 @@ def worker(box):
 
 
 def main():
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        sys.exit("FAIL run this only in GitHub Actions, on a disposable machine")
     box = Box(f"outpost-image-{token_hex(4)}")
     try:
         with TemporaryDirectory() as folder:
@@ -258,13 +251,6 @@ def main():
         worker(box)
     except (AssertionError, subprocess.SubprocessError) as error:
         sys.exit(f"FAIL {error}")
-    finally:
-        with suppress(subprocess.SubprocessError):
-            box.detach()
-        try:
-            run("docker", "rm", "-fv", box.name, check=False)
-        finally:
-            run("docker", "rmi", "-f", box.name, check=False)
 
 
 if __name__ == "__main__":
