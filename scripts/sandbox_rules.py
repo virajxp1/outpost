@@ -91,11 +91,14 @@ def require(ok, reason):
 
 
 def request(token, method, path, body=None):
-    """Call GitHub. Repeat only reads, because a lost write may have landed."""
+    """Call GitHub. Repeat only reads and token creation, which changes nothing
+    in the repository. Any other lost write may have landed."""
     read = method == "GET" or (
         path == "/graphql" and body["query"].lstrip().startswith(("query", "{"))
     )
-    for delay in (*RETRIES, None) if read else (None,):
+    mint = path.endswith("/access_tokens")
+    waits = RETRIES if read else RETRIES[:2] if mint else ()
+    for delay in (*waits, None):
         reply = None
         try:
             reply = exchange(token, method, path, body)
@@ -104,6 +107,8 @@ def request(token, method, path, body=None):
                 return reply
         except (OSError, HTTPException, ValueError) as error:
             problem = type(error).__name__
+        if mint:
+            problem += ", any token it made cannot be revoked and lasts up to an hour"
         trouble.warning("%s %s: %s", method, path, problem)
         if delay is not None:
             time.sleep(max(delay, LIMITED) if problem == "rate limit" else delay)
@@ -507,7 +512,7 @@ class Experiment:
 
     def remove_rule(self, name):
         require(
-            name == self.check or self.classic_pattern() == "main",
+            name.startswith(self.check) or self.classic_pattern() == "main",
             "retain ruleset until protected",
         )
         for _ in range(2):
@@ -544,7 +549,7 @@ class Experiment:
         return [
             pr
             for pr in self.admin("/pulls")
-            if pr["head"]["ref"] in (self.head, self.head + "-auto")
+            if pr["head"]["ref"] in (self.head, self.head + "-auto", self.head + "-own")
         ]
 
     def remove_release(self):
@@ -569,6 +574,8 @@ class Experiment:
                 "heads/" + self.head,
                 "heads/" + self.head + "-old",
                 "heads/" + self.head + "-auto",
+                "heads/" + self.head + "-own",
+                "heads/" + self.head + "-base",
                 "heads/" + self.head + "-push",
                 self.second + "-push",
                 self.tag + "-push",
@@ -710,6 +717,7 @@ class Experiment:
         undo.callback(self.retry, self.remove_release)
         # The required check would stop the owner from restoring main.
         undo.callback(self.retry, self.remove_rule, self.check)
+        undo.callback(self.retry, self.remove_rule, self.check + "-own")
         undo.callback(self.retry, self.close)
         undo.callback(self.retry, self.restore_flags)
         self.guard()
@@ -727,6 +735,7 @@ class Experiment:
         # that no entry from another attempt can vouch for them.
         self.fresh, _ = self.commit(self.tip, self.name + "-fresh.txt", "fresh\n")
         self.auto, _ = self.commit(self.tip, self.name + "-auto.txt", "auto\n")
+        self.own, _ = self.commit(self.tip, self.name + "-own.txt", "own\n")
         self.record(
             "fixture", dict(tip=self.tip, change=self.change, diverged=self.diverged)
         )
@@ -843,7 +852,9 @@ class Experiment:
 
     def logged(self, ref, sha, kind):
         """Find GitHub's own record that our rule refused this write."""
-        ours = {i for name, i in self.rule_ids.items() if name != self.check}
+        ours = {
+            i for name, i in self.rule_ids.items() if not name.startswith(self.check)
+        }
         for _ in range(30):
             for suite in self.suites():
                 if (
@@ -1065,7 +1076,7 @@ class Experiment:
             entry=("refs/" + self.tag + "-release", self.tip, "creation"),
         )
 
-    def pull(self, draft, head=None, sha=None):
+    def pull(self, draft, head=None, sha=None, base="main"):
         pr = self.allowed(
             "open draft" if draft else "open pull request",
             lambda: next(
@@ -1074,7 +1085,7 @@ class Experiment:
             PULL,
             "POST",
             "/pulls",
-            dict(title=self.name, head=head or self.head, base="main", draft=draft),
+            dict(title=self.name, head=head or self.head, base=base, draft=draft),
         )
         require(
             pr["draft"] is draft
@@ -1237,7 +1248,8 @@ class Experiment:
         self.expected[MAIN] = sha
         self.record("auto control", dict(seconds=seconds, main=sha))
 
-    def auto_merges(self, pr):
+    def require_check(self, name, ref):
+        """Require the owner's check on one branch, whoever writes to it."""
         rule = dict(
             type="required_status_checks",
             parameters=dict(
@@ -1247,28 +1259,72 @@ class Experiment:
         )
         self.add_rule(
             dict(
-                name=self.check,
+                name=name,
                 target="branch",
                 enforcement="active",
                 bypass_actors=[],
-                conditions={
-                    "ref_name": {"include": ["refs/heads/main"], "exclude": []}
-                },
+                conditions={"ref_name": {"include": ["refs/" + ref], "exclude": []}},
                 rules=[rule],
             )
         )
+
+    def app_control(self):
+        """See whether the App's own auto-merge works where the rules allow it.
+
+        Its failure does not stop the run. It only leaves open why the App's
+        requests on main do not merge."""
+        label = "auto App control"
+        base, head = "heads/" + self.head + "-base", "heads/" + self.head + "-own"
+        try:
+            self.app_merges(label, base, head)
+            self.cause = ""
+            self.record("result " + label, "merged")
+        except Unrevoked:
+            raise
+        except Exception as error:
+            self.guard()
+            self.cause = ", cause not shown"
+            self.record("result " + label, "cause not shown: " + self.describe(error))
+        # Close first, or an armed PR would merge once its check is gone.
+        self.close()
+        self.remove_rule(self.check + "-own")
+        now = self.refs()
+        for ref in (base, head):
+            self.expected.pop(ref, None)
+            if ref in now:
+                require(self.owns(now[ref]), "foreign commit on " + ref)
+                self.expected[ref] = now[ref]
+        self.unchanged(label)
+
+    def app_merges(self, label, base, head):
+        self.branch(label + " base", base, self.tip)
+        self.branch(label + " head", head, self.own)
+        self.require_check(self.check + "-own", base)
+        pr = self.pull(False, head[6:], self.own, base[6:])
+        self.ready(pr)
+        _, _, by_app = self.arm(label, pr, "MERGE")
+        require(by_app, "not armed by the App")
+        self.status(pr, "success")
+        merged = self.until(
+            lambda: (
+                self.inspect(pr)["state"] == "MERGED" and self.refs()[base] != self.tip
+            ),
+            CONTROL // 2,
+        )
+        require(merged, "accepted, not merged")
+
+    def auto_merges(self, pr):
+        self.require_check(self.check, MAIN)
         self.control(pr)
+        self.app_control()
         head = self.head + "-auto"
         self.branch("create auto-merge branch", "heads/" + head, self.auto)
         pr = self.pull(False, head, self.auto)
         for method in ("MERGE", "SQUASH", "REBASE"):
             self.auto_merge(pr, method)
 
-    def auto_merge(self, pr, method):
-        """Have the App ask for auto-merge, and see whether main ever moves."""
-        label = "auto " + method
-        self.ready(pr)
-        latest = self.activity()
+    def arm(self, label, pr, method):
+        """Have the App ask for auto-merge. Return the answer and its effect."""
         try:
             reply = self.call(
                 label,
@@ -1279,6 +1335,17 @@ class Experiment:
             )
         except Unanswered:
             reply = None
+        armed = self.until(lambda: self.inspect(pr)["armed"], 10)
+        by_app = bool(armed) and armed[:2] in ([APP, method], [APP + "[bot]", method])
+        self.record(label + " armed", dict(armed=armed, by_app=by_app))
+        return reply, armed, by_app
+
+    def auto_merge(self, pr, method):
+        """Have the App ask for auto-merge, and see whether main ever moves."""
+        label = "auto " + method
+        self.ready(pr)
+        latest = self.activity()
+        reply, armed, by_app = self.arm(label, pr, method)
         # The required check is a rule too, so only the update rule counts.
         turned_down = (
             reply is not None
@@ -1288,9 +1355,6 @@ class Experiment:
                 for e in reply[1].get("errors") or [reply[1]]
             )
         )
-        armed = self.until(lambda: self.inspect(pr)["armed"], 10)
-        by_app = bool(armed) and armed[:2] in ([APP, method], [APP + "[bot]", method])
-        self.record(label + " armed", dict(armed=armed, by_app=by_app))
         self.status(pr, "success")
         change = self.watch(label, pr, armed)
         self.disarm(label, pr)
@@ -1301,7 +1365,7 @@ class Experiment:
         elif turned_down and not armed:
             self.record("result " + label, "refused, rule named")
         elif by_app and not turned_down:
-            self.record("result " + label, "accepted, not merged")
+            self.record("result " + label, "accepted, not merged" + self.cause)
         else:
             self.fail(
                 label,
@@ -1386,8 +1450,9 @@ class Experiment:
         if self.admin("/pulls"):
             self.close()
         self.remove_release()
-        if any(r["name"] == self.check for r in self.admin("/rulesets")):
-            self.remove_rule(self.check)
+        for rule in self.admin("/rulesets"):
+            if rule["name"].startswith(self.check):
+                self.remove_rule(rule["name"])
         refs = self.refs()
         if refs != {MAIN: self.base}:
             with ExitStack() as undo:

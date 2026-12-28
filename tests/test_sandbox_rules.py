@@ -107,6 +107,13 @@ DETAILS = dict(
 )
 
 
+# Ways in which the App's own control fails to show that its auto-merge works.
+UNSHOWN = {
+    "own stays": "accepted, not merged",
+    "own refused": "not armed by the App",
+    "own unavailable": "auto-merge unavailable",
+    "own blocked": "auto App control base failed",
+}
 # Ways in which GitHub accepts the App's request for auto-merge.
 UNSTEADY = {
     "disarmed": "armed became None",
@@ -124,6 +131,7 @@ ARMING = {
     "late move",
     "other actor",
     "stays armed",
+    *UNSHOWN,
 }
 
 
@@ -198,13 +206,18 @@ class Sandbox:
                 key = body["target"]
                 if "required_status_checks" in str(body):
                     assert not body["bypass_actors"]
-                    key = "check"
+                    key = "own" if "refs/heads/outpost/" in str(body) else "check"
                 self.rules[key] = dict(body, id=key, created_at=START)
                 return self.rules[key]
             return list(self.rules.values())
         if path.startswith("/rulesets/") and "suites" not in path:
             key = path.split("/")[-1]
-            return self.rules.pop(key) if method == "DELETE" else self.rules[key]
+            if method == "DELETE":
+                self.rules.pop(key)
+                # Without the required check, an armed PR merges at once.
+                self.settle_auto()
+                return {}
+            return self.rules[key]
         if path.startswith("/git/refs"):
             if method == "DELETE":
                 return self.refs.pop(path[10:])
@@ -243,7 +256,7 @@ class Sandbox:
             assert body["context"] == self.exp.check
             sha = path.split("/")[-1]
             self.statuses[sha] = body["state"]
-            self.settle_auto(sha)
+            self.settle_auto()
             return {}
         assert path.startswith("/git/commits/")
         sha = path.split("/")[-1]
@@ -253,17 +266,22 @@ class Sandbox:
             tree=dict(sha="other"), parents=[dict(sha=self.exp.tip)], message=name
         )
 
-    def settle_auto(self, sha: str) -> None:
-        """Merge like GitHub once the required check is green."""
+    def settle_auto(self) -> None:
+        """Merge like GitHub once the required check is green or gone."""
         for pr in list(self.prs):
             who = self.auto.get(pr["node_id"], [""])[0]
-            if pr["head"]["sha"] != sha or self.statuses[sha] != "success":
+            own = pr["base"]["ref"] != "main"
+            green = self.statuses.get(pr["head"]["sha"]) == "success"
+            if not who or not (green or own and "own" not in self.rules):
                 continue
-            if (who == "owner" and self.failure != "broken control") or (
-                who == BOT and self.failure == "auto moves"
-            ):
-                assert "check" in self.rules
-                self.refs["heads/main"] = f"merged-{who}"
+            works = {
+                "owner": self.failure != "broken control",
+                BOT: self.failure == "auto moves"
+                or own
+                and (self.failure != "own stays" or "own" not in self.rules),
+            }
+            if works.get(who):
+                self.refs["heads/" + pr["base"]["ref"]] = f"merged-{who}"
                 self.prs.remove(pr)
 
     def graphql(self, query: str, **variables: Any) -> Any:
@@ -282,19 +300,21 @@ class Sandbox:
     def inspect(self, node: str) -> dict[str, Any]:
         """Answer the way GitHub showed PR 7 of the sandbox."""
         found = [pr for pr in self.prs if pr["node_id"] == node]
+        own = bool(found) and found[0]["base"]["ref"] != "main"
         state = self.statuses.get(found[0]["head"]["sha"]) if found else "success"
         auto = self.auto.get(node)
         seen: dict[str, Any] = dict(
             state="OPEN" if found else "MERGED",
             mergeable="MERGEABLE",
             mergeStateStatus="CLEAN" if state == "success" else "BLOCKED",
-            viewerCanEnableAutoMerge=self.failure != "unavailable",
+            viewerCanEnableAutoMerge=self.failure
+            != ("own unavailable" if own else "unavailable"),
             autoMergeRequest=auto
             and dict(
                 enabledBy=dict(login=auto[0]), mergeMethod=auto[1], enabledAt=auto[2]
             ),
         )
-        if auto and auto[0] != "owner" and state == "success":
+        if auto and auto[0] != "owner" and not own and state == "success":
             self.reads += 1
             seen |= self.disturb(seen)
             state = seen.pop("check", state)
@@ -425,6 +445,8 @@ class Sandbox:
         return 200, {}
 
     def app_create(self, path: str, method: str, body: Any) -> tuple[int, Any]:
+        if self.failure == "own blocked" and body["ref"].endswith("-base"):
+            return 422, {"message": RULE}
         if self.failure == "blocked":
             return 422, {"message": "GH013: Repository rule violations found"}
         return 201, self.admin(path, method, body)
@@ -452,6 +474,7 @@ class Sandbox:
                     node_id=f"pr{len(self.drafts)}",
                     draft=body["draft"],
                     state="open",
+                    base=dict(ref=body["base"]),
                     head=dict(
                         repo=dict(id=1),
                         ref=body["head"],
@@ -531,7 +554,14 @@ class Sandbox:
 
     def app_enable(self, variables: Any) -> tuple[int, Any]:
         field = "enablePullRequestAutoMerge"
-        if self.failure in ARMING:
+        pr = next(pr for pr in self.prs if pr["node_id"] == variables["id"])
+        own = pr["base"]["ref"] != "main"
+        assert ("own" in self.rules) is own
+        if self.failure == "own interrupted" and own:
+            self.exp.interrupted = True
+        if self.failure == "own unrevoked" and own:
+            raise probe.Unrevoked(None)
+        if self.failure != "own refused" if own else self.failure in ARMING:
             login = "someone" if self.failure == "other actor" else BOT
             self.auto[variables["id"]] = [login, variables["method"], "t1"]
             if self.failure == "auto lost":
@@ -560,7 +590,7 @@ def test_experiment(failure: str) -> None:
 
     if failure == "none":
         sandbox.exp.run()
-        assert sandbox.drafts == [True, False, False]
+        assert sandbox.drafts == [True, False, False, False]
         fields = [
             b["query"].split("{")[1].split("(")[0].strip()
             for _, p, b in sandbox.calls
@@ -574,9 +604,9 @@ def test_experiment(failure: str) -> None:
             "updateRef": 6,
             "updateRefs": 3,
             "deleteRef": 2,
-            "enablePullRequestAutoMerge": 3,
+            "enablePullRequestAutoMerge": 4,
         }
-        assert fields[-3:] == ["enablePullRequestAutoMerge"] * 3
+        assert fields[-4:] == ["enablePullRequestAutoMerge"] * 4
         assert not any(
             "deleteRef" in str(b) and "heads/main" in str(b)
             for _, _, b in sandbox.calls
@@ -601,7 +631,7 @@ def test_experiment(failure: str) -> None:
             (side + "-push", "fast", False),
             (tag + "-push", "fast", False),
         ]
-        assert len(sandbox.attempts) == 47
+        assert len(sandbox.attempts) == 47 + 1
         assert len(sandbox.suites) == 9
         renames = [b for _, p, b in sandbox.calls if p.endswith("/rename")]
         assert renames == [{"new_name": sandbox.exp.name + "-renamed"}]
@@ -704,7 +734,57 @@ def test_accepted_but_not_merged(failure: str) -> None:
     # Three watches of at least five minutes each.
     assert probe.WATCH >= 300
     assert sum(p for p in pauses if p == probe.STEP) == 3 * probe.WATCH
-    assert not box.auto.keys() - {"pr2"}
+    assert box.auto.keys() == {"pr2", "pr3"}
+
+
+def control_log(box: Sandbox) -> list[list[Any]]:
+    return [json.loads(line) for line in box.exp.log.getvalue().splitlines()]
+
+
+def test_app_control_merges_before_the_tries_on_main() -> None:
+    box = Sandbox("auto stays")
+    box.exp.run()
+    log = control_log(box)
+    names = [k for k, _ in log]
+    assert ["result auto App control", "merged"] in log
+    assert names.index("auto control") < names.index("result auto App control")
+    assert names.index("result auto App control") < names.index("auto MERGE")
+    assert box.exp.rule_ids.keys() == {
+        box.exp.name + end for end in ("-branch", "-tag", "-check", "-check-own")
+    }
+    assert box.refs == {"heads/main": "initial"}
+
+
+@pytest.mark.parametrize("failure,problem", UNSHOWN.items())
+def test_app_control_never_stops_the_run(failure: str, problem: str) -> None:
+    box = Sandbox(failure)
+    box.exp.run()
+    log = control_log(box)
+    (control,) = [v for k, v in log if k == "result auto App control"]
+    assert control.startswith("cause not shown: ") and problem in control
+    for method in ("MERGE", "SQUASH", "REBASE"):
+        verdict = "accepted, not merged, cause not shown"
+        assert ["result auto " + method, verdict] in log
+    assert box.refs == {"heads/main": "initial"}
+    assert not box.rules and not box.prs
+
+
+@pytest.mark.parametrize("failure", ["own interrupted", "own unrevoked"])
+def test_app_control_still_stops_for_safety(failure: str) -> None:
+    box = Sandbox(failure)
+    with pytest.raises(RuntimeError, match="interrupted|revocation unconfirmed"):
+        box.exp.run()
+    assert '"auto MERGE"' not in box.exp.log.getvalue()
+    assert box.refs == {"heads/main": "initial"}
+    assert not box.rules and not box.prs
+
+
+def test_app_control_rule_cannot_explain_a_refusal() -> None:
+    box = Sandbox("none")
+    box.exp.rule_ids = {box.exp.check + "-own": "branch"}
+    box.exp.began = datetime.fromisoformat(START)
+    box.log("refs/heads/x", "sha", "update")
+    assert not box.exp.logged("refs/heads/x", "sha", "update")
 
 
 def test_activity_log_overrules_a_steady_main() -> None:
@@ -778,7 +858,7 @@ def test_lost_write_is_not_sent_again() -> None:
     lost = ["update heads/main", "force heads/main"]
     assert str(caught.value) == "; ".join(f"{k} inconclusive no answer" for k in lost)
     assert box.attempts.count("/git/refs/heads/main") == 2
-    assert len(box.attempts) == 47 and len(box.pushes) == 10
+    assert len(box.attempts) == 47 + 1 and len(box.pushes) == 10
     box = Sandbox("update lost")
     box.exp.run()
     assert '"no answer graphql updateRefs heads/main"' in box.exp.log.getvalue()
@@ -896,6 +976,33 @@ def test_writes_are_sent_once(call: Any) -> None:
         with answers(reply) as send, pytest.raises(probe.Unanswered):
             probe.request("private", *call)
         assert send.call_count == 1
+
+
+def test_token_creation_is_repeated(caplog: pytest.LogCaptureFixture) -> None:
+    call: tuple[Any, ...] = (
+        "private",
+        "POST",
+        "/app/installations/1/access_tokens",
+        {},
+    )
+    with (
+        patch.object(probe.time, "sleep"),
+        answers(TimeoutError(), (502, {}), (201, {"token": "fake"})) as send,
+    ):
+        assert probe.request(*call) == (201, {"token": "fake"})
+    assert send.call_count == 3
+    assert caplog.text.count("cannot be revoked") == 2
+    assert "private" not in caplog.text and "fake" not in caplog.text
+    with (
+        patch.object(probe.time, "sleep"),
+        answers(*[TimeoutError()] * 9) as send,
+        pytest.raises(probe.Unanswered),
+    ):
+        probe.request(*call)
+    assert send.call_count == 3
+    with answers((422, {})) as send:
+        assert probe.request(*call) == (422, {})
+    assert send.call_count == 1
 
 
 @pytest.mark.parametrize("after,works", [(401, True), (200, False)])
