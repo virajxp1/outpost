@@ -94,7 +94,7 @@ them, so keep secrets out of prompts.
 - **Failures.** A failed task may still have opened a draft that the core could not
   verify. Check GitHub before you send the work again.
 - **Stopped core.** Nothing is sent while the core is off, including after its
-  50 minutes. The next start with the same owner and channel sends waiting results.
+  23 hours. The next start with the same owner and channel sends waiting results.
 - **Duplicates.** The nonce covers a retry within minutes. After that the core
   looks for its reply in the channel before it posts. A second reply is still
   possible if you delete the first before the core records it, if you switch to
