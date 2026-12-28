@@ -63,11 +63,18 @@ try to point a new `outpost/` branch at a tagged or older commit, whose push
 workflows it does not check. Whether GitHub refuses that to an App without the
 Workflows permission is not proven.
 
-The sandbox run saw GitHub refuse the App's direct merges, updates,
-deletions, tag moves and new branches and tags under these rules. It did not
-prove that they stop auto-merge. Settings can change after the check. Output
-hides text that looks like a token, so a branch named like one shows as
-`<redacted>`. The
+A [live sandbox run](../engineering/test-repository.md#isolated-ruleset-experiment)
+saw GitHub refuse the App's direct merges, updates, deletions, tag moves and
+new branches and tags under these rules. GitHub accepts the App's request for
+auto-merge into the default branch, but did not merge in six minutes with any
+of the three methods. No log names what blocks it. That it is these rules is
+inferred from two controls, which used the merge method only: the exempt
+owner's auto-merge into the default branch merged, and so did the App's into
+an `outpost/` branch. A waiting auto-merge could complete if someone loosens
+the rules later, so turn it off first.
+
+Settings can change after the check. Output hides text that looks like a
+token, so a branch named like one shows as `<redacted>`. The
 [stand-ins](../../tests/support_repo.py) are compared with a reduced copy of
 [GitHub's published schemas](../../tests/fixtures/github/schemas.json), not
 with live replies.
