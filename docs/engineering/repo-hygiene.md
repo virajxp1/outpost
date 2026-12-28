@@ -8,15 +8,20 @@ checks. A newer Docker run cancels the previous run for that pull request.
 
 The job uses a disposable GitHub-hosted Ubuntu Arm64 VM and pulls the three
 public images pinned by the Docker adapter. It shares no cache between runs.
-The scripts remove their own resources and GitHub discards the VM after the
-job, including on cancellation or timeout (15 minutes). Docker failure fails
+The Docker checks remove their own resources and GitHub discards the VM after
+the job, including on cancellation or timeout (15 minutes). Docker failure fails
 the job. See the run summary for the failed command and its last 20 lines.
 A second job runs the same checks after replacing Docker with Ubuntu's
 `docker.io` package, which the cloud image installs. A third job runs
 [check_image.py](../../scripts/check_image.py) with a 20-minute limit. It builds
 the cloud image in an Ubuntu container and boots it as a core and as a worker.
-Its log shows the failure, and the script lists what it does not cover. It
-refuses to run elsewhere, because it changes kernel settings of its host.
+Its log shows the failure, and the script lists what it does not cover. It is
+only for GitHub-hosted runners, because it changes kernel settings of its host
+and leaves its container, volumes, image and loop device for GitHub to discard
+with the VM. It refuses to run outside GitHub Actions, but cannot tell a
+self-hosted runner apart. Ubuntu's packages change, so rerun this job before a
+paid run, on a pull request that is up to date with `main`. An older one tests
+its own old code.
 
 To reproduce on Arm64 with Docker 28 or newer, pull the
 [images](../../README.md) and run the checks in order. The model and GitHub
