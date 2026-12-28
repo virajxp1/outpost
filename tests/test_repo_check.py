@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from subprocess import TimeoutExpired
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -1277,6 +1277,53 @@ def test_broken_tag_is_named(folder: Path) -> None:
     sample.owner[f"{ROOT}/git/trees/{OTHER}"]["truncated"] = True
     (fault,) = refused(sample, folder)
     assert fault.startswith("[A2] Tag v1: ") and "delete the tag" in fault
+
+
+# RCHECK-9, RCHECK-12, RCHECK-13: a failed read says nothing bad about the place.
+@pytest.mark.parametrize("where", [add_branch, add_tag])
+def test_failed_read_never_advises_deletion(
+    folder: Path, where: Callable[..., None]
+) -> None:
+    sample = Sample()
+    where(sample, "v1", OTHER, {"ci.yml": WORKFLOW})
+    del sample.owner[f"{ROOT}/git/trees/{OTHER}"]
+    (fault,) = refused(sample, folder)
+    assert " v1: Cannot read " in fault and "run this check again" in fault
+    assert "elete" not in fault
+
+
+# RCHECK-13: GitHub reads only .yml and .yaml files, so nothing else matters there.
+@pytest.mark.parametrize("name", ["docs", "ci.yml"])
+def test_folder_at_a_tag(folder: Path, name: str) -> None:
+    def sample(where: Callable[..., None]) -> Sample:
+        made = Sample()
+        where(made, "v1", OTHER, {"safe.yml": WORKFLOW})
+        for reply in made.owner.values():
+            if isinstance(reply, dict) and "tree" in reply:
+                rows = cast(dict[str, Any], reply)["tree"]
+                if rows and rows[0]["path"] == "safe.yml":
+                    rows.append(made.folder(name, "e" * 40))
+        return made
+
+    (fault,) = refused(sample(add_branch), folder)
+    assert "Replace it with a regular file" in fault
+    if name == "docs":
+        assert run(sample(add_tag), folder)[0] == 0
+    else:
+        (fault,) = refused(sample(add_tag), folder)
+        assert "delete the tag" in fault and "Replace it" not in fault
+
+
+# RCHECK-5: a refusal links to the ruleset that the owner must change.
+@pytest.mark.parametrize("case", ["app-listed", "app-can-bypass"])
+def test_bypass_fix_links_to_the_ruleset(folder: Path, case: str) -> None:
+    sample = Sample()
+    if case == "app-listed":
+        sample.owner[f"{ROOT}/rulesets/1"]["bypass_actors"] = []
+    else:
+        sample.app[f"{ROOT}/rulesets/1"]["current_user_can_bypass"] = "always"
+    (fault,) = refused(sample, folder)
+    assert f"https://github.com/{REPO}/rules/1." in fault
 
 
 # RCHECK-11: a change to an accepted file must have a setting that passes.

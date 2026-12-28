@@ -115,8 +115,12 @@ def _guarded(rule: str, faults: Iterable[Fault], fix: str = _READ_FIX) -> list[F
     try:
         found.extend(faults)
     except Unreadable as error:
-        found.append(Fault(rule, _shown(str(error)), error.fix or fix))
+        found.append(_unreadable(rule, error, fix))
     return found
+
+
+def _unreadable(rule: str, error: Unreadable, fix: str = _READ_FIX) -> Fault:
+    return Fault(rule, _shown(str(error)), error.fix or fix)
 
 
 # --- A0 -----------------------------------------------------------------------
@@ -277,7 +281,8 @@ def _app_rulesets(
             yield Fault(
                 "A1",
                 f"Ruleset {name}: {bypass}",
-                "Remove the Outpost App from the ruleset's bypass list. If it is not "
+                "Remove the Outpost App from the bypass list at "
+                f"https://github.com/{repository}/rules/{rule.id}. If it is not "
                 "there, stop: rule A1 needs a new design before Outpost can run.",
             )
     branch = "outpost/1"
@@ -322,7 +327,8 @@ def _bypass_actors(
                 f"Ruleset {name} exempts the wrong actors",
                 "Exempt the Repository admin role and, if you need them, other "
                 "apps. Set each to exempt. Never list the Outpost App, another role, "
-                "a person or deploy keys.",
+                "a person or deploy keys. Change the list at "
+                f"https://github.com/{repository}/rules/{rule.id}.",
             )
 
 
@@ -472,7 +478,12 @@ def _workflow_entries(owner: OwnerView, repository: str, commit: str) -> gh.Entr
         path = f"repos/{repository}/git/trees/{sha}"
         tree = owner_read(owner, path, gh.Tree)
         # GitHub answers a commit ID with the commit's own tree.
-        if tree.truncated or (sha != commit and tree.sha != sha):
+        if tree.truncated:
+            raise Unreadable(
+                f"{path} is too large for GitHub to list whole",
+                "Move files out of that folder.",
+            )
+        if sha != commit and tree.sha != sha:
             raise Unreadable(f"Cannot read {path} (incomplete)")
         entries = tree.tree
         if name is None:
@@ -489,8 +500,12 @@ def _workflow_entries(owner: OwnerView, repository: str, commit: str) -> gh.Entr
     return entries
 
 
-def read_revision(owner: OwnerView, repository: str, commit: str) -> Revision:
+def read_revision(
+    owner: OwnerView, repository: str, commit: str, *, at_tag: bool = False
+) -> Revision:
     entries = _workflow_entries(owner, repository, commit)
+    if at_tag:  # GitHub ignores everything else, and nobody can remove it there.
+        entries = [e for e in entries if e.path.endswith((".yml", ".yaml"))]
     sizes = [item.size or 0 for item in entries]
     if len(entries) > 100 or sum(sizes) > 2 * 1024 * 1024:
         raise Unreadable(
@@ -557,13 +572,13 @@ def _repository_secrets(owner: OwnerView, repository: str) -> Iterator[Fault]:
 
 
 def _all_revisions(
-    owner: OwnerView, repository: str, tips: Mapping[str, str]
+    owner: OwnerView, repository: str, tips: Mapping[str, str], *, at_tag: bool = False
 ) -> dict[str, Revision | Unreadable]:
     """Read the workflows at every tip. One bad tip must not hide the others."""
 
     def read(commit: str) -> Revision | Unreadable:
         try:
-            return read_revision(owner, repository, commit)
+            return read_revision(owner, repository, commit, at_tag=at_tag)
         except Unreadable as error:
             return error
 
@@ -586,7 +601,7 @@ def _ci(
     default = branches[branch]
     known = None
     if isinstance(default, Unreadable):
-        yield Fault("A2", _shown(str(default)), default.fix or _READ_FIX)
+        yield _unreadable("A2", default)
     else:
         known = default.files
         found = [*_workflow_faults(_shown(branch), known, environments, accepted)]
@@ -598,6 +613,15 @@ def _ci(
     yield from _elsewhere("branch", others, known, environments, accepted)
     # It could also publish a release at any tag, which runs that tag's files.
     yield from _elsewhere("tag", tags, known, environments, accepted)
+
+
+def _broken_fix(kind: Literal["branch", "tag"], error: Unreadable) -> str:
+    """Advise deletion only when reading again cannot help."""
+    if error.fix is None:
+        return _READ_FIX
+    if kind == "tag":
+        return "Nobody can correct the files at a tag, so delete the tag."
+    return f"{error.fix} Or delete the branch."
 
 
 def _elsewhere(
@@ -614,23 +638,17 @@ def _elsewhere(
     groups: list[tuple[Mapping[str, bytes], list[str]]] = []
     for name, revision in revisions.items():
         if isinstance(revision, Unreadable):
-            yield Fault(
-                "A2",
-                f"{kind.capitalize()} {_shown(name)}: {_shown(str(revision))}",
-                f"{revision.fix or _READ_FIX} Or delete the {kind}.",
-            )
+            what = f"{kind.capitalize()} {_shown(name)}: {_shown(str(revision))}"
+            yield Fault("A2", what, _broken_fix(kind, revision))
             continue
         if revision.files == known:
             continue
-        held = revision.files
-        if kind == "tag":  # GitHub ignores other files, and nobody can remove them.
-            held = {p: d for p, d in held.items() if p.endswith((".yml", ".yaml"))}
         for files, names in groups:
-            if files == held:
+            if files == revision.files:
                 names.append(_shown(name))
                 break
         else:
-            groups.append((held, [_shown(name)]))
+            groups.append((revision.files, [_shown(name)]))
 
     def remedy(problem: Problem) -> str:
         if kind == "tag":
@@ -888,11 +906,10 @@ def check_repository(
     revisions = _all_revisions(objects, repository, tips)
     try:
         found = _rows(owner, f"{root}/tags", gh.Branch)
-        tags = _all_revisions(
-            objects, repository, {item.name: item.commit.sha for item in found}
-        )
+        commits = {item.name: item.commit.sha for item in found}
+        tags = _all_revisions(objects, repository, commits, at_tag=True)
     except Unreadable as error:
-        faults.append(Fault("A2", _shown(str(error)), error.fix or _READ_FIX))
+        faults.append(_unreadable("A2", error))
         tags = {}
     accepted = known.accepted_workflows
     faults += _guarded("A2", _ci(owner, repository, branch, revisions, tags, accepted))
@@ -901,7 +918,7 @@ def check_repository(
     try:
         notes.extend(_listed(owner, repository))
     except Unreadable as error:
-        faults.append(Fault("A4", _shown(str(error)), error.fix or _READ_FIX))
+        faults.append(_unreadable("A4", error))
     notes.extend(_differing(revisions, branch))
     return Result(repository, branch, tip, tuple(faults), tuple(notes))
 
