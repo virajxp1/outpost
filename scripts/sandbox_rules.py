@@ -363,6 +363,12 @@ class Experiment:
                 return found
             raise
 
+    def confirm(self, write, done, reason):
+        """Write once if needed, and wait until GitHub shows the effect."""
+        if not done():
+            self.land(write, done)
+            require(self.until(done, 10), reason)
+
     def until(self, check, tries=30):
         """Repeat a reading until it is true, for a limited time."""
         for _ in range(tries):
@@ -431,8 +437,8 @@ class Experiment:
             and install["permissions"] == GRANTS,
             "unsafe installation",
         )
-        inventory = checked(
-            operation(
+        try:
+            listed = operation(
                 jwt,
                 install["id"],
                 METADATA,
@@ -441,7 +447,10 @@ class Experiment:
                 "/installation/repositories",
                 guard=self.guard,
             )
-        )
+        except Unrevoked:
+            # This reply is not the answer to the caller's request.
+            raise Unrevoked(None) from None
+        inventory = checked(listed)
         require(
             inventory["total_count"] == 1
             and [r["id"] for r in inventory["repositories"]] == [self.repo_id],
@@ -520,12 +529,20 @@ class Experiment:
                 if rule["name"] == name:
                     self.rule_ids[name] = rule["id"]
             if name in self.rule_ids:
-                path = f"/rulesets/{self.rule_ids[name]}"
-                if self.lookup(path):
-                    self.admin(path, "DELETE")
-                require(self.lookup(path) is None, "rule remains")
+                self.remove_rule_id(self.rule_ids[name])
             self.pause()
-        require(all(r["name"] != name for r in self.admin("/rulesets")), "rule remains")
+        gone = self.until(
+            lambda: all(r["name"] != name for r in self.admin("/rulesets")), 10
+        )
+        require(gone, "rule remains")
+
+    def remove_rule_id(self, rule_id):
+        path = f"/rulesets/{rule_id}"
+        self.confirm(
+            lambda: self.admin(path, "DELETE"),
+            lambda: self.lookup(path) is None,
+            "rule remains",
+        )
 
     def close(self):
         for _ in range(2):
@@ -538,12 +555,11 @@ class Experiment:
         require(not self.opened(), "open PR remains")
 
     def close_one(self, target):
-        def closed():
-            return self.lookup(target)["state"] == "closed"
-
-        if not closed():
-            self.land(lambda: self.admin(target, "PATCH", {"state": "closed"}), closed)
-        require(closed(), "open PR remains")
+        self.confirm(
+            lambda: self.admin(target, "PATCH", {"state": "closed"}),
+            lambda: self.lookup(target)["state"] == "closed",
+            "open PR remains",
+        )
 
     def opened(self):
         return [
@@ -1287,7 +1303,12 @@ class Experiment:
             self.record("result " + label, "cause not shown: " + self.describe(error))
         # Close first, or an armed PR would merge once its check is gone.
         self.close()
-        self.remove_rule(self.check + "-own")
+        try:
+            self.remove_rule(self.check + "-own")
+        except RuntimeError as error:
+            # Harmless: it names only the base branch, and cleanup removes it.
+            self.guard()
+            self.record("extra rule remains", self.describe(error))
         now = self.refs()
         for ref in (base, head):
             self.expected.pop(ref, None)

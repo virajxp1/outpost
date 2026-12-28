@@ -171,9 +171,9 @@ its own. It enables auto-merge on a PR into an `outpost/*` branch that
 requires the same status, and the owner posts it. If that PR merges, the
 App's auto-merge works where the rules allow it. If not, or if this control
 cannot be set up, the run goes on and its results say `cause not shown`. The
-extra ruleset names only that branch and is removed before the next step.
-Last, the App tries each method on a PR into main, and the owner posts the
-status each time.
+extra ruleset names only that branch, so it cannot affect other attempts, and
+the script removes it before the next step. Last, the App tries each method on
+a PR into main, and the owner posts the status each time.
 
 The property to prove is that the App cannot change main. A live run showed
 that GitHub can accept the App's request and still not merge, so a refusal is
@@ -218,9 +218,9 @@ seconds. The older workflow probe is informational.
 The script repeats a read up to four times after a timeout, server error or
 GraphQL error, which takes about a minute plus the timeouts. After a rate
 limit it waits at least a minute before each try, so four minutes or more is
-normal. It logs each failed call as `network`. It never repeats a repository
-write that got no answer. It reads the state instead. A forbidden write is
-then inconclusive, and the run goes on. Only for pushes, creations and
+normal. It logs each failed call as `network`. Outside cleanup it never repeats
+a repository write that got no answer. It reads the state instead. A forbidden
+write is then inconclusive, and the run goes on. Only for pushes, creations and
 `updateRefs` can the rule log still show a refusal. A setup step must be
 visible or the run stops. Once the snapshot is taken, every stop is logged as
 `stopped` before cleanup starts.

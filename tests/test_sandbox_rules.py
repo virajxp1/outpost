@@ -153,6 +153,7 @@ class Sandbox:
         self.statuses: dict[str, str] = {}
         self.auto: dict[str, list[str]] = {}
         self.reads = 0
+        self.extra: list[bool] = []
         self.history = ["initial"]
         self.adopted: list[str] = []
 
@@ -556,7 +557,7 @@ class Sandbox:
         field = "enablePullRequestAutoMerge"
         pr = next(pr for pr in self.prs if pr["node_id"] == variables["id"])
         own = pr["base"]["ref"] != "main"
-        assert ("own" in self.rules) is own
+        self.extra.append("own" in self.rules)
         if self.failure == "own interrupted" and own:
             self.exp.interrupted = True
         if self.failure == "own unrevoked" and own:
@@ -747,6 +748,8 @@ def test_app_control_merges_before_the_tries_on_main() -> None:
     log = control_log(box)
     names = [k for k, _ in log]
     assert ["result auto App control", "merged"] in log
+    # Its rule exists only while the App arms this PR, not the ones into main.
+    assert box.extra == [True, False, False, False]
     assert names.index("auto control") < names.index("result auto App control")
     assert names.index("result auto App control") < names.index("auto MERGE")
     assert box.exp.rule_ids.keys() == {
@@ -775,6 +778,43 @@ def test_app_control_still_stops_for_safety(failure: str) -> None:
     with pytest.raises(RuntimeError, match="interrupted|revocation unconfirmed"):
         box.exp.run()
     assert '"auto MERGE"' not in box.exp.log.getvalue()
+    assert box.refs == {"heads/main": "initial"}
+    assert not box.rules and not box.prs
+
+
+@pytest.mark.parametrize("fault", ["reply lost", "write lost", "stale read"])
+@pytest.mark.parametrize("target", ["/rulesets/own", "/pulls/1"])
+def test_undoing_a_step_survives_one_fault(target: str, fault: str) -> None:
+    """Removing the extra rule and closing the draft happen during the run."""
+    box = Sandbox("auto stays")
+    seen: list[str] = []
+
+    def admin(path: str = "", method: str = "GET", body: Any = None) -> Any:
+        if path != target or method == "GET" or seen:
+            return box.admin(path, method, body)
+        seen.append(method)
+        if fault != "write lost":
+            box.admin(path, method, body)
+        if fault != "stale read":
+            raise probe.Unanswered("no answer")
+        return {}
+
+    def lookup(path: str) -> Any:
+        if path == target and seen and fault == "stale read" and len(seen) < 3:
+            seen.append("stale")
+            return {"state": "open"}
+        return box.lookup(path)
+
+    box.exp.admin, box.exp.lookup = admin, lookup
+    with patch.object(probe.time, "sleep"):
+        if fault == "write lost" and target == "/pulls/1":
+            # An open PR could still merge, so this one has to stop the run.
+            with pytest.raises(probe.Unanswered):
+                box.exp.run()
+        else:
+            box.exp.run()
+            assert '["result auto REBASE", "accepted' in box.exp.log.getvalue()
+    assert seen
     assert box.refs == {"heads/main": "initial"}
     assert not box.rules and not box.prs
 
@@ -1237,6 +1277,29 @@ def test_app_scope(fault: str) -> None:
     assert calls[-1] == (
         "/app/installations" if fault == "all" else "/installation/token"
     )
+
+
+def test_inventory_is_not_logged_as_the_reply() -> None:
+    exp = Sandbox("none").exp
+    exp.repo_id, exp.owner_id, exp.identity = 1, 2, lambda: {"id": 1}
+    install = dict(
+        app_slug=probe.APP,
+        app_id=3,
+        account=dict(id=2),
+        suspended_at=None,
+        repository_selection="selected",
+        permissions=probe.GRANTS,
+        id=4,
+    )
+    with (
+        patch.object(probe, "request", return_value=(200, [install])),
+        patch.object(probe, "operation", side_effect=probe.Unrevoked((200, {}))),
+        patch.object(probe, "_jwt"),
+        patch.object(probe.Path, "read_text", return_value="3"),
+        pytest.raises(probe.Unrevoked) as caught,
+    ):
+        probe.Experiment.app(exp, probe.WRITE, "POST", "/git/refs")
+    assert caught.value.reply is None
 
 
 def test_late_ref() -> None:
