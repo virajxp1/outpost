@@ -413,7 +413,14 @@ def _workflow_faults(
     """Judge one commit. Pass None for environments that could not be read."""
     at_tag = starts is not None
     asked: set[str] = set()
-    for problem in check_workflows(files, environments or frozenset(), starts).problems:
+    problems = check_workflows(files, environments or frozenset(), starts).problems
+    # Correcting these edits the file, which would make an accepted hash stale.
+    to_edit = {
+        problem.file
+        for problem in problems
+        if not (at_tag or problem.acceptable or problem.environment)
+    }
+    for problem in problems:
         if problem.environment and environments is None:
             continue  # The failed read already refuses. This may be no fault.
         what, fix = _place(label, problem), remedy(problem)
@@ -434,12 +441,17 @@ def _workflow_faults(
                 fix += " A stolen Outpost token could also start this job."
             if problem.file not in asked:
                 asked.add(problem.file)
-                fix += (
-                    f' Or read the file and accept it: in live.json add "{digest}" to '
-                    "the list repo_check.accepted_workflows "
-                    f"{json.dumps(problem.file)}."
-                )
+                fix += _offer(problem.file, digest, final=problem.file not in to_edit)
         yield Fault("A2", what, fix)
+
+
+def _offer(path: str, digest: str, *, final: bool) -> str:
+    if not final:
+        return " To accept it instead, correct this file's other problems first."
+    return (
+        f' Or read the file and accept it: in live.json add "{digest}" to '
+        f"the list repo_check.accepted_workflows {json.dumps(path)}."
+    )
 
 
 def _place(label: str, problem: Problem) -> str:
@@ -918,6 +930,11 @@ def check_repository(
         branches = _rows(owner, f"{root}/branches", gh.Branch)
         tips = {item.name: item.commit.sha for item in branches}
         tip = tips.get(repo.default_branch)
+        if not branches:
+            raise Unreadable(
+                "The repository has no branches",
+                "Push a first commit to its default branch.",
+            )
         if tip is None:
             raise Unreadable("GitHub does not list the default branch")
     except Unreadable as error:

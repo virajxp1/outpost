@@ -1411,6 +1411,26 @@ def test_warning_says_what_is_unsafe(folder: Path, data: bytes, what: str) -> No
     assert f"on main: unsafe {what}." in fault and "accept it" in fault
 
 
+# RCHECK-7: an edit would make the accepted hash stale.
+def test_acceptance_waits_for_the_other_problems(folder: Path) -> None:
+    data = PAGES.replace(b"ubuntu-latest", b"self-hosted")
+    safe = PAGES + b"#"
+    faults = refused(Sample(files={"a.yml": data, "b.yml": safe}), folder)
+    (first,) = [fault for fault in faults if "a.yml line 7" in fault]
+    assert "live.json" not in first
+    assert "correct this file's other problems first" in first
+    assert any("b.yml" in fault and "accept it" in fault for fault in faults)
+
+
+# RCHECK-9
+def test_empty_repository_gets_a_fix_that_works(folder: Path) -> None:
+    sample = Sample()
+    sample.owner[f"{ROOT}/branches"] = []
+    fault = refused(sample, folder)[0]
+    assert "has no branches" in fault and "Push a first commit" in fault
+    assert "GitHub login" not in fault
+
+
 # RCHECK-8: one unreadable commit or deployment must not hide an app.
 def test_every_app_fault_shows_at_once(folder: Path) -> None:
     sample = Sample()
