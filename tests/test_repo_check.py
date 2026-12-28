@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
@@ -775,7 +776,7 @@ def test_manual_pages_warning(folder: Path) -> None:
     digest = sha256(PAGES).hexdigest()
     path = f"{FOLDER}/pages.yml"
     assert (
-        "write access" in fault
+        "extra permissions" in fault
         and f'add "{digest}" to the list repo_check.accepted_workflows "{path}"'
         in fault
     )
@@ -995,9 +996,17 @@ def test_shared_files_are_read_once(folder: Path) -> None:
     sample = Sample()
     for number in range(9):
         add_branch(sample, f"b{number}", str(number) * 40, {"ci.yml": WORKFLOW})
-    assert run(sample, folder)[0] == 0
-    blobs = [call for call in sample.owner_calls if "/git/blobs/" in call]
-    assert len(blobs) < 9
+    answer = sample.answer
+
+    def slow(replies: dict[str, Any], target: str) -> Any:
+        if "/git/" in target:
+            time.sleep(0.01)  # Let every thread ask before the first answer.
+        return answer(replies, target)
+
+    with patch.object(sample, "answer", slow):
+        assert run(sample, folder)[0] == 0
+    objects = [call for call in sample.owner_calls if "/git/" in call]
+    assert len(objects) == len(set(objects))
 
 
 # RCHECK-6
@@ -1380,7 +1389,11 @@ def test_too_many_rulesets_for_the_app(folder: Path) -> None:
 @pytest.mark.parametrize(
     ("data", "what"),
     [
-        (RELEASE, "write access"),
+        (RELEASE, "extra permissions"),
+        (
+            RELEASE.replace(b"pages: write, id-token: write", b"issues: read"),
+            "extra permissions",
+        ),
         (
             RELEASE.replace(b"{contents: read, pages: write, id-token: write}", b"{}")
             + b"    env: {K: '${{ secrets.K }}'}\n",

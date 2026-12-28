@@ -13,6 +13,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
+from threading import Lock
 from typing import Annotated, Literal, Protocol
 from urllib.parse import quote
 
@@ -99,7 +100,7 @@ _RECENT_FIX = (
     "it is no longer among the last ten commits or updated pull requests."
 )
 _ACCEPTABLE = {
-    "permissions": "write access",
+    "permissions": "extra permissions",
     "secret": "secrets",
     "environment": "environment",
 }
@@ -821,13 +822,16 @@ def app_read[M: BaseModel](view: AppView, path: str, model: type[M]) -> M:
 def _remembering(owner: OwnerView) -> OwnerView:
     """Read each Git object once. Its ID fixes its content."""
     objects: dict[str, object] = {}
+    locks: dict[str, Lock] = {}
 
     def get(path: str) -> object:
         if "/git/" not in path:
             return owner.get(path)
-        if path not in objects:
-            objects[path] = owner.get(path)
-        return objects[path]
+        # Threads that want the same object wait for the first one to read it.
+        with locks.setdefault(path, Lock()):
+            if path not in objects:
+                objects[path] = owner.get(path)
+            return objects[path]
 
     return OwnerView(get)
 

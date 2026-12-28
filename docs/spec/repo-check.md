@@ -65,7 +65,9 @@ Workflows permission is not proven.
 
 The sandbox run saw GitHub refuse the App's direct merges, updates,
 deletions, tag moves and new branches and tags under these rules. It did not
-prove that they stop auto-merge. Settings can change after the check. The
+prove that they stop auto-merge. Settings can change after the check. Output
+hides text that looks like a token, so a branch named like one shows as
+`<redacted>`. The
 [stand-ins](../../tests/support_repo.py) are compared with a reduced copy of
 [GitHub's published schemas](../../tests/fixtures/github/schemas.json), not
 with live replies.
