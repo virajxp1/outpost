@@ -276,7 +276,8 @@ def package(**fields: object) -> bytes:
     "field",
     "dependencies devDependencies peerDependencies optionalDependencies "
     "bundleDependencies bundledDependencies peerDependenciesMeta dependenciesMeta "
-    "overrides resolutions pnpm packageManager workspaces".split(),
+    "overrides resolutions pnpm packageManager workspaces catalog catalogs "
+    "trustedDependencies patchedDependencies".split(),
 )
 def test_package_dependencies(repo: Path, base: str, field: str) -> None:
     for name in ("package.json", "apps/web/Package.json"):

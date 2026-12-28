@@ -257,7 +257,7 @@ def test_chat_price_matches_its_ceiling(
 ) -> None:
     access = start(engine, 50)
     server = Socket([Reply("".join(events(0)).encode())])
-    live = LiveRouter(SecretStr(KEY), 10, 50, REAL_REPOSITORY)
+    live = LiveRouter(SecretStr(KEY), 10, 50)
 
     def send(body: str, abort: Event) -> Iterable[str]:
         assert engine.spent(1) == cents

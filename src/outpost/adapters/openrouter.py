@@ -25,6 +25,11 @@ def pinned(provider: str) -> dict[str, object]:
     }
 
 
+def max_price(input_cents: int, output_cents: int) -> dict[str, float]:
+    """The provider's price ceiling, in USD per million tokens."""
+    return {"prompt": input_cents / 100, "completion": output_cents / 100, "request": 0}
+
+
 @dataclass(frozen=True)
 class OpenRouter:
     provider: str
@@ -42,6 +47,13 @@ class OpenRouter:
     ) -> dict[str, object] | Withheld:
         body = json.loads(encoded)
         body["provider"] = pinned(self.provider)
+        if self.limits is not None:
+            # Allow exactly the price that the gateway reserved for this text.
+            factor = self.limits.price_factor(len(encoded.encode()))
+            body["provider"]["max_price"] = max_price(
+                factor * self.input_cents_per_million,
+                factor * self.output_cents_per_million,
+            )
         abort = Event()
         finished = Event()
 

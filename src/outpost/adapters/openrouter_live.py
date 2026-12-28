@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import SecretStr
 
-from outpost.kernel.spending import SpendingLimits
+from outpost.adapters.openrouter import max_price
 
 _REPLY_BYTES = 1 << 20
 _LIST_BYTES = 16 << 20
@@ -155,28 +155,19 @@ class LiveRouter:
     api_key: SecretStr = field(repr=False)
     input_cents_per_million: int
     output_cents_per_million: int
-    limits: SpendingLimits | None = None
 
     def __call__(self, encoded: str, abort: Event) -> Iterator[str]:
         body = json.loads(encoded)
-        provider = body.pop("provider")
-        # Without the provider this is the text the gateway counted, so the price
-        # ceiling is the price it reserved.
-        size = len(json.dumps(body))
-        factor = self.limits.price_factor(size) if self.limits else 1
         # OpenRouter always streams usage. Its providers list max_tokens.
         body.pop("stream_options")
         body["max_tokens"] = body.pop("max_completion_tokens")
         # Reasoning would spend the small output cap and has no replay support.
         body["reasoning"] = {"effort": "none"}
-        body["provider"] = provider | {
+        ceiling = max_price(self.input_cents_per_million, self.output_cents_per_million)
+        body["provider"] = {
             "require_parameters": True,
-            "max_price": {
-                "prompt": factor * self.input_cents_per_million / 100,
-                "completion": factor * self.output_cents_per_million / 100,
-                "request": 0,
-            },
-        }
+            "max_price": ceiling,
+        } | body["provider"]
         data = json.dumps(body).encode()
         with _reply(self.api_key, "POST", "chat/completions", data, abort) as reply:
             yield from _events(reply, abort)

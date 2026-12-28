@@ -89,7 +89,8 @@ _DOT_FILES = re.compile(
 _PACKAGE_FIELDS = (
     "dependencies devDependencies peerDependencies optionalDependencies "
     "bundleDependencies bundledDependencies peerDependenciesMeta dependenciesMeta "
-    "overrides resolutions pnpm packageManager workspaces"
+    "overrides resolutions pnpm packageManager workspaces catalog catalogs "
+    "trustedDependencies patchedDependencies"
 ).split()
 # Letters that look like Latin ones but survive NFKC and case folding.
 _LOOKALIKES = str.maketrans(

@@ -9,11 +9,11 @@ edits by hand. The worker is never trusted to apply the rules itself.
 | ID | Behavior | Verification |
 | --- | --- | --- |
 | CHANGE-1 | Refuse a change that adds, edits, deletes or renames a [protected file](#protected-files) at any depth. Check both names of a rename. Accept ordinary source, tests and docs. | [test_protected_path, test_normal_edits_pass](../../tests/test_change_rules.py) |
-| CHANGE-2 | Compare names after Unicode NFKC, case folding, removal of accents and replacement of Cyrillic and Greek letters that look Latin. Refuse a name that is not UTF-8, holds a hidden or control character, a colon, a backslash or a Windows short name such as `GITHUB~1`, or has a part that starts with a space or ends with a space or dot. | [test_lookalike, test_name_must_be_utf8](../../tests/test_change_rules.py) |
+| CHANGE-2 | Compare names after Unicode NFKC, case folding, removal of accents and replacement of the common Cyrillic and Greek letters that look Latin. Refuse a name that is not UTF-8, holds a hidden or control character, a colon, a backslash or a Windows short name such as `GITHUB~1`, or has a part that starts with a space or ends with a space or dot. | [test_lookalike, test_name_must_be_utf8](../../tests/test_change_rules.py) |
 | CHANGE-3 | Refuse to add, change or remove a symbolic link or submodule. Refuse a new executable file or executable bit. An existing script stays editable, but renaming it counts as a new executable. | [test_links, test_executable_bit](../../tests/test_change_rules.py) |
 | CHANGE-4 | Accept at most 20 files, counting deletions and both names of a rename. Accept at most 256 KiB in each new or edited file and 1 MiB in all of them. | [test_file_count, test_sizes](../../tests/test_change_rules.py) |
 | CHANGE-5 | Require each new or edited file to be UTF-8 without control characters, except tab and line endings, and without text-direction characters. A binary file can only be deleted. | [test_plain_text_only](../../tests/test_change_rules.py) |
-| CHANGE-6 | In any `package.json`, refuse a change to a dependency, `overrides`, `resolutions`, `pnpm`, `packageManager` or `workspaces` field. Accept other edits. Refuse a file that is not valid JSON or repeats a field, before or after the change, because tools read those differently. | [test_package_dependencies, test_package_must_be_readable](../../tests/test_change_rules.py) |
+| CHANGE-6 | In any `package.json`, refuse a change to a dependency, `overrides`, `resolutions`, `pnpm`, `packageManager`, `workspaces`, `catalog` or `catalogs` field. Dependency fields include `trustedDependencies` and `patchedDependencies`. Accept other edits. Refuse a file that is not valid JSON or repeats a field, before or after the change, because tools read those differently. | [test_package_dependencies, test_package_must_be_readable](../../tests/test_change_rules.py) |
 | CHANGE-7 | Accept exactly one commit with Outpost's fixed author, committer and message and no other header, because GitHub acts on some commit text. | [test_commit_text_is_fixed, test_one_commit](../../tests/test_change_rules.py) |
 | CHANGE-8 | On a refusal end the task as FAILED, revoke the worker's access and keep neither a result nor a checkpoint from it. Name the file and the rule in the reason. A limit on the whole change names only the rule. Write unusual characters in the name as escapes and cut it at 200 characters. | [test_refusal_ends_the_task, test_lookalike](../../tests/test_change_rules.py) |
 
@@ -31,3 +31,8 @@ edits by hand. The worker is never trusted to apply the rules itself.
 
 Latin letters that resemble each other, such as `I` and `l`, stay different.
 No tool reads such a name as the protected one.
+
+Git first checks the transfer itself ([BUNDLE-2](bundles.md)). It refuses damaged
+objects and some hostile names or `.gitmodules` contents before these rules run.
+That refusal releases nothing, but it names no file and leaves the task to its
+normal timeouts.
