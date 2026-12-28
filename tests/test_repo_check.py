@@ -94,7 +94,7 @@ def run(sample: Sample, root: Path, repository: str = REPO) -> tuple[int, str]:
         # A revocation without an answer is asked for again.
         [
             ("POST", "/app/installations/17/access_tokens"),
-            *[("DELETE", "/installation/token")] * 3,
+            *[("DELETE", "/installation/token")] * 4,
         ],
     )
     return done.exit_code, done.output

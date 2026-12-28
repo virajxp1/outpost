@@ -131,13 +131,15 @@ def check_key(
         raise ValueError(f"Set the key to expire {rule.expiry}")
 
 
-def check_route(key: SecretStr, model: str, provider: str) -> None:
+def check_route(
+    key: SecretStr, model: str, provider: str, abort: Event | None = None
+) -> None:
     """Free check that the provider keeps nothing for this model.
 
     By default an account lets a zero-retention request reach a provider that
     keeps prompts for safety. The request itself cannot rule that out.
     """
-    with _reply(key, "GET", "endpoints/zdr", None, Event()) as reply:
+    with _reply(key, "GET", "endpoints/zdr", None, abort or Event()) as reply:
         rows: list[Any] = json.loads(reply.read(_LIST_BYTES))["data"]
     routes = [
         row

@@ -160,6 +160,83 @@ def test_runs_past_an_hour(app: GitHubApp, remote: Remote, tmp_path: Path) -> No
 
 # REPO-8
 @OPERATIONS
+def test_sleep_during_an_operation(
+    app: GitHubApp,
+    remote: Remote,
+    operation: Operation,
+    access: list[dict[str, str]],
+    tmp_path: Path,
+) -> None:
+    """Every token ends while the computer sleeps. That is no failed safeguard."""
+    github = remote[0]
+    ready(app, remote, operation)
+    answer, network = github.answer, github.network
+    slept: list[bool] = []
+
+    def sleep() -> None:
+        if len(github.minted) > len(access) and not slept:
+            slept.append(True)
+            github.now += 3601
+
+    def asleep(method: str, path: str, body: Any) -> Any:
+        result = answer(method, path, body)
+        sleep()
+        return result
+
+    def cut(*args: Any) -> None:
+        sleep()
+        if args[1].get_secret_value() and slept and operation in (fetch, push):
+            raise OSError("Git transfer unavailable")
+        network(*args)
+
+    installation = Installation(tmp_path / "db", app)
+    with (
+        patch.object(github, "answer", asleep),
+        patch.object(github_live, "_network", cut),
+        pytest.raises((OSError, InspectionUnavailable)),
+        installation.access() as guarded,
+    ):
+        operation(guarded, remote)
+    assert slept and not stop_marker(tmp_path / "db").exists()
+    with installation.access() as guarded:
+        operation(guarded, remote)
+
+
+# REPO-8
+@OPERATIONS
+def test_token_not_known_yet(
+    app: GitHubApp, remote: Remote, operation: Operation, access: object
+) -> None:
+    """GitHub can refuse a new token for a few seconds."""
+    github = remote[0]
+    ready(app, remote, operation)
+    github.unknown = 2
+    operation(app, remote)
+    assert not github.tokens
+
+
+# REPO-8
+def test_early_refusal_is_no_revocation(
+    app: GitHubApp, remote: Remote, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A new, too wide token answers 401 at first. It must still end."""
+    github = remote[0]
+    mint = github.mint
+
+    def wide(body: Any) -> dict[str, Any]:
+        github.unknown = 3
+        return mint(body) | {"permissions": GRANTS}
+
+    with (
+        patch.object(github, "mint", wide),
+        pytest.raises(InstallationStop, match="other access"),
+    ):
+        app.inspect(REPO)
+    assert not github.tokens and "not revoked" not in caplog.text
+
+
+# REPO-8
+@OPERATIONS
 def test_lost_creation(
     app: GitHubApp,
     remote: Remote,

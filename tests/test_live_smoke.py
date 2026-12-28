@@ -518,8 +518,8 @@ def test_ctrl_c_finishes_cleanup(remote: GitHub, during: str) -> None:
 
     def answer(method: str, path: str, body: Any) -> Any:
         result = original(method, path, body)
-        # A second one must not stop the removal.
-        if method == moment or (method == "DELETE" and "/repos/" in path):
+        # A second one must not stop the removal or the last revocation.
+        if method == moment or (method == "DELETE" and len(remote.minted) == 2):
             signal.raise_signal(signal.SIGINT)
         return result
 
@@ -625,6 +625,25 @@ def test_interrupted_token_mint_warns(
     ):
         run_github(remote)
     assert "Uninstall the App or wait one hour" in caplog.text
+
+
+# SMOKE-5
+def test_interrupted_revocation_warns(
+    remote: GitHub, caplog: pytest.LogCaptureFixture
+) -> None:
+    original = remote.answer
+
+    def answer(method: str, path: str, body: Any) -> Any:
+        if path == "/installation/token":
+            raise KeyboardInterrupt
+        return original(method, path, body)
+
+    with (
+        patch.object(remote, "answer", answer),
+        pytest.raises(SystemExit, match="KeyboardInterrupt"),
+    ):
+        run_github(remote)
+    assert "not revoked" in caplog.text
 
 
 # SMOKE-5

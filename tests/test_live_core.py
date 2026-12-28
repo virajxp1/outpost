@@ -600,7 +600,7 @@ def test_serves_past_an_hour(folder: Path, remote: GitHub) -> None:
     stop, waited, checks = Event(), list[float](), list[str]()
     original = live.check_route
 
-    def check(key: Any, model: str, provider: str) -> None:
+    def check(key: Any, model: str, provider: str, abort: Any = None) -> None:
         checks.append(model)
         if len(checks) == 1:  # The model has no other replies than its turns.
             original(key, model, provider)
@@ -641,7 +641,7 @@ def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -
     """The limit of 50 minutes also kept this check fresh."""
     stop, checks = Event(), list[float]()
 
-    def check(key: Any, model: str, provider: str) -> None:
+    def check(key: Any, model: str, provider: str, abort: Any = None) -> None:
         checks.append(clock.time.return_value)
         if len(checks) == 1:
             pass

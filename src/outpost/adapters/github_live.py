@@ -54,6 +54,9 @@ _REPLY_BYTES = 2 << 20
 # GitHub can take a few seconds to list a change.
 _DELAYS = (0, 1, 2, 4, 8, 8)
 _EMPTY_LISTINGS = 3
+# GitHub can refuse a new token for a few seconds.
+_SETTLE = (0, 1, 2, 3)
+_NOT_REVOKED = "GitHub token not revoked. Uninstall the App or wait one hour"
 
 
 class Rejected(OSError):
@@ -160,21 +163,53 @@ def request(
         connection.close()
 
 
-def _revoke(token: SecretStr) -> None:
-    for delay in (0, 1, 2):
+def _refused(error: InstallationStop) -> bool:
+    """True if GitHub does not know the token: not yet, or not any more."""
+    return "HTTP 401" in error.reason
+
+
+def _use(
+    token: SecretStr,
+    path: str,
+    method: str = "GET",
+    body: dict[str, object] | None = None,
+) -> Any:
+    """Send one request of an operation with its short token.
+
+    A dead token says nothing about the safeguards, so another operation may
+    try again with a new one. Never repeat a write here.
+    """
+    for delay in _SETTLE if method == "GET" else (0,):
         time.sleep(delay)
         try:
-            request(token, "/installation/token", "DELETE")
-            return
-        except OSError:
-            continue  # The reply may be lost, so ask again.
+            return request(token, path, method, body)
         except InstallationStop as error:
-            if "HTTP 401" in error.reason:
-                return  # GitHub no longer knows this token.
-            break
-    failure = "GitHub token not revoked. Uninstall the App or wait one hour"
-    logging.getLogger(__name__).error(failure)
-    raise OSError(failure)
+            if not _refused(error):
+                raise
+    raise OSError("GitHub does not accept this operation's token")
+
+
+def _revoke(token: SecretStr) -> None:
+    gone = False
+    try:
+        for delay in _SETTLE:
+            time.sleep(delay)
+            try:
+                request(token, "/installation/token", "DELETE")
+                return
+            except OSError:
+                gone = False  # The reply may be lost, so ask again.
+            except InstallationStop as error:
+                gone = _refused(error)
+                if not gone:
+                    break
+        if gone:
+            return  # Still unknown after some seconds, so it has ended.
+    except KeyboardInterrupt:
+        logging.getLogger(__name__).error(_NOT_REVOKED)
+        raise
+    logging.getLogger(__name__).error(_NOT_REVOKED)
+    raise OSError(_NOT_REVOKED)
 
 
 def lacks_reads(permissions: object) -> bool:
@@ -237,7 +272,7 @@ def check_repositories(token: SecretStr, repository: str) -> int:
 
     Pass a token for the whole installation. A narrower one hides the others.
     """
-    found = request(token, "/installation/repositories?per_page=100")
+    found = _use(token, "/installation/repositories?per_page=100")
     if not isinstance(found, dict):
         raise InstallationStop("GATE-2: malformed repository reply")
     data = cast(dict[str, Any], found)
@@ -281,6 +316,7 @@ def installation_token(
     with _listing(*app, repository) as (_, number):
         pass
     with _scoped(*app, _REMOVE, number) as token:
+        check_repositories(token, repository)  # Waits until GitHub knows the token.
         yield token
 
 
@@ -545,9 +581,7 @@ class _Transport:
         if self.busy.acquire(timeout=_END_SECONDS):
             self.busy.release()
         else:
-            logging.getLogger(__name__).error(
-                "GitHub token not revoked. Uninstall the App or wait one hour"
-            )
+            logging.getLogger(__name__).error(_NOT_REVOKED)
 
     def inspect(self, repository: str) -> dict[str, Any]:
         with self.reading(repository, _READ) as reader:
@@ -558,10 +592,10 @@ class _Transport:
         installed = installed_scope(self.number, self.app_id, self.key, repository)
         check_repositories(reader.listing, repository)
         root = f"/repos/{repository}"
-        repo = request(token, root)
+        repo = _use(token, root)
         reviewed = self.evidence["handoff"]
         branch = reviewed["default_branch"]
-        tags = request(token, root + "/tags?per_page=100")
+        tags = _use(token, root + "/tags?per_page=100")
         if (
             not isinstance(repo, dict)
             or not isinstance(tags, list)
@@ -570,7 +604,7 @@ class _Transport:
             or cast(dict[str, Any], repo).get("default_branch") != branch
         ):
             raise InstallationStop("GATE-3: repository drift")
-        branches = request(token, root + "/branches?per_page=100")
+        branches = _use(token, root + "/branches?per_page=100")
         if not isinstance(branches, list):
             raise InstallationStop("GATE-3: malformed repository reply")
         raw_branches = cast(list[Any], branches)
@@ -606,16 +640,17 @@ class _Transport:
     def fetch(self, repository: str, branch: str) -> bytes:
         ref = f"refs/heads/{branch}"
         try:
-            with _workspace() as path, self.reading(repository, _READ) as reader:
-                _network(
-                    path,
-                    reader.token,
-                    "fetch",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    f"https://github.com/{repository}.git",
-                    f"{ref}:{ref}",
-                )
+            with _workspace() as path:
+                with self.reading(repository, _READ) as reader:
+                    _network(
+                        path,
+                        reader.token,
+                        "fetch",
+                        "--no-tags",
+                        "--no-recurse-submodules",
+                        f"https://github.com/{repository}.git",
+                        f"{ref}:{ref}",
+                    )
                 return git(path, "bundle", "create", "--version=2", "-", ref)
         except GitUnavailable:
             raise OSError("Git transfer unavailable") from None
@@ -633,7 +668,7 @@ class _Transport:
                 per_page=100,
             )
         )
-        pulls = request(reader.token, f"/repos/{repository}/pulls?{params}")
+        pulls = _use(reader.token, f"/repos/{repository}/pulls?{params}")
         if type(pulls) is not list:
             raise InstallationStop("GATE-3: missing pulls")
         try:
@@ -748,7 +783,7 @@ def _draft_ok(pull: dict[str, Any], target: Target) -> bool:
 
 
 def _open_draft(token: SecretStr, target: Target) -> None:
-    created = request(
+    created = _use(
         token,
         f"/repos/{target.repository}/pulls",
         "POST",

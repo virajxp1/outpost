@@ -121,7 +121,8 @@ class GitHub:
         self.now = 0.0
         self.tokens: dict[str, Issued] = {}  # Valid until revoked or expired.
         self.minted: list[tuple[str, Issued]] = []
-        self.most = 0  # The most tokens ever valid at once.
+        self.unknown = 0  # Requests until GitHub knows a new token everywhere.
+        self.fresh = 0
 
     def __call__(
         self, auth: SecretStr, path: str, method: str = "GET", body: Any = None
@@ -153,7 +154,7 @@ class GitHub:
         issued = Issued(dict(permissions), list(names), self.now + 3600)
         self.tokens[value] = issued
         self.minted.append((value, issued))
-        self.most = max(self.most, len(self.tokens))
+        self.fresh = self.unknown
         return SecretStr(value)
 
     def authorize(self, auth: SecretStr, method: str, path: str) -> str:
@@ -162,6 +163,9 @@ class GitHub:
             return ""  # Signed with the App's key, which `offline` replaces.
         value = auth.get_secret_value()
         issued = self.tokens.get(value)
+        if self.fresh:
+            self.fresh -= 1
+            issued = None
         if issued is None or self.now >= issued.expires:
             raise InstallationStop(f"GitHub answered HTTP 401 to {method}")
         root = f"/repos/{REPO}"

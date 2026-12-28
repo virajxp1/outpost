@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import closing, nullcontext, suppress
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -462,7 +463,9 @@ def _run_locked(
                 _serve_until(
                     stop,
                     checked,
-                    lambda: check_route(router_key, config.model, config.provider),
+                    partial(
+                        check_route, router_key, config.model, config.provider, stop
+                    ),
                 )
                 expired = not stop.is_set()
             finally:
