@@ -770,7 +770,7 @@ def test_smoke_names_missing_permissions(remote: GitHub) -> None:
     del remote.permissions["checks"]
     with pytest.raises(SystemExit, match="Checks, Commit statuses and Deployments"):
         run_github(remote)
-    assert not remote.minted
+    assert [token.permissions for _, token in remote.minted] == [{"metadata": "read"}]
 
 
 # SMOKE-6

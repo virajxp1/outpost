@@ -636,9 +636,9 @@ def test_serves_past_an_hour(folder: Path, remote: GitHub) -> None:
 
 
 # LIVE-7
-@pytest.mark.parametrize("fault", ["retained", "outage", "short", "cut"])
+@pytest.mark.parametrize("fault", ["retained", "outage", "short", "cut", "split"])
 def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -> None:
-    """The limit of 50 minutes also kept this check fresh."""
+    """Retry without an answer for a while. Stop if prompts may be kept."""
     stop, checks = Event(), list[float]()
 
     def check(key: Any, model: str, provider: str, abort: Any = None) -> None:
@@ -650,6 +650,8 @@ def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -
         elif fault == "cut" and len(checks) == 2:
             clock.time.return_value += 300
             json.loads("{")
+        elif fault == "split" and len(checks) == 2:
+            json.loads(b'{"data": "\xc3')
         elif fault == "outage" or len(checks) == 2:
             clock.time.return_value += 300
             raise ConnectionError("down")
@@ -661,13 +663,15 @@ def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -
 
     with rehearsal(remote), jumping(folder) as clock:
         with patch.object(live, "check_route", check):
-            if fault in ("short", "cut"):
+            if fault in ("short", "cut", "split"):
                 live.run(folder, stop, ready)
             else:
                 text = "zero retention" if fault == "retained" else "could not confirm"
                 with pytest.raises((live.SetupError, ValueError), match=text):
                     live.run(folder, stop, ready)
-    assert len(checks) == {"retained": 2, "short": 3, "cut": 3}.get(fault, len(checks))
+    assert len(checks) == {"retained": 2, "short": 3, "cut": 3, "split": 3}.get(
+        fault, len(checks)
+    )
     assert checks[-1] - checks[0] <= 3600 + 900
 
 
@@ -680,7 +684,7 @@ def test_app_with_the_old_permissions(folder: Path, remote: GitHub) -> None:
         result = CliRunner().invoke(app, options)
     assert result.exit_code == 1
     assert "Checks, Commit statuses and Deployments" in result.stderr
-    assert "uninstall" not in result.stderr and not remote.minted
+    assert "uninstall" not in result.stderr and len(remote.minted) == 1
     assert not stop_marker(folder / live.QUEUE).exists()
     remote.permissions |= READS
     with rehearsal(remote):

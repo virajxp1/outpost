@@ -300,7 +300,8 @@ def _serve_until(stop: Event, checked: float, confirm: Callable[[], None]) -> No
             continue
         try:
             confirm()
-        except (OSError, json.JSONDecodeError):  # A cut reply is no answer.
+        # A cut reply is no answer either.
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             failing = now if failing is None else failing
             if now - failing >= _ROUTE_GRACE_SECONDS:
                 raise SetupError(

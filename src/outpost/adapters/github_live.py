@@ -322,9 +322,16 @@ def _listing(
     installation_id: int, app_id: int, key: Path, repository: str
 ) -> Generator[tuple[SecretStr, int]]:
     """Check the scope. Yield a token that can only list it and the repository's ID."""
-    installed_scope(installation_id, app_id, key, repository)
+    missing = None
+    try:
+        installed_scope(installation_id, app_id, key, repository)
+    except AccessMissing as error:
+        missing = error  # A second repository still outranks a missing read.
     with _scoped(installation_id, app_id, key, _METADATA, None) as token:
-        yield token, check_repositories(token, repository)
+        number = check_repositories(token, repository)
+        if missing is not None:
+            raise missing
+        yield token, number
 
 
 @contextmanager

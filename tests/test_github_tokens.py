@@ -460,6 +460,9 @@ def widen(github: GitHub, change: str) -> None:
             github.permissions = OLD_GRANTS | {"administration": "read"}
         case "write-old":
             github.permissions = OLD_GRANTS | {"checks": "write"}
+        case "repository-old":
+            github.permissions = dict(OLD_GRANTS)
+            github.repositories.append("tester/other")
         case "narrow":
             github.permissions["contents"] = "read"
         case _:
@@ -477,6 +480,7 @@ def widen(github: GitHub, change: str) -> None:
         "write",
         "extra-old",
         "write-old",
+        "repository-old",
         "narrow",
         "missing-write",
     ],
@@ -530,7 +534,8 @@ def test_missing_read_waits(
     assert "Checks, Commit statuses and Deployments" in message
     assert "github.com/settings/installations" in message
     assert "uninstall" not in message and message in caplog.text
-    assert not github.minted and not stop_marker(tmp_path / "db").exists()
+    assert [token.permissions for _, token in github.minted] == [METADATA]
+    assert not github.tokens and not stop_marker(tmp_path / "db").exists()
     github.permissions = dict(GRANTS)
     with installation.access() as guarded:
         operation(guarded, remote)
@@ -546,7 +551,7 @@ def test_start_with_the_old_permissions(remote: Remote, tmp_path: Path) -> None:
         github_live.installation(17, 3, tmp_path, evidence(github)),
     ):
         pytest.fail("connected")
-    assert not github.minted
+    assert not github.tokens and len(github.minted) == 1
 
 
 # REPO-8
