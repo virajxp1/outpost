@@ -198,11 +198,13 @@ probing even if the write has not appeared yet, and the log records whether
 any ref changed within about 20 seconds. The older workflow probe is
 informational.
 
-The script repeats a read up to three times after a timeout, server error,
+The script repeats a read up to four times over about a minute after a timeout, server error,
 GraphQL error or rate limit, and logs the call as `network`. It never repeats
 a write that got no answer. It reads the state instead. A forbidden write is
-then inconclusive unless the rule log explains it, and the run goes on. A
-setup step must be visible or the run stops. Every stop is logged as `stopped` before cleanup starts.
+then inconclusive, and the run goes on. Only for pushes, creations and
+`updateRefs` can the rule log still show a refusal. A setup step must be
+visible or the run stops. Once the snapshot is taken, every stop is logged as
+`stopped` before cleanup starts.
 
 Expect about 30 minutes, most of it the three watches. Ctrl-C, SIGTERM and
 SIGHUP request a stop at a safe boundary. Allow cleanup to finish. It retries

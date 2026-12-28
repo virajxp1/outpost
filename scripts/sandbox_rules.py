@@ -51,7 +51,7 @@ WATCH = 300
 STEP = 5
 # Seconds between tries of a read that got no usable answer, and the shortest
 # wait that GitHub asks for after a rate limit.
-RETRIES = (1, 3, 9)
+RETRIES = (1, 4, 15, 40)
 LIMITED = 60
 ENABLE = """mutation($id:ID!,$method:PullRequestMergeMethod!){
   enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$method}){
@@ -280,9 +280,12 @@ def revoke(token):
     try:
         checked(request(token, "DELETE", "/installation/token"))
     except Unanswered:
-        # GitHub answers 401 once the token is gone.
-        status, _ = request(token, "GET", "/installation/repositories")
-        require(status == 401, "token still active")
+        for _ in range(10):
+            # GitHub answers 401 once the token is gone.
+            if request(token, "GET", "/installation/repositories")[0] == 401:
+                return
+            time.sleep(2)
+        raise
 
 
 def rejected(data):
@@ -1281,7 +1284,8 @@ class Experiment:
             reply is not None
             and denied(*reply)
             and all(
-                RULE_TEXTS["update"] in e["message"].lower() for e in reply[1]["errors"]
+                RULE_TEXTS["update"] in e["message"].lower()
+                for e in reply[1].get("errors") or [reply[1]]
             )
         )
         armed = self.until(lambda: self.inspect(pr)["armed"], 10)

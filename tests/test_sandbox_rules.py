@@ -860,7 +860,7 @@ def test_reads_are_repeated(call: Any, caplog: pytest.LogCaptureFixture) -> None
         pytest.raises(probe.Unanswered, match=f"{call[0]} {call[1]}"),
     ):
         probe.request("private", *call)
-    assert send.call_count == 4
+    assert send.call_count == 5
 
 
 FAULTS: list[tuple[str, tuple[int, Any], int]] = [
@@ -879,7 +879,7 @@ def test_faulty_reads_are_repeated(path: str, reply: Any, wait: int) -> None:
     sleep.assert_called_once_with(wait)
     with patch.object(probe.time, "sleep"), answers(*[reply] * 9) as send:
         assert probe.request("private", *call) == reply
-    assert send.call_count == 4
+    assert send.call_count == 5
 
 
 def test_forbidden_read_is_not_repeated() -> None:
@@ -901,8 +901,11 @@ def test_writes_are_sent_once(call: Any) -> None:
 @pytest.mark.parametrize("after,works", [(401, True), (200, False)])
 def test_lost_revocation(after: int, works: bool) -> None:
     minted = (201, dict(token="fake", permissions={"metadata": "read"}))
-    replies: list[Any] = [minted, (422, {"message": RULE}), TimeoutError(), (after, {})]
-    with answers(*replies) as send:
+    replies: list[Any] = [minted, (422, {"message": RULE}), TimeoutError(), (200, {})]
+    with (
+        patch.object(probe.time, "sleep"),
+        answers(*replies, *[(after, {})] * 9) as send,
+    ):
         if works:
             assert probe.operation("jwt", 1, {}, None, "POST", "/x")[0] == 422
         else:
