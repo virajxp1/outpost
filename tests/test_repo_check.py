@@ -1376,6 +1376,56 @@ def test_too_many_rulesets_for_the_app(folder: Path) -> None:
     assert "app.pem" not in fault
 
 
+# RCHECK-7
+@pytest.mark.parametrize(
+    ("data", "what"),
+    [
+        (RELEASE, "write access"),
+        (
+            RELEASE.replace(b"{contents: read, pages: write, id-token: write}", b"{}")
+            + b"    env: {K: '${{ secrets.K }}'}\n",
+            "secrets",
+        ),
+        (
+            RELEASE.replace(b"{contents: read, pages: write, id-token: write}", b"{}")
+            + b"    environment: pypi\n",
+            "environment",
+        ),
+    ],
+)
+def test_warning_says_what_is_unsafe(folder: Path, data: bytes, what: str) -> None:
+    (fault,) = refused(Sample(files={"r.yml": data}), folder)
+    assert f"on main: unsafe {what}." in fault and "accept it" in fault
+
+
+# RCHECK-8: one unreadable commit or deployment must not hide an app.
+def test_every_app_fault_shows_at_once(folder: Path) -> None:
+    sample = Sample()
+    sample.owner[f"{ROOT}/pulls"] = [{"head": {"sha": OTHER}}]
+    suites = {"total_count": 1, "check_suites": [{"app": RENDER}]}
+    sample.owner[f"{ROOT}/commits/{OTHER}/check-suites"] = suites
+    sample.owner[f"{ROOT}/commits/{OTHER}/statuses"] = []
+    sample.owner[f"{ROOT}/commits/{BASE}/statuses"] = [{"creator": None}]
+    sample.owner[f"{ROOT}/deployments"] = [
+        {"id": 7, "creator": None, "performed_via_github_app": None}
+    ]
+    first, second, third = refused(sample, folder)
+    assert f"A status on commit {BASE} names no creator" in first
+    assert "Deployment 7 names no creator" in second
+    assert "render acts on this repository" in third
+
+
+# RCHECK-8
+def test_own_checks_need_no_confirmation(folder: Path) -> None:
+    sample = Sample()
+    ours = {"id": APP_ID, "slug": "my-outpost"}
+    sample.owner[f"{ROOT}{SUITES}"] = {
+        "total_count": 1,
+        "check_suites": [{"app": ours}],
+    }
+    assert run(sample, folder)[0] == 0
+
+
 # RCHECK-5: a refusal links to the ruleset that the owner must change.
 @pytest.mark.parametrize("case", ["app-listed", "app-can-bypass"])
 def test_bypass_fix_links_to_the_ruleset(folder: Path, case: str) -> None:

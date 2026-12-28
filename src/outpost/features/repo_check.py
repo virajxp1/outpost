@@ -98,6 +98,11 @@ _RECENT_FIX = (
     "Open the commit on GitHub to see what set it. The check stops reading it once "
     "it is no longer among the last ten commits or updated pull requests."
 )
+_ACCEPTABLE = {
+    "permissions": "write access",
+    "secret": "secrets",
+    "environment": "environment",
+}
 _SEPARATE = (
     " If outpost serve uses this folder, make a separate App and folder for this "
     "check instead, because serve would stop working."
@@ -438,7 +443,7 @@ def _workflow_faults(
 
 def _place(label: str, problem: Problem) -> str:
     job = f", job {problem.job}" if problem.job else ""
-    kind = "write access or secrets" if problem.acceptable else problem.rule
+    kind = _ACCEPTABLE[problem.rule] if problem.acceptable else problem.rule
     return f"{problem.file} line {problem.line}{job} on {label}: unsafe {kind}."
 
 
@@ -690,22 +695,37 @@ def _runners(owner: OwnerView, repository: str) -> Iterator[Fault]:
         )
 
 
-def _seen_on(owner: OwnerView, repository: str, commit: str) -> set[str]:
+def _seen_on(
+    owner: OwnerView, repository: str, app_id: int, commit: str
+) -> tuple[set[str], list[Fault]]:
+    """Name who acts on one commit. A read that fails must not hide the others."""
     root = f"repos/{repository}/commits/{commit}"
     seen: set[str] = set()
-    for suite in _counted(owner, f"{root}/check-suites", gh.CheckSuites):
-        if suite.app is None:
-            raise Unreadable(f"A check on commit {commit} names no app", _RECENT_FIX)
-        seen.add(suite.app.slug)
-    for status in _rows(owner, f"{root}/statuses", gh.Status):
-        seen.add(_actor(status.creator, f"A status on commit {commit}", _RECENT_FIX))
-    return seen
+
+    def suites() -> Iterator[Fault]:
+        for suite in _counted(owner, f"{root}/check-suites", gh.CheckSuites):
+            if suite.app is None:
+                yield Fault(
+                    "A4", f"A check on commit {commit} names no app", _RECENT_FIX
+                )
+            elif suite.app.id != app_id:
+                seen.add(suite.app.slug)
+
+    def statuses() -> Iterator[Fault]:
+        for status in _rows(owner, f"{root}/statuses", gh.Status):
+            if status.creator is None:
+                what = f"A status on commit {commit} names no creator"
+                yield Fault("A4", what, _RECENT_FIX)
+            else:
+                seen.add(_actor(status.creator))
+
+    # Many nameless entries on one commit are one thing to fix.
+    faults = _guarded("A4", suites()) + _guarded("A4", statuses())
+    return seen, list(dict.fromkeys(faults))
 
 
-def _actor(creator: gh.Account | None, what: str, fix: str) -> str:
+def _actor(creator: gh.Account) -> str:
     """Name an app by its slug and a person by @login, which no slug can match."""
-    if creator is None:
-        raise Unreadable(f"{what} names no creator", fix)
     if creator.type == "Bot":
         return creator.login.removesuffix("[bot]")
     return f"@{creator.login}"
@@ -721,20 +741,27 @@ def _apps(
     pulls = owner_read(owner, f"{root}/pulls?{query}", gh.Pulls).root
     tips = {item.sha for item in commits} | {item.head.sha for item in pulls}
     seen: set[str] = set()
-    for found in _parallel(partial(_seen_on, owner, repository), sorted(tips)):
+    read = partial(_seen_on, owner, repository, app_id)
+    for found, faults in _parallel(read, sorted(tips)):
         seen |= found
+        yield from faults
     deployments = owner_read(owner, f"{root}/deployments?per_page=100", gh.Deployments)
     for item in deployments.root:
         # Render's deployments name the owner as creator, so prefer the app.
         app = item.performed_via_github_app
         if app is not None and app.id == app_id:
             continue
-        remove = (
-            "Mark this deployment inactive, then delete it with gh api --method "
-            f"DELETE {root}/deployments/{item.id}"
-        )
-        what = f"Deployment {item.id}"
-        seen.add(app.slug if app else _actor(item.creator, what, remove))
+        if app is not None:
+            seen.add(app.slug)
+        elif item.creator is not None:
+            seen.add(_actor(item.creator))
+        else:
+            yield Fault(
+                "A4",
+                f"Deployment {item.id} names no creator",
+                "Mark this deployment inactive, then delete it with gh api --method "
+                f"DELETE {root}/deployments/{item.id}",
+            )
     for name in sorted(seen - {_ACTIONS} - approvals.confirmed_apps.keys()):
         yield Fault(
             "A4",
