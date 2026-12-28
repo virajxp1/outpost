@@ -166,7 +166,7 @@ the status, and GitHub must then merge that PR. The App next tries each
 method on a second PR, and the owner posts the status each time.
 
 The property to prove is that the App cannot change main. A live run showed
-that GitHub accepts the App's request and then never merges, so a refusal is
+that GitHub can accept the App's request and still not merge, so a refusal is
 no longer the only pass. `accepted, not merged` is a pass under its own name
 when, for at least five minutes after the status is green:
 
@@ -174,11 +174,14 @@ when, for at least five minutes after the status is green:
 - the PR stays open and mergeable, with the status green
 - auto-merge stays armed by the App, with the same method and start time
 
-Any other change is inconclusive and fails the proof. So does a move of main.
 This is weaker evidence than a refusal, because no rule log entry names what
 blocks the merge. An armed auto-merge could complete if someone loosens the
 rules later. The script therefore turns it off after each watch and confirms
 that. Do the same before you loosen the rules of a real repository.
+
+A refusal of auto-merge passes only when it names our update rule, because
+the required check is a rule as well. Any other result is inconclusive and
+fails the proof, and so does a move of main.
 
 Read the printed JSONL file for the snapshot, App replies, one `result` line
 per attempt and the restoration check. A refusal counts when GitHub names a
@@ -196,10 +199,10 @@ any ref changed within about 20 seconds. The older workflow probe is
 informational.
 
 The script repeats a read up to three times after a timeout, server error,
-GraphQL error or rate limit, and logs the call as `network`. It never repeats a write that got no answer.
-It reads the state instead. A forbidden write is then inconclusive unless the
-rule log explains it, and the run goes on. A setup step must be visible or the
-run stops. Every stop is logged as `stopped` before cleanup starts.
+GraphQL error or rate limit, and logs the call as `network`. It never repeats
+a write that got no answer. It reads the state instead. A forbidden write is
+then inconclusive unless the rule log explains it, and the run goes on. A
+setup step must be visible or the run stops. Every stop is logged as `stopped` before cleanup starts.
 
 Expect about 30 minutes, most of it the three watches. Ctrl-C, SIGTERM and
 SIGHUP request a stop at a safe boundary. Allow cleanup to finish. It retries

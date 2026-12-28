@@ -93,6 +93,10 @@ def test_grants() -> None:
     }
 
 
+def no_wait(seconds: int = 2) -> None:
+    pass
+
+
 BOT = probe.APP + "[bot]"
 START = "2026-12-27T15:00:00Z"
 RULE = "GH013: Repository rule violations found"
@@ -144,7 +148,7 @@ class Sandbox:
         self.history = ["initial"]
         self.adopted: list[str] = []
 
-        self.exp.pause = lambda *_: None
+        self.exp.pause = no_wait
         self.exp.lookup = self.lookup
         self.exp.snapshot = self.snapshot
         self.exp.pattern = self.pattern
@@ -535,9 +539,10 @@ class Sandbox:
             return 200, {"data": {field: {"pullRequest": {}}}}
         kind, message = {
             "auto unnamed": ("UNPROCESSABLE", "Pull request is not allowed"),
+            "auto check": ("UNPROCESSABLE", RULE + "\n\nRequired status check"),
             "auto limited": ("RATE_LIMITED", "Rate limit exceeded"),
             "auto permission": ("FORBIDDEN", "Resource not accessible by integration"),
-        }.get(self.failure, ("UNPROCESSABLE", RULE))
+        }.get(self.failure, ("UNPROCESSABLE", f"{RULE} {DETAILS['update']}"))
         error = dict(type=kind, message=message)
         return 200, {"data": {field: None}, "errors": [error]}
 
@@ -662,6 +667,7 @@ def test_merge_outcome(failure: str, reason: str) -> None:
         ("stays armed", "auto MERGE still armed"),
         ("other actor", "auto MERGE inconclusive, neither armed"),
         ("auto unnamed", "auto MERGE inconclusive"),
+        ("auto check", "auto MERGE inconclusive"),
         ("auto limited", "auto MERGE inconclusive"),
         ("auto permission", "auto MERGE inconclusive"),
         ("broken control", "control did not merge"),
@@ -826,12 +832,12 @@ def answers(*replies: Any) -> Any:
     return patch.object(probe, "exchange", side_effect=replies)
 
 
-READS = [
+READS: list[tuple[str, str, dict[str, str] | None]] = [
     ("GET", "/user", None),
     ("POST", "/graphql", {"query": probe.INSPECT}),
     ("POST", "/graphql", {"query": '{repository(owner:"x"){id}}'}),
 ]
-WRITES = [
+WRITES: list[tuple[str, str, dict[str, str] | None]] = [
     ("POST", "/git/refs", {}),
     ("DELETE", "/installation/token", None),
     ("POST", "/graphql", {"query": probe.ENABLE}),
@@ -857,15 +863,15 @@ def test_reads_are_repeated(call: Any, caplog: pytest.LogCaptureFixture) -> None
     assert send.call_count == 4
 
 
-@pytest.mark.parametrize(
-    "path,reply,wait",
-    [
-        ("/user", (429, {}), 60),
-        ("/user", (403, {"message": "You have exceeded a secondary rate limit"}), 60),
-        ("/graphql", (200, {"errors": [{"type": "RATE_LIMITED"}]}), 60),
-        ("/graphql", (200, {"data": None, "errors": [{"message": "timeout"}]}), 1),
-    ],
-)
+FAULTS: list[tuple[str, tuple[int, Any], int]] = [
+    ("/user", (429, {}), 60),
+    ("/user", (403, {"message": "You have exceeded a secondary rate limit"}), 60),
+    ("/graphql", (200, {"errors": [{"type": "RATE_LIMITED"}]}), 60),
+    ("/graphql", (200, {"data": None, "errors": [{"message": "timeout"}]}), 1),
+]
+
+
+@pytest.mark.parametrize("path,reply,wait", FAULTS)
 def test_faulty_reads_are_repeated(path: str, reply: Any, wait: int) -> None:
     call = ("POST", path, {"query": probe.INSPECT}) if "q" in path else ("GET", path)
     with patch.object(probe.time, "sleep") as sleep, answers(reply, (200, {})):
@@ -884,7 +890,9 @@ def test_forbidden_read_is_not_repeated() -> None:
 
 @pytest.mark.parametrize("call", WRITES)
 def test_writes_are_sent_once(call: Any) -> None:
-    for reply in (TimeoutError(), ConnectionResetError(), ValueError(), (502, {})):
+    faults: list[Any] = [TimeoutError(), ConnectionResetError(), ValueError()]
+    faults.append((502, {}))
+    for reply in faults:
         with answers(reply) as send, pytest.raises(probe.Unanswered):
             probe.request("private", *call)
         assert send.call_count == 1
@@ -893,7 +901,7 @@ def test_writes_are_sent_once(call: Any) -> None:
 @pytest.mark.parametrize("after,works", [(401, True), (200, False)])
 def test_lost_revocation(after: int, works: bool) -> None:
     minted = (201, dict(token="fake", permissions={"metadata": "read"}))
-    replies = [minted, (422, {"message": RULE}), TimeoutError(), (after, {})]
+    replies: list[Any] = [minted, (422, {"message": RULE}), TimeoutError(), (after, {})]
     with answers(*replies) as send:
         if works:
             assert probe.operation("jwt", 1, {}, None, "POST", "/x")[0] == 422
@@ -1337,7 +1345,7 @@ def test_real_pushes(tmp_path: Path, hostile: Path) -> None:
     exp = probe.Experiment("owner", StringIO())
     owned: set[str] = set()
     exp.tip, exp.owned = tip, owned
-    exp.pause = lambda *_: None
+    exp.pause = no_wait
     with patch.object(probe, "REMOTE", source.as_uri()):
         fast, forced = exp.local_commits(work)
         assert owned == {fast, forced}

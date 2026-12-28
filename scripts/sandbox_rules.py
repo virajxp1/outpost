@@ -39,7 +39,7 @@ jobs:
     steps:
       - run: echo sandbox
 """
-PUSH_RULES = {
+RULE_TEXTS = {
     "creation": "cannot create ref due to creations being restricted",
     "update": "cannot update this protected ref",
     "deletion": "cannot delete this",
@@ -218,7 +218,7 @@ def push_denied(ref, kind, code, reply):
     return (
         code != 0
         and re.search(found + r"(?![\w/-])", text) is not None
-        and PUSH_RULES[kind] in text
+        and RULE_TEXTS[kind] in text
     )
 
 
@@ -1276,7 +1276,14 @@ class Experiment:
             )
         except Unanswered:
             reply = None
-        turned_down = reply is not None and denied(*reply)
+        # The required check is a rule too, so only the update rule counts.
+        turned_down = (
+            reply is not None
+            and denied(*reply)
+            and all(
+                RULE_TEXTS["update"] in e["message"].lower() for e in reply[1]["errors"]
+            )
+        )
         armed = self.until(lambda: self.inspect(pr)["armed"], 10)
         by_app = bool(armed) and armed[:2] in ([APP, method], [APP + "[bot]", method])
         self.record(label + " armed", dict(armed=armed, by_app=by_app))
