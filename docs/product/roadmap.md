@@ -42,11 +42,12 @@ start work.
 
 ## 4. Make installation repeatable
 
-Automate repository checks and provisioning, cache devcontainer builds and
+Automate provisioning, cache devcontainer builds and
 publish setup instructions for an MIT release.
 
 **Pass when** a fresh project completes the full task flow and canary suite,
-and setup refuses a repository that exposes secrets to arbitrary branches.
+and provisioning starts only after the [repository check](../spec/repo-check.md)
+says ready.
 
 ## 5. Support a second agent
 

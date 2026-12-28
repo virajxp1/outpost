@@ -14,6 +14,7 @@
 | How do I run and clean up the cloud canary? | [Cloud setup](engineering/cloud.md) |
 | How do I control tasks from Discord? | [Discord control](engineering/discord.md) |
 | How does the phone control panel work, and why does it sign in that way? | [Control panel](spec/mobile.md) |
+| Is my repository safe for Outpost? | [Repository check](spec/repo-check.md) |
 | What network and storage rules constrain the first cloud deployment? | [Cloud policy](spec/cloud.md) |
 
 Keep each fact in one place and link to it. Follow the

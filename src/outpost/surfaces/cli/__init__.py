@@ -15,6 +15,7 @@ import typer
 from pydantic import ValidationError
 
 from outpost.kernel.tasks import MAX_INT32, State, TaskConflict, TaskRequest, TaskView
+from outpost.kernel.validation import slug_text
 from outpost.surfaces.cli import files as local_files
 from outpost.surfaces.cli.client import Client, ServiceError, read_token
 
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
     from outpost.features.tasks import TaskEngine
 
 app = typer.Typer(add_completion=False, pretty_exceptions_enable=False)
+repo = typer.Typer(help="Check repositories before Outpost works on them.")
+app.add_typer(repo, name="repo")
 Database = Annotated[Path, typer.Option("--db", help="Path to a private SQLite file.")]
 LocalDatabase = Annotated[
     Path | None,
@@ -383,6 +386,36 @@ def serve(
     except Exception as error:
         typer.echo(f"Core stopped. {core.explain(error)}", err=True)
         raise typer.Exit(1) from None
+
+
+@repo.command("check")
+def repo_check(
+    repository: Annotated[str, typer.Argument(metavar="OWNER/REPO")],
+    settings: Annotated[
+        Path, typer.Option(help="Private folder with live.json and app.pem.")
+    ],
+) -> None:
+    """Say whether a repository is ready. Reads your settings and changes nothing."""
+    try:
+        from outpost import live as core
+        from outpost.features.repo_check import report
+        from outpost.kernel.redaction import redact
+    except ModuleNotFoundError as error:
+        typer.echo(
+            "repo check requires outpost[core]. Use uv run --extra core.", err=True
+        )
+        raise typer.Exit(1) from error
+    if slug_text(repository) is None:
+        raise typer.BadParameter("Name the repository as OWNER/REPO")
+    try:
+        result = core.check(settings.resolve(), repository)
+    except Exception as error:
+        typer.echo(f"Not checked. {core.explain(error)}", err=True)
+        raise typer.Exit(1) from None
+    for line in report(result):
+        typer.echo(redact(line))
+    if not result.ready:
+        raise typer.Exit(1)
 
 
 def main() -> None:

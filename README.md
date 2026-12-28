@@ -137,6 +137,20 @@ Rehearse it first with the images above. This makes no external call:
 uv run --locked --extra core python scripts/rehearse_live.py
 ```
 
+## Check your own repository
+
+`outpost repo check` says whether a public repository is safe for Outpost and
+prints each fix. It changes nothing. `outpost serve` does not accept such a
+repository yet. Give the check its own App and private folder with
+[live.json and app.pem](docs/engineering/live-setup.md), because it asks for
+App permissions that `outpost serve` refuses. The
+[check's rules](docs/spec/repo-check.md) list the settings it reads. Sign in to
+the GitHub CLI as the repository's owner, then run:
+
+```sh
+uv run --locked --extra core outpost repo check OWNER/REPO --settings ~/outpost-check
+```
+
 ## Check the local Docker worker
 
 Use a local Docker daemon with a Unix socket. If the pinned image is

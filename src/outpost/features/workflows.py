@@ -43,6 +43,9 @@ _CHECKED = {
     "repository_dispatch",
     "release",
 }
+# Contents write, which the App holds, is enough to start these.
+_TOKEN_STARTED = {"repository_dispatch", "release"}
+_OWNER_STARTED = {"workflow_dispatch"} | _TOKEN_STARTED
 _ROOT = {
     "on",
     "jobs",
@@ -86,8 +89,12 @@ _FIX = {
     "trigger": "Remove the privileged or unsupported event or correct its filters.",
     "permissions": "Set permissions to {} or give only contents read access.",
     "secret": "Remove secret references and forwarding. Use only secrets.GITHUB_TOKEN, "
-    "in capitals.",
-    "environment": "Remove the job environment.",
+    "in capitals. A job that you start by hand may use the secrets of an environment "
+    "limited to the default branch.",
+    "environment": "Remove the job environment. A workflow_dispatch or "
+    "repository_dispatch job may name one, as literal text, that is limited to the "
+    "default branch. A job that only a release can start may name any, as literal "
+    "text, once you accept the file.",
     "runner": "Set runs-on to a standard hosted label such as ubuntu-latest.",
     "call": "Call a local workflow with workflow_call and remove cycles.",
     "limit": "Reduce the snapshot to 100 workflows, 2 MiB total, "
@@ -102,6 +109,12 @@ class Problem:
     line: int
     rule: str
     fix: str
+    # The owner may accept this file by name. Until then it blocks.
+    acceptable: bool = False
+    # A stolen token could also start this job.
+    remote: bool = False
+    # Confirming this environment would settle or soften the problem.
+    environment: str | None = None
 
 
 @dataclass(frozen=True)
@@ -110,8 +123,20 @@ class Report:
     problems: tuple[Problem, ...]
 
 
+def _null_lines(config: Node) -> list[int]:
+    """GitHub does not say how it reads an empty filter entry."""
+    return [
+        item.line
+        for value in config.fields.values()
+        for item in value.items
+        if item.null
+    ]
+
+
 def _excluded_push(config: Node) -> bool:
     fields = config.fields
+    if _null_lines(config):
+        return False
     if fields.keys() - {"branches", "tags", "tags-ignore", "paths", "paths-ignore"}:
         return False
     filters = {
@@ -151,29 +176,81 @@ def _secret_lines(node: Node) -> Iterator[int]:
         yield from _secret_lines(child)
 
 
-def _permission_lines(node: Node) -> Iterator[int]:
+def _permission_lines(node: Node) -> Iterator[tuple[int, bool]]:
+    """Each line that allows too much, and whether it names a plain grant."""
     if not node.mapping:
-        yield node.line
+        yield node.line, False
     for key, value in node.fields.items():
         if key != "contents" or value.text not in ("read", "none"):
-            yield value.line
+            yield value.line, value.text in ("read", "write", "none")
 
 
-def _rules(job: Node, inherited: list[int] | None) -> Iterator[tuple[str, int]]:
+def _environment(job: Node) -> str | None:
+    setting = job.fields.get("environment", Node(0))
+    return setting.fields.get("name", setting).text
+
+
+def _confirmed(job: Node, environments: frozenset[str]) -> bool:
+    return (_environment(job) or "").casefold() in environments
+
+
+def _literal(job: Node) -> bool:
+    name = _environment(job)
+    return bool(name) and "${{" not in name
+
+
+def _deciding(
+    rule: str,
+    job: Node,
+    acceptable: bool,
+    events: set[str],
+    environments: frozenset[str],
+) -> str | None:
+    """Name the job's environment if confirming it would change this problem."""
+    if (
+        not events <= _OWNER_STARTED
+        or not _literal(job)
+        or _confirmed(job, environments)
+        or not (rule == "environment" or (rule == "secret" and not acceptable))
+    ):
+        return None
+    return _environment(job)
+
+
+def _rules(
+    job: Node,
+    inherited: list[tuple[int, bool]] | None,
+    events: set[str],
+    environments: frozenset[str],
+) -> Iterator[tuple[str, int, bool]]:
+    owner = events <= _OWNER_STARTED
+    confirmed = owner and _confirmed(job, environments)
+    permissions = inherited
+    if own := job.fields.get("permissions"):
+        permissions = list(_permission_lines(own))
+    for line, named in [(job.line, False)] if permissions is None else permissions:
+        yield "permissions", line, owner and named
+    # The owner could start a manual job on Outpost's branch, so only the
+    # environment protects its secrets. No acceptance replaces that.
+    if not confirmed or events != {"workflow_dispatch"}:
+        acceptable = owner and (confirmed or "workflow_dispatch" not in events)
+        for line in _secret_lines(job):
+            yield "secret", line, acceptable
+    if "environment" in job.fields and not confirmed:
+        # A release runs on its tag, so its environment cannot have that limit.
+        acceptable = events == {"release"} and _literal(job)
+        yield "environment", job.fields["environment"].line, acceptable
+    for rule, line in _shape(job):
+        yield rule, line, False
+
+
+def _shape(job: Node) -> Iterator[tuple[str, int]]:
     fields = job.fields
     if not fields:
         yield "shape", job.line
     for key, value in fields.items():
         if key not in _JOB:
             yield "shape", value.line
-    if own := fields.get("permissions"):
-        inherited = list(_permission_lines(own))
-    for line in [job.line] if inherited is None else inherited:
-        yield "permissions", line
-    for line in _secret_lines(job):
-        yield "secret", line
-    if "environment" in fields:
-        yield "environment", fields["environment"].line
     if "uses" not in fields or "runs-on" in fields or "steps" in fields:
         runner = fields.get("runs-on")
         if not runner or runner.text not in _RUNNERS:
@@ -187,6 +264,8 @@ def _triggers(root: Node) -> Iterator[tuple[str, int]]:
     for name, config in _events(root).items():
         if name not in _EXCLUDED | _CHECKED:
             yield "trigger", config.line
+        for line in _null_lines(config):
+            yield "trigger", line
     for key, value in root.fields.items():
         if key != "jobs":
             for line in _secret_lines(value):
@@ -232,18 +311,63 @@ def _target(call: Node, callable_paths: set[str], active: set[str]) -> str | Non
     return target
 
 
-def check_workflows(files: Mapping[str, bytes]) -> Report:
-    """Supply repo-relative paths and committed bytes. Any problem blocks."""
+def _reaching(
+    roots: dict[str, Node], starts: frozenset[str] | None
+) -> dict[str, set[str]]:
+    """The events that can start each file, directly or through local calls."""
+    calls = {
+        path: {
+            (job.fields["uses"].text or "")[2:]
+            for job in root.fields["jobs"].fields.values()
+            if "uses" in job.fields
+        }
+        for path, root in roots.items()
+    }
+    reaching: dict[str, set[str]] = {path: set() for path in roots}
+    for path, root in roots.items():
+        events = {
+            name
+            for name, config in _events(root).items()
+            # An unclear event may be one of these.
+            if (starts is None or not name or name.casefold() in starts)
+            and name not in _EXCLUDED
+            and not (name == "push" and _excluded_push(config))
+        }
+        pending, seen = [path] if events else [], set[str]()
+        while pending:
+            current = pending.pop()
+            if current in roots and current not in seen:
+                seen.add(current)
+                reaching[current] |= events
+                pending.extend(calls[current])
+    return reaching
+
+
+def check_workflows(
+    files: Mapping[str, bytes],
+    environments: frozenset[str] = frozenset(),
+    starts: frozenset[str] | None = None,
+) -> Report:
+    """Supply repo-relative paths and committed bytes. Any problem blocks.
+
+    Name only environments whose live settings admit the default branch alone.
+    Pass `starts` when no other event can start a workflow at this commit.
+    """
     jobs: list[tuple[str, str]] = []
     problems: list[Problem] = []
     if len(files) > 100 or sum(map(len, files.values())) > 2 * 1024 * 1024:
         return Report((), (Problem(_FOLDER, None, 1, "limit", _FIX["limit"]),))
     roots = _parse_files(files, problems)
-    return _inspect(roots, jobs, problems)
+    folded = frozenset(name.casefold() for name in environments)
+    return _inspect(roots, jobs, problems, folded, _reaching(roots, starts))
 
 
 def _inspect(
-    roots: dict[str, Node], jobs: list[tuple[str, str]], problems: list[Problem]
+    roots: dict[str, Node],
+    jobs: list[tuple[str, str]],
+    problems: list[Problem],
+    environments: frozenset[str],
+    reaching: dict[str, set[str]],
 ) -> Report:
     visited: set[str] = set()
     active: set[str] = set()
@@ -258,7 +382,8 @@ def _inspect(
         active.add(path)
         root = roots[path]
         # Distinct lines only, found once, so many jobs cannot repeat the scan.
-        shared = list(dict.fromkeys(_triggers(root)))
+        shared = [(*found, False) for found in dict.fromkeys(_triggers(root))]
+        whole = set(shared)  # No job's environment changes these.
         permissions = root.fields.get("permissions")
         inherited = (
             list(dict.fromkeys(_permission_lines(permissions))) if permissions else None
@@ -268,27 +393,39 @@ def _inspect(
             valid = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,99}", name))
             label = name if valid else "<invalid>"
             jobs.append((path, label))
-            reasons = [] if valid else [("shape", job.line)]
+            reasons = [] if valid else [("shape", job.line, False)]
             if call := job.fields.get("uses"):
                 target = _target(call, callable_paths, active)
                 if target is None:
-                    reasons.append(("call", call.line))
+                    reasons.append(("call", call.line, False))
                 else:
                     visit(target)
             # A full report stops the scan, not just the output.
+            remote = bool(reaching[path] & _TOKEN_STARTED)
             if room := max(0, _MAX_PROBLEMS + 1 - len(problems)):
-                found = dict.fromkeys(chain(shared, _rules(job, inherited), reasons))
+                rules = _rules(job, inherited, reaching[path], environments)
+                found = dict.fromkeys(chain(shared, rules, reasons))
                 problems.extend(
-                    Problem(path, label, line, rule, _FIX[rule])
-                    for rule, line in islice(found, room)
+                    Problem(
+                        path,
+                        label,
+                        line,
+                        rule,
+                        _FIX[rule],
+                        acceptable,
+                        acceptable and remote,
+                        None
+                        if (rule, line, acceptable) in whole
+                        else _deciding(
+                            rule, job, acceptable, reaching[path], environments
+                        ),
+                    )
+                    for rule, line, acceptable in islice(found, room)
                 )
         active.remove(path)
 
-    for path, root in roots.items():
-        if any(
-            name not in _EXCLUDED and not (name == "push" and _excluded_push(config))
-            for name, config in _events(root).items()
-        ):
+    for path, events in reaching.items():
+        if events:
             visit(path)
     if len(problems) > _MAX_PROBLEMS:
         problems[_MAX_PROBLEMS:] = [Problem(_FOLDER, None, 1, "limit", _FIX["limit"])]

@@ -787,8 +787,8 @@ def test_app_jwt(tmp_path: Path) -> None:
     ("status", "method", "error"),
     [
         (500, "GET", OSError),
-        (422, "POST", OSError),
-        (422, "DELETE", OSError),
+        (422, "POST", github_live.Rejected),
+        (422, "DELETE", github_live.Rejected),
         (404, "GET", InstallationStop),
         (302, "GET", InstallationStop),
     ],

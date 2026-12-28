@@ -64,7 +64,7 @@ def run(remote: dict[str, Any], out: Path, *extra: str) -> None:
             return CompletedProcess(command, 1, "", error)
         return CompletedProcess(command, 0, json.dumps(remote[path]), "")
 
-    with patch.object(GATES.subprocess, "run", gh):
+    with patch.object(subprocess, "run", gh):
         GATES.main([REPO, "--disposable", "--synthetic", "--out", str(out), *extra])
 
 
@@ -192,7 +192,7 @@ def test_preflight_stop_advice() -> None:
 def test_malformed_stderr_is_not_quoted(tmp_path: Path) -> None:
     failed = CompletedProcess(["gh"], 1, "", "gh: token abc123 failed\n")
     with (
-        patch.object(GATES.subprocess, "run", return_value=failed),
+        patch.object(subprocess, "run", return_value=failed),
         pytest.raises(SystemExit) as stopped,
     ):
         GATES.main([REPO, "--disposable", "--synthetic", "--out", str(tmp_path / "x")])
@@ -241,7 +241,7 @@ def test_access_problems_named(tmp_path: Path, path: str, text: str) -> None:
 def test_slow_answer(tmp_path: Path) -> None:
     slow = subprocess.TimeoutExpired("gh", 30)
     with (
-        patch.object(GATES.subprocess, "run", side_effect=slow),
+        patch.object(subprocess, "run", side_effect=slow),
         pytest.raises(SystemExit, match="STOP.*no answer"),
     ):
         GATES.main([REPO, "--disposable", "--synthetic", "--out", str(tmp_path / "x")])

@@ -6,7 +6,7 @@ import os
 import subprocess
 import time
 from base64 import b64encode, urlsafe_b64encode
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from http.client import HTTPException, HTTPSConnection
@@ -30,6 +30,8 @@ from outpost.adapters.openssl import OpenSslError, run_openssl
 from outpost.kernel.validation import TASK_REF
 from outpost.private import private_regular
 
+API_VERSION = "2026-03-10"
+MANY_PAGES = "GitHub returned more than one page"
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
 _LIMITS = "GATE-2: expected one reviewed branch and exact write grants"
 _SUCCESS = {"GET": 200, "POST": 201, "PUT": 201, "PATCH": 200, "DELETE": 204}
@@ -37,6 +39,10 @@ _REPLY_BYTES = 2 << 20
 # GitHub can take a few seconds to list a change.
 _DELAYS = (0, 1, 2, 4, 8, 8)
 _EMPTY_LISTINGS = 3
+
+
+class Rejected(OSError):
+    """GitHub answered 422 to a write, so this request changed nothing."""
 
 
 def refuse_outpost(repository: str) -> None:
@@ -91,7 +97,7 @@ def request(
                 "User-Agent": "outpost",
                 "Accept": "application/vnd.github+json",
                 "Content-Type": "application/json",
-                "X-GitHub-Api-Version": "2026-03-10",
+                "X-GitHub-Api-Version": API_VERSION,
                 "Authorization": "Bearer " + auth.get_secret_value(),
             },
         )
@@ -116,12 +122,14 @@ def request(
                     b"too many requests",
                 )
             )
-        if status >= 500 or status == 429 or repeated or limited:
+        if repeated:
+            raise Rejected(f"GitHub answered HTTP {status} to {method}")
+        if status >= 500 or status == 429 or limited:
             raise OSError(f"GitHub answered HTTP {status} to {method}")
         if status != _SUCCESS[method]:
             raise InstallationStop(f"GitHub answered HTTP {status} to {method}")
         if response.getheader("Link"):
-            raise InstallationStop("GitHub returned more than one page")
+            raise InstallationStop(MANY_PAGES)
         if method == "DELETE":
             return None
         data = response.read(_REPLY_BYTES + 1)
@@ -153,7 +161,7 @@ def installed_scope(
     installation_id: int, app_id: int, key: Path, repository: str
 ) -> dict[str, Any]:
     """GATE-2: read the actual installation and require the minimum grants."""
-    raw = request(_jwt(app_id, key), f"/app/installations/{installation_id}")
+    raw = read_installation(installation_id, app_id, key)
     if not isinstance(raw, dict):
         raise InstallationStop("GATE-2: malformed installation reply")
     info = cast(dict[str, Any], raw)
@@ -213,9 +221,60 @@ def installation_token(
 ) -> Generator[SecretStr]:
     """Mint one token for an exactly scoped installation. Revoke it on exit."""
     installed_scope(installation_id, app_id, key, repository)
+
+    def verify(token: SecretStr, issued: dict[str, Any]) -> None:
+        if issued.get("permissions") != GRANTS:
+            raise InstallationStop("GATE-2: unexpected token permissions")
+        check_repositories(token, repository)
+
+    with _minted(installation_id, app_id, key, None, verify) as token:
+        yield token
+
+
+@contextmanager
+def metadata_token(
+    installation_id: int, app_id: int, key: Path, repository_id: int
+) -> Generator[SecretStr]:
+    """Mint a token that can only read one repository's metadata."""
+    grants = {"metadata": "read"}
+
+    def verify(token: SecretStr, issued: dict[str, Any]) -> None:
+        rows = issued.get("repositories")
+        if (
+            issued.get("permissions") != grants
+            or not isinstance(rows, list)
+            or len(cast(list[Any], rows)) != 1
+            or not isinstance(row := cast(list[Any], rows)[0], dict)
+            or cast(dict[str, Any], row).get("id") != repository_id
+        ):
+            raise InstallationStop("GitHub issued a token with other access")
+
+    body: dict[str, object] = {
+        "permissions": grants,
+        "repository_ids": [repository_id],
+    }
+    with _minted(installation_id, app_id, key, body, verify) as token:
+        yield token
+
+
+def read_installation(installation_id: int, app_id: int, key: Path) -> object:
+    """Return the App's own unverified view of one installation."""
+    return request(_jwt(app_id, key), f"/app/installations/{installation_id}")
+
+
+@contextmanager
+def _minted(
+    installation_id: int,
+    app_id: int,
+    key: Path,
+    body: dict[str, object] | None,
+    verify: Callable[[SecretStr, dict[str, Any]], None],
+) -> Generator[SecretStr]:
     path = f"/app/installations/{installation_id}/access_tokens"
     try:
-        issued = request(_jwt(app_id, key), path, "POST")
+        issued = request(_jwt(app_id, key), path, "POST", body)
+    except Rejected:
+        raise  # GitHub issued no token, so none was lost.
     except (OSError, KeyboardInterrupt):
         logging.getLogger(__name__).error(
             "GitHub token reply was lost. Uninstall the App or wait one hour"
@@ -224,14 +283,12 @@ def installation_token(
     if not isinstance(issued, dict):
         raise InstallationStop("GATE-2: malformed token reply")
     issued_data = cast(dict[str, Any], issued)
-    value, permissions = issued_data.get("token"), issued_data.get("permissions")
+    value = issued_data.get("token")
     if not isinstance(value, str) or not value:
         raise InstallationStop("GATE-2: malformed token reply")
     token = SecretStr(value)
     try:
-        if permissions != GRANTS:
-            raise InstallationStop("GATE-2: unexpected token permissions")
-        check_repositories(token, repository)
+        verify(token, issued_data)
         yield token
     except BaseException:
         try:

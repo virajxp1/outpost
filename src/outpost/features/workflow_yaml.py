@@ -10,6 +10,8 @@ import yaml
 from yaml import events as ev
 from yaml.reader import ReaderError
 
+_NULLS = {"", "~", "null", "Null", "NULL"}
+
 
 @dataclass
 class Node:
@@ -18,6 +20,7 @@ class Node:
     fields: dict[str, Node] = field(default_factory=dict)
     items: list[Node] = field(default_factory=list)
     mapping: bool = False
+    null: bool = False
 
 
 class Invalid(ValueError):
@@ -42,7 +45,9 @@ def _read(events: Iterator[ev.Event], event: ev.Event, depth: int) -> Node:
     if isinstance(event, ev.ScalarEvent):
         if re.search(r"[\x00\ud800-\udfff]", event.value):
             raise Invalid(line)
-        return Node(line, event.value)
+        # Only plain text can be null. A quoted "null" is a name.
+        null = event.implicit[0] and event.value in _NULLS
+        return Node(line, event.value, null=null)
     node = Node(line, mapping=isinstance(event, ev.MappingStartEvent))
     seen: set[str] = set()
     while not isinstance(child := next(events), ev.CollectionEndEvent):
