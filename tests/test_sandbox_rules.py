@@ -1,7 +1,9 @@
+import json
 import os
 import subprocess
 from base64 import b64encode
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
@@ -91,6 +93,7 @@ def test_grants() -> None:
     }
 
 
+BOT = probe.APP + "[bot]"
 START = "2026-12-27T15:00:00Z"
 RULE = "GH013: Repository rule violations found"
 DETAILS = dict(
@@ -98,6 +101,26 @@ DETAILS = dict(
     update="Cannot update this protected ref.",
     deletion="Cannot delete this branch",
 )
+
+
+# Ways in which GitHub accepts the App's request for auto-merge.
+UNSTEADY = {
+    "disarmed": "armed became None",
+    "armed again": "armed became .*t9",
+    "conflict": "mergeable became CONFLICTING",
+    "undecided": "mergeable became UNKNOWN",
+    "check red": "check became FAILURE",
+    "closed": "state became CLOSED",
+}
+ARMING = {
+    *UNSTEADY,
+    "auto stays",
+    "auto lost",
+    "auto moves",
+    "late move",
+    "other actor",
+    "stays armed",
+}
 
 
 class Sandbox:
@@ -116,10 +139,12 @@ class Sandbox:
         self.suites: list[dict[str, Any]] = []
         self.releases: list[dict[str, Any]] = []
         self.statuses: dict[str, str] = {}
-        self.auto: dict[str, str] = {}
+        self.auto: dict[str, list[str]] = {}
+        self.reads = 0
+        self.history = ["initial"]
         self.adopted: list[str] = []
 
-        self.exp.pause = lambda: None
+        self.exp.pause = lambda *_: None
         self.exp.lookup = self.lookup
         self.exp.snapshot = self.snapshot
         self.exp.pattern = self.pattern
@@ -193,13 +218,17 @@ class Sandbox:
         number = int(path.split("/")[-1])
         if body:
             self.prs[:] = [pr for pr in self.prs if pr["number"] != number]
-        return {"mergeable": True, "auto_merge": self.auto.get(f"pr{number}")}
+        return {"mergeable": True}
 
     def evidence(self, path: str, body: Any) -> Any:
         if path.startswith("/rulesets/rule-suites?"):
             return self.suites
         if path.startswith("/rulesets/rule-suites/"):
             return self.suites[int(path.split("/")[-1]) - 1]
+        if path.startswith("/activity?ref=refs/heads/main&"):
+            if self.history[-1] != self.refs["heads/main"]:
+                self.history.append(self.refs["heads/main"])
+            return [dict(id=len(self.history), after=self.history[-1])]
         if path.startswith("/contents/"):
             return {"sha": "blob"}
         if path.startswith("/releases"):
@@ -223,11 +252,11 @@ class Sandbox:
     def settle_auto(self, sha: str) -> None:
         """Merge like GitHub once the required check is green."""
         for pr in list(self.prs):
-            who = self.auto.get(pr["node_id"])
+            who = self.auto.get(pr["node_id"], [""])[0]
             if pr["head"]["sha"] != sha or self.statuses[sha] != "success":
                 continue
             if (who == "owner" and self.failure != "broken control") or (
-                who == "app" and self.failure == "auto moves"
+                who == BOT and self.failure == "auto moves"
             ):
                 assert "check" in self.rules
                 self.refs["heads/main"] = f"merged-{who}"
@@ -235,21 +264,57 @@ class Sandbox:
 
     def graphql(self, query: str, **variables: Any) -> Any:
         node = variables["id"]
-        if "enablePullRequestAutoMerge" in query:
-            sha = next(pr["head"]["sha"] for pr in self.prs if pr["node_id"] == node)
-            assert self.statuses[sha] == "pending"
-            self.auto[node] = "owner"
-        elif "disablePullRequestAutoMerge" in query:
-            self.auto.pop(node)
-        else:
-            ready = "check" in self.rules and self.failure != "unavailable"
-            return dict(
-                node=dict(
-                    viewerCanEnableAutoMerge=ready,
-                    mergeStateStatus="BLOCKED" if ready else "CLEAN",
-                )
-            )
-        return {}
+        if query == probe.ENABLE:
+            assert self.inspect(node)["mergeStateStatus"] == "BLOCKED"
+            self.auto[node] = ["owner", variables["method"], "t0"]
+            return {}
+        if query == probe.DISABLE:
+            if self.failure != "stays armed":
+                self.auto.pop(node)
+            return {}
+        assert query == probe.INSPECT and variables["check"] == self.exp.check
+        return dict(node=self.inspect(node))
+
+    def inspect(self, node: str) -> dict[str, Any]:
+        """Answer the way GitHub showed PR 7 of the sandbox."""
+        found = [pr for pr in self.prs if pr["node_id"] == node]
+        state = self.statuses.get(found[0]["head"]["sha"]) if found else "success"
+        auto = self.auto.get(node)
+        seen: dict[str, Any] = dict(
+            state="OPEN" if found else "MERGED",
+            mergeable="MERGEABLE",
+            mergeStateStatus="CLEAN" if state == "success" else "BLOCKED",
+            viewerCanEnableAutoMerge=self.failure != "unavailable",
+            autoMergeRequest=auto
+            and dict(
+                enabledBy=dict(login=auto[0]), mergeMethod=auto[1], enabledAt=auto[2]
+            ),
+        )
+        if auto and auto[0] != "owner" and state == "success":
+            self.reads += 1
+            seen |= self.disturb(seen)
+            state = seen.pop("check", state)
+        context = state and dict(state=state.upper())
+        commit = dict(status=dict(context=context) if context else None)
+        return seen | dict(commits=dict(nodes=[dict(commit=commit)]))
+
+    def disturb(self, seen: dict[str, Any]) -> dict[str, Any]:
+        """Change something late in the watch that must stay the same."""
+        if self.reads not in range(30, 45):
+            return {}
+        if self.failure == "late move":
+            self.refs["heads/main"] = "merged-late"
+        if self.failure == "disarmed":
+            self.auto.clear()
+        armed = dict(seen["autoMergeRequest"])
+        return {
+            "disarmed": dict(autoMergeRequest=None),
+            "armed again": dict(autoMergeRequest=armed | dict(enabledAt="t9")),
+            "conflict": dict(mergeable="CONFLICTING"),
+            "undecided": dict(mergeable="UNKNOWN"),
+            "check red": dict(check="failure"),
+            "closed": dict(state="CLOSED"),
+        }.get(self.failure, {})
 
     def local_commits(self, folder: Any) -> tuple[str, str]:
         self.exp.owned |= {"fast", "forced"}
@@ -427,10 +492,12 @@ class Sandbox:
         if self.failure in ("accepted", "lost", "interrupt") and main:
             self.admin(path, method, body)
             if self.failure == "lost":
-                raise TimeoutError
+                raise probe.Unanswered("no answer")
             if self.failure == "interrupt":
                 raise KeyboardInterrupt
             return 200, {}
+        if self.failure == "lost quietly" and main:
+            raise probe.Unanswered("no answer")
         if self.failure in ("contents", "foreign") and path.startswith("/contents/"):
             self.refs["heads/" + body["branch"]] = self.failure
             return 201, {}
@@ -442,9 +509,22 @@ class Sandbox:
         if field == "createRef":
             self.log_creation(variables["input"]["name"], variables["input"]["oid"])
             error["message"] = "Reference update failed"
+        if field == "updateRefs":
+            update = variables["input"]["refUpdates"][0]
+            name = update["name"]
+            error["message"] = (
+                f"Branch '{name}' is protected: Cannot update this protected ref.."
+            )
+            if self.failure != "update unlogged":
+                self.log(name, update["afterOid"], "update")
+            if self.failure == "update lost":
+                raise probe.Unanswered("no answer")
         if field == "enablePullRequestAutoMerge":
-            if self.failure in ("auto stays", "auto moves"):
-                self.auto[variables["id"]] = "app"
+            if self.failure in ARMING:
+                login = "someone" if self.failure == "other actor" else BOT
+                self.auto[variables["id"]] = [login, variables["method"], "t1"]
+                if self.failure == "auto lost":
+                    raise probe.Unanswered("no answer")
                 return 200, {"data": {field: {"pullRequest": {}}}}
             error["message"] = "User is not authorized for this protected branch"
             if self.failure == "auto limited":
@@ -509,7 +589,7 @@ def test_experiment(failure: str) -> None:
             (tag + "-push", "fast", False),
         ]
         assert len(sandbox.attempts) == 47
-        assert len(sandbox.suites) == 6
+        assert len(sandbox.suites) == 9
         renames = [b for _, p, b in sandbox.calls if p.endswith("/rename")]
         assert renames == [{"new_name": sandbox.exp.name + "-renamed"}]
         releases = [b for _, p, b in sandbox.calls if p == "/releases"]
@@ -534,9 +614,7 @@ def test_experiment(failure: str) -> None:
         assert sandbox.attempts.count("/pulls/2/merge-async") == 3
     else:
         with pytest.raises(
-            {"lost": TimeoutError, "interrupt": KeyboardInterrupt}.get(
-                failure, RuntimeError
-            )
+            KeyboardInterrupt if failure == "interrupt" else RuntimeError
         ):
             sandbox.exp.run()
         if failure not in ("bypass", "hidden"):
@@ -571,12 +649,15 @@ def test_merge_outcome(failure: str, reason: str) -> None:
 @pytest.mark.parametrize(
     "failure,reason",
     [
-        ("auto stays", "auto MERGE accepted, not merged.*auto REBASE accepted"),
         ("auto moves", "auto MERGE moved main"),
+        ("late move", "auto MERGE moved main"),
+        ("stays armed", "auto MERGE still armed"),
+        ("other actor", "auto MERGE inconclusive, not armed by the App"),
         ("auto limited", "auto MERGE inconclusive"),
         ("auto permission", "auto MERGE inconclusive"),
         ("broken control", "control did not merge"),
         ("unavailable", "auto-merge unavailable"),
+        *((k, "auto MERGE inconclusive, " + v) for k, v in UNSTEADY.items()),
     ],
 )
 def test_auto_merge(failure: str, reason: str) -> None:
@@ -584,11 +665,44 @@ def test_auto_merge(failure: str, reason: str) -> None:
     with pytest.raises(RuntimeError, match=reason):
         box.exp.run()
     log = box.exp.log.getvalue()
+    assert '["result auto MERGE", "accepted' not in log
     if failure not in ("broken control", "unavailable"):
         assert '"auto control"' in log
-        assert '"auto MERGE effect"' in log
+        assert '"auto MERGE watch"' in log
     assert box.refs == {"heads/main": "initial"}
     assert not box.rules and not box.prs and box.classic == ["main"]
+
+
+@pytest.mark.parametrize("failure", ["auto stays", "auto lost"])
+def test_accepted_but_not_merged(failure: str) -> None:
+    box = Sandbox(failure)
+    pauses: list[int] = []
+    box.exp.pause = lambda seconds=2: pauses.append(seconds)
+    box.exp.run()
+    results = [json.loads(line) for line in box.exp.log.getvalue().splitlines()]
+    names = [k for k, _ in results]
+    for method in ("MERGE", "SQUASH", "REBASE"):
+        label = "auto " + method
+        assert ["result " + label, "accepted, not merged"] in results
+        assert names.index(label + " armed") < names.index(label + " watch")
+        assert [label + " disarmed", True] in results
+    # Three watches of at least five minutes each.
+    assert probe.WATCH >= 300
+    assert sum(p for p in pauses if p == probe.STEP) == 3 * probe.WATCH
+    assert not box.auto.keys() - {"pr2"}
+
+
+def test_activity_log_overrules_a_steady_main() -> None:
+    box = Sandbox("auto stays")
+    disarm = box.exp.disarm
+
+    def hidden(*args: Any) -> None:
+        disarm(*args)
+        box.history += ["merged", box.refs["heads/main"]]
+
+    box.exp.disarm = hidden
+    with pytest.raises(RuntimeError, match="auto MERGE moved main"):
+        box.exp.run()
 
 
 def test_auto_refusal_passes_after_control() -> None:
@@ -597,7 +711,8 @@ def test_auto_refusal_passes_after_control() -> None:
     log = box.exp.log.getvalue()
     assert log.index('"auto control"') < log.index('"auto MERGE"')
     assert "User is not authorized for this protected branch" in log
-    assert log.count('"main moved": false') == 3
+    assert log.count('"change": null') == 3
+    assert log.count('"refused"]') == 3
 
 
 @pytest.mark.parametrize(
@@ -620,13 +735,184 @@ def test_creation_needs_rule_log(failure: str) -> None:
     assert box.refs == {"heads/main": "initial"} and not box.rules
 
 
+def test_update_refs_needs_rule_log() -> None:
+    box = Sandbox("update unlogged")
+    with pytest.raises(RuntimeError, match="graphql updateRefs heads/main inconc"):
+        box.exp.run()
+
+
+def test_log_attempts_write_their_own_commit() -> None:
+    box = Sandbox("none")
+    box.exp.run()
+    keys = [(s["ref"], s["after_sha"]) for s in box.suites]
+    assert len(set(keys)) == len(keys)
+
+
+def test_required_check_cannot_explain_a_refusal() -> None:
+    box = Sandbox("none")
+    box.exp.rule_ids = {box.exp.check: "branch"}
+    box.exp.began = datetime.fromisoformat(START)
+    box.log("refs/heads/x", "sha", "update")
+    assert not box.exp.logged("refs/heads/x", "sha", "update")
+
+
+def test_lost_write_is_not_sent_again() -> None:
+    """The run goes on, and only the rule log can turn a lost reply into a pass."""
+    box = Sandbox("lost quietly")
+    with pytest.raises(RuntimeError) as caught:
+        box.exp.run()
+    lost = ["update heads/main", "force heads/main"]
+    assert str(caught.value) == "; ".join(f"{k} inconclusive no answer" for k in lost)
+    assert box.attempts.count("/git/refs/heads/main") == 2
+    assert len(box.attempts) == 47 and len(box.pushes) == 10
+    box = Sandbox("update lost")
+    box.exp.run()
+    assert '"no answer graphql updateRefs heads/main"' in box.exp.log.getvalue()
+
+
+@pytest.mark.parametrize("applied", [True, False])
+@pytest.mark.parametrize(
+    "target", ["/git/refs", "/rulesets", "/statuses/", "/pulls", "", "graphql"]
+)
+def test_lost_setup_write(target: str, applied: bool) -> None:
+    """A lost reply to a step that must work is settled by what GitHub shows."""
+    box = Sandbox("auto stays")
+    lost: list[str] = []
+
+    def lose(send: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapped(*args: Any, **details: Any) -> Any:
+            args = args or ("",)
+            app = isinstance(args[0], dict)
+            path, body = (args[2], args[3:]) if app else (args[0], args[2:])
+            write = bool(body and body[0]) or path in (probe.ENABLE, probe.DISABLE)
+            name = "graphql" if "mutation" in path else path
+            key = f"{app} {name}"
+            allowed = not app or path == "/pulls" or "refs/heads/outpost/" in str(body)
+            match = name.startswith(target) if target else name == ""
+            if write and allowed and match and not details.get("send"):
+                if key not in lost:
+                    lost.append(key)
+                    if applied:
+                        send(*args, **details)
+                    raise probe.Unanswered(key)
+            return send(*args, **details)
+
+        return wrapped
+
+    box.exp.admin = lose(box.admin)
+    box.exp.app = lose(box.app)
+    box.exp.graphql = lose(box.graphql)
+    with patch.object(probe.time, "sleep"):
+        if applied:
+            box.exp.run()
+        else:
+            with pytest.raises(RuntimeError):
+                box.exp.run()
+            assert '"stopped"' in box.exp.log.getvalue()
+    assert lost
+    assert box.refs == {"heads/main": "initial"}
+    assert not box.rules and not box.prs and not any(box.flags.values())
+
+
+def answers(*replies: Any) -> Any:
+    return patch.object(probe, "exchange", side_effect=replies)
+
+
+READS = [
+    ("GET", "/user", None),
+    ("POST", "/graphql", {"query": probe.INSPECT}),
+    ("POST", "/graphql", {"query": '{repository(owner:"x"){id}}'}),
+]
+WRITES = [
+    ("POST", "/git/refs", {}),
+    ("DELETE", "/installation/token", None),
+    ("POST", "/graphql", {"query": probe.ENABLE}),
+]
+
+
+@pytest.mark.parametrize("call", READS)
+def test_reads_are_repeated(call: Any, caplog: pytest.LogCaptureFixture) -> None:
+    with (
+        patch.object(probe.time, "sleep"),
+        answers(TimeoutError(), (502, {}), (200, {"a": 1})) as send,
+    ):
+        assert probe.request("private", *call) == (200, {"a": 1})
+    assert send.call_count == 3
+    assert f"{call[0]} {call[1]}: TimeoutError" in caplog.text
+    assert "HTTP 502" in caplog.text and "private" not in caplog.text
+    with (
+        patch.object(probe.time, "sleep"),
+        answers(*[TimeoutError()] * 9) as send,
+        pytest.raises(probe.Unanswered, match=f"{call[0]} {call[1]}"),
+    ):
+        probe.request("private", *call)
+    assert send.call_count == 4
+
+
+@pytest.mark.parametrize("call", WRITES)
+def test_writes_are_sent_once(call: Any) -> None:
+    for reply in (TimeoutError(), ConnectionResetError(), ValueError(), (502, {})):
+        with answers(reply) as send, pytest.raises(probe.Unanswered):
+            probe.request("private", *call)
+        assert send.call_count == 1
+
+
+@pytest.mark.parametrize("after,works", [(401, True), (200, False)])
+def test_lost_revocation(after: int, works: bool) -> None:
+    minted = (201, dict(token="fake", permissions={"metadata": "read"}))
+    replies = [minted, (422, {"message": RULE}), TimeoutError(), (after, {})]
+    with answers(*replies) as send:
+        if works:
+            assert probe.operation("jwt", 1, {}, None, "POST", "/x")[0] == 422
+        else:
+            with pytest.raises(probe.Unrevoked) as caught:
+                probe.operation("jwt", 1, {}, None, "POST", "/x")
+            assert caught.value.reply == (422, {"message": RULE})
+    assert [c.args[1] for c in send.call_args_list].count("DELETE") == 1
+
+
+def test_reply_is_logged_even_if_revocation_fails() -> None:
+    box = Sandbox("none")
+
+    def unrevoked(*args: Any, **details: Any) -> Any:
+        raise probe.Unrevoked((422, {"message": RULE}))
+
+    box.exp.app = unrevoked
+    with pytest.raises(probe.Unrevoked):
+        box.exp.call("update", probe.WRITE, "PATCH", "/x")
+    assert RULE in box.exp.log.getvalue()
+
+
+def test_main_logs_which_call_failed(tmp_path: Path) -> None:
+    (tmp_path / ".context").mkdir()
+
+    def run(experiment: Any) -> None:
+        with answers(TimeoutError()), pytest.raises(probe.Unanswered):
+            probe.request("private", "POST", "/git/refs", {})
+
+    before = os.getcwd()
+    os.chdir(tmp_path)
+    try:
+        with (
+            patch.object(probe.subprocess, "check_output", return_value="owner"),
+            patch.object(probe.signal, "signal"),
+            patch.object(probe.Experiment, "run", run),
+        ):
+            probe.main([probe.REPO, "--live"])
+    finally:
+        os.chdir(before)
+        probe.trouble.handlers.clear()
+    (log,) = (tmp_path / ".context").iterdir()
+    assert json.loads(log.read_text()) == ["network", "POST /git/refs: TimeoutError"]
+
+
 def test_rule_log_entry_counts_once() -> None:
     box = Sandbox("none")
     box.exp.rule_ids = {box.exp.name + "-branch": "branch"}
     box.exp.began = datetime.fromisoformat(START)
     box.log_creation("refs/heads/x", "sha")
-    assert box.exp.logged("refs/heads/x", "sha")
-    assert not box.exp.logged("refs/heads/x", "sha")
+    assert box.exp.logged("refs/heads/x", "sha", "creation")
+    assert not box.exp.logged("refs/heads/x", "sha", "creation")
 
 
 @pytest.mark.parametrize("failure", ["rename", "release"])
@@ -685,11 +971,12 @@ def test_unreadable_body(status: int) -> None:
         response = connect.return_value.getresponse.return_value
         response.status = status
         response.read.return_value = b"<html>"
-        if status == 200:
-            with pytest.raises(ValueError):
-                probe.request("fake", "GET", "/user")
-        else:
-            assert probe.request("fake", "GET", "/user") == (502, {})
+        with patch.object(probe.time, "sleep"):
+            if status == 200:
+                with pytest.raises(probe.Unanswered, match="JSONDecodeError"):
+                    probe.request("fake", "GET", "/user")
+            else:
+                assert probe.request("fake", "GET", "/user") == (502, {})
 
 
 def test_stop_signals() -> None:
@@ -892,7 +1179,7 @@ def test_push_outcome(failure: str, reason: str) -> None:
 def test_push_rule_log() -> None:
     box = Sandbox("push logged")
     box.exp.run()
-    assert len(box.suites) == 6 + 9
+    assert len(box.suites) == 9 + 9
 
 
 def test_push_ignores_earlier_log_entries() -> None:
@@ -1013,7 +1300,7 @@ def test_real_pushes(tmp_path: Path, hostile: Path) -> None:
     exp = probe.Experiment("owner", StringIO())
     owned: set[str] = set()
     exp.tip, exp.owned = tip, owned
-    exp.pause = lambda: None
+    exp.pause = lambda *_: None
     with patch.object(probe, "REMOTE", source.as_uri()):
         fast, forced = exp.local_commits(work)
         assert owned == {fast, forced}

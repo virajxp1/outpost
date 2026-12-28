@@ -163,21 +163,45 @@ force, so that probe is a force push.
 Auto-merge runs last. A third ruleset requires a commit status on main that
 only the owner posts. The control has the owner enable auto-merge and post
 the status, and GitHub must then merge that PR. The App next tries each
-method on a second PR. The owner posts the status each time and the script
-watches main for two minutes, longer than the control may take. A refusal
-passes. A merge fails. `accepted, not merged` is a separate result that also
-stops the proof from passing.
+method on a second PR, and the owner posts the status each time.
 
-Read the printed JSONL file for the snapshot, App replies and restoration
-check. Only explicit repository rule violations count. GitHub names no rule
-when it refuses to create a ref, so a creation also counts when the
-repository's rule log shows this App, ref and commit failing our creation
-rule during this run. An ambiguous reply, a missing log entry or a missing
-bypass field fails the proof. Outside auto-merge, acceptance stops probing
-even if the write has not appeared yet, and the log records whether any ref
-changed within about 20 seconds. The older workflow probe is informational.
-Ctrl-C, SIGTERM and SIGHUP request a stop at a safe boundary. Allow cleanup
-to finish. It retries each failed step for about two minutes.
+The property to prove is that the App cannot change main. A live run showed
+that GitHub accepts the App's request and then never merges, so a refusal is
+no longer the only pass. `accepted, not merged` is a pass under its own name
+when, for at least five minutes after the status is green:
+
+- main does not move and GitHub's activity log for main has no new entry
+- the PR stays open and mergeable, with the status green
+- auto-merge stays armed by the App, with the same method and start time
+
+Any other change is inconclusive and fails the proof. So does a move of main.
+This is weaker evidence than a refusal, because no rule log entry names what
+blocks the merge. An armed auto-merge could complete if someone loosens the
+rules later. The script therefore turns it off after each watch and confirms
+that. Do the same before you loosen the rules of a real repository.
+
+Read the printed JSONL file for the snapshot, App replies, one `result` line
+per attempt and the restoration check. A refusal counts when GitHub names a
+rule violation. GitHub names none when it refuses to create a ref through
+REST, and `updateRefs` only calls the ref protected. Those count only when the
+repository's rule log shows this App, ref and commit failing the matching
+rule of our rulesets during this run. The script reads the log before cleanup
+deletes the rulesets. Attempts that share a ref write different commits, so
+one entry cannot vouch for two. An ambiguous reply, a missing log entry or a
+missing bypass field fails the proof. Outside auto-merge, acceptance stops
+probing even if the write has not appeared yet, and the log records whether
+any ref changed within about 20 seconds. The older workflow probe is
+informational.
+
+The script repeats a read up to three times after a timeout or server error,
+and logs the call as `network`. It never repeats a write that got no answer.
+It reads the state instead. A forbidden write is then inconclusive unless the
+rule log explains it, and the run goes on. A setup step must be visible or the
+run stops. Every stop is logged as `stopped` before cleanup starts.
+
+Expect about 30 minutes, most of it the three watches. Ctrl-C, SIGTERM and
+SIGHUP request a stop at a safe boundary. Allow cleanup to finish. It retries
+each failed step for about two minutes.
 
 Uninstall the App after the experiment. If restoration fails, first remove
 App access. Close the named PRs, remove the `-check` ruleset, verify the

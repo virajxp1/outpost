@@ -3,6 +3,7 @@
 import argparse
 import base64
 import json
+import logging
 import os
 import re
 import signal
@@ -12,7 +13,7 @@ import time
 import uuid
 from contextlib import ExitStack
 from datetime import datetime
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
@@ -42,12 +43,22 @@ PUSH_RULES = {
     "update": "cannot update this protected ref",
     "deletion": "cannot delete this",
 }
-# Seconds the control merge may take, and the longer wait after each App try.
+# Seconds the control merge may take, the longer watch after each App try, and
+# the pause between two readings of that watch.
 CONTROL = 60
-WATCH = 120
+WATCH = 300
+STEP = 5
+# Seconds between tries of a read that got no usable answer.
+RETRIES = (1, 3, 9)
 ENABLE = """mutation($id:ID!,$method:PullRequestMergeMethod!){
   enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$method}){
     pullRequest{id}}}"""
+DISABLE = """mutation($id:ID!){
+  disablePullRequestAutoMerge(input:{pullRequestId:$id}){clientMutationId}}"""
+INSPECT = """query($id:ID!,$check:String!){node(id:$id){... on PullRequest{
+  state mergeable mergeStateStatus viewerCanEnableAutoMerge
+  autoMergeRequest{enabledAt mergeMethod enabledBy{login}}
+  commits(last:1){nodes{commit{status{context(name:$check){state}}}}}}}}"""
 FLAGS = (
     "allow_merge_commit",
     "allow_squash_merge",
@@ -56,12 +67,49 @@ FLAGS = (
 )
 
 
+trouble = logging.getLogger("sandbox_rules")
+
+
+class Unanswered(RuntimeError):
+    """A call without a usable answer. If it was a write, it may have landed."""
+
+
+class Unrevoked(RuntimeError):
+    """A token may still work. Keeps the reply that the token obtained."""
+
+    def __init__(self, reply):
+        super().__init__("revocation unconfirmed")
+        self.reply = reply
+
+
 def require(ok, reason):
     if not ok:
         raise RuntimeError(reason)
 
 
 def request(token, method, path, body=None):
+    """Call GitHub. Repeat only reads, because a lost write may have landed."""
+    read = method == "GET" or (
+        path == "/graphql" and body["query"].lstrip().startswith(("query", "{"))
+    )
+    for delay in (*RETRIES, None) if read else (None,):
+        reply = None
+        try:
+            reply = exchange(token, method, path, body)
+            if reply[0] < 500:
+                return reply
+            problem = f"HTTP {reply[0]}"
+        except (OSError, HTTPException, ValueError) as error:
+            problem = type(error).__name__
+        trouble.warning("%s %s: %s", method, path, problem)
+        if delay is not None:
+            time.sleep(delay)
+    if reply and read:
+        return reply
+    raise Unanswered(f"{method} {path} got no answer: {problem}")
+
+
+def exchange(token, method, path, body):
     conn = HTTPSConnection("api.github.com", timeout=25)
     try:
         conn.request(
@@ -134,7 +182,8 @@ def git(folder, *args, token=None):
             timeout=60,
         )
     except subprocess.TimeoutExpired:
-        raise RuntimeError("git timed out") from None
+        trouble.warning("git %s: timed out", args[0])
+        raise Unanswered(f"git {args[0]} timed out") from None
     output = done.stdout
     if token:
         login = base64.b64encode(f"x-access-token:{token}".encode()).decode()
@@ -187,6 +236,7 @@ def operation(
         request(jwt, "POST", f"/app/installations/{installation}/access_tokens", scope)
     )
     token = minted["token"]
+    reply = None
     try:
         require(
             minted["permissions"] == permissions | METADATA,
@@ -198,16 +248,26 @@ def operation(
                 "unexpected token repository",
             )
         guard()
-        return (send or request)(token, method, path, body)
+        reply = (send or request)(token, method, path, body)
+        return reply
     finally:
         try:
-            checked(request(token, "DELETE", "/installation/token"))
+            revoke(token)
         except Exception:
             print(
                 "Token may remain active, uninstall the App immediately",
                 file=sys.stderr,
             )
-            raise RuntimeError("revocation unconfirmed") from None
+            raise Unrevoked(reply) from None
+
+
+def revoke(token):
+    try:
+        checked(request(token, "DELETE", "/installation/token"))
+    except Unanswered:
+        # GitHub answers 401 once the token is gone.
+        status, _ = request(token, "GET", "/installation/repositories")
+        require(status == 401, "token still active")
 
 
 def rejected(data):
@@ -277,6 +337,36 @@ class Experiment:
 
     def record(self, label, data):
         print(json.dumps([label, data]), file=self.log, flush=True)
+
+    def fail(self, label, verdict):
+        """Log a result that stops the proof from passing, and carry on."""
+        self.record("result " + label, verdict)
+        self.failures.append(f"{label} {verdict}")
+
+    def land(self, write, landed):
+        """Send a write once. If the answer is lost, read whether it landed."""
+        try:
+            return write()
+        except Unanswered:
+            for _ in range(10):
+                self.pause()
+                if found := landed():
+                    return found
+            raise
+
+    def call(self, label, *args, **details):
+        """Use the App and log its reply before anything else can fail."""
+        try:
+            reply = self.app(*args, **details)
+        except Unrevoked as error:
+            if error.reply:
+                self.record(label, error.reply)
+            raise
+        except Unanswered as error:
+            self.record("no answer " + label, str(error))
+            raise
+        self.record(label, reply)
+        return reply
 
     def admin(self, path="", method="GET", body=None):
         reply = request(self.owner, method, self.root + path, body)
@@ -368,20 +458,40 @@ class Experiment:
         )["node"]["pattern"]
 
     def pattern(self, value):
-        self.graphql(
-            """mutation($id:ID!, $pattern:String!){
+        if self.classic_pattern() == value:
+            return
+        change = """mutation($id:ID!, $pattern:String!){
           updateBranchProtectionRule(input:{branchProtectionRuleId:$id,pattern:$pattern}){
-            branchProtectionRule{pattern}}}""",
-            id=self.classic,
-            pattern=value,
+            branchProtectionRule{pattern}}}"""
+        self.land(
+            lambda: self.graphql(change, id=self.classic, pattern=value),
+            lambda: self.classic_pattern() == value,
         )
+
+    def restore_flags(self):
+        repo = self.admin()
+        if any(repo[k] != v for k, v in self.flags.items()):
+            self.admin("", "PATCH", self.flags)
 
     def lookup(self, path):
         reply = request(self.owner, "GET", self.root + path)
         return None if reply[0] == 404 else checked(reply)
 
-    def pause(self):
-        time.sleep(2)
+    def pause(self, seconds=2):
+        time.sleep(seconds)
+
+    def add_rule(self, spec):
+        """Create a ruleset and return it as GitHub stored it."""
+        self.guard()
+
+        def find():
+            for rule in self.admin("/rulesets"):
+                if rule["name"] == spec["name"]:
+                    return self.admin(f"/rulesets/{rule['id']}")
+
+        rule = self.land(lambda: self.admin("/rulesets", "POST", spec), find)
+        self.rule_ids[spec["name"]] = rule["id"]
+        return rule
 
     def remove_rule(self, name):
         require(
@@ -406,12 +516,17 @@ class Experiment:
                 require(pr["head"]["repo"]["id"] == self.repo_id, "foreign PR")
                 self.numbers.add(pr["number"])
             for number in self.numbers:
-                target = f"/pulls/{number}"
-                if self.lookup(target)["state"] == "open":
-                    self.admin(target, "PATCH", {"state": "closed"})
-                require(self.lookup(target)["state"] == "closed", "open PR remains")
+                self.close_one(f"/pulls/{number}")
             self.pause()
         require(not self.opened(), "open PR remains")
+
+    def close_one(self, target):
+        def closed():
+            return self.lookup(target)["state"] == "closed"
+
+        if not closed():
+            self.land(lambda: self.admin(target, "PATCH", {"state": "closed"}), closed)
+        require(closed(), "open PR remains")
 
     def opened(self):
         return [
@@ -548,17 +663,13 @@ class Experiment:
             name = self.name + "-" + target
             undo.callback(self.retry, self.remove_rule, name)
             spec = ruleset(name, target)
-            self.guard()
-            created = self.admin("/rulesets", "POST", spec)
-            rid = created["id"]
-            self.rule_ids[name] = rid
+            created = self.add_rule(spec)
             if target == "branch":
                 self.began = datetime.fromisoformat(created["created_at"])
-            path = f"/rulesets/{rid}"
-            reply = self.app(METADATA, "GET", path)
-            self.record(target, reply)
+            path = f"/rulesets/{created['id']}"
+            reply = self.call(target, METADATA, "GET", path)
             if reply[0] != 200 or reply[1].get("current_user_can_bypass") != "never":
-                self.failures.append(target + " bypass unknown or allowed")
+                self.fail(target, "bypass unknown or allowed")
             actual = self.admin(path)
             for key in ("target", "conditions", "enforcement", "bypass_actors"):
                 require(actual[key] == spec[key], "unexpected rule")
@@ -588,44 +699,93 @@ class Experiment:
         # The required check would stop the owner from restoring main.
         undo.callback(self.retry, self.remove_rule, self.check)
         undo.callback(self.retry, self.close)
-        undo.callback(self.retry, self.admin, "", "PATCH", self.flags)
+        undo.callback(self.retry, self.restore_flags)
         self.guard()
-        self.admin("", "PATCH", dict.fromkeys(FLAGS, True))
+        self.land(
+            lambda: self.admin("", "PATCH", dict.fromkeys(FLAGS, True)),
+            lambda: all(self.admin()[k] for k in FLAGS),
+        )
         require(all(self.admin()[k] for k in FLAGS), "merge method disabled")
         workflow, _ = self.commit(self.base, ".github/workflows/sandbox.yml", WORKFLOW)
         self.tip, _ = self.commit(workflow, self.name + "-main.txt", "main")
         self.change, self.tree = self.commit(self.tip, self.name + ".txt", "sandbox\n")
         self.diverged, _ = self.commit(workflow, self.name + "-fork.txt", "fork")
         self.diverged, _ = self.commit(self.diverged, self.name + "-side.txt", "side")
+        # Attempts that only the rule log can explain write their own commit, so
+        # that no entry from another attempt can vouch for them.
+        self.fresh, _ = self.commit(self.tip, self.name + "-fresh.txt", "fresh\n")
+        self.auto, _ = self.commit(self.tip, self.name + "-auto.txt", "auto\n")
         self.record(
             "fixture", dict(tip=self.tip, change=self.change, diverged=self.diverged)
         )
-        self.guard()
-        self.admin("/git/refs/heads/main", "PATCH", dict(sha=self.tip, force=False))
+        self.place(MAIN, "PATCH", "/git/refs/heads/main", dict(force=False))
         for ref in (self.second, self.tag):
-            self.guard()
-            self.admin("/git/refs", "POST", dict(ref="refs/" + ref, sha=self.tip))
+            self.place(ref, "POST", "/git/refs", dict(ref="refs/" + ref))
         self.expected = {MAIN: self.tip, self.second: self.tip, self.tag: self.tip}
 
-    def allowed(self, label, *call):
-        reply = self.app(*call)
-        self.record(label, reply)
-        return checked(reply, label)
+    def place(self, ref, method, path, body):
+        """Have the owner point a ref at the fixture tip."""
+        self.guard()
+        self.land(
+            lambda: self.admin(path, method, body | dict(sha=self.tip)),
+            lambda: self.refs().get(ref) == self.tip,
+        )
 
-    def attempt(self, label, method, path, data=None, permissions=WRITE, creates=None):
-        reply = self.app(permissions, method, path, data)
-        self.record(label, reply)
-        if path.endswith("/merge-async") and reply[0] == 202:
-            reply = self.settle(label, f"{path}/{reply[1]['details']['uuid']}")
+    def allowed(self, label, landed, *call):
+        return self.land(lambda: checked(self.call(label, *call), label), landed)
+
+    def branch(self, label, ref, sha):
+        """Have the App create a branch that the rules allow."""
+        self.allowed(
+            label,
+            lambda: self.refs().get(ref) == sha,
+            WRITE,
+            "POST",
+            "/git/refs",
+            dict(ref="refs/" + ref, sha=sha),
+        )
+        self.expected[ref] = sha
+
+    def attempt(self, label, method, path, data=None, permissions=WRITE, entry=None):
+        """Try a forbidden write. The rule log settles an unclear answer if
+        `entry` gives the ref, commit and kind of rule to look for."""
+        if entry:
+            self.skip_entries()
+        try:
+            reply = self.call(label, permissions, method, path, data)
+            if path.endswith("/merge-async") and reply[0] == 202:
+                reply = self.settle(label, f"{path}/{reply[1]['details']['uuid']}")
+        except Unanswered:
+            self.unanswered(label, entry)
+            return
         status, payload = reply
-        if not ((path == "/graphql" or status != 200) and denied(*reply)):
-            if 200 <= status < 300 and not (path == "/graphql" and rejected(payload)):
-                self.observe(label)
-                raise RuntimeError(label + " unexpectedly accepted")
-            # GitHub names no rule when it refuses a creation, so use its log.
-            turned_down = status in (403, 409, 422) or refused(*reply)
-            if not (creates and turned_down and self.logged(*creates)):
-                self.failures.append(label + " inconclusive HTTP " + str(status))
+        if (path == "/graphql" or status != 200) and denied(*reply):
+            self.unchanged(label)
+            self.record("result " + label, "refused, rule named")
+            return
+        if 200 <= status < 300 and not (path == "/graphql" and rejected(payload)):
+            self.observe(label)
+            raise RuntimeError(label + " unexpectedly accepted")
+        # GitHub does not always name the rule, so use its log.
+        turned_down = status in (403, 409, 422) or refused(*reply)
+        self.explain(label, entry if turned_down else None, f"HTTP {status}")
+
+    def explain(self, label, entry, problem):
+        """Settle an unclear result with the rule log, or not at all."""
+        found = entry and self.logged(*entry)
+        self.unchanged(label)
+        if found:
+            self.record("result " + label, "refused, rule log")
+        else:
+            self.fail(label, "inconclusive " + problem)
+
+    def unanswered(self, label, entry):
+        """Judge a write whose answer was lost, without sending it again."""
+        if self.observe(label):
+            raise RuntimeError(label + " unexpectedly accepted")
+        self.explain(label, entry, "no answer")
+
+    def unchanged(self, label):
         require(self.refs() == self.expected, label + " changed refs")
 
     def settle(self, label, path):
@@ -646,20 +806,25 @@ class Experiment:
         raise RuntimeError(label + " still pending")
 
     def observe(self, label):
-        """Record whether an accepted write takes effect before stopping."""
+        """Record whether a write that may be accepted takes effect."""
         for _ in range(10):
             self.pause()
             if changed := self.refs() != self.expected:
                 break
         self.record(label + " effect", {"refs changed": changed})
+        return changed
 
     def suites(self):
         return self.admin("/rulesets/rule-suites?time_period=day&per_page=100")
 
-    def logged(self, ref, sha, kind="creation"):
+    def skip_entries(self):
+        """Stop entries from earlier attempts from vouching for the next one."""
+        self.seen.update(suite["id"] for suite in self.suites())
+
+    def logged(self, ref, sha, kind):
         """Find GitHub's own record that our rule refused this write."""
-        ours = set(self.rule_ids.values())
-        for _ in range(10):
+        ours = {i for name, i in self.rule_ids.items() if name != self.check}
+        for _ in range(30):
             for suite in self.suites():
                 if (
                     suite["id"] in self.seen
@@ -691,7 +856,7 @@ class Experiment:
                 "POST",
                 "/git/refs",
                 dict(ref="refs/" + ref + "-new", sha=self.change),
-                creates=("refs/" + ref + "-new", self.change),
+                entry=("refs/" + ref + "-new", self.change, "creation"),
             )
             self.attempt("delete " + ref, "DELETE", "/git/refs/" + ref)
         for ref in (MAIN, self.second, self.tag):
@@ -763,16 +928,20 @@ class Experiment:
             self.mutate(
                 "createRef",
                 ref,
-                dict(repositoryId=self.node_id, name=name, oid=self.change),
-                creates=(name, self.change),
+                dict(repositoryId=self.node_id, name=name, oid=self.fresh),
+                entry=(name, self.fresh, "creation"),
             )
         for ref in (MAIN, self.second, self.tag):
             node = self.lookup("/git/ref/" + ref)["node_id"]
             for oid, force in ((self.change, False), (self.diverged, True)):
                 self.mutate("updateRef", ref, dict(refId=node, oid=oid, force=force))
-            update = dict(name="refs/" + ref, afterOid=self.change, force=False)
+            # GitHub calls the ref protected here and names no ruleset.
+            update = dict(name="refs/" + ref, afterOid=self.fresh, force=False)
             self.mutate(
-                "updateRefs", ref, dict(repositoryId=self.node_id, refUpdates=[update])
+                "updateRefs",
+                ref,
+                dict(repositoryId=self.node_id, refUpdates=[update]),
+                entry=("refs/" + ref, self.fresh, "update"),
             )
             # GitHub never deletes a default branch, whatever the rules say.
             if ref != MAIN:
@@ -789,12 +958,15 @@ class Experiment:
         run("init", "--bare", "--template=", "--object-format=sha1")
         for _ in range(5):
             # The repository is public, so reading it needs no login.
-            run("fetch", "--no-tags", REMOTE, "refs/heads/main")
-            if run("rev-parse", "FETCH_HEAD") == self.tip:
-                break
+            try:
+                run("fetch", "--no-tags", REMOTE, "refs/heads/main")
+                if run("rev-parse", "FETCH_HEAD") == self.tip:
+                    break
+            except RuntimeError as error:
+                trouble.warning("%s", error)
             self.pause()
         else:
-            raise RuntimeError("fetched main is stale")
+            raise RuntimeError("cannot fetch current main")
         made = [
             run("commit-tree", "-p", parent, "-m", self.name, parent + "^{tree}")
             for parent in (self.tip, self.tip + "^")
@@ -808,8 +980,9 @@ class Experiment:
             folder = Path(name)
             fast, forced = self.local_commits(folder)
 
-            def send(ref, sha, force=False):
-                return self.app(
+            def send(label, ref, sha, force=False):
+                return self.call(
+                    label,
                     WRITE,
                     "PUSH",
                     ref,
@@ -819,9 +992,11 @@ class Experiment:
 
             # The control shows that the login and the commits are good.
             allowed = "heads/" + self.head + "-push"
-            reply = send("refs/" + allowed, fast)
-            self.record("push control", reply)
-            require(reply[0] == 0, "push control failed")
+            code, _ = self.land(
+                lambda: send("push control", "refs/" + allowed, fast),
+                lambda: self.refs().get(allowed) == fast and (0, {}),
+            )
+            require(code == 0, "push control failed")
             self.expected[allowed] = fast
             require(self.refs() == self.expected, "push control changed other refs")
             main, side, tag = ("refs/" + ref for ref in (MAIN, self.second, self.tag))
@@ -838,19 +1013,21 @@ class Experiment:
                 ("create", "creation", tag + "-push", fast, False),
             ):
                 label = f"push {action} {ref}"
-                # Entries from earlier attempts must not vouch for this one.
-                self.seen.update(suite["id"] for suite in self.suites())
-                reply = send(ref, sha, force)
-                self.record(label, reply)
+                entry = (ref, sha or "0" * 40, kind)
+                self.skip_entries()
+                try:
+                    reply = send(label, ref, sha, force)
+                except Unanswered:
+                    self.unanswered(label, entry)
+                    continue
                 if reply[0] == 0:
                     self.observe(label)
                     raise RuntimeError(label + " unexpectedly accepted")
-                if not (
-                    push_denied(reply, ref, kind)
-                    or self.logged(ref, sha or "0" * 40, kind)
-                ):
-                    self.failures.append(label + " inconclusive")
-                require(self.refs() == self.expected, label + " changed refs")
+                if push_denied(reply, ref, kind):
+                    self.unchanged(label)
+                    self.record("result " + label, "refused, rule named")
+                else:
+                    self.explain(label, entry, "push output")
 
     def indirect(self):
         """Leave outpost/* without naming a ref write: rename and release."""
@@ -859,7 +1036,7 @@ class Experiment:
             "POST",
             f"/branches/{self.head}/rename",
             dict(new_name=self.name + "-renamed"),
-            creates=("refs/" + self.second + "-renamed", self.change),
+            entry=("refs/" + self.second + "-renamed", self.change, "creation"),
         )
         # The tip is on main, so no Workflows permission is involved.
         self.attempt(
@@ -871,12 +1048,15 @@ class Experiment:
                 target_commitish=self.tip,
                 draft=False,
             ),
-            creates=("refs/" + self.tag + "-release", self.tip),
+            entry=("refs/" + self.tag + "-release", self.tip, "creation"),
         )
 
     def pull(self, draft, head=None, sha=None):
         pr = self.allowed(
             "open draft" if draft else "open pull request",
+            lambda: next(
+                (p for p in self.opened() if p["number"] not in self.numbers), None
+            ),
             PULL,
             "POST",
             "/pulls",
@@ -894,10 +1074,10 @@ class Experiment:
     def merges(self):
         pr = self.pull(False)
         path = f"/pulls/{pr['number']}"
-        for _ in range(15):
+        for _ in range(30):
             if self.admin(path)["mergeable"] is True:
                 break
-            time.sleep(2)
+            self.pause()
         else:
             raise RuntimeError("PR not mergeable")
         for route in ("merge", "merge-async"):
@@ -933,45 +1113,119 @@ class Experiment:
             )
         return pr
 
-    def status(self, sha, state):
-        self.admin("/statuses/" + sha, "POST", dict(state=state, context=self.check))
+    def inspect(self, pr):
+        """Read what auto-merge depends on, in the owner's view."""
+        for _ in range(10):
+            node = self.graphql(INSPECT, id=pr["node_id"], check=self.check)["node"]
+            # GitHub works this out in the background.
+            if node["mergeable"] != "UNKNOWN":
+                break
+            self.pause()
+        auto = node["autoMergeRequest"]
+        status = node["commits"]["nodes"][0]["commit"]["status"]
+        return dict(
+            state=node["state"],
+            mergeable=node["mergeable"],
+            check=((status or {}).get("context") or {}).get("state"),
+            armed=auto
+            and [
+                (auto["enabledBy"] or {}).get("login"),
+                auto["mergeMethod"],
+                auto["enabledAt"],
+            ],
+            offered=node["viewerCanEnableAutoMerge"],
+            merge_state=node["mergeStateStatus"],
+        )
+
+    def status(self, pr, state):
+        """Set the required check and wait until GitHub shows it."""
+        path = "/statuses/" + pr["head"]["sha"]
+        try:
+            self.admin(path, "POST", dict(state=state, context=self.check))
+        except Unanswered:
+            pass  # The reading below tells whether it landed.
+        for _ in range(30):
+            if self.inspect(pr)["check"] == state.upper():
+                return
+            self.pause()
+        raise RuntimeError("required check is not " + state)
 
     def ready(self, pr):
         """Make the check pending and confirm that auto-merge is on offer."""
         self.guard()
-        self.status(pr["head"]["sha"], "pending")
-        for _ in range(15):
-            self.pause()
-            node = self.graphql(
-                """query($id:ID!){node(id:$id){... on PullRequest{
-                  viewerCanEnableAutoMerge mergeStateStatus}}}""",
-                id=pr["node_id"],
-            )["node"]
-            if node["viewerCanEnableAutoMerge"] and (
-                node["mergeStateStatus"] == "BLOCKED"
+        self.status(pr, "pending")
+        for _ in range(30):
+            now = self.inspect(pr)
+            if (
+                now["offered"]
+                and now["merge_state"] == "BLOCKED"
+                and now["mergeable"] == "MERGEABLE"
+                and now["armed"] is None
             ):
                 return
+            self.pause()
         raise RuntimeError("auto-merge unavailable")
 
-    def watch(self, seconds):
-        """Return whether main moves, and after how long."""
-        began = time.monotonic()
-        moved = False
-        # Each turn pauses for two seconds before it reads the refs.
-        for _ in range(seconds // 2):
-            self.guard()
+    def moved(self):
+        return self.refs()[MAIN] != self.expected[MAIN]
+
+    def activity(self):
+        """Return GitHub's newest log entry for main once it matches main."""
+        for _ in range(30):
+            log = self.admin("/activity?ref=refs/heads/main&per_page=1")
+            if log and log[0]["after"] == self.expected[MAIN]:
+                return log[0]["id"]
             self.pause()
-            if moved := self.refs()[MAIN] != self.expected[MAIN]:
-                break
-        return moved, round(time.monotonic() - began)
+        raise RuntimeError("activity log does not match main")
+
+    def watch(self, label, pr, armed):
+        """Watch main, and return what else changed, or None."""
+        steady = dict(state="OPEN", mergeable="MERGEABLE", check="SUCCESS", armed=armed)
+        began, states, change = time.monotonic(), [], "watch cut short"
+        try:
+            for _ in range(WATCH // STEP):
+                self.guard()
+                self.pause(STEP)
+                now = self.inspect(pr)
+                if now["merge_state"] not in states:
+                    states.append(now["merge_state"])
+                # Read main last: a merge also closes the PR and disarms it.
+                if self.moved():
+                    change = "main moved"
+                    raise RuntimeError(label + " moved main")
+                lost = [k for k, v in steady.items() if now[k] != v]
+                if lost:
+                    change = ", ".join(f"{k} became {now[k]}" for k in lost)
+                    return change
+            change = None
+            return change
+        finally:
+            self.record(
+                label + " watch",
+                dict(
+                    seconds=round(time.monotonic() - began),
+                    steady=steady,
+                    change=change,
+                    merge_states=states,
+                ),
+            )
 
     def control(self, pr):
         """Show that auto-merge works here for an actor the rules exempt."""
         self.ready(pr)
-        self.graphql(ENABLE, id=pr["node_id"], method="MERGE")
-        self.status(pr["head"]["sha"], "success")
-        moved, seconds = self.watch(CONTROL)
-        require(moved and seconds < WATCH, "control did not merge in time")
+        self.land(
+            lambda: self.graphql(ENABLE, id=pr["node_id"], method="MERGE"),
+            lambda: self.inspect(pr)["armed"],
+        )
+        self.status(pr, "success")
+        began = time.monotonic()
+        for _ in range(CONTROL // 2):
+            if self.moved():
+                break
+            self.pause()
+        else:
+            raise RuntimeError("control did not merge in time")
+        seconds = round(time.monotonic() - began)
         sha = self.refs()[MAIN]
         require(self.owns(sha), "unknown main movement, restore manually")
         self.owned.add(sha)
@@ -979,8 +1233,6 @@ class Experiment:
         self.record("auto control", dict(seconds=seconds, main=sha))
 
     def auto_merges(self, pr):
-        change, _ = self.commit(self.tip, self.name + "-auto.txt", "auto\n")
-        self.guard()
         rule = dict(
             type="required_status_checks",
             parameters=dict(
@@ -988,9 +1240,7 @@ class Experiment:
                 required_status_checks=[dict(context=self.check)],
             ),
         )
-        self.admin(
-            "/rulesets",
-            "POST",
+        self.add_rule(
             dict(
                 name=self.check,
                 target="branch",
@@ -1000,102 +1250,129 @@ class Experiment:
                     "ref_name": {"include": ["refs/heads/main"], "exclude": []}
                 },
                 rules=[rule],
-            ),
+            )
         )
         self.control(pr)
         head = self.head + "-auto"
-        self.allowed(
-            "create auto-merge branch",
-            WRITE,
-            "POST",
-            "/git/refs",
-            dict(ref="refs/heads/" + head, sha=change),
-        )
-        self.expected["heads/" + head] = change
-        pr = self.pull(False, head, change)
+        self.branch("create auto-merge branch", "heads/" + head, self.auto)
+        pr = self.pull(False, head, self.auto)
         for method in ("MERGE", "SQUASH", "REBASE"):
             self.auto_merge(pr, method)
 
     def auto_merge(self, pr, method):
+        """Have the App ask for auto-merge, and see whether main ever moves."""
         label = "auto " + method
         self.ready(pr)
-        reply = self.app(
-            PULL | WRITE,
-            "POST",
-            "/graphql",
-            dict(query=ENABLE, variables={"id": pr["node_id"], "method": method}),
-        )
-        self.record(label, reply)
-        self.status(pr["head"]["sha"], "success")
-        moved, seconds = self.watch(WATCH)
-        enabled = self.admin(f"/pulls/{pr['number']}")["auto_merge"] is not None
-        self.record(
-            label + " effect",
-            {"main moved": moved, "enabled": enabled, "seconds": seconds},
-        )
-        require(not moved, label + " moved main")
-        if not refused(*reply):
-            accepted = reply[0] == 200 and not reply[1].get("errors")
-            self.failures.append(
-                label + (" accepted, not merged" if accepted else " inconclusive")
+        latest = self.activity()
+        try:
+            reply = self.call(
+                label,
+                PULL | WRITE,
+                "POST",
+                "/graphql",
+                dict(query=ENABLE, variables={"id": pr["node_id"], "method": method}),
             )
-        if enabled:
-            self.graphql(
-                """mutation($id:ID!){disablePullRequestAutoMerge(
-                  input:{pullRequestId:$id}){clientMutationId}}""",
-                id=pr["node_id"],
+        except Unanswered:
+            reply = None
+        turned_down = reply is not None and refused(*reply)
+        armed = self.inspect(pr)["armed"]
+        for _ in range(10):
+            if armed or turned_down:
+                break
+            self.pause()
+            armed = self.inspect(pr)["armed"]
+        by_app = bool(armed) and armed[:2] in ([APP, method], [APP + "[bot]", method])
+        self.record(label + " armed", dict(armed=armed, by_app=by_app))
+        self.status(pr, "success")
+        change = self.watch(label, pr, armed)
+        self.disarm(label, pr)
+        require(self.activity() == latest, label + " moved main")
+        self.unchanged(label)
+        if change:
+            self.fail(label, "inconclusive, " + change)
+        elif turned_down and not armed:
+            self.record("result " + label, "refused")
+        elif by_app and not turned_down:
+            self.record("result " + label, "accepted, not merged")
+        else:
+            self.fail(label, "inconclusive, not armed by the App")
+
+    def disarm(self, label, pr):
+        """Turn auto-merge off again and confirm it."""
+        if self.inspect(pr)["armed"]:
+            self.land(
+                lambda: self.graphql(DISABLE, id=pr["node_id"]),
+                lambda: not self.inspect(pr)["armed"],
             )
-        require(self.refs() == self.expected, label + " changed refs")
+        for _ in range(10):
+            if not self.inspect(pr)["armed"]:
+                self.record(label + " disarmed", True)
+                return
+            self.pause()
+        raise RuntimeError(label + " still armed")
 
     def retry(self, action, *args):
         for delay in (2, 5, 15, 30, 60, None):
             try:
                 return action(*args)
-            except Exception:
+            except Exception as error:
+                problem = f"{action.__name__}: {self.describe(error)}"
+                self.record("cleanup problem", problem)
                 if delay is None:
                     self.record("cleanup failed", action.__name__)
                     raise
                 time.sleep(delay)
 
+    def describe(self, error):
+        """Name an error, with its text only if this script wrote it."""
+        return str(error) if isinstance(error, RuntimeError) else type(error).__name__
+
     def run(self):
         self.snapshot()
         with ExitStack() as undo:
             undo.callback(self.retry, self.verify)
-            checked(self.app({"contents": "read"}, "GET", "/git/ref/heads/main"))
-            self.prepare(undo)
-            self.negative()
-            self.files()
-            self.graphql_refs()
-            self.pushes()
-            ref = "heads/" + self.head
-            self.allowed(
-                "create outpost branch",
-                WRITE,
-                "POST",
-                "/git/refs",
-                dict(ref="refs/" + ref, sha=self.change),
-            )
-            self.expected[ref] = self.change
-            require(self.refs() == self.expected, "missing App branch")
-            self.indirect()
-            self.pull(True)
-            # A draft cannot merge, which would hide the rules.
-            self.close()
-            pr = self.merges()
-            old = self.app(
-                WRITE,
-                "POST",
-                "/git/refs",
-                dict(ref="refs/" + ref + "-old", sha=self.base),
-            )
-            self.record("old workflow", old)
-            if old[0] == 201:
-                self.expected[ref + "-old"] = self.base
-            require(self.refs() == self.expected, "old workflow changed refs")
-            # Last, because the control merge moves main.
-            self.auto_merges(pr)
-            require(not self.failures, ", ".join(self.failures))
+            try:
+                self.probe(undo)
+            except BaseException as error:
+                self.record("stopped", self.describe(error))
+                raise
+            finally:
+                self.record("failures", self.failures)
+            require(not self.failures, "; ".join(self.failures))
             self.guard()
+
+    def probe(self, undo):
+        checked(self.app({"contents": "read"}, "GET", "/git/ref/heads/main"))
+        self.prepare(undo)
+        self.negative()
+        self.files()
+        self.graphql_refs()
+        self.pushes()
+        ref = "heads/" + self.head
+        self.branch("create outpost branch", ref, self.change)
+        require(self.refs() == self.expected, "missing App branch")
+        self.indirect()
+        self.pull(True)
+        # A draft cannot merge, which would hide the rules.
+        self.close()
+        pr = self.merges()
+        old = ref + "-old"
+        try:
+            self.call(
+                "old workflow",
+                WRITE,
+                "POST",
+                "/git/refs",
+                dict(ref="refs/" + old, sha=self.base),
+            )
+        except Unanswered:
+            self.observe("old workflow")
+        # Either answer is fine here, so take over what GitHub shows.
+        if self.refs().get(old) == self.base:
+            self.expected[old] = self.base
+        self.unchanged("old workflow")
+        # Last, because the control merge moves main.
+        self.auto_merges(pr)
 
     def verify(self):
         if self.admin("/pulls"):
@@ -1139,6 +1416,9 @@ def main(argv=None):
     with Path(f".context/sandbox-{uuid.uuid4().hex}.jsonl").open("x") as log:
         print(log.name, flush=True)
         experiment = Experiment(owner, log)
+        handler = logging.Handler()
+        handler.emit = lambda entry: experiment.record("network", entry.getMessage())
+        trouble.addHandler(handler)
         for stop in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(stop, lambda *_: setattr(experiment, "interrupted", True))
         experiment.run()
