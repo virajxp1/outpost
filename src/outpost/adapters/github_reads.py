@@ -16,6 +16,7 @@ from typing import cast
 from outpost.adapters.github import InstallationStop, RepositoryDenied
 from outpost.adapters.github_live import (
     API_VERSION,
+    MANY_PAGES,
     Rejected,
     metadata_token,
     read_installation,
@@ -71,6 +72,7 @@ def read_as_owner(path: str) -> object:
 
 @contextmanager
 def _readable(what: str) -> Generator[None]:
+    fix = None
     try:
         yield
     except Unreadable:
@@ -83,12 +85,14 @@ def _readable(what: str) -> Generator[None]:
         ) from None
     except InstallationStop as error:
         reason = error.reason  # Without its advice to uninstall the App.
+        if reason == MANY_PAGES:
+            fix = "Delete those you no longer need until at most 100 remain."
     except OSError as error:
         # The transport raises fixed text. Errors from the system carry a number.
         reason = str(error) if error.errno is None and error.args else "no answer"
     else:
         return
-    raise Unreadable(f"Cannot read {what} ({reason})")
+    raise Unreadable(f"Cannot read {what} ({reason})", fix)
 
 
 @dataclass(frozen=True)

@@ -423,7 +423,7 @@ def _workflow_faults(
             if digest in accepted.get(problem.file, ()):
                 continue
             if problem.file in accepted:
-                what += " The file changed since you accepted it."
+                what += " You accepted another version of this file."
             if problem.remote or (at_tag and problem.job):
                 fix += " A stolen Outpost token could also start this job."
             if problem.file not in asked:

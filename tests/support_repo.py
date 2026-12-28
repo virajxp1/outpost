@@ -335,6 +335,9 @@ class Sample:
         reply = self.answer(self.app, path.removeprefix("/"))
         if reply is None:
             raise InstallationStop("GitHub answered HTTP 403 to GET")
+        rows = self.app[unquote(urlsplit(path).path.removeprefix("/"))]
+        if isinstance(rows, list) and len(cast(list[Any], rows)) > 100:
+            raise InstallationStop(github_live.MANY_PAGES)
         return reply
 
     @contextmanager

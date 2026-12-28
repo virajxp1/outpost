@@ -31,6 +31,7 @@ from outpost.kernel.validation import TASK_REF
 from outpost.private import private_regular
 
 API_VERSION = "2026-03-10"
+MANY_PAGES = "GitHub returned more than one page"
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
 _LIMITS = "GATE-2: expected one reviewed branch and exact write grants"
 _SUCCESS = {"GET": 200, "POST": 201, "PUT": 201, "PATCH": 200, "DELETE": 204}
@@ -128,7 +129,7 @@ def request(
         if status != _SUCCESS[method]:
             raise InstallationStop(f"GitHub answered HTTP {status} to {method}")
         if response.getheader("Link"):
-            raise InstallationStop("GitHub returned more than one page")
+            raise InstallationStop(MANY_PAGES)
         if method == "DELETE":
             return None
         data = response.read(_REPLY_BYTES + 1)

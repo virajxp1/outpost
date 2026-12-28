@@ -783,7 +783,7 @@ def test_manual_pages_warning(folder: Path) -> None:
     assert run(sample(), folder)[0] == 0
     # A changed file asks again.
     (fault,) = refused(sample(PAGES + b"# new\n"), folder)
-    assert "changed since you accepted it" in fault
+    assert "You accepted another version" in fault
 
 
 # RCHECK-7
@@ -1169,7 +1169,7 @@ def test_change_asks_again_for_a_changed_file() -> None:
     same = {path: PAGES}
     assert change(same, same, same, **options) == ()
     (fault,) = change(same, {path: PAGES + b"#"}, same, **options)
-    assert "on candidate" in fault.what and "changed since" in fault.what
+    assert "on candidate" in fault.what and "another version" in fault.what
 
 
 # RCHECK-11
@@ -1364,6 +1364,16 @@ def test_folder_at_a_tag(folder: Path, name: str) -> None:
     else:
         (fault,) = refused(sample(add_tag), folder)
         assert "delete the tag" in fault and "Replace it" not in fault
+
+
+# RCHECK-9: the App reads one page, so say what makes the list fit.
+def test_too_many_rulesets_for_the_app(folder: Path) -> None:
+    sample = Sample()
+    rows = sample.app[f"{ROOT}/rulesets"]
+    rows += [dict(rows[0], id=n, name=f"r{n}") for n in range(100, 200)]
+    (fault,) = refused(sample, folder)
+    assert "more than one page" in fault and "at most 100 remain" in fault
+    assert "app.pem" not in fault
 
 
 # RCHECK-5: a refusal links to the ruleset that the owner must change.
