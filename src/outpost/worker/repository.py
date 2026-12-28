@@ -5,7 +5,14 @@ import unicodedata
 from pathlib import Path
 
 from outpost.adapters.compute.devcontainer import DevcontainerError, Snapshot, parse
-from outpost.adapters.git import BundleError, git, index_pack, require_commit
+from outpost.adapters.git import (
+    AUTHOR_FLAGS,
+    MESSAGE,
+    BundleError,
+    git,
+    index_pack,
+    require_commit,
+)
 from outpost.features.bundles import MAX_BASE_BYTES
 from outpost.kernel.validation import PATH_SEGMENT_PATTERN, SHA1_ID
 
@@ -126,16 +133,13 @@ def proposal(repo: Path, base: str, answer: bytes, name: str = ANSWER) -> bytes:
     tree = git(repo, "write-tree").decode().strip()
     tip = git(
         repo,
-        "-c",
-        "user.name=Outpost",
-        "-c",
-        "user.email=worker@example.invalid",
+        *AUTHOR_FLAGS,
         "commit-tree",
         tree,
         "-p",
         base,
         "-m",
-        f"Edit {name}",
+        MESSAGE.strip(),
     )
     ref = "refs/heads/result"
     git(repo, "update-ref", ref, tip.decode().strip())

@@ -410,7 +410,7 @@ def test_refused_task_says_why(tmp_path: Path, clock: Clock) -> None:
         bot.deliver()
         clock.now += 1
     assert [reply["content"] for reply in feed.replies] == [
-        "<@11> Request 33 · could not start: Repository is not the one this core serves"
+        "<@11> Request 33 · failed: Repository is not the one this core serves"
     ]
     assert core.runner.engine.get(1).delivered
 

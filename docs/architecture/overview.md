@@ -249,8 +249,8 @@ the task leaves the active states. Machine cleanup is a separate operation.
    DNS to core services. Registry uploads and networked CI remain exposure
    risks even with this policy.
 4. **Core to GitHub.** Accept one fast-forward ref descended from the assigned
-   base. Validate objects, size and every commit. Reject changes to `.github/`
-   or `.gitmodules`. Only the core's GitHub App pushes `outpost/<root task>`
+   base. Validate objects, size and every commit. Reject changes to
+   [protected files](../spec/changes.md). Only the core's GitHub App pushes `outpost/<root task>`
    and opens a draft. Treat agent text as untrusted and keep it inert in the
    description. Check target repository safeguards before accepting work.
 

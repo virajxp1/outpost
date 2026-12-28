@@ -103,7 +103,7 @@ them, so keep secrets out of prompts.
 - **Waiting requests.** A request gets a receipt before its repository is checked.
   It stays queued while the installation is stopped or a safeguard fails. Use
   `outpost status NUMBER`. If the core no longer serves that repository, the
-  task ends and the reply says why it could not start.
+  task ends and the reply says why.
 - **Ignored messages.** The core logs the ID of each owner message that is not a
   valid command and of each cancellation it refuses. A
   message without text is a file on its own, or Message Content Intent is off.
@@ -117,5 +117,6 @@ them, so keep secrets out of prompts.
 - **Rate limits.** The bot respects [Retry-After](https://docs.discord.com/developers/topics/rate-limits).
 - **Bursts.** Discord returns at most 100 messages per page and does not document
   which ones when more are waiting. Keep the channel for commands only.
-- **Untrusted text.** No prompt, worker text or error is sent back. Only your own
+- **Untrusted text.** No prompt, error or worker text is sent back, except the name of a file the
+  core refused, with unusual characters escaped. Only your own
   ID is in `allowed_mentions`, and link previews are off.

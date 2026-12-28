@@ -28,7 +28,7 @@ The App cannot read protection details, access, Actions or secret settings.
 The transport combines the owner's [recorded evidence](../engineering/test-repository.md)
 for those with fresh reads of everything the App can see. Do not change the
 settings during a run. The reviewed base has no workflows, and the
-[validator](bundles.md) refuses changes under `.github`, so no published
+[validator](bundles.md) refuses [changes](changes.md) under `.github`, so no published
 branch can add one.
 
 ## Calling the policy

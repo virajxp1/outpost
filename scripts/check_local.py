@@ -115,9 +115,10 @@ def attack(root, site=SITE):
             ),
         )
         engine = core.runner.engine
-        assert engine.get(1).state == State.RUNNING
+        view = engine.view(1)
+        assert view.state == State.FAILED
+        assert '".github/workflows/attack.yml"' in (view.reason or "")
         assert engine.accepted_work(1) is None and engine.checkpoint(1) is None
-        cli("cancel", "1")
         core.runner.tick()
         assert not provider.calls and not engine.spent(1)
         print("PASS no unauthorized forward")
