@@ -300,11 +300,12 @@ def _serve_until(stop: Event, checked: float, confirm: Callable[[], None]) -> No
             continue
         try:
             confirm()
-        except OSError:
+        except (OSError, json.JSONDecodeError):  # A cut reply is no answer.
             failing = now if failing is None else failing
             if now - failing >= _ROUTE_GRACE_SECONDS:
                 raise SetupError(
-                    "OpenRouter could not confirm zero retention. Start again"
+                    "OpenRouter could not confirm zero retention. Check the key and "
+                    "the connection, then start again"
                 ) from None
             due = now + _ROUTE_RETRY_SECONDS
         else:

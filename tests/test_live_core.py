@@ -636,7 +636,7 @@ def test_serves_past_an_hour(folder: Path, remote: GitHub) -> None:
 
 
 # LIVE-7
-@pytest.mark.parametrize("fault", ["retained", "outage", "short"])
+@pytest.mark.parametrize("fault", ["retained", "outage", "short", "cut"])
 def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -> None:
     """The limit of 50 minutes also kept this check fresh."""
     stop, checks = Event(), list[float]()
@@ -647,6 +647,9 @@ def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -
             pass
         elif fault == "retained":
             raise ValueError("vendor is not listed as zero retention")
+        elif fault == "cut" and len(checks) == 2:
+            clock.time.return_value += 300
+            json.loads("{")
         elif fault == "outage" or len(checks) == 2:
             clock.time.return_value += 300
             raise ConnectionError("down")
@@ -658,13 +661,13 @@ def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -
 
     with rehearsal(remote), jumping(folder) as clock:
         with patch.object(live, "check_route", check):
-            if fault == "short":
+            if fault in ("short", "cut"):
                 live.run(folder, stop, ready)
             else:
                 text = "zero retention" if fault == "retained" else "could not confirm"
                 with pytest.raises((live.SetupError, ValueError), match=text):
                     live.run(folder, stop, ready)
-    assert len(checks) == {"retained": 2, "short": 3}.get(fault, len(checks))
+    assert len(checks) == {"retained": 2, "short": 3, "cut": 3}.get(fault, len(checks))
     assert checks[-1] - checks[0] <= 3600 + 900
 
 

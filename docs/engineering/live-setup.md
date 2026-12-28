@@ -160,7 +160,11 @@ printf '%s\n' 'Fix lib/add.sh' | uv run --locked outpost submit OWNER/REPO \
   --seconds 600 --budget-cents 10 --wait --core URL --token-file FILE
 ```
 
-The core stops after 23 hours. To run it again:
+Stop the core with Ctrl-C before you merge a draft, change the repository's
+settings or push to it. A change that the gate files do not list stops GitHub
+access until you repeat the setup. Create the OpenRouter key shortly before
+the start, because tasks fail once it has expired. The core stops after 23
+hours. To run it again:
 
 1. Close or merge the draft and delete its `outpost/` branch. The gate script
    accepts only the default branch.

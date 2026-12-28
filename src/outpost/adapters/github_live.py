@@ -98,6 +98,26 @@ def _jwt(app_id: int, key: Path) -> SecretStr:
     return SecretStr((data + b"." + _encode(signature)).decode())
 
 
+def _as_app(
+    app_id: int,
+    key: Path,
+    path: str,
+    method: str = "GET",
+    body: dict[str, object] | None = None,
+) -> Any:
+    """Send one request that the App signs.
+
+    A signature lasts minutes and can expire if the computer sleeps before the
+    request leaves. GitHub then did nothing, so sign again once.
+    """
+    try:
+        return request(_jwt(app_id, key), path, method, body)
+    except InstallationStop as error:
+        if not _refused(error):
+            raise
+    return request(_jwt(app_id, key), path, method, body)
+
+
 def request(
     auth: SecretStr,
     path: str,
@@ -164,7 +184,7 @@ def request(
 
 
 def _refused(error: InstallationStop) -> bool:
-    """True if GitHub does not know the token: not yet, or not any more."""
+    """True if GitHub does not accept the token: not yet, or not any more."""
     return "HTTP 401" in error.reason
 
 
@@ -331,7 +351,7 @@ def metadata_token(
 
 def read_installation(installation_id: int, app_id: int, key: Path) -> object:
     """Return the App's own unverified view of one installation."""
-    return request(_jwt(app_id, key), f"/app/installations/{installation_id}")
+    return _as_app(app_id, key, f"/app/installations/{installation_id}")
 
 
 def _exact(
@@ -367,7 +387,7 @@ def _scoped(
     if repository_id is not None:
         body["repository_ids"] = [repository_id]
     try:
-        issued = request(_jwt(app_id, key), path, "POST", body)
+        issued = _as_app(app_id, key, path, "POST", body)
     except Rejected:
         raise  # GitHub issued no token, so none was lost.
     except (OSError, KeyboardInterrupt):
@@ -642,15 +662,8 @@ class _Transport:
         try:
             with _workspace() as path:
                 with self.reading(repository, _READ) as reader:
-                    _network(
-                        path,
-                        reader.token,
-                        "fetch",
-                        "--no-tags",
-                        "--no-recurse-submodules",
-                        f"https://github.com/{repository}.git",
-                        f"{ref}:{ref}",
-                    )
+                    _use(reader.token, f"/repos/{repository}")  # Wait until it works.
+                    _download(path, reader.token, repository, ref)
                 return git(path, "bundle", "create", "--version=2", "-", ref)
         except GitUnavailable:
             raise OSError("Git transfer unavailable") from None
@@ -810,6 +823,18 @@ def _workspace() -> Generator[Path]:
         path = Path(folder)
         git(path, "init", "--bare", "--template=", "--object-format=sha1")
         yield path
+
+
+def _download(path: Path, token: SecretStr, repository: str, ref: str) -> None:
+    """Try twice. Git may learn of a new token later, and a worker asks only once."""
+    source = f"https://github.com/{repository}.git"
+    options = ("--no-tags", "--no-recurse-submodules")
+    try:
+        _network(path, token, "fetch", *options, source, f"{ref}:{ref}")
+        return
+    except OSError:
+        time.sleep(2)
+    _network(path, token, "fetch", *options, source, f"{ref}:{ref}")
 
 
 def _network(path: Path, token: SecretStr, *args: str) -> None:

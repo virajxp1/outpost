@@ -123,6 +123,8 @@ class GitHub:
         self.minted: list[tuple[str, Issued]] = []
         self.unknown = 0  # Requests until GitHub knows a new token everywhere.
         self.fresh = 0
+        self.transfers = self.git_unknown = 0  # Git can learn of it later.
+        self.unsigned = 0  # App requests that arrive with an expired signature.
 
     def __call__(
         self, auth: SecretStr, path: str, method: str = "GET", body: Any = None
@@ -160,6 +162,9 @@ class GitHub:
     def authorize(self, auth: SecretStr, method: str, path: str) -> str:
         """GitHub answers 401 to a dead token and 403 to one that is too narrow."""
         if path.startswith("/app/"):
+            if self.unsigned:
+                self.unsigned -= 1
+                raise InstallationStop(f"GitHub answered HTTP 401 to {method}")
             return ""  # Signed with the App's key, which `offline` replaces.
         value = auth.get_secret_value()
         issued = self.tokens.get(value)
@@ -297,6 +302,10 @@ class GitHub:
 
     def network(self, folder: Path, token: SecretStr, *args: str) -> None:
         """Replaces the adapter's Git transfer. Use the local source repository."""
+        self.transfers += 1
+        if self.fresh or self.transfers <= self.git_unknown:
+            self.fresh = max(0, self.fresh - 1)
+            raise OSError("Git transfer unavailable")
         issued = self.tokens[token.get_secret_value()]
         level = "write" if args[0] == "push" else "read"
         assert issued.permissions == {"metadata": "read", "contents": level}

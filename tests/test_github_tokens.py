@@ -216,6 +216,34 @@ def test_token_not_known_yet(
 
 
 # REPO-8
+def test_base_transfer_waits_for_git(app: GitHubApp, remote: Remote) -> None:
+    """A worker asks once, so a new token must not fail its task."""
+    github = remote[0]
+    github.git_unknown = 1
+    assert app.fetch(REPO, github.default).startswith(b"# v2 git bundle")
+    github.git_unknown = 99
+    with pytest.raises(InspectionUnavailable):
+        app.fetch(REPO, github.default)
+    assert github.transfers == 4 and not github.tokens
+
+
+# REPO-8
+@OPERATIONS
+def test_sleep_before_an_app_request(
+    app: GitHubApp, remote: Remote, operation: Operation, access: object
+) -> None:
+    """The App's signature lasts minutes. Sign again once, then stop."""
+    github = remote[0]
+    ready(app, remote, operation)
+    github.unsigned = 1
+    operation(app, remote)
+    github.unsigned = 2
+    with pytest.raises(InstallationStop, match="401") as caught:
+        app.inspect(REPO)
+    assert not isinstance(caught.value, InspectionUnavailable)
+
+
+# REPO-8
 def test_early_refusal_is_no_revocation(
     app: GitHubApp, remote: Remote, caplog: pytest.LogCaptureFixture
 ) -> None:
