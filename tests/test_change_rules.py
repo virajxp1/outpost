@@ -161,6 +161,9 @@ def test_normal_edits_pass(repo: Path, base: str) -> None:
         "AGENTS.md\ufe0f",
         "AGENTS\u3164.md",
         "AGENTS.md\u2800",
+        "AGENTS\u2028.md",
+        "AGENTS\u2065.md",
+        "AGENTS\ufff0.md",
         "\u202edm.STNEGA",
         "docs\\..\\AGENTS.md",
         "docs\uff0fAGENTS.md",
@@ -278,7 +281,7 @@ def package(**fields: object) -> bytes:
     "dependencies devDependencies peerDependencies optionalDependencies "
     "bundleDependencies bundledDependencies peerDependenciesMeta dependenciesMeta "
     "overrides resolutions pnpm packageManager workspaces catalog catalogs "
-    "trustedDependencies patchedDependencies".split(),
+    "trustedDependencies patchedDependencies devEngines".split(),
 )
 def test_package_dependencies(repo: Path, base: str, field: str) -> None:
     for name in ("package.json", "apps/web/Package.json"):

@@ -90,7 +90,7 @@ _PACKAGE_FIELDS = (
     "dependencies devDependencies peerDependencies optionalDependencies "
     "bundleDependencies bundledDependencies peerDependenciesMeta dependenciesMeta "
     "overrides resolutions pnpm packageManager workspaces catalog catalogs "
-    "trustedDependencies patchedDependencies"
+    "trustedDependencies patchedDependencies devEngines"
 ).split()
 # Letters that look like Latin ones but survive NFKC and case folding.
 _LOOKALIKES = str.maketrans(
@@ -102,7 +102,7 @@ _LOOKALIKES = str.maketrans(
 )
 # Characters that show nothing, beyond those in the Unicode C categories.
 _INVISIBLE = re.compile(
-    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2028\u2029\u2065\u2800\u3164\ufe00-\ufe0f\uffa0\ufff0-\ufff8"
     "\U000e0000-\U000e0fff]"
 )
 # Windows drops trailing dots and spaces, and gives ":", "\\" and "~1" a meaning.
