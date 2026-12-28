@@ -104,7 +104,7 @@ def test_protected_path(repo: Path, base: str, rule: str) -> None:
     changes: list[tuple[str | int, Files]] = []
     for name in names:
         first = len(changes)
-        changes += [
+        steps: list[tuple[str | int, Files]] = [
             (base, {name: b"new\n"}),
             (first, {name: b"edited\n"}),
             (first, {name: None}),
@@ -112,6 +112,7 @@ def test_protected_path(repo: Path, base: str, rule: str) -> None:
             (base, {"moved.txt": b"new\n"}),
             (first + 4, {"moved.txt": None, name: b"new\n"}),
         ]
+        changes.extend(steps)
     tips = commits(repo, changes)
     for index, name in enumerate(names):
         for step in (0, 1, 2, 3, 5):
