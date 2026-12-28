@@ -1,5 +1,6 @@
 import sys
 from types import FrameType
+from typing import Any
 
 import pytest
 
@@ -634,6 +635,7 @@ SAFE = "runs-on: ubuntu-latest"
 MANUAL = "workflow_dispatch"
 BOTH = "[workflow_dispatch, release]"
 SECRET_ASKED = {("secret", True)}
+DECIDES = ("environment", "pypi")
 
 
 @pytest.mark.parametrize(
@@ -686,6 +688,27 @@ def test_owner_started(event: str, job: str, expected: object) -> None:
         assert ("permissions", False) in found
     else:
         assert found == expected
+
+
+# FLOW-5: no environment protects a secret of the whole workflow.
+@pytest.mark.parametrize(
+    ("event", "job", "names"),
+    [
+        (MANUAL, SECRET + PYPI, {("secret", "pypi"), ("environment", "pypi")}),
+        (MANUAL, SECRET + LIMITED, set[Any]()),
+        (MANUAL, WRITES + PYPI, {("permissions", None), ("environment", "pypi")}),
+        ("repository_dispatch", SECRET + PYPI, {("secret", None), DECIDES}),
+        ("push", SECRET + PYPI, {("secret", None), ("environment", None)}),
+        (MANUAL, SAFE + "\n    environment: '${{ x }}'", {("environment", None)}),
+    ],
+)
+def test_names_the_environment_that_decides(event: str, job: str, names: Any) -> None:
+    data, known = workflow(event, job), frozenset({"github-pages"})
+    problems = check_workflows({FILE: data}, known).problems
+    assert {(p.rule, p.environment) for p in problems} == names
+    data += b"env: {K: '${{ secrets.K }}'}\n"
+    problems = check_workflows({FILE: data}, known).problems
+    assert {(p.rule, p.environment) for p in problems} == names | {("secret", None)}
 
 
 @pytest.mark.parametrize(

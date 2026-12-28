@@ -813,6 +813,56 @@ def test_manual_secret_in_limited_environment(folder: Path) -> None:
     assert run(sample, folder)[0] == 0
 
 
+def by_hand(sample: Sample, *, release: bool = False) -> None:
+    """Put a job with one environment on main, on two branches and at a tag."""
+    data = PAGES.replace(b", pages: write, id-token: write", b"")
+    data += b"    env: {K: '${{ secrets.K }}'}\n"
+    if release:
+        data = data.replace(b"workflow_dispatch", b"release")
+    sample.commit(BASE, {"pages.yml": data})
+    add_branch(sample, "a", OTHER, {"pages.yml": data})
+    add_branch(sample, "b", "d" * 40, {"pages.yml": data + b"#"})
+    if not release:
+        add_tag(sample, "v1", "e" * 40, {"pages.yml": data})
+
+
+# RCHECK-9: an environment that could not be read is not an open one.
+@pytest.mark.parametrize("path", ["", "/github-pages/deployment-branch-policies"])
+def test_unread_environment_accuses_no_workflow(folder: Path, path: str) -> None:
+    def limited() -> Sample:
+        made = Sample()
+        made.environment("github-pages", MAIN_ONLY, 1)
+        by_hand(made)
+        return made
+
+    assert run(limited(), folder)[0] == 0
+    sample = limited()
+    del sample.owner[f"{ROOT}/environments{path}"]
+    # A fault that no environment can change still shows.
+    add_branch(sample, "wide", "f" * 40, {"ci.yml": WIDE})
+    first, second = refused(sample, folder)
+    assert "Cannot read " in first and "elete" not in first
+    assert " on branch wide: " in second
+
+
+# RCHECK-12
+def test_open_environment_is_the_first_fix(folder: Path) -> None:
+    sample = Sample()
+    sample.environment("github-pages", None, 0)
+    by_hand(sample)
+    faults = refused(sample, folder)
+    assert len(faults) == 6
+    for fault in faults:
+        assert 'Fix: Limit the environment "github-pages" to the default' in fault
+
+
+# RCHECK-7: that limit would stop a release.
+def test_release_job_is_not_told_to_limit_its_environment(folder: Path) -> None:
+    sample = Sample()
+    by_hand(sample, release=True)
+    assert all("Limit the environment" not in f for f in refused(sample, folder))
+
+
 # RCHECK-8
 def test_confirmed_apps(folder: Path) -> None:
     sample = Sample()
@@ -1208,6 +1258,8 @@ def test_only_releases_count_at_a_tag(folder: Path) -> None:
         RELEASE + b"    environment: pypi\n",
         b"on: &x push\n",
         b"on: release\n",
+        RELEASE.replace(b"release", b"Release"),
+        RELEASE.replace(b"on: release", b"name: x"),
     ],
 )
 def test_any_file_at_a_tag_can_be_accepted(folder: Path, data: bytes) -> None:

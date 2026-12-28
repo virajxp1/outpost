@@ -113,6 +113,8 @@ class Problem:
     acceptable: bool = False
     # A stolen token could also start this job.
     remote: bool = False
+    # Confirming this environment would settle or soften the problem.
+    environment: str | None = None
 
 
 @dataclass(frozen=True)
@@ -195,6 +197,24 @@ def _confirmed(job: Node, environments: frozenset[str]) -> bool:
 def _literal(job: Node) -> bool:
     name = _environment(job)
     return bool(name) and "${{" not in name
+
+
+def _deciding(
+    rule: str,
+    job: Node,
+    acceptable: bool,
+    events: set[str],
+    environments: frozenset[str],
+) -> str | None:
+    """Name the job's environment if confirming it would change this problem."""
+    if (
+        not events <= _OWNER_STARTED
+        or not _literal(job)
+        or _confirmed(job, environments)
+        or not (rule == "environment" or (rule == "secret" and not acceptable))
+    ):
+        return None
+    return _environment(job)
 
 
 def _rules(
@@ -308,7 +328,8 @@ def _reaching(
         events = {
             name
             for name, config in _events(root).items()
-            if (starts is None or name in starts)
+            # An unclear event may be one of these.
+            if (starts is None or not name or name.casefold() in starts)
             and name not in _EXCLUDED
             and not (name == "push" and _excluded_push(config))
         }
@@ -362,6 +383,7 @@ def _inspect(
         root = roots[path]
         # Distinct lines only, found once, so many jobs cannot repeat the scan.
         shared = [(*found, False) for found in dict.fromkeys(_triggers(root))]
+        whole = set(shared)  # No job's environment changes these.
         permissions = root.fields.get("permissions")
         inherited = (
             list(dict.fromkeys(_permission_lines(permissions))) if permissions else None
@@ -392,6 +414,11 @@ def _inspect(
                         _FIX[rule],
                         acceptable,
                         acceptable and remote,
+                        None
+                        if (rule, line, acceptable) in whole
+                        else _deciding(
+                            rule, job, acceptable, reaching[path], environments
+                        ),
                     )
                     for rule, line, acceptable in islice(found, room)
                 )

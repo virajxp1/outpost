@@ -399,15 +399,24 @@ def _digest(data: bytes) -> str:
 def _workflow_faults(
     label: str,
     files: Mapping[str, bytes],
-    environments: frozenset[str],
+    environments: frozenset[str] | None,
     accepted: Accepted,
     starts: frozenset[str] | None = None,
     remedy: Callable[[Problem], str] = lambda problem: problem.fix,
 ) -> Iterator[Fault]:
+    """Judge one commit. Pass None for environments that could not be read."""
     at_tag = starts is not None
     asked: set[str] = set()
-    for problem in check_workflows(files, environments, starts).problems:
+    for problem in check_workflows(files, environments or frozenset(), starts).problems:
+        if problem.environment and environments is None:
+            continue  # The failed read already refuses. This may be no fault.
         what, fix = _place(label, problem), remedy(problem)
+        if problem.environment and not problem.acceptable:
+            fix = (
+                f'Limit the environment "{_shown(problem.environment)}" to the '
+                "default branch: in the repository settings under Environments, "
+                f"create it if it is missing. Or do this: {fix}"
+            )
         # Nobody can correct a file at a tag, so its exact bytes may be accepted.
         if problem.acceptable or (at_tag and problem.file in files):
             digest = _digest(files[problem.file])
@@ -596,8 +605,12 @@ def _ci(
     accepted: Accepted,
 ) -> Iterator[Fault]:
     limited: set[str] = set()
-    yield from _guarded("A2", _limited_environments(owner, repository, branch, limited))
-    environments = frozenset(limited)
+    try:
+        yield from _limited_environments(owner, repository, branch, limited)
+        environments = frozenset(limited)
+    except Unreadable as error:
+        environments = None
+        yield _unreadable("A2", error)
     default = branches[branch]
     known = None
     if isinstance(default, Unreadable):
@@ -628,7 +641,7 @@ def _elsewhere(
     kind: Literal["branch", "tag"],
     revisions: Mapping[str, Revision | Unreadable],
     known: Mapping[str, bytes] | None,
-    environments: frozenset[str],
+    environments: frozenset[str] | None,
     accepted: Accepted,
 ) -> Iterator[Fault]:
     """Check other branches or tags, once for all that hold the same files.
