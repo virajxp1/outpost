@@ -33,6 +33,7 @@ from outpost.adapters.openrouter import pinned
 from outpost.adapters.openrouter_live import LiveRouter
 
 SMOKE = script("live_smoke")
+CLEANUP = {"metadata": "read", "contents": "write", "pull_requests": "write"}
 ARGS = '{"path":"answer.txt","oldString":"wrong","newString":"right"}'
 CALL = json.dumps(
     {
@@ -517,7 +518,8 @@ def test_ctrl_c_finishes_cleanup(remote: GitHub, during: str) -> None:
 
     def answer(method: str, path: str, body: Any) -> Any:
         result = original(method, path, body)
-        if method in (moment, "DELETE"):  # A second one must not stop the removal.
+        # A second one must not stop the removal.
+        if method == moment or (method == "DELETE" and "/repos/" in path):
             signal.raise_signal(signal.SIGINT)
         return result
 
@@ -548,7 +550,7 @@ def test_failed_cleanup_names_the_branch(
 
 # SMOKE-5
 def test_failed_revocation_keeps_the_branch_name(remote: GitHub) -> None:
-    remote.deny = "DELETE "
+    remote.deny = "DELETE /repos"
     with pytest.raises(SystemExit, match="Delete branch outpost/.*yourself"):
         run_github(remote)
 
@@ -631,7 +633,7 @@ def test_retire_already_clean(remote: GitHub) -> None:
         patch.object(github_live, "request", remote),
         patch.object(github_live.time, "sleep"),
     ):
-        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
+        github_live.retire(remote.issue(CLEANUP), REPO, "outpost/1", tip="b" * 40)
     assert not any(call.startswith("DELETE") for call in remote.calls)
 
 
@@ -643,7 +645,7 @@ def test_retire_tip_survives_stale_listing(remote: GitHub) -> None:
         patch.object(github_live, "request", remote),
         patch.object(github_live.time, "sleep"),
     ):
-        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
+        github_live.retire(remote.issue(CLEANUP), REPO, "outpost/1", tip="b" * 40)
     assert "outpost/1" not in remote.refs
     assert any(
         call.startswith("DELETE /repos/tester/sample/git/refs/heads/outpost/1")
@@ -660,7 +662,7 @@ def test_retire_tip_rejects_stale_branch(remote: GitHub) -> None:
         patch.object(github_live.time, "sleep"),
         pytest.raises(OSError, match="did not confirm"),
     ):
-        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
+        github_live.retire(remote.issue(CLEANUP), REPO, "outpost/1", tip="b" * 40)
     assert "outpost/1" in remote.refs
 
 
@@ -680,7 +682,7 @@ def test_retire_tip_fails_on_listing_error(remote: GitHub) -> None:
         patch.object(github_live.time, "sleep"),
         pytest.raises(OSError, match="did not confirm"),
     ):
-        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
+        github_live.retire(remote.issue(CLEANUP), REPO, "outpost/1", tip="b" * 40)
     assert "outpost/1" in remote.refs
 
 
@@ -701,7 +703,7 @@ def test_base_quotes_branch(remote: GitHub) -> None:
     remote.default = "stable/v1"
     remote.refs = {"stable/v1": "a" * 40}
     with patch.object(SMOKE, "request", remote):
-        base = SMOKE._base(SecretStr("issued"), REPO)
+        base = SMOKE._base(remote.issue(CLEANUP), REPO)
 
     assert base == ("stable/v1", "a" * 40)
     assert f"GET /repos/{REPO}/branches/stable%2Fv1" in remote.calls
@@ -731,7 +733,25 @@ def test_unsafe_installation(remote: GitHub, change: str) -> None:
         run_github(remote)
     writes = [call for call in remote.calls if not call.startswith("GET")]
     token = ["POST /app/installations/17/access_tokens", "DELETE /installation/token"]
-    assert writes == ([] if change == "grant" else token)
+    # The first token lists the repositories. The second one could write.
+    assert writes == token * {"grant": 0, "repository": 1, "unprotected": 2}[change]
+    assert not remote.tokens
+
+
+# SMOKE-5, SMOKE-6
+def test_smoke_token_scope(remote: GitHub) -> None:
+    run_github(remote)
+    listing, working = (token for _, token in remote.minted)
+    assert listing.permissions == {"metadata": "read"}
+    assert working.permissions == CLEANUP and working.repositories == [REPO]
+
+
+# SMOKE-6
+def test_smoke_names_missing_permissions(remote: GitHub) -> None:
+    del remote.permissions["checks"]
+    with pytest.raises(SystemExit, match="Checks, Commit statuses and Deployments"):
+        run_github(remote)
+    assert not remote.minted
 
 
 # SMOKE-6
@@ -748,7 +768,7 @@ def test_retire_spares_other_commits(remote: GitHub) -> None:
         patch.object(github_live, "request", remote),
         pytest.raises(InstallationStop),
     ):
-        github_live.retire(SecretStr("issued"), REPO, "outpost/1", tip="b" * 40)
+        github_live.retire(remote.issue(CLEANUP), REPO, "outpost/1", tip="b" * 40)
     assert "outpost/1" in remote.refs
 
 

@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO
@@ -79,6 +80,25 @@ class Socket:
         self.closed += 1
 
 
+@dataclass(frozen=True)
+class Issued:
+    """What one installation token may do, and until when."""
+
+    permissions: dict[str, str]
+    repositories: list[str]
+    expires: float
+
+
+def _needs(method: str, route: str) -> dict[str, str]:
+    """The least access that GitHub documents for each route used here."""
+    level = "read" if method == "GET" else "write"
+    if route.startswith("/pulls"):
+        return {"pull_requests": level}
+    if route.startswith(("/git/", "/branches", "/contents/")):
+        return {"contents": level}
+    return {"metadata": "read"}
+
+
 class GitHub:
     """Replaces the adapter's `request`. Holds one repository's remote state."""
 
@@ -98,6 +118,10 @@ class GitHub:
         self.tags: list[str] = []
         self.suspended: str | None = None
         self.on_push: Callable[[], None] = lambda: None
+        self.now = 0.0
+        self.tokens: dict[str, Issued] = {}  # Valid until revoked or expired.
+        self.minted: list[tuple[str, Issued]] = []
+        self.most = 0  # The most tokens ever valid at once.
 
     def __call__(
         self, auth: SecretStr, path: str, method: str = "GET", body: Any = None
@@ -112,12 +136,68 @@ class GitHub:
         if method == "GET" and listing and self.stale:
             self.stale -= 1
             return []
+        self.used = self.authorize(auth, method, path)
         result = self.answer(method, path, body)
         # The write took effect, but its reply was lost.
         if self.fail and self.fail in call:
             self.fail = ""
             raise OSError("lost")
         return result
+
+    def issue(
+        self, permissions: dict[str, str], repositories: list[str] | None = None
+    ) -> SecretStr:
+        """A new token for these repositories, or for all that are installed."""
+        value = f"ghs_synthetic{len(self.minted):027}"
+        names = self.repositories if repositories is None else repositories
+        issued = Issued(dict(permissions), list(names), self.now + 3600)
+        self.tokens[value] = issued
+        self.minted.append((value, issued))
+        self.most = max(self.most, len(self.tokens))
+        return SecretStr(value)
+
+    def authorize(self, auth: SecretStr, method: str, path: str) -> str:
+        """GitHub answers 401 to a dead token and 403 to one that is too narrow."""
+        if path.startswith("/app/"):
+            return ""  # Signed with the App's key, which `offline` replaces.
+        value = auth.get_secret_value()
+        issued = self.tokens.get(value)
+        if issued is None or self.now >= issued.expires:
+            raise InstallationStop(f"GitHub answered HTTP 401 to {method}")
+        root = f"/repos/{REPO}"
+        if path.startswith(root):
+            route = urlsplit(path).path.removeprefix(root)
+            for name, level in _needs(method, route).items():
+                if issued.permissions.get(name) not in (level, "write"):
+                    raise InstallationStop(f"GitHub answered HTTP 403 to {method}")
+            assert REPO in issued.repositories
+        return value
+
+    def mint(self, body: Any) -> dict[str, Any]:
+        wanted: dict[str, str] = body["permissions"]
+        ids: list[int] | None = body.get("repository_ids")
+        installed = {self.number(name): name for name in self.repositories}
+        if (
+            not all(
+                self.permissions.get(name) in (level, "write")
+                for name, level in wanted.items()
+            )
+            or not set(ids or []) <= installed.keys()
+        ):
+            raise github_live.Rejected("GitHub answered HTTP 422 to POST")
+        names = None if ids is None else [installed[number] for number in ids]
+        token = self.issue(wanted, names).get_secret_value()
+        reply: dict[str, Any] = {"token": token, "permissions": dict(wanted)}
+        if names is not None:
+            reply["repositories"] = [self.row(name) for name in names]
+        return reply
+
+    @staticmethod
+    def number(name: str) -> int:
+        return 100 + sum(name.encode())
+
+    def row(self, name: str) -> dict[str, Any]:
+        return {"id": self.number(name), "full_name": name}
 
     def answer(self, method: str, path: str, body: Any) -> Any:
         url = urlsplit(path)
@@ -130,7 +210,7 @@ class GitHub:
         return {
             "account": {"login": OWNER},
             "repository_selection": "selected",
-            "permissions": self.permissions,
+            "permissions": dict(self.permissions),
             "suspended_at": self.suspended,
         }
 
@@ -150,7 +230,9 @@ class GitHub:
             case "/app/installations/17":
                 return self.installation_info()
             case "/installation/repositories":
-                rows = [{"full_name": name} for name in self.repositories]
+                # A token limited to one repository never shows the others.
+                scope = self.tokens[self.used].repositories
+                rows = [self.row(name) for name in self.repositories if name in scope]
                 return {"total_count": len(rows), "repositories": rows}
             case "":
                 return {"full_name": REPO, "default_branch": self.default}
@@ -189,9 +271,9 @@ class GitHub:
     def write(self, method: str, route: str, body: Any) -> Any:
         match method, route.rsplit("/", 1)[0]:
             case "POST", "/app/installations/17":
-                return {"token": "issued", "permissions": self.permissions}
+                return self.mint(body)
             case "DELETE", "/installation":
-                return None
+                del self.tokens[self.used]
             case "POST", "":
                 return self.draft(body)
             case "PATCH", "/pulls":
@@ -211,7 +293,10 @@ class GitHub:
 
     def network(self, folder: Path, token: SecretStr, *args: str) -> None:
         """Replaces the adapter's Git transfer. Use the local source repository."""
-        assert token.get_secret_value() == "issued"
+        issued = self.tokens[token.get_secret_value()]
+        level = "write" if args[0] == "push" else "read"
+        assert issued.permissions == {"metadata": "read", "contents": level}
+        assert issued.repositories == [REPO] and self.now < issued.expires
         assert args[-2] == f"https://github.com/{REPO}.git"
         if args[0] == "push":
             self.on_push()

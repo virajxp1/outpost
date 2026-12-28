@@ -46,7 +46,7 @@ def app(remote: tuple[GitHub, str, bytes], tmp_path: Path) -> Generator[GitHubAp
         github_live.installation(17, 3, tmp_path, evidence(github)) as app,
     ):
         yield app
-    assert github.calls[-1] == "DELETE /installation/token"
+    assert not github.tokens
 
 
 def target(github: GitHub, tip: str, head: str | None) -> Target:

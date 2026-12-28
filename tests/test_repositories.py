@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from pydantic import SecretStr
 
 from outpost.adapters.git import git
 from outpost.adapters.github import GitHubApp
@@ -20,7 +19,9 @@ REPO = "tester/sample"
 BRANCH = "stable/v1"
 TOKEN = "synthetic-installation-sentinel"
 POLICY = RepositoryPolicy(OWNER, REPO)
-GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
+OLD_GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"}
+READS = {"checks": "read", "statuses": "read", "deployments": "read"}
+GRANTS = OLD_GRANTS | READS
 SCOPE = {
     "account": OWNER,
     "selection": "selected",
@@ -95,21 +96,21 @@ class Fixture:
         ]
 
     def app(self) -> GitHubApp:
-        return GitHubApp(17, SecretStr(TOKEN), self)
+        return GitHubApp(17, self)
 
-    def authenticate(self, token: SecretStr, repository: str, operation: str) -> None:
+    def authenticate(self, repository: str, operation: str) -> None:
         self.calls.append(operation)
-        if token.get_secret_value() != TOKEN or repository != REPO:
+        if repository != REPO:
             raise PermissionError("bad installation")
         if self.fail_at == operation:
             raise OSError(f"authorization failed for {TOKEN}")
 
-    def inspect(self, token: SecretStr, repository: str) -> object:
-        self.authenticate(token, repository, "inspect")
+    def inspect(self, repository: str) -> object:
+        self.authenticate(repository, "inspect")
         return self.evidence
 
-    def fetch(self, token: SecretStr, repository: str, branch: str) -> bytes:
-        self.authenticate(token, repository, "fetch")
+    def fetch(self, repository: str, branch: str) -> bytes:
+        self.authenticate(repository, "fetch")
         if branch != BRANCH:
             raise ValueError("wrong branch")
         return self.bundle
@@ -154,6 +155,8 @@ def _put(row: object, parts: list[str], value: object) -> None:
         ("installed.repositories", [REPO, "tester/another"]),
         ("requested.repositories", ["other/sample"]),
         ("installed.permissions", {**GRANTS, "administration": "read"}),
+        ("installed.permissions.checks", "write"),
+        ("installed.permissions", OLD_GRANTS),
         ("requested.permissions", {**GRANTS, "workflows": "write"}),
         ("installed.permissions.metadata", "write"),
         ("installed.permissions.contents", "read"),

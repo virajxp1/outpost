@@ -91,6 +91,11 @@ def run(sample: Sample, root: Path, repository: str = REPO) -> tuple[int, str]:
             ("POST", "/app/installations/17/access_tokens"),
             ("DELETE", "/installation/token"),
         ],
+        # A revocation without an answer is asked for again.
+        [
+            ("POST", "/app/installations/17/access_tokens"),
+            *[("DELETE", "/installation/token")] * 3,
+        ],
     )
     return done.exit_code, done.output
 
@@ -1050,12 +1055,18 @@ def test_tag_environment_advice_keeps_releases(folder: Path) -> None:
     assert "by hand from the default branch" in advised
 
 
-# RCHECK-3, RCHECK-5: the live core still refuses what this check asks for.
+# RCHECK-1, RCHECK-3, RCHECK-5: one App can serve both, but only for one repository.
 def test_fixes_protect_the_live_core(folder: Path) -> None:
     sample = Sample()
     del sample.installation["permissions"]["checks"]
-    for fault in (*refused(sample, folder), *refused(Sample(), folder, "tester/x")):
-        assert "outpost serve" in fault and "separate" in fault
+    (shared,) = refused(sample, folder)
+    assert "missing: checks" in shared and "separate" not in shared
+    (listed,) = refused(Sample(), folder, "tester/x")
+    lost = Sample()
+    lost.failures["POST /app/installations/17/access_tokens"] = Rejected()
+    (absent,) = refused(lost, folder)
+    for fault in (listed, absent):
+        assert "outpost serve" in fault and "separate App" in fault
 
 
 # RCHECK-8

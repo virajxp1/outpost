@@ -53,6 +53,9 @@ class _Permissions(_Evidence):
     contents: Literal["read", "write"]
     pull_requests: Literal["read", "write"]
     metadata: Literal["read"]
+    checks: Literal["read"]
+    statuses: Literal["read"]
+    deployments: Literal["read"]
 
 
 class _Scope(_Evidence):
