@@ -104,6 +104,11 @@ _ACCEPTABLE = {
     "secret": "secrets",
     "environment": "environment",
 }
+_APP_FIX = (
+    "Check app_id, installation_id and app.pem, then run this check again. If "
+    "GitHub refuses the App's read of the rulesets, stop: rule A1 needs a new "
+    "design."
+)
 _SEPARATE = (
     " If outpost serve uses this folder, make a separate App and folder for this "
     "check instead, because serve would stop working."
@@ -271,26 +276,37 @@ def _app_rulesets(
             "The App and your login see different repositories",
             "Check the installation ID and repository in live.json.",
         )
+    # One unreadable answer must not hide what the others show.
     for name in (BRANCHES, TAGS):
-        rule = _named(app, repository, name)
-        if rule is None:
-            yield Fault("A1", f"Ruleset {name} is missing", _apply(repository, name))
-            continue
-        seen.add(name)
-        if wrongs := list(_ruleset_wrongs(rule, name)):
-            yield Fault(
-                "A1",
-                f"Ruleset {name} is wrong. {'. '.join(wrongs)}",
-                _apply(repository, name, rule.id),
-            )
-        if bypass := bypass_fault(rule):
-            yield Fault(
-                "A1",
-                f"Ruleset {name}: {bypass}",
-                "Remove the Outpost App from the bypass list at "
-                f"https://github.com/{repository}/rules/{rule.id}. If it is not "
-                "there, stop: rule A1 needs a new design before Outpost can run.",
-            )
+        yield from _guarded("A1", _app_ruleset(app, repository, name, seen), _APP_FIX)
+    yield from _guarded("A1", _covering(app, repository), _APP_FIX)
+
+
+def _app_ruleset(
+    app: AppView, repository: str, name: str, seen: set[str]
+) -> Iterator[Fault]:
+    rule = _named(app, repository, name)
+    if rule is None:
+        yield Fault("A1", f"Ruleset {name} is missing", _apply(repository, name))
+        return
+    seen.add(name)
+    if wrongs := list(_ruleset_wrongs(rule, name)):
+        yield Fault(
+            "A1",
+            f"Ruleset {name} is wrong. {'. '.join(wrongs)}",
+            _apply(repository, name, rule.id),
+        )
+    if bypass := bypass_fault(rule):
+        yield Fault(
+            "A1",
+            f"Ruleset {name}: {bypass}",
+            "Remove the Outpost App from the bypass list at "
+            f"https://github.com/{repository}/rules/{rule.id}. If it is not "
+            "there, stop: rule A1 needs a new design before Outpost can run.",
+        )
+
+
+def _covering(app: AppView, repository: str) -> Iterator[Fault]:
     branch = "outpost/1"
     path = f"repos/{repository}/rules/branches/{quote(branch, safe='')}"
     blocking = {item.ruleset_id for item in _rows(app, path, gh.BranchRule)}
@@ -303,39 +319,46 @@ def _app_rulesets(
         )
 
 
-def _bypass_actors(
+def _owner_side(
     owner: OwnerView, repository: str, app_id: int, seen: set[str]
 ) -> Iterator[Fault]:
-    """GitHub leaves this list out of the App's view. Missing is not empty."""
     for name in (BRANCHES, TAGS):
-        rule = _named(owner, repository, name)
-        if rule is None:
-            if name in seen:
-                raise Unreadable(f"Your login does not see ruleset {name}")
-            continue  # The App's view already reports it.
-        if rule.bypass_actors is None:
-            raise Unreadable(f"GitHub hides the bypass list of ruleset {name}")
-        actors = [
-            (item.actor_type, item.actor_id, item.bypass_mode)
-            for item in rule.bypass_actors
-        ]
-        admin = ("RepositoryRole", _ADMIN_ROLE, "exempt")
-        others = [item for item in actors if item != admin]
-        if admin not in actors or not all(
-            kind == "Integration"
-            and number is not None
-            and number != app_id
-            and mode == "exempt"
-            for kind, number, mode in others
-        ):
-            yield Fault(
-                "A1",
-                f"Ruleset {name} exempts the wrong actors",
-                "Exempt the Repository admin role and, if you need them, other "
-                "apps. Set each to exempt. Never list the Outpost App, another role, "
-                "a person or deploy keys. Change the list at "
-                f"https://github.com/{repository}/rules/{rule.id}.",
-            )
+        actors = _bypass_actors(owner, repository, app_id, name, seen)
+        yield from _guarded("A1", actors)
+
+
+def _bypass_actors(
+    owner: OwnerView, repository: str, app_id: int, name: str, seen: set[str]
+) -> Iterator[Fault]:
+    """GitHub leaves this list out of the App's view. Missing is not empty."""
+    rule = _named(owner, repository, name)
+    if rule is None:
+        if name in seen:
+            raise Unreadable(f"Your login does not see ruleset {name}")
+        return  # The App's view already reports it.
+    if rule.bypass_actors is None:
+        raise Unreadable(f"GitHub hides the bypass list of ruleset {name}")
+    actors = [
+        (item.actor_type, item.actor_id, item.bypass_mode)
+        for item in rule.bypass_actors
+    ]
+    admin = ("RepositoryRole", _ADMIN_ROLE, "exempt")
+    others = [item for item in actors if item != admin]
+    if admin not in actors or not all(
+        kind == "Integration"
+        and number is not None
+        and number != app_id
+        and mode == "exempt"
+        for kind, number, mode in others
+    ):
+        yield Fault(
+            "A1",
+            f"Ruleset {name} exempts the wrong actors",
+            "Exempt the Repository admin role and, if you need them, other "
+            "apps. Set each to exempt. Never list the Outpost App, another role, "
+            "a person or deploy keys. Change the list at "
+            f"https://github.com/{repository}/rules/{rule.id}.",
+        )
 
 
 def _installation(source: AppSource, account: int) -> Iterator[Fault]:
@@ -872,7 +895,8 @@ def _rows[M: BaseModel](
     for reply in _pages(view, path):
         found = gh.parse_rows(model, reply, path)
         rows += found
-        if len(found) < _PAGE:
+        # The App's transport refuses a list with a second page.
+        if len(found) < _PAGE or isinstance(view, AppView):
             break
     return rows
 
@@ -953,15 +977,10 @@ def check_repository(
                 "Rename it so that it does not start with outpost/.",
             )
         )
-    app_fix = (
-        "Check app_id, installation_id and app.pem, then run this check again. If "
-        "GitHub refuses the App's read of the rulesets, stop: rule A1 needs a new "
-        "design."
-    )
-    faults += _guarded("A1", _installation(source, repo.owner.id), app_fix)
+    faults += _guarded("A1", _installation(source, repo.owner.id), _APP_FIX)
     seen: set[str] = set()  # Rulesets that the App can read.
-    faults += _guarded("A1", _app_side(source, repository, repo.id, seen), app_fix)
-    faults += _guarded("A1", _bypass_actors(owner, repository, source.app_id, seen))
+    faults += _guarded("A1", _app_side(source, repository, repo.id, seen), _APP_FIX)
+    faults += _owner_side(owner, repository, source.app_id, seen)
     faults += _guarded("A2", _repository_secrets(owner, repository))
     objects = _remembering(owner)
     revisions = _all_revisions(objects, repository, tips)
@@ -981,7 +1000,9 @@ def check_repository(
     except Unreadable as error:
         faults.append(_unreadable("A4", error))
     notes.extend(_differing(revisions, branch))
-    return Result(repository, branch, tip, tuple(faults), tuple(notes))
+    # Both views can show the same fault.
+    unique = tuple(dict.fromkeys(faults))
+    return Result(repository, branch, tip, unique, tuple(notes))
 
 
 def report(result: Result) -> Generator[str]:

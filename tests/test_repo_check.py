@@ -1379,7 +1379,10 @@ def test_folder_at_a_tag(folder: Path, name: str) -> None:
 def test_too_many_rulesets_for_the_app(folder: Path) -> None:
     sample = Sample()
     rows = sample.app[f"{ROOT}/rulesets"]
-    rows += [dict(rows[0], id=n, name=f"r{n}") for n in range(100, 200)]
+    rows += [dict(rows[0], id=n, name=f"r{n}") for n in range(100, 198)]
+    assert len(rows) == 100 and run(sample, folder)[0] == 0
+    sample = Sample()
+    sample.app[f"{ROOT}/rulesets"] = [*rows, dict(rows[0], id=198, name="r198")]
     (fault,) = refused(sample, folder)
     assert "more than one page" in fault and "at most 100 remain" in fault
     assert "app.pem" not in fault
@@ -1457,6 +1460,28 @@ def test_own_checks_need_no_confirmation(folder: Path) -> None:
         "check_suites": [{"app": ours}],
     }
     assert run(sample, folder)[0] == 0
+
+
+# RCHECK-4, RCHECK-5
+def test_duplicate_ruleset_hides_no_other_fault(folder: Path) -> None:
+    sample = Sample()
+    for view in (sample.app, sample.owner):
+        rows = view[f"{ROOT}/rulesets"]
+        view[f"{ROOT}/rulesets"] = [*rows, dict(rows[0], id=5)]
+    sample.app[f"{ROOT}/rulesets/2"]["enforcement"] = "disabled"
+    sample.owner[f"{ROOT}/rulesets/2"]["bypass_actors"] = []
+    sample.app[f"{ROOT}/rules/branches/outpost/1"] = [
+        {"type": "deletion", "ruleset_id": 9}
+    ]
+    faults = refused(sample, folder)
+    wanted = [
+        "Two rulesets are named outpost-branches",
+        "Ruleset outpost-tags is wrong",
+        "Ruleset 9 also covers outpost/1",
+        "Ruleset outpost-tags exempts the wrong actors",
+    ]
+    assert len(faults) == 4
+    assert all(text in fault for text, fault in zip(wanted, faults, strict=True))
 
 
 # RCHECK-5: a refusal links to the ruleset that the owner must change.

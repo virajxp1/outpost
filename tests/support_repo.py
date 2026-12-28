@@ -336,7 +336,9 @@ class Sample:
         if reply is None:
             raise InstallationStop("GitHub answered HTTP 403 to GET")
         rows = self.app[unquote(urlsplit(path).path.removeprefix("/"))]
-        if isinstance(rows, list) and len(cast(list[Any], rows)) > 100:
+        # GitHub links to other pages from a full first page and from any later one.
+        later = parse_qs(urlsplit(path).query).get("page", ["1"]) != ["1"]
+        if isinstance(rows, list) and (later or len(cast(list[Any], rows)) > 100):
             raise InstallationStop(github_live.MANY_PAGES)
         return reply
 
