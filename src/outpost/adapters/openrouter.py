@@ -7,6 +7,7 @@ from threading import Event, Thread
 
 from outpost.adapters.reply import read_reply
 from outpost.kernel.chat import tool_names
+from outpost.kernel.spending import SpendingLimits
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,7 @@ class OpenRouter:
     output_cents_per_million: int
     count_input: Callable[[str], int]
     transport: Callable[[str, Event], Iterable[str]]
+    limits: SpendingLimits | None = None
 
     def send(
         self, encoded: str, check: Callable[[], None]

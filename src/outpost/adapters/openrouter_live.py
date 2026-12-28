@@ -13,13 +13,29 @@ from typing import Any
 
 from pydantic import SecretStr
 
+from outpost.kernel.spending import SpendingLimits
+
 _REPLY_BYTES = 1 << 20
 _LIST_BYTES = 16 << 20
 _REPLY_SECONDS = 300
 MAX_KEY_USD = 1
-# One day of remaining life, matching the documented key setup.
-_MAX_KEY_AGE = timedelta(days=1)
 _RESETS = (None, "daily", "weekly", "monthly")
+
+
+@dataclass(frozen=True)
+class KeyRule:
+    """The widest limits a key may have, so a leaked key can lose no more."""
+
+    usd: int
+    reset: str | None
+    days: int
+
+    @property
+    def expiry(self) -> str:
+        return "in one day" if self.days == 1 else f"within {self.days} days"
+
+
+REAL_KEY = KeyRule(usd=2, reset="daily", days=90)
 
 
 @contextmanager
@@ -63,27 +79,32 @@ def _reply(
         client.close()
 
 
-def _expiry(value: object) -> datetime:
+def _expiry(value: object, within: str = "in one day") -> datetime:
     """Raise ValueError unless this is a time in the future with a zone."""
     try:
         when = datetime.fromisoformat(value) if isinstance(value, str) else None
     except ValueError:
         when = None
     if when is None or when.tzinfo is None:
-        raise ValueError("Set the key to expire in one day")
+        raise ValueError(f"Set the key to expire {within}")
     if when <= datetime.now(UTC):
-        raise ValueError("The key has expired. Set the key to expire in one day")
+        raise ValueError(f"The key has expired. Set the key to expire {within}")
     return when
 
 
 def check_key(
-    key: SecretStr, accept_limits: Callable[[str], None] | None = None
+    key: SecretStr,
+    accept_limits: Callable[[str], None] | None = None,
+    *,
+    rule: KeyRule | None = None,
 ) -> None:
     """Free check that the key itself caps any loss. Raise ValueError if not.
 
     With accept_limits, the owner takes on a larger loss: pass it the key's
     actual limits instead. A key that does not work or has expired still fails.
+    Without a rule, apply the strict one for the disposable repository.
     """
+    rule = rule or KeyRule(MAX_KEY_USD, None, 1)
     with _reply(key, "GET", "key", None, Event()) as reply:
         info: Any = json.loads(reply.read(_REPLY_BYTES))["data"]
     limit, reset, expires = info["limit"], info["limit_reset"], info["expires_at"]
@@ -101,12 +122,13 @@ def check_key(
             f"expiry {'none' if expires is None else _expiry(expires).isoformat()}"
         )
         return
-    if not capped or limit > MAX_KEY_USD:
-        raise ValueError("Set the key's credit limit to $1")
-    if reset is not None:
-        raise ValueError("Set the key's credit limit to never reset")
-    if _expiry(expires) - datetime.now(UTC) > _MAX_KEY_AGE:
-        raise ValueError("Set the key to expire in one day")
+    if not capped or limit > rule.usd:
+        raise ValueError(f"Set the key's credit limit to ${rule.usd}")
+    if reset != rule.reset:
+        want = f"reset {rule.reset}" if rule.reset else "never reset"
+        raise ValueError(f"Set the key's credit limit to {want}")
+    if _expiry(expires, rule.expiry) - datetime.now(UTC) > timedelta(days=rule.days):
+        raise ValueError(f"Set the key to expire {rule.expiry}")
 
 
 def check_route(key: SecretStr, model: str, provider: str) -> None:
@@ -133,19 +155,25 @@ class LiveRouter:
     api_key: SecretStr = field(repr=False)
     input_cents_per_million: int
     output_cents_per_million: int
+    limits: SpendingLimits | None = None
 
     def __call__(self, encoded: str, abort: Event) -> Iterator[str]:
         body = json.loads(encoded)
+        provider = body.pop("provider")
+        # Without the provider this is the text the gateway counted, so the price
+        # ceiling is the price it reserved.
+        size = len(json.dumps(body))
+        factor = self.limits.price_factor(size) if self.limits else 1
         # OpenRouter always streams usage. Its providers list max_tokens.
         body.pop("stream_options")
         body["max_tokens"] = body.pop("max_completion_tokens")
         # Reasoning would spend the small output cap and has no replay support.
         body["reasoning"] = {"effort": "none"}
-        body["provider"] |= {
+        body["provider"] = provider | {
             "require_parameters": True,
             "max_price": {
-                "prompt": self.input_cents_per_million / 100,
-                "completion": self.output_cents_per_million / 100,
+                "prompt": factor * self.input_cents_per_million / 100,
+                "completion": factor * self.output_cents_per_million / 100,
                 "request": 0,
             },
         }

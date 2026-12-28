@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from outpost.adapters.openrouter import OpenRouter, Withheld
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import parse_chat
+from outpost.kernel.spending import SpendingLimits
 from outpost.kernel.tasks import MAX_INT32, within
 
 _MILLION = 1_000_000
@@ -47,6 +48,7 @@ class Route:
     output_cents_per_million: int
     count_input: Callable[[str], int]
     send: Callable[[ModelRequest], object]
+    limits: SpendingLimits | None = None
 
     def estimate(self, request: ModelRequest) -> int:
         limits = (
@@ -63,7 +65,18 @@ class Route:
         count = self.count_input(request.prompt)
         if not within(count, 1, MAX_INT32):
             raise ModelRefused
-        cost = (
+        factor = 1
+        if self.limits is not None:
+            size = len(request.prompt.encode())
+            if (
+                size > self.limits.request_bytes
+                or request.max_output_tokens > self.limits.output_tokens
+            ):
+                raise ModelRefused
+            # Never trust a lower count: the reservation must cover the real price.
+            count = max(count, size)
+            factor = self.limits.price_factor(size)
+        cost = factor * (
             count * self.input_cents_per_million
             + request.max_output_tokens * self.output_cents_per_million
         )
@@ -107,6 +120,7 @@ class Gateway:
                 router.output_cents_per_million,
                 router.count_input,
                 lambda request: router.send(request.prompt, check),
+                router.limits,
             ), ModelRequest(model=model, prompt=encoded, max_output_tokens=limit)
         try:
             request = ModelRequest.model_validate(payload)
@@ -125,7 +139,9 @@ class Gateway:
             payload, lambda: self._engine.check_worker(number, session_id, token)
         )
         cents = route.estimate(request)
-        reservation = self._engine.reserve_for_worker(number, session_id, token, cents)
+        reservation = self._engine.reserve_for_worker(
+            number, session_id, token, cents, route.limits
+        )
         if reservation is None:
             raise ModelRefused
 
