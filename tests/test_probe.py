@@ -166,7 +166,7 @@ class CodingDocker(FakeDocker):
         self.repairs = 0
 
     def repair(self, container_id: str, base: bytes) -> bytes:
-        from outpost.adapters.git import git
+        from outpost.adapters.git import AUTHOR_FLAGS, MESSAGE, git
 
         self.repairs += 1
         if self.fault == "malformed":
@@ -184,13 +184,10 @@ class CodingDocker(FakeDocker):
         git(work, "add", ".")
         git(
             work,
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
+            *AUTHOR_FLAGS,
             "commit",
             "-m",
-            "repair",
+            MESSAGE,
         )
         return git(work, "bundle", "create", "--version=2", "-", "refs/heads/result")
 

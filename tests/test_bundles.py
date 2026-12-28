@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from outpost.adapters.git import AUTHOR_FLAGS, MESSAGE
 from outpost.features.bundles import BundleError, export_base, validate_result
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
@@ -16,7 +17,7 @@ LIMIT = 100_000
 
 def git(repo: Path, *args: str, data: bytes = b"") -> bytes:
     return subprocess.run(
-        ["git", "-c", "user.name=Tester", "-c", "user.email=test@example.org", *args],
+        ["git", *AUTHOR_FLAGS, *args],
         cwd=repo,
         env={
             "PATH": os.environ["PATH"],
@@ -36,7 +37,7 @@ def commit(repo: Path, path: str, content: str = "new") -> str:
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text(content)
     git(repo, "add", "--all")
-    git(repo, "commit", "-m", "change")
+    git(repo, "commit", "-m", MESSAGE)
     return git(repo, "rev-parse", "HEAD").decode().strip()
 
 
@@ -162,7 +163,7 @@ def test_reverted_change(repo: Path, path: str) -> None:
     base = commit(repo, "file")
     commit(repo, path)
     git(repo, "revert", "--no-edit", "HEAD")
-    with pytest.raises(BundleError, match="Protected"):
+    with pytest.raises(BundleError, match="agents may not change"):
         validate(bundle(repo), base, 2)
 
 
@@ -175,7 +176,7 @@ def test_removed_path(repo: Path, rename: bool) -> None:
     else:
         git(repo, "rm", ".github/file")
     git(repo, "commit", "-m", "remove")
-    with pytest.raises(BundleError, match="Protected"):
+    with pytest.raises(BundleError, match="agents may not change"):
         validate(bundle(repo), base)
 
 
@@ -187,7 +188,7 @@ def test_merge(repo: Path) -> None:
     git(repo, "switch", "result")
     commit(repo, "ordinary")
     git(repo, "merge", "-s", "ours", "side", "-m", "merge")
-    with pytest.raises(BundleError, match="Protected"):
+    with pytest.raises(BundleError, match="agents may not change"):
         validate(bundle(repo), base, 3)
 
 
@@ -198,7 +199,7 @@ def test_empty_protected_tree(repo: Path) -> None:
     tree = git(repo, "mktree", data=b"040000 tree " + empty + b"\t.github\n")
     tip = git(repo, "commit-tree", tree.decode().strip(), "-p", base, "-m", "empty")
     git(repo, "update-ref", "refs/heads/result", tip.decode().strip())
-    with pytest.raises(BundleError, match="Protected"):
+    with pytest.raises(BundleError, match="agents may not change"):
         validate(bundle(repo), base)
 
 
