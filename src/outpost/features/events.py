@@ -32,7 +32,7 @@ def record(db: Session, task: Task, now: float, data: bytes) -> None:
 
 
 def refusal(number: SQLColumnExpression[int] | int):
-    """Why the core ended the task before it started. Workers cannot set this."""
+    """Why the core refused the task or its change. Workers cannot set this."""
     return select(Event.log).where(
         Event.number == number,
         Event.state == State.FAILED,

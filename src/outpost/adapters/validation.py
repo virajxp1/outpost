@@ -106,11 +106,13 @@ def _execute(
 
 
 def _verified_output(status: int, output: bytearray) -> bytes:
-    if status:
+    if status and status != git.REFUSED:
         raise BundleError(git.ERRORS.get(status, "Git validation failed"))
     data = bytes(memoryview(output)[32:])
     if hashlib.sha256(data).digest() != bytes(output[:32]):
         raise BundleError("Incomplete validator output")
+    if status:
+        raise git.ChangeRefused.decode(data)
     return data
 
 

@@ -357,7 +357,7 @@ class Discord:
         if item.state == State.SUCCEEDED:
             reason = f"draft ready: {item.draft_url}"
         elif item.refusal:
-            reason = f"could not start: {item.refusal}"
+            reason = f"failed: {item.refusal}"
         else:
             reason = REASONS[item.state]
         content = f"<@{self.owner}> Request {start} · {reason}"

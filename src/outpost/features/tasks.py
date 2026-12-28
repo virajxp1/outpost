@@ -17,6 +17,7 @@ from pydantic import SecretStr
 from sqlalchemy import ColumnElement
 from sqlmodel import Session, col, func, select, update
 
+from outpost.adapters.git import ChangeRefused
 from outpost.db.queue import (
     Artifact,
     CoreLiveness,
@@ -35,6 +36,8 @@ from outpost.kernel.compute import (
     machine_name,
     require_installation_id,
 )
+from outpost.kernel.redaction import redact
+from outpost.kernel.spending import SpendingLimits
 from outpost.kernel.tasks import (
     ACTIVE_STATES,
     FINAL,
@@ -229,14 +232,30 @@ def _reservation_budget(db: Session) -> int:
 
 
 def _reserve(
-    db: Session, task: Task, cents: int, budget: int, now: float
+    db: Session,
+    task: Task,
+    cents: int,
+    budget: int,
+    now: float,
+    limits: SpendingLimits | None = None,
 ) -> int | None:
     number = task.number
     if _expire_due(db, task, now):
         return None
+    allowed = task.request.budget_cents
+    spent = False
+    if limits is not None:
+        allowed = min(allowed, limits.task_cents)
+        budget = min(budget, limits.daily_cents)
+        # Every reservation is a call that may have been sent, even if its reply
+        # was lost.
+        calls = select(func.count(col(Reservation.id))).where(
+            Reservation.number == number
+        )
+        spent = db.exec(calls).one() >= limits.calls
     if (
-        _total_cents(db, col(Reservation.number) == number) + cents
-        > task.request.budget_cents
+        spent
+        or _total_cents(db, col(Reservation.number) == number) + cents > allowed
         or _total_cents(db, _on_day(now)) + cents > budget
     ):
         _transition(db, task, State.EXPIRED, now)
@@ -762,7 +781,12 @@ class TaskEngine:
             pass
 
     def reserve_for_worker(
-        self, number: int, session_id: str, token: str, cents: int
+        self,
+        number: int,
+        session_id: str,
+        token: str,
+        cents: int,
+        limits: SpendingLimits | None = None,
     ) -> int | None:
         """The core supplies the estimate. Recheck authority at the write."""
         if not within(cents, 1, MAX_INT32):
@@ -770,7 +794,7 @@ class TaskEngine:
         with self._queue.write() as db:
             task = _worker_session(db, number, session_id, token)
             budget = _reservation_budget(db)
-            return _reserve(db, task, cents, budget, self._clock())
+            return _reserve(db, task, cents, budget, self._clock(), limits)
 
     def settle(
         self, reservation_id: int, cents: int, *, number: int | None = None
@@ -1243,14 +1267,18 @@ class TaskEngine:
             or assigned.session_id != session_id
         ):
             raise SessionDenied
-        record = handoff.stage(
-            self._queue.work,
-            assigned,
-            stream,
-            final=final,
-            max_bytes=max_bytes,
-            max_commits=max_commits,
-        )
+        try:
+            record = handoff.stage(
+                self._queue.work,
+                assigned,
+                stream,
+                final=final,
+                max_bytes=max_bytes,
+                max_commits=max_commits,
+            )
+        except ChangeRefused as error:
+            self._refuse_change(assigned, token, redact(str(error)))
+            raise
         with self._queue.write() as db:
             task = _worker_session(db, number, session_id, token)
             if task.state != State.RUNNING or handoff.assignment(task) != assigned:
@@ -1279,6 +1307,20 @@ class TaskEngine:
         if previous:
             handoff.discard(self._queue.work, previous)
         return task
+
+    def _refuse_change(
+        self, assigned: handoff.Assignment, token: str, reason: str
+    ) -> None:
+        """End a task that broke a rule. Retrying cannot make its change safe."""
+        with self._queue.write() as db:
+            task = _worker_session(db, assigned.number, assigned.session_id, token)
+            if task.state != State.RUNNING:
+                raise SessionDenied
+            now = max(self._clock(), _report_floor(task, include_contact=True))
+            if _expire_due(db, task, now):
+                return
+            _transition(db, task, State.FAILED, now, reason=reason)
+        _log.error("Task %d: %s", assigned.number, reason)
 
     def _work(self, db: Session, task: Task, *, final: bool) -> handoff.Work | None:
         saved = _saved(db, task, final=final)

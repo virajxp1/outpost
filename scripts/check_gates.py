@@ -13,7 +13,6 @@ from contextlib import suppress
 from pathlib import Path
 from urllib.parse import quote
 
-from outpost.adapters.git import protected_path
 from outpost.adapters.github_live import GRANTS
 from outpost.adapters.github_reads import read_as_owner as read
 from outpost.features.repositories import RepositoryDenied, RepositoryPolicy
@@ -36,6 +35,12 @@ def rows(path):
 def stop_if(problem, reason):
     if problem:
         raise RepositoryDenied(reason)
+
+
+def protected_path(path):
+    """The disposable repository may not contain these files at all."""
+    parts = path.lower().split("/")
+    return parts[0] == ".github" or ".gitmodules" in parts
 
 
 def check_contents(root, repo):
@@ -225,9 +230,7 @@ def main(argv=None):
         if args.same_as and json.loads(args.same_as.read_text()) != evidence:
             raise RepositoryDenied(f"Settings or refs differ from {args.same_as}")
         text = json.dumps(evidence, indent=2) + "\n"
-        temporary = args.out.with_name(
-            f".{args.out.name}.{secrets.token_hex(8)}"
-        )
+        temporary = args.out.with_name(f".{args.out.name}.{secrets.token_hex(8)}")
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "w") as file:

@@ -61,8 +61,8 @@ test "$status" = 1
 sed -i 's/a - b/a + b/' sum.py
 python3 -B -I sum.py >&2
 git config user.name Outpost
-git config user.email probe@example.invalid
-git commit -qm 'Fix sum' -- sum.py
+git config user.email worker@example.invalid
+git commit -qm 'Apply the agent change' -- sum.py
 git bundle create --version=2 - refs/heads/result
 """
 _READY = """

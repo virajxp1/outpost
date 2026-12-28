@@ -14,6 +14,7 @@ from pydantic import Field, SecretStr, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
+from outpost.adapters.git import ChangeRefused
 from outpost.adapters.github import (
     GitHubApp,
     InspectionUnavailable,
@@ -30,7 +31,6 @@ from outpost.features.access import (
 )
 from outpost.features.bundles import (
     MAX_BASE_BYTES,
-    MAX_COMMITS,
     BundleError,
     export_base,
 )
@@ -606,7 +606,7 @@ def _worker_posts(
                         *args,
                         stream,
                         max_bytes=MAX_BASE_BYTES,
-                        max_commits=MAX_COMMITS,
+                        max_commits=1,
                     )
                     if action == "result":
                         await reap()
@@ -624,6 +624,6 @@ def _worker_posts(
                 engine.worker_contact, *args, Signal[action.upper()]
             )
             return {"state": state}
-        except (TaskConflict, ModelRefused):
+        except (TaskConflict, ModelRefused, ChangeRefused):
             await reap()
             raise

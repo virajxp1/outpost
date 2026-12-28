@@ -11,7 +11,7 @@ from time import monotonic
 # Opt in by module. New tests outside these modules run alone by default.
 # Keep real timers, ports, signals and Docker out of both groups.
 GROUPS = (
-    "ancestry bundles check_gates continuation github_live handoff owner_events "
+    "ancestry bundles change_rules check_gates continuation github_live handoff owner_events "
     "owner_index opencode_contract repositories router_cost router_stream "
     "sessions task_queue task_rules upgrades",
     "chat ci_skip_policy cli extension live_worker publication repo_check runner "

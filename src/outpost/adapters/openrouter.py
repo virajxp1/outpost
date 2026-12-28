@@ -7,6 +7,7 @@ from threading import Event, Thread
 
 from outpost.adapters.reply import read_reply
 from outpost.kernel.chat import tool_names
+from outpost.kernel.spending import SpendingLimits
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,11 @@ def pinned(provider: str) -> dict[str, object]:
     }
 
 
+def max_price(input_cents: int, output_cents: int) -> dict[str, float]:
+    """The provider's price ceiling, in USD per million tokens."""
+    return {"prompt": input_cents / 100, "completion": output_cents / 100, "request": 0}
+
+
 @dataclass(frozen=True)
 class OpenRouter:
     provider: str
@@ -34,12 +40,21 @@ class OpenRouter:
     output_cents_per_million: int
     count_input: Callable[[str], int]
     transport: Callable[[str, Event], Iterable[str]]
+    limits: SpendingLimits | None = None
 
     def send(
         self, encoded: str, check: Callable[[], None]
     ) -> dict[str, object] | Withheld:
         body = json.loads(encoded)
-        body["provider"] = pinned(self.provider)
+        provider = pinned(self.provider)
+        if self.limits is not None:
+            # Allow exactly the price that the gateway reserved for this text.
+            factor = self.limits.price_factor(len(encoded.encode()))
+            provider["max_price"] = max_price(
+                factor * self.input_cents_per_million,
+                factor * self.output_cents_per_million,
+            )
+        body["provider"] = provider
         abort = Event()
         finished = Event()
 

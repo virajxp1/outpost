@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
 
-from outpost.adapters.git import git
+from outpost.adapters.git import AUTHOR_FLAGS, MESSAGE, git
 from outpost.db.queue import Task
 from outpost.features.handoff import Work
 from outpost.features.tasks import TaskEngine
@@ -57,10 +57,7 @@ def proposal(repo: Path) -> tuple[str, str, bytes]:
     def commit(message: str) -> str:
         git(
             repo,
-            "-c",
-            "user.name=test",
-            "-c",
-            "user.email=test@example.org",
+            *AUTHOR_FLAGS,
             "commit",
             "--allow-empty",
             "-m",
@@ -69,7 +66,7 @@ def proposal(repo: Path) -> tuple[str, str, bytes]:
         return git(repo, "rev-parse", "HEAD").decode().strip()
 
     base = commit("base")
-    tip = commit("repair")
+    tip = commit(MESSAGE)
     return (
         base,
         tip,
