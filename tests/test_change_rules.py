@@ -159,6 +159,7 @@ def test_normal_edits_pass(repo: Path, base: str) -> None:
         "AGENTS\u200b.md",
         "AGENTS.md\ufe0f",
         "AGENTS\u3164.md",
+        "AGENTS.md\u2800",
         "\u202edm.STNEGA",
         "docs\\..\\AGENTS.md",
         "docs\uff0fAGENTS.md",
