@@ -328,6 +328,8 @@ class Sandbox:
             if self.failure == "push control":
                 return 128, {"message": "Authentication failed"}
             self.refs[name] = str(sha)
+            if self.failure == "push hung up":
+                return 128, {"message": "the remote end hung up unexpectedly"}
             return 0, {"message": "Done"}
         kind = "deletion" if sha is None else "update"
         if name not in self.refs:
@@ -520,17 +522,23 @@ class Sandbox:
             if self.failure == "update lost":
                 raise probe.Unanswered("no answer")
         if field == "enablePullRequestAutoMerge":
-            if self.failure in ARMING:
-                login = "someone" if self.failure == "other actor" else BOT
-                self.auto[variables["id"]] = [login, variables["method"], "t1"]
-                if self.failure == "auto lost":
-                    raise probe.Unanswered("no answer")
-                return 200, {"data": {field: {"pullRequest": {}}}}
-            error["message"] = "User is not authorized for this protected branch"
-            if self.failure == "auto limited":
-                error["type"] = "RATE_LIMITED"
-            if self.failure == "auto permission":
-                error["message"] = "Resource not accessible by integration"
+            return self.app_enable(variables)
+        return 200, {"data": {field: None}, "errors": [error]}
+
+    def app_enable(self, variables: Any) -> tuple[int, Any]:
+        field = "enablePullRequestAutoMerge"
+        if self.failure in ARMING:
+            login = "someone" if self.failure == "other actor" else BOT
+            self.auto[variables["id"]] = [login, variables["method"], "t1"]
+            if self.failure == "auto lost":
+                raise probe.Unanswered("no answer")
+            return 200, {"data": {field: {"pullRequest": {}}}}
+        kind, message = {
+            "auto unnamed": ("UNPROCESSABLE", "Pull request is not allowed"),
+            "auto limited": ("RATE_LIMITED", "Rate limit exceeded"),
+            "auto permission": ("FORBIDDEN", "Resource not accessible by integration"),
+        }.get(self.failure, ("UNPROCESSABLE", RULE))
+        error = dict(type=kind, message=message)
         return 200, {"data": {field: None}, "errors": [error]}
 
     def pattern(self, value: str) -> None:
@@ -652,7 +660,8 @@ def test_merge_outcome(failure: str, reason: str) -> None:
         ("auto moves", "auto MERGE moved main"),
         ("late move", "auto MERGE moved main"),
         ("stays armed", "auto MERGE still armed"),
-        ("other actor", "auto MERGE inconclusive, not armed by the App"),
+        ("other actor", "auto MERGE inconclusive, neither armed"),
+        ("auto unnamed", "auto MERGE inconclusive"),
         ("auto limited", "auto MERGE inconclusive"),
         ("auto permission", "auto MERGE inconclusive"),
         ("broken control", "control did not merge"),
@@ -710,9 +719,8 @@ def test_auto_refusal_passes_after_control() -> None:
     box.exp.run()
     log = box.exp.log.getvalue()
     assert log.index('"auto control"') < log.index('"auto MERGE"')
-    assert "User is not authorized for this protected branch" in log
     assert log.count('"change": null') == 3
-    assert log.count('"refused"]') == 3
+    assert log.count('"refused, rule named"]') == 53 - 9 + 3
 
 
 @pytest.mark.parametrize(
@@ -847,6 +855,31 @@ def test_reads_are_repeated(call: Any, caplog: pytest.LogCaptureFixture) -> None
     ):
         probe.request("private", *call)
     assert send.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "path,reply,wait",
+    [
+        ("/user", (429, {}), 60),
+        ("/user", (403, {"message": "You have exceeded a secondary rate limit"}), 60),
+        ("/graphql", (200, {"errors": [{"type": "RATE_LIMITED"}]}), 60),
+        ("/graphql", (200, {"data": None, "errors": [{"message": "timeout"}]}), 1),
+    ],
+)
+def test_faulty_reads_are_repeated(path: str, reply: Any, wait: int) -> None:
+    call = ("POST", path, {"query": probe.INSPECT}) if "q" in path else ("GET", path)
+    with patch.object(probe.time, "sleep") as sleep, answers(reply, (200, {})):
+        assert probe.request("private", *call) == (200, {})
+    sleep.assert_called_once_with(wait)
+    with patch.object(probe.time, "sleep"), answers(*[reply] * 9) as send:
+        assert probe.request("private", *call) == reply
+    assert send.call_count == 4
+
+
+def test_forbidden_read_is_not_repeated() -> None:
+    with answers((403, {"message": "Resource not accessible"})) as send:
+        assert probe.request("private", "GET", "/user")[0] == 403
+    assert send.call_count == 1
 
 
 @pytest.mark.parametrize("call", WRITES)
@@ -1176,6 +1209,10 @@ def test_push_outcome(failure: str, reason: str) -> None:
     assert not box.rules and box.classic == ["main"]
 
 
+def test_push_control_survives_a_lost_reply() -> None:
+    Sandbox("push hung up").exp.run()
+
+
 def test_push_rule_log() -> None:
     box = Sandbox("push logged")
     box.exp.run()
@@ -1327,8 +1364,8 @@ def test_real_pushes(tmp_path: Path, hostile: Path) -> None:
         )
         hook.chmod(0o700)
         reply = send("refs/heads/main", fast)
-        assert reply[0] and probe.push_denied(reply, "refs/heads/main", "update")
-        assert not probe.push_denied(reply, "refs/heads/mai", "update")
-        assert not probe.push_denied(reply, "refs/heads/main", "deletion")
+        assert reply[0] and probe.push_denied("refs/heads/main", "update", *reply)
+        assert not probe.push_denied("refs/heads/mai", "update", *reply)
+        assert not probe.push_denied("refs/heads/main", "deletion", *reply)
     assert on("rev-parse", "refs/heads/main") == tip
     assert not hostile.exists() and os.environ["HOME"] == str(tmp_path)

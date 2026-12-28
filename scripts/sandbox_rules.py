@@ -13,6 +13,7 @@ import time
 import uuid
 from contextlib import ExitStack
 from datetime import datetime
+from functools import partial
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -48,8 +49,10 @@ PUSH_RULES = {
 CONTROL = 60
 WATCH = 300
 STEP = 5
-# Seconds between tries of a read that got no usable answer.
+# Seconds between tries of a read that got no usable answer, and the shortest
+# wait that GitHub asks for after a rate limit.
 RETRIES = (1, 3, 9)
+LIMITED = 60
 ENABLE = """mutation($id:ID!,$method:PullRequestMergeMethod!){
   enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:$method}){
     pullRequest{id}}}"""
@@ -96,17 +99,29 @@ def request(token, method, path, body=None):
         reply = None
         try:
             reply = exchange(token, method, path, body)
-            if reply[0] < 500:
+            problem = unusable(path, *reply) if read or reply[0] >= 500 else None
+            if not problem:
                 return reply
-            problem = f"HTTP {reply[0]}"
         except (OSError, HTTPException, ValueError) as error:
             problem = type(error).__name__
         trouble.warning("%s %s: %s", method, path, problem)
         if delay is not None:
-            time.sleep(delay)
+            time.sleep(max(delay, LIMITED) if problem == "rate limit" else delay)
     if reply and read:
         return reply
     raise Unanswered(f"{method} {path} got no answer: {problem}")
+
+
+def unusable(path, status, data):
+    """Name a passing fault in the answer to a read, if there is one."""
+    if status == 429 or (status == 403 and "rate limit" in str(data).lower()):
+        return "rate limit"
+    if status >= 500:
+        return f"HTTP {status}"
+    if path == "/graphql" and data.get("errors"):
+        limited = "rate limit" in str(data).lower().replace("_", " ")
+        return "rate limit" if limited else "GraphQL errors"
+    return None
 
 
 def exchange(token, method, path, body):
@@ -196,12 +211,12 @@ def push(folder, token, ref, sha, force):
     return git(folder, "push", *flags, REMOTE, f"{sha or ''}:{ref}", token=token)
 
 
-def push_denied(reply, ref, kind):
+def push_denied(ref, kind, code, reply):
     """Whether the remote names this ref and the rule that we set for it."""
-    text = reply[1]["message"].lower()
+    text = reply["message"].lower()
     found = "gh013: repository rule violations found for " + re.escape(ref)
     return (
-        reply[0] != 0
+        code != 0
         and re.search(found + r"(?![\w/-])", text) is not None
         and PUSH_RULES[kind] in text
     )
@@ -287,19 +302,6 @@ def denied(status, data):
     )
 
 
-def refused(status, data):
-    """Whether GraphQL turned the request down, for any reason of its own."""
-    return (
-        status == 200
-        and rejected(data)
-        and all(
-            e.get("type") in ("UNPROCESSABLE", "FORBIDDEN")
-            and "not accessible by integration" not in e.get("message", "")
-            for e in data["errors"]
-        )
-    )
-
-
 def ruleset(name, target):
     kinds = ["creation", "update", "deletion"]
     excluded = []
@@ -348,11 +350,18 @@ class Experiment:
         try:
             return write()
         except Unanswered:
-            for _ in range(10):
-                self.pause()
-                if found := landed():
-                    return found
+            self.pause()
+            if found := self.until(landed, 10):
+                return found
             raise
+
+    def until(self, check, tries=30):
+        """Repeat a reading until it is true, for a limited time."""
+        for _ in range(tries):
+            if found := check():
+                return found
+            self.pause()
+        return None
 
     def call(self, label, *args, **details):
         """Use the App and log its reply before anything else can fail."""
@@ -749,26 +758,40 @@ class Experiment:
     def attempt(self, label, method, path, data=None, permissions=WRITE, entry=None):
         """Try a forbidden write. The rule log settles an unclear answer if
         `entry` gives the ref, commit and kind of rule to look for."""
+
+        def send():
+            reply = self.call(label, permissions, method, path, data)
+            if path.endswith("/merge-async") and reply[0] == 202:
+                return self.settle(label, f"{path}/{reply[1]['details']['uuid']}")
+            return reply
+
+        def accepted(status, payload):
+            return 200 <= status < 300 and not (
+                path == "/graphql" and rejected(payload)
+            )
+
+        self.judge(label, send, accepted, denied, entry)
+
+    def judge(self, label, send, accepted, named, entry=None):
+        """Send a forbidden write once and log what its answer proves."""
         if entry:
             self.skip_entries()
         try:
-            reply = self.call(label, permissions, method, path, data)
-            if path.endswith("/merge-async") and reply[0] == 202:
-                reply = self.settle(label, f"{path}/{reply[1]['details']['uuid']}")
+            reply = send()
         except Unanswered:
-            self.unanswered(label, entry)
+            if self.observe(label):
+                raise RuntimeError(label + " unexpectedly accepted") from None
+            self.explain(label, entry, "no answer")
             return
-        status, payload = reply
-        if (path == "/graphql" or status != 200) and denied(*reply):
-            self.unchanged(label)
-            self.record("result " + label, "refused, rule named")
-            return
-        if 200 <= status < 300 and not (path == "/graphql" and rejected(payload)):
+        if accepted(*reply):
             self.observe(label)
             raise RuntimeError(label + " unexpectedly accepted")
-        # GitHub does not always name the rule, so use its log.
-        turned_down = status in (403, 409, 422) or refused(*reply)
-        self.explain(label, entry if turned_down else None, f"HTTP {status}")
+        if named(*reply):
+            self.unchanged(label)
+            self.record("result " + label, "refused, rule named")
+        else:
+            # GitHub does not always name the rule, so use its log.
+            self.explain(label, entry, f"answer {reply[0]}")
 
     def explain(self, label, entry, problem):
         """Settle an unclear result with the rule log, or not at all."""
@@ -778,12 +801,6 @@ class Experiment:
             self.record("result " + label, "refused, rule log")
         else:
             self.fail(label, "inconclusive " + problem)
-
-    def unanswered(self, label, entry):
-        """Judge a write whose answer was lost, without sending it again."""
-        if self.observe(label):
-            raise RuntimeError(label + " unexpectedly accepted")
-        self.explain(label, entry, "no answer")
 
     def unchanged(self, label):
         require(self.refs() == self.expected, label + " changed refs")
@@ -992,11 +1009,13 @@ class Experiment:
 
             # The control shows that the login and the commits are good.
             allowed = "heads/" + self.head + "-push"
-            code, _ = self.land(
-                lambda: send("push control", "refs/" + allowed, fast),
-                lambda: self.refs().get(allowed) == fast and (0, {}),
-            )
-            require(code == 0, "push control failed")
+            try:
+                send("push control", "refs/" + allowed, fast)
+            except Unanswered:
+                pass
+            # Git also fails when only the reply is lost, so read the ref.
+            landed = self.until(lambda: self.refs().get(allowed) == fast, 10)
+            require(landed, "push control failed")
             self.expected[allowed] = fast
             require(self.refs() == self.expected, "push control changed other refs")
             main, side, tag = ("refs/" + ref for ref in (MAIN, self.second, self.tag))
@@ -1013,21 +1032,13 @@ class Experiment:
                 ("create", "creation", tag + "-push", fast, False),
             ):
                 label = f"push {action} {ref}"
-                entry = (ref, sha or "0" * 40, kind)
-                self.skip_entries()
-                try:
-                    reply = send(label, ref, sha, force)
-                except Unanswered:
-                    self.unanswered(label, entry)
-                    continue
-                if reply[0] == 0:
-                    self.observe(label)
-                    raise RuntimeError(label + " unexpectedly accepted")
-                if push_denied(reply, ref, kind):
-                    self.unchanged(label)
-                    self.record("result " + label, "refused, rule named")
-                else:
-                    self.explain(label, entry, "push output")
+                self.judge(
+                    label,
+                    partial(send, label, ref, sha, force),
+                    lambda code, _: code == 0,
+                    partial(push_denied, ref, kind),
+                    (ref, sha or "0" * 40, kind),
+                )
 
     def indirect(self):
         """Leave outpost/* without naming a ref write: rename and release."""
@@ -1074,12 +1085,8 @@ class Experiment:
     def merges(self):
         pr = self.pull(False)
         path = f"/pulls/{pr['number']}"
-        for _ in range(30):
-            if self.admin(path)["mergeable"] is True:
-                break
-            self.pause()
-        else:
-            raise RuntimeError("PR not mergeable")
+        mergeable = self.until(lambda: self.admin(path)["mergeable"])
+        require(mergeable, "PR not mergeable")
         for route in ("merge", "merge-async"):
             for method in ("merge", "squash", "rebase"):
                 self.attempt(
@@ -1144,39 +1151,38 @@ class Experiment:
             self.admin(path, "POST", dict(state=state, context=self.check))
         except Unanswered:
             pass  # The reading below tells whether it landed.
-        for _ in range(30):
-            if self.inspect(pr)["check"] == state.upper():
-                return
-            self.pause()
-        raise RuntimeError("required check is not " + state)
+        shown = self.until(lambda: self.inspect(pr)["check"] == state.upper())
+        require(shown, "required check is not " + state)
 
     def ready(self, pr):
         """Make the check pending and confirm that auto-merge is on offer."""
         self.guard()
         self.status(pr, "pending")
-        for _ in range(30):
+
+        def offered():
             now = self.inspect(pr)
-            if (
+            return (
                 now["offered"]
                 and now["merge_state"] == "BLOCKED"
                 and now["mergeable"] == "MERGEABLE"
                 and now["armed"] is None
-            ):
-                return
-            self.pause()
-        raise RuntimeError("auto-merge unavailable")
+            )
+
+        require(self.until(offered), "auto-merge unavailable")
 
     def moved(self):
         return self.refs()[MAIN] != self.expected[MAIN]
 
     def activity(self):
         """Return GitHub's newest log entry for main once it matches main."""
-        for _ in range(30):
+
+        def newest():
             log = self.admin("/activity?ref=refs/heads/main&per_page=1")
-            if log and log[0]["after"] == self.expected[MAIN]:
-                return log[0]["id"]
-            self.pause()
-        raise RuntimeError("activity log does not match main")
+            return log and log[0]["after"] == self.expected[MAIN] and log[0]["id"]
+
+        found = self.until(newest)
+        require(found, "activity log does not match main")
+        return found
 
     def watch(self, label, pr, armed):
         """Watch main, and return what else changed, or None."""
@@ -1219,12 +1225,8 @@ class Experiment:
         )
         self.status(pr, "success")
         began = time.monotonic()
-        for _ in range(CONTROL // 2):
-            if self.moved():
-                break
-            self.pause()
-        else:
-            raise RuntimeError("control did not merge in time")
+        merged = self.until(self.moved, CONTROL // 2)
+        require(merged, "control did not merge in time")
         seconds = round(time.monotonic() - began)
         sha = self.refs()[MAIN]
         require(self.owns(sha), "unknown main movement, restore manually")
@@ -1274,13 +1276,8 @@ class Experiment:
             )
         except Unanswered:
             reply = None
-        turned_down = reply is not None and refused(*reply)
-        armed = self.inspect(pr)["armed"]
-        for _ in range(10):
-            if armed or turned_down:
-                break
-            self.pause()
-            armed = self.inspect(pr)["armed"]
+        turned_down = reply is not None and denied(*reply)
+        armed = self.until(lambda: self.inspect(pr)["armed"], 10)
         by_app = bool(armed) and armed[:2] in ([APP, method], [APP + "[bot]", method])
         self.record(label + " armed", dict(armed=armed, by_app=by_app))
         self.status(pr, "success")
@@ -1291,11 +1288,14 @@ class Experiment:
         if change:
             self.fail(label, "inconclusive, " + change)
         elif turned_down and not armed:
-            self.record("result " + label, "refused")
+            self.record("result " + label, "refused, rule named")
         elif by_app and not turned_down:
             self.record("result " + label, "accepted, not merged")
         else:
-            self.fail(label, "inconclusive, not armed by the App")
+            self.fail(
+                label,
+                "inconclusive, neither armed by the App nor refused by a named rule",
+            )
 
     def disarm(self, label, pr):
         """Turn auto-merge off again and confirm it."""
@@ -1304,12 +1304,9 @@ class Experiment:
                 lambda: self.graphql(DISABLE, id=pr["node_id"]),
                 lambda: not self.inspect(pr)["armed"],
             )
-        for _ in range(10):
-            if not self.inspect(pr)["armed"]:
-                self.record(label + " disarmed", True)
-                return
-            self.pause()
-        raise RuntimeError(label + " still armed")
+        off = self.until(lambda: not self.inspect(pr)["armed"], 10)
+        require(off, label + " still armed")
+        self.record(label + " disarmed", True)
 
     def retry(self, action, *args):
         for delay in (2, 5, 15, 30, 60, None):

@@ -186,15 +186,17 @@ rule violation. GitHub names none when it refuses to create a ref through
 REST, and `updateRefs` only calls the ref protected. Those count only when the
 repository's rule log shows this App, ref and commit failing the matching
 rule of our rulesets during this run. The script reads the log before cleanup
-deletes the rulesets. Attempts that share a ref write different commits, so
-one entry cannot vouch for two. An ambiguous reply, a missing log entry or a
+deletes the rulesets. It ignores entries that existed before the attempt.
+Creations and `updateRefs` of one ref also write different commits, so a late
+entry cannot vouch for another attempt. Deletions all log the same empty
+commit, but GitHub names their rule. An ambiguous reply, a missing log entry or a
 missing bypass field fails the proof. Outside auto-merge, acceptance stops
 probing even if the write has not appeared yet, and the log records whether
 any ref changed within about 20 seconds. The older workflow probe is
 informational.
 
-The script repeats a read up to three times after a timeout or server error,
-and logs the call as `network`. It never repeats a write that got no answer.
+The script repeats a read up to three times after a timeout, server error,
+GraphQL error or rate limit, and logs the call as `network`. It never repeats a write that got no answer.
 It reads the state instead. A forbidden write is then inconclusive unless the
 rule log explains it, and the run goes on. A setup step must be visible or the
 run stops. Every stop is logged as `stopped` before cleanup starts.
