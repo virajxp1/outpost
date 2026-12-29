@@ -18,6 +18,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
 from threading import Event
 from time import monotonic, sleep
+from unittest.mock import patch
 from urllib.request import urlopen
 
 import pytest
@@ -309,8 +310,6 @@ def check_session(root):
         chat_routes={MODEL: route},
         dependencies=Dependencies(PackageCache(root / "cache"), environment.folders),
     )
-    # Accepted work must not reach the fixture, which cannot publish.
-    core.publisher.publish = lambda work: None
     engine = core.runner.engine
     engine.set_daily_budget(500)
     owner = TestClient(core.owner, headers={"Authorization": "Bearer " + SECRET})
@@ -346,7 +345,9 @@ def check_session(root):
             Path(gettempdir()) / f"outpost-{session}"
         ).exists()
 
-    with running(core, root) as (port, pin):
+    # Accepted work must not reach the fixture, which cannot publish.
+    unpublished = patch.object(type(core.publisher), "publish", return_value=None)
+    with unpublished, running(core, root) as (port, pin):
         where["port"], backend._pin = port, pin
         began = monotonic()
         session = start(1, lambda n: engine.get(n).state == State.SHIPPING)
