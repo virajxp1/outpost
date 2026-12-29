@@ -31,7 +31,7 @@ def bodies() -> list[bytes]:
 
 # REAL-1 REAL-3
 def test_recorded_session() -> None:
-    assert LONG["version"] == VERSION and len(LONG["lengths"]) == 13
+    assert LONG["version"] == VERSION and len(LONG["lengths"]) == 15
     chat = real.Conversation("vendor/model")
     sent: dict[str, Any] = {}
     for index, body in enumerate(bodies()):
