@@ -214,6 +214,18 @@ liveness checks. A core given a `CloudSetup` composes cloud compute with its
 reconciler. Only the cloud canary does so today. See the
 [compute spec](../spec/compute.md).
 
+## Dependencies
+
+A worker has no network, so the core downloads its npm packages before launch.
+The [package cache](../spec/packages.md) accepts only files that the base's
+lockfile pins by SHA-512 and gives a task only the files on its own list. The
+[registry policy](../../src/outpost/features/registry.py) for container images
+allows redirects between hosts and does not apply here. The addresses come from
+the lockfile's package names, never from an address in the lockfile. Files are
+keyed by hash, so tasks can share the cache without trusting each other. A lock
+that ends with its process marks files in use, so a crash needs no repair. No
+worker receives packages yet.
+
 ## Worker contact
 
 The [session canary](../spec/sessions.md) exercises the in-process boundary

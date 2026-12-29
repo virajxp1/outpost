@@ -24,10 +24,15 @@ edits by hand. The worker is never trusted to apply the rules itself.
 | CI | `.github/`, `.circleci/`, `.buildkite/`, `.gitlab-ci.yml`, `.travis.yml`, `azure-pipelines.yml`, `Jenkinsfile` |
 | Git and ownership | `.gitmodules`, `.gitattributes`, `.gitignore`, `CODEOWNERS` |
 | Hosting | `vercel.json`, `vercel.toml`, `vercel.ts`, `render.yaml`, `netlify.toml`, `fly.toml`, `railway.json`, `railway.toml`, `Procfile` |
-| Dependencies | `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `bun.lock`, `bun.lockb`, `.npmrc`, `requirements*.txt`, `requirements*.in`, `uv.lock`, `poetry.lock` |
+| Dependencies | `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `bun.lock`, `bun.lockb`, `.npmrc`, `requirements*.txt`, `requirements*.in`, `uv.lock`, `poetry.lock`, `package.yaml`, `package.json5`, `pyproject.toml` |
 | Editors and agents | `.vscode/`, `.idea/`, `.claude/`, `.cursor/`, `.cursorrules`, `.codex/`, `.gemini/`, `.opencode/`, `opencode.json`, `opencode.jsonc`, `.mcp.json`, `.husky/`, `.envrc`, `.devcontainer/`, `.devcontainer.json` |
 | Agent instructions | `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`, `CONTEXT.md` |
 | Anything else that starts with a dot | Every file and folder, except files named `.env.example`, `.prettierrc*`, `.prettierignore`, `.eslintrc*`, `.editorconfig` and `.nvmrc` |
+
+The whole `pyproject.toml` is protected, even its version and linter settings.
+Any build backend or tool can define its own table that names packages or code
+to run, so no list of dependency fields would be complete. pnpm reads
+`package.yaml` and `package.json5` in place of `package.json`.
 
 Latin letters that resemble each other, such as `I` and `l`, stay different.
 No tool reads such a name as the protected one.

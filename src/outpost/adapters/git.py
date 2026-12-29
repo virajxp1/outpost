@@ -73,7 +73,7 @@ _NAMES = {
         "fly.toml railway.json railway.toml procfile",
         "dependencies": "package-lock.json npm-shrinkwrap.json yarn.lock "
         "pnpm-lock.yaml .npmrc uv.lock poetry.lock pnpm-workspace.yaml bun.lock "
-        "bun.lockb",
+        "bun.lockb package.yaml package.json5 pyproject.toml",
         "settings": ".vscode .idea .claude .cursor .cursorrules .codex .gemini "
         ".opencode opencode.json opencode.jsonc .mcp.json .husky .envrc "
         ".devcontainer .devcontainer.json",
@@ -126,11 +126,11 @@ class ChangeRefused(BundleError):
 
     def __init__(self, rule: str, path: str | None = None) -> None:
         self.rule, self.path = rule, path
-        shown = f'"{_shown(path)}": ' if path is not None else ""
-        super().__init__(f"Change refused: {shown}{RULES[rule]}")
+        name = f'"{shown(path)}": ' if path is not None else ""
+        super().__init__(f"Change refused: {name}{RULES[rule]}")
 
     def encode(self) -> bytes:
-        path = b"" if self.path is None else b"\0" + _shown(self.path).encode()
+        path = b"" if self.path is None else b"\0" + shown(self.path).encode()
         return self.rule.encode() + path
 
     @classmethod
@@ -141,7 +141,7 @@ class ChangeRefused(BundleError):
         return cls(rule, path if found else None)
 
 
-def _shown(path: str) -> str:
+def shown(path: str) -> str:
     """Keep a name readable without letting it carry markup or hidden text."""
 
     def escape(match: re.Match[str]) -> str:
