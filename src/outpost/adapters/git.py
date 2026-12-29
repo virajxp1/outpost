@@ -157,7 +157,13 @@ def shown(path: str) -> str:
 def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
     try:
         return subprocess.run(
-            ["git", "-c", "core.hooksPath=/dev/null", "-c", "pack.threads=1", *args],
+            [
+                "git",
+                # Real names hold brackets, which Git would read as a pattern.
+                "--literal-pathspecs",
+                *("-c", "core.hooksPath=/dev/null", "-c", "pack.threads=1"),
+                *args,
+            ],
             cwd=directory,
             env={
                 "PATH": os.environ["PATH"],

@@ -77,10 +77,12 @@ def test_private_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         base="a" * 40,
         prompt="private é",
         continued=False,
+        real_repository=False,
+        checks=[],
     )
     assert "GITHUB_TOKEN" not in environment and "PATH" in environment
     assert "session-token" not in str(args) + str(environment)
-    assert "session-token" not in repr(main.Job(**job))
+    assert "session-token" not in repr(main.Job.model_validate_json(json.dumps(job)))
     assert compute.stop_calls(SID) == {}
 
 
@@ -110,7 +112,10 @@ def test_continuation_launch(tmp_path: Path) -> None:
     )
     until((tmp_path / "job").exists)
     job, _, _ = json.loads((tmp_path / "job").read_text())
-    assert job["continued"] is True and main.Job(**job).continued
+    assert (
+        job["continued"] is True
+        and main.Job.model_validate_json(json.dumps(job)).continued
+    )
 
 
 # WORKER-7

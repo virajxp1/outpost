@@ -1,10 +1,17 @@
 """Admit the recorded fixture or a small repository. Commit one edited file."""
 
 import re
+import shlex
 import unicodedata
 from pathlib import Path
 
-from outpost.adapters.compute.devcontainer import DevcontainerError, Snapshot, parse
+from outpost.adapters.compute.devcontainer import (
+    MAX_BYTES,
+    DevcontainerError,
+    Snapshot,
+    parse,
+)
+from outpost.adapters.compute.devcontainer import MAX_FILES as MAX_REAL_FILES
 from outpost.adapters.git import (
     AUTHOR_FLAGS,
     MESSAGE,
@@ -14,6 +21,7 @@ from outpost.adapters.git import (
     require_commit,
 )
 from outpost.features.bundles import MAX_BASE_BYTES
+from outpost.kernel.stops import Stop, Stopped
 from outpost.kernel.validation import PATH_SEGMENT_PATTERN, SHA1_ID
 
 ANSWER = "answer.txt"
@@ -39,12 +47,28 @@ MAX_REQUEST = 64 << 10
 # Plain names only: no hidden files, options or permission wildcards.
 _PATH = re.compile(rf"(?:{PATH_SEGMENT_PATTERN}/)*{PATH_SEGMENT_PATTERN}")
 _MODES = ("100644", "100755")
+_LINK, _MODULE = "120000", "160000"
+# Names that web frameworks and dotfiles use, on one line of the prompt.
+_REAL_SEGMENT = r"[A-Za-z0-9_.@+()\[\]][A-Za-z0-9_.@+()\[\]-]*"
+_REAL_PATH = re.compile(rf"(?:{_REAL_SEGMENT}/)*{_REAL_SEGMENT}")
 # Files that would change the agent's own instructions.
 _AGENT = {"agents.md", "claude.md", "context.md", "opencode.json", "opencode.jsonc"}
 
 
 def checkout(repo: Path, data: bytes, base: str, *, live: bool = False) -> Snapshot:
     """Import a trusted core export inside a fresh private temporary directory."""
+    _import(repo, data, base)
+    try:
+        snapshot = _small(repo, base) if live else _fixture(repo, base)
+        commands = parse(snapshot).commands
+    except DevcontainerError as error:
+        raise BundleError(str(error)) from None
+    if commands:
+        raise BundleError("Setup must not modify the test")
+    return snapshot
+
+
+def _import(repo: Path, data: bytes, base: str) -> None:
     header = f"# v2 git bundle\n{base} refs/heads/base\n\n".encode()
     if (
         len(data) > MAX_BASE_BYTES
@@ -56,14 +80,57 @@ def checkout(repo: Path, data: bytes, base: str, *, live: bool = False) -> Snaps
     git(repo, "init", "--bare", "--template=", "--object-format=sha1")
     index_pack(repo, data, len(header))
     require_commit(repo, base)
-    try:
-        snapshot = _small(repo, base) if live else _fixture(repo, base)
-        commands = parse(snapshot).commands
-    except DevcontainerError as error:
-        raise BundleError(str(error)) from None
-    if commands:
-        raise BundleError("Setup must not modify the test")
-    return snapshot
+
+
+def valid_path(path: str) -> bool:
+    return len(path) <= 1024 and _REAL_PATH.fullmatch(path) is not None
+
+
+def checkout_real(
+    repo: Path, data: bytes, base: str
+) -> tuple[Snapshot, frozenset[str]]:
+    """Import a real repository. Return its files and the links left out of them."""
+    _import(repo, data, base)
+    form = "--format=%(objectmode) %(objectname) %(objectsize) %(path)"
+    listing = git(repo, "ls-tree", "-r", "-z", form, base)
+    entries = listing.decode(errors="replace").split("\0")[:-1]
+    rows = [entry.split(" ", 3) for entry in entries]
+    if any(mode == _MODULE for mode, _, _, _ in rows):
+        raise Stopped(Stop.MODULE)
+    if not all(valid_path(path) for _, _, _, path in rows):
+        raise Stopped(Stop.NAME)
+    files = [row for row in rows if row[0] in _MODES]
+    links = frozenset(path for mode, _, _, path in rows if mode == _LINK)
+    if len(files) > MAX_REAL_FILES or sum(int(row[2]) for row in files) > MAX_BYTES:
+        raise Stopped(Stop.INTAKE)
+    blobs = _blobs(repo, [oid for _, oid, _, _ in files])
+    return Snapshot(
+        tuple(
+            (path, blob, mode == "100755")
+            for (mode, _, _, path), blob in zip(files, blobs, strict=True)
+        )
+    ), links
+
+
+def _blobs(repo: Path, ids: list[str]) -> list[bytes]:
+    """Read every file in one Git call, since a repository can have thousands."""
+    output = git(
+        repo, "cat-file", "--batch", data="".join(f"{i}\n" for i in ids).encode()
+    )
+    blobs: list[bytes] = []
+    start = 0
+    for _ in ids:
+        end = output.index(b"\n", start)
+        size = int(output[start:end].split(b" ")[2])
+        blobs.append(output[end + 1 : end + 1 + size])
+        start = end + size + 2
+    return blobs
+
+
+def read_file(name: str, limit: int = MAX_ANSWER) -> str:
+    """Read one file past the size limit by one byte. Refuse a symbolic link."""
+    quoted = shlex.quote(name)
+    return f"[ -f {quoted} ] && [ ! -L {quoted} ] && head -c {limit + 1} {quoted}"
 
 
 def _small(repo: Path, base: str) -> Snapshot:
@@ -93,15 +160,19 @@ def _small(repo: Path, base: str) -> Snapshot:
     return Snapshot(tuple(files))
 
 
-def _require_text(data: bytes) -> None:
+def is_text(data: bytes) -> bool:
     try:
         text = data.decode()
     except UnicodeDecodeError:
-        raise BundleError("Expected UTF-8 files") from None
-    if "\0" in text or any(
+        return False
+    return not any(
         unicodedata.category(char) == "Cc" and char not in "\t\n\r" for char in text
-    ):
-        raise BundleError("Expected text files")
+    )
+
+
+def _require_text(data: bytes) -> None:
+    if not is_text(data):
+        raise BundleError("Expected UTF-8 text files")
 
 
 def editable(snapshot: Snapshot) -> tuple[str, ...]:
@@ -120,16 +191,26 @@ def _fixture(repo: Path, base: str) -> Snapshot:
 
 
 def proposal(repo: Path, base: str, answer: bytes, name: str = ANSWER) -> bytes:
-    """Commit only the agent's edit, preserving the rest of the base tree."""
+    """Bound an edit in a small repository, then commit it."""
     _require_text(answer)
     if len(answer) > MAX_ANSWER or answer == git(
         repo, "cat-file", "blob", f"{base}:{name}"
     ):
         raise BundleError("Expected a bounded change")
-    mode = git(repo, "ls-tree", "--format=%(objectmode)", base, "--", name)
+    return commit_file(repo, base, answer, name)
+
+
+def commit_file(
+    repo: Path, base: str, answer: bytes, name: str, *, new: bool = False
+) -> bytes:
+    """Commit only this file, preserving the rest of the base tree."""
+    mode = b"100644"
+    if not new:
+        mode = git(repo, "ls-tree", "--format=%(objectmode)", base, "--", name)
     git(repo, "read-tree", base)
     blob = git(repo, "hash-object", "-w", "--stdin", data=answer).decode().strip()
-    git(repo, "update-index", "--cacheinfo", f"{mode.decode().strip()},{blob},{name}")
+    entry = f"{mode.decode().strip()},{blob},{name}"
+    git(repo, "update-index", *(("--add",) if new else ()), "--cacheinfo", entry)
     tree = git(repo, "write-tree").decode().strip()
     tip = git(
         repo,

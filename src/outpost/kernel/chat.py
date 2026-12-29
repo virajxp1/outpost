@@ -22,7 +22,7 @@ class _Text(_Strict):
 
 
 class _Function(_Strict):
-    name: Literal["edit", "shell"]
+    name: Literal["edit", "shell", "write"]
     arguments: str
 
 
@@ -76,12 +76,17 @@ def tool_names(tools: list[dict[str, JsonValue]]) -> set[str]:
     return names
 
 
+_FIELDS = {
+    "edit": {"path", "oldString", "newString"},
+    "shell": {"command"},
+    "write": {"path", "content"},
+}
+
+
 def _check_arguments(function: _Function, allowed: set[str]) -> None:
     if function.name not in allowed:
         raise ValueError
-    fields = (
-        {"path", "oldString", "newString"} if function.name == "edit" else {"command"}
-    )
+    fields = _FIELDS[function.name]
     args = json.loads(function.arguments, object_pairs_hook=unique_fields)
     if type(args) is not dict or args.keys() != fields:
         raise ValueError

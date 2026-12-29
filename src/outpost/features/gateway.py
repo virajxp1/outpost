@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from outpost.adapters.openrouter import OpenRouter, Withheld
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import parse_chat
+from outpost.kernel.routes import JSON_LIMIT
 from outpost.kernel.spending import SpendingLimits
 from outpost.kernel.tasks import MAX_INT32, within
 
@@ -97,6 +98,12 @@ class Gateway:
         self._engine = engine
         self._routes = dict(routes)
         self._chat_routes = dict(chat_routes or {})
+
+    @property
+    def request_bytes(self) -> int:
+        """The HTTP limit for a model request. The route then applies its own."""
+        limits = [route.limits for route in self._chat_routes.values()]
+        return max([JSON_LIMIT, *(item.request_bytes for item in limits if item)])
 
     def _prepare(
         self, payload: object, check: Callable[[], None]

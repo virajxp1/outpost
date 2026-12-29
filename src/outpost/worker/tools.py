@@ -17,7 +17,9 @@ from outpost.worker.repository import (
 _RECORDED = "dda1157303961168fcf0b86e2a55c3a5997d2c5bbeb8f5b6880e6e5b22ed8048"
 
 
-def _tool(name: str, about: str, **fields: dict[str, object]) -> dict[str, object]:
+def function_tool(
+    name: str, about: str, **fields: dict[str, object]
+) -> dict[str, object]:
     properties = {key: {"type": "string"} | more for key, more in fields.items()}
     parameters = {
         "type": "object",
@@ -33,21 +35,21 @@ def _tool(name: str, about: str, **fields: dict[str, object]) -> dict[str, objec
 
 TOOLS = json.dumps(
     [
-        _tool(
+        function_tool(
             "edit",
             "Replace one exact passage in one existing file.",
             path={"description": "File path as listed, relative to the repository"},
             oldString={"description": "Exact current text, found once in the file"},
             newString={"description": "Replacement text"},
         ),
-        _tool("shell", "Run the test.", command={"enum": [TEST_COMMAND]}),
+        function_tool("shell", "Run the test.", command={"enum": [TEST_COMMAND]}),
     ],
     sort_keys=True,
 )
 
 
-def live_chat(body: bytes, model: str) -> bytes:
-    """Address the approved model and offer it only the narrowed tools."""
+def recorded_chat(body: bytes) -> dict[str, Any]:
+    """Parse a request that still has the recorded model name and tools."""
     try:
         parsed = json.loads(body, object_pairs_hook=unique_fields)
     except (ValueError, TypeError):
@@ -58,6 +60,12 @@ def live_chat(body: bytes, model: str) -> bytes:
     recorded = json.dumps(chat.get("tools"), sort_keys=True).encode()
     if chat.get("model") != MODEL or hashlib.sha256(recorded).hexdigest() != _RECORDED:
         raise ValueError("Unexpected OpenCode request")
+    return chat
+
+
+def live_chat(body: bytes, model: str) -> bytes:
+    """Address the approved model and offer it only the narrowed tools."""
+    chat = recorded_chat(body)
     messages: list[dict[str, Any]] = chat.get("messages", [])
     for previous, current in zip(messages, messages[1:], strict=False):
         match previous:

@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import closing, nullcontext, suppress
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,7 +32,13 @@ from outpost.adapters.github import RepositoryDenied
 from outpost.adapters.github_live import installation, lacks_reads, refuse_outpost
 from outpost.adapters.github_reads import AppAccess, OwnerView, read_as_owner
 from outpost.adapters.openrouter import OpenRouter
-from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
+from outpost.adapters.openrouter_live import (
+    REAL_KEY,
+    KeyRule,
+    LiveRouter,
+    check_key,
+    check_route,
+)
 from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.identity import IdentityDenied, create_gateway_identity
@@ -43,6 +50,7 @@ from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import unique_fields
 from outpost.kernel.layout import DATABASE
 from outpost.kernel.redaction import redact as _redact
+from outpost.kernel.spending import REAL_REPOSITORY, SpendingLimits
 from outpost.kernel.tasks import MAX_INT32, Repository
 from outpost.kernel.validation import slug_text
 from outpost.private import (
@@ -58,6 +66,7 @@ from outpost.surfaces.discord import (
     ID,
     DiscordConfig,
 )
+from outpost.worker.real import TOOLS as REAL_TOOLS
 from outpost.worker.tools import TOOLS
 
 QUEUE = DATABASE
@@ -75,12 +84,33 @@ _ROUTE_RETRY_SECONDS = 60
 _ROUTE_GRACE_SECONDS = 600
 # No reply, or one that is cut or malformed. A plain ValueError is a real refusal.
 _NO_ANSWER = (OSError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError)
-_MAX_OUTPUT_TOKENS = 1024
 Amount = Annotated[int, Field(gt=0, le=MAX_INT32)]
 
 
 class SetupError(Exception):
     """A fixed message for the owner. Never includes file contents."""
+
+
+@dataclass(frozen=True)
+class Profile:
+    """What the worker, the model route and the key must agree on."""
+
+    tools: str
+    output_tokens: int
+    real_repository: bool = False
+    limits: SpendingLimits | None = None
+    key: KeyRule | None = None
+
+    def __post_init__(self) -> None:
+        if self.real_repository and (self.limits is None or self.key is None):
+            raise SetupError("A real repository needs its spending limits and key rule")
+
+
+DISPOSABLE = Profile(TOOLS, 1024)
+# Nothing selects this yet.
+REAL = Profile(
+    REAL_TOOLS, REAL_REPOSITORY.output_tokens, True, REAL_REPOSITORY, REAL_KEY
+)
 
 
 class DiscordSettings(BaseModel):
@@ -272,21 +302,27 @@ def _certificate(folder: Path) -> tuple[Path, Path, str]:
 
 
 def _route(
-    root: Path, config: Settings, accept_limits: Callable[[str], None] | None
+    root: Path,
+    config: Settings,
+    accept_limits: Callable[[str], None] | None,
+    profile: Profile = DISPOSABLE,
 ) -> OpenRouter:
+    if profile.real_repository and accept_limits is not None:
+        raise SetupError("A real repository cannot use a key with other limits")
     key = _secret(root / "router-key")
-    check_key(key, accept_limits)
+    check_key(key, accept_limits, rule=profile.key)
     check_route(key, config.model, config.provider)
     prices = (config.input_price, config.output_price)
     return OpenRouter(
         config.provider,
         True,
-        TOOLS,
-        _MAX_OUTPUT_TOKENS,
+        profile.tools,
+        profile.output_tokens,
         *prices,
         # A token is at least one byte, so this never undercounts the text.
         lambda data: len(data.encode()),
         LiveRouter(key, *prices),
+        profile.limits,
     )
 
 
@@ -425,8 +461,9 @@ def _run_locked(
     if stop.is_set():
         raise SetupError("Stopped before starting")
     owner = _owner(root)
+    profile = DISPOSABLE
     checked = time.time()
-    route = _route(root, config, accept_limits)
+    route = _route(root, config, accept_limits, profile)
     router_key = _secret(root / "router-key")
     if stop.is_set():
         raise SetupError("Stopped before starting")
@@ -439,7 +476,10 @@ def _run_locked(
             raise SetupError("Stopped before starting")
         cert, key, pin = _certificate(Path(folder))
         backend = LocalCompute(
-            lambda: (_LOCAL, started.result()[1]), pin, live_model=config.model
+            lambda: (_LOCAL, started.result()[1]),
+            pin,
+            live_model=config.model,
+            real_repository=profile.real_repository,
         )
         with closing(backend):
             core = _start_core(

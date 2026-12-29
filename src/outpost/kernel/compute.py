@@ -6,9 +6,16 @@ from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import IPv4Address, IPv4Network
 from time import sleep
-from typing import Protocol, runtime_checkable
+from typing import Protocol, Self, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 
 from outpost.kernel.validation import (
     INSTALLATION,
@@ -217,6 +224,15 @@ class WorkerTarget(BaseModel):
     port: int = Field(ge=1, le=65535)
     pin: str = Field(pattern=PIN_ANCHORED)
     live_model: str | None = Field(default=None, min_length=1)
+    # Nothing selects this yet. The checks are only shown to the agent.
+    real_repository: bool = False
+    checks: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def real_needs_model(self) -> Self:
+        if self.real_repository and self.live_model is None:
+            raise ValueError("a real repository needs a live model")
+        return self
 
     @field_validator("address")
     @classmethod

@@ -43,9 +43,15 @@ class Threaded(Fake):
     jobs: list[worker.Job]
 
     def __init__(
-        self, endpoint: Callable[[], tuple[str, int]], pin: str, *, live_model: str
+        self,
+        endpoint: Callable[[], tuple[str, int]],
+        pin: str,
+        *,
+        live_model: str,
+        real_repository: bool,
     ) -> None:
         super().__init__()
+        assert not real_repository  # Nothing selects the other profile yet.
         self.endpoint, self.pin, self.model = endpoint, pin, live_model
         self.threads: list[Thread] = []
 
@@ -309,7 +315,7 @@ def test_one_core(folder: Path, remote: GitHub) -> None:
 
 # LIVE-2
 def test_lock_before_services(folder: Path, remote: GitHub) -> None:
-    def route(root: Path, config: live.Settings, accept_limits: object) -> Any:
+    def route(root: Path, config: live.Settings, *_: object) -> Any:
         with pytest.raises(CoreRunning), core_lock(folder / live.QUEUE):
             pass
         raise live.SetupError("stop route")
