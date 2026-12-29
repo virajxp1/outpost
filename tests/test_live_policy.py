@@ -423,6 +423,18 @@ def test_switched_default_waits_for_the_owner(site: Site) -> None:
 
 
 # MOVE-7
+def test_branch_merged_before_its_draft(site: Site) -> None:
+    """GitHub refuses a draft without commits, so asking again never ends."""
+    due = site.ready("draft")
+    before = site.written
+    site.move(site.commit(site.tip, {"new.txt": "x"}))
+    site.look()
+    with pytest.raises(TaskDenied, match="already holds"):
+        due()
+    assert site.written == before
+
+
+# MOVE-7
 @pytest.mark.parametrize("name", ["outpost/2", "feature", "main-copy"])
 def test_other_branches_are_not_compared(site: Site, name: str) -> None:
     site.look()

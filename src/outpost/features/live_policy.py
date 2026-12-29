@@ -145,13 +145,8 @@ class LiveRules:
         """Publishing onto a rewritten branch could bring back removed commits."""
         kind = f"{origin}\n".encode()
         held = git(folder, "cat-file", "--batch-check=%(objecttype)", data=kind)
-        if held == b"commit\n":
-            try:
-                git(folder, "merge-base", "--is-ancestor", origin, default)
-                return
-            except BundleError as error:
-                if type(error) is not BundleError:
-                    raise  # Git could not run, which proves nothing.
+        if held == b"commit\n" and _holds(folder, default, origin):
+            return
         raise TaskDenied(
             "The default branch no longer holds the commit this task started from. "
             "Submit a new task"
@@ -160,6 +155,9 @@ class LiveRules:
     def change(self, folder: Path, target: Target, default: str) -> None:
         """A push runs the tip's workflows. A pull request runs the merge result's."""
         self.history(folder, target.base, default)
+        # Only a draft finds the tip already pushed. GitHub refuses an empty one.
+        if target.head == target.tip and _holds(folder, default, target.tip):
+            raise TaskDenied("The default branch already holds this task's work")
         record = self._owner_check.current()
         merged = git(folder, "merge-tree", "--write-tree", "-z", default, target.tip)
         tree = merged.split(b"\0", 1)[0].decode()
@@ -178,6 +176,16 @@ class LiveRules:
         except Unreadable as error:
             raise RepositoryPaused(str(error)) from None
         _pause(faults)
+
+
+def _holds(folder: Path, branch: str, commit: str) -> bool:
+    try:
+        git(folder, "merge-base", "--is-ancestor", commit, branch)
+        return True
+    except BundleError as error:
+        if type(error) is not BundleError:
+            raise  # Git could not run, which proves nothing.
+        return False
 
 
 def _remembered(get: Get) -> Get:
