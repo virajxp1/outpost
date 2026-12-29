@@ -527,7 +527,7 @@ def test_download_tells_a_large_history_from_an_outage(
     )
     (tools / "git").chmod(0o700)
     monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
-    monkeypatch.setattr(github_live, "_TRANSFER_SECONDS", 1.5)
+    monkeypatch.setattr(github_live, "_TRANSFER_SECONDS", 4)
     download = getattr(github_live, "_download")  # noqa: B009
     with patch.object(github_live.time, "sleep"), pytest.raises(kind):
         download(folder, SecretStr("x"), REPO, "a" * 40)

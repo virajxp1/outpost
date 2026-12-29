@@ -632,7 +632,7 @@ def test_too_large_history_ends_the_delivery(
         attempt(OSError())
     for _ in range(9 if final else 15):
         attempt(ValueError())
-    assert pending()
+    assert pending()  # Long enough, but not often enough.
     attempt(HistoryTooLarge())
     assert not pending() and not remote.writes
     reason = "The default branch is too large to download in 30 seconds"
@@ -640,6 +640,24 @@ def test_too_large_history_ends_the_delivery(
     if final:
         view = runner.engine.view(1)
         assert view.state == State.FAILED and view.reason == reason
+
+
+# PUB-10
+def test_slow_quarter_hour_keeps_the_work(job: Job, clock: Clock) -> None:
+    """The retry schedule reaches ten attempts long before an hour has passed."""
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    remote.fault = HistoryTooLarge()
+    started = clock.now
+    while clock.now < started + 3590:
+        runner.tick()
+        clock.now += 10
+    assert attempts(remote) > 10
+    assert runner.engine.get(1).state == State.SHIPPING
+    remote.fault = None
+    clock.now += 300
+    runner.tick()
+    assert runner.engine.get(1).state == State.SUCCEEDED
 
 
 # PUB-6

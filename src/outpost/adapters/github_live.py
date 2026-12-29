@@ -56,7 +56,7 @@ _DRAFT = _READ | {"pull_requests": "write"}
 _REMOVE = _PUSH | {"pull_requests": "write"}
 _END_SECONDS = 60
 _TRANSFER_SECONDS = 30
-# An outage sends less than this in that time. New tasks refuse a larger base.
+# With less than this in that time, call it an outage. New tasks refuse a larger base.
 _LARGE_BYTES = 16 << 20
 _SUCCESS = {"GET": 200, "POST": 201, "PUT": 201, "PATCH": 200, "DELETE": 204}
 _REPLY_BYTES = 2 << 20

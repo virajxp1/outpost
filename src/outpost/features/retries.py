@@ -11,6 +11,7 @@ _MAX_DELAY = 300
 class _Attempts:
     failures: int = 0
     kinds: Counter[str] = field(default_factory=Counter[str])
+    first: dict[str, float] = field(default_factory=dict[str, float])
     at: float = 0
 
 
@@ -39,8 +40,15 @@ class Retries:
         attempts.at = self._clock()
         if kind is None:
             return attempts.failures
+        attempts.first.setdefault(kind, attempts.at)
         attempts.kinds[kind] += 1
         return attempts.kinds[kind]
+
+    def lasted(self, number: int, kind: str) -> float:
+        """Seconds since the first failure of this kind."""
+        attempts = self._tasks.get(number)
+        first = attempts.first.get(kind) if attempts else None
+        return 0 if first is None else self._clock() - first
 
     def forgive(self, number: int) -> None:
         """Drop the delay added by outages. Keep the count of each kind."""

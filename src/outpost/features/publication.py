@@ -28,6 +28,8 @@ from outpost.kernel.tasks import State, TaskConflict, TaskRefused, owner_reason
 # With the retry schedule this spans about 8.5 minutes, so a short outage that
 # surfaces as an unexpected type does not fail accepted work.
 _MAX_FAULTS = 10
+# GitHub can be slow for a while, which looks like a history that is too large.
+_SLOW_SECONDS = 3600
 # Finished work waits this long for a paused repository.
 HOLD_SECONDS = 7 * 24 * 3600
 FOREIGN_REPOSITORY = "Repository is not the one this core serves"
@@ -149,7 +151,8 @@ class Publisher:
         except HistoryTooLarge as error:
             tries = retries.failed(number, "history")
             _log.warning("Task %d: %s (%d so far)", number, error.reason, tries)
-            if tries >= _MAX_FAULTS:
+            lasted = retries.lasted(number, "history")
+            if tries >= _MAX_FAULTS and lasted >= _SLOW_SECONDS:
                 raise TaskDenied(error.reason) from None
             raise OSError("History not downloaded") from None
         except (InspectionUnavailable, InstallationHalted, GitUnavailable) as error:
