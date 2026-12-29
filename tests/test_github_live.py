@@ -1,5 +1,6 @@
 """The live transport behind the real policy and publisher. No sockets."""
 
+import os
 import subprocess
 from collections.abc import Generator
 from pathlib import Path
@@ -17,6 +18,7 @@ from outpost.adapters.git import GitUnavailable, git
 from outpost.adapters.github import (
     Base,
     GitHubApp,
+    HistoryTooLarge,
     InspectionUnavailable,
     InstallationStop,
     RepositoryPaused,
@@ -490,3 +492,61 @@ def test_advance_draft(remote: tuple[GitHub, str, bytes], app: GitHubApp) -> Non
     app.apply(replace(target(github, new, tip), draft=draft), data)
     assert git(github.source, "rev-parse", REF).decode().strip() == new
     assert len(github.pulls) == 1
+
+
+# PUB-10
+@pytest.mark.parametrize(
+    ("received", "kind", "tries"),
+    [
+        ([17], HistoryTooLarge, 1),  # Data came all the time, so it is no outage.
+        ([10, 10], OSError, 2),  # Two short downloads do not add up.
+        ([0, 0], OSError, 2),
+        ([3, 17], HistoryTooLarge, 2),
+    ],
+)
+def test_download_tells_a_large_history_from_an_outage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    received: list[int],
+    kind: type[Exception],
+    tries: int,
+) -> None:
+    """A stand-in for Git stores this many MiB, then hangs until its time is up."""
+    folder, tools = tmp_path / "repo", tmp_path / "bin"
+    (folder / "objects/pack").mkdir(parents=True)
+    tools.mkdir()
+    log = tmp_path / "log"
+    sizes = " ".join(map(str, received))
+    (tools / "git").write_text(
+        f'#!/bin/sh\necho "$@" >> {log}\nset -- {sizes}\n'
+        f"shift $(($(wc -l < {log}) - 1))\n"
+        "python3 -c 'import os,sys; "
+        'open(f"objects/pack/tmp_pack_{os.getpid()}", "wb")'
+        ".truncate(int(sys.argv[1]) << 20)' $1\n"
+        "exec sleep 20\n"
+    )
+    (tools / "git").chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    monkeypatch.setattr(github_live, "_TRANSFER_SECONDS", 1.5)
+    download = getattr(github_live, "_download")  # noqa: B009
+    with patch.object(github_live.time, "sleep"), pytest.raises(kind):
+        download(folder, SecretStr("x"), REPO, "a" * 40)
+    lines = log.read_text().splitlines()
+    # Git otherwise unpacks a few large files in memory, where nothing shows them.
+    assert len(lines) == tries and all("fetch.unpackLimit=1" in x for x in lines)
+
+
+# PUB-10
+def test_large_history_never_pauses_or_stops(
+    app: GitHubApp, remote: tuple[GitHub, str, bytes], tmp_path: Path
+) -> None:
+    github, tip, data = remote
+    installation = Installation(tmp_path / "db", app)
+    with patch.object(github_live, "_download", side_effect=HistoryTooLarge):
+        with pytest.raises(HistoryTooLarge), installation.access() as held:
+            held.fetch(REPO, start_of(github))
+        with pytest.raises(HistoryTooLarge), installation.access() as held:
+            held.snapshot(REPO, REF)
+            held.apply(target(github, tip, None), data)
+    assert not installation.stopped and installation.paused is None
+    assert list(github.refs) == [github.default]

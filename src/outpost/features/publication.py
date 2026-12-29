@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from outpost.adapters.git import BundleError, GitUnavailable
 from outpost.adapters.github import (
     GitHubApp,
+    HistoryTooLarge,
     InspectionUnavailable,
     InstallationStop,
     Pull,
@@ -135,7 +136,7 @@ class Publisher:
             with self.installation.access() as app:
                 url = self._deliver(app, work, final=final)
         except TransportFault as error:
-            faults = retries.failed(number, fault=True)
+            faults = retries.failed(number, "fault")
             _log.error(
                 "Unexpected %s from the transport for task %d (%d so far)",
                 error,
@@ -145,6 +146,12 @@ class Publisher:
             if final and faults >= _MAX_FAULTS:
                 raise RepositoryDenied("Repeated transport faults") from None
             raise OSError("Transport fault") from None
+        except HistoryTooLarge as error:
+            tries = retries.failed(number, "history")
+            _log.warning("Task %d: %s (%d so far)", number, error.reason, tries)
+            if tries >= _MAX_FAULTS:
+                raise TaskDenied(error.reason) from None
+            raise OSError("History not downloaded") from None
         except (InspectionUnavailable, InstallationHalted, GitUnavailable) as error:
             retries.failed(number)
             cause = type(error).__name__

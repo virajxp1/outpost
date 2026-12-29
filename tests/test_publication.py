@@ -13,7 +13,14 @@ from test_repositories import BRANCH, NUMBER, POLICY, REPO, Fixture
 from test_runner import Fake, save_checkpoint
 
 from outpost.adapters.git import BundleError
-from outpost.adapters.github import Live, Pull, Snapshot, Target, TaskDenied
+from outpost.adapters.github import (
+    HistoryTooLarge,
+    Live,
+    Pull,
+    Snapshot,
+    Target,
+    TaskDenied,
+)
 from outpost.features.handoff import Work
 from outpost.features.installation import Installation, stop_marker
 from outpost.features.publication import HOLD_SECONDS, Publisher
@@ -596,6 +603,43 @@ def test_unexpected_transport_failure(
     assert runner.engine.get(1).state == State.FAILED and attempts(remote) == 10
     assert "synthetic-secret" not in caplog.text
     assert not any(r.exc_info for r in caplog.records)
+
+
+# PUB-10
+@pytest.mark.parametrize("final", [True, False])
+def test_too_large_history_ends_the_delivery(
+    job: Job, clock: Clock, caplog: pytest.LogCaptureFixture, final: bool
+) -> None:
+    """Outages and unexpected errors in between never count towards the limit."""
+    runner, remote, sid, token = job
+    if final:
+        accept(runner.engine, 1, sid, token)
+    else:
+        save_checkpoint(runner.engine, 1, sid, token)
+        clock.now = 60
+
+    def attempt(fault: Exception) -> None:
+        remote.fault = fault
+        runner.tick()
+        clock.now += 300
+
+    def pending() -> bool:
+        task = runner.engine.get(1)
+        return task.state == State.SHIPPING if final else not task.recovered
+
+    for _ in range(9):
+        attempt(HistoryTooLarge())
+        attempt(OSError())
+    for _ in range(9 if final else 15):
+        attempt(ValueError())
+    assert pending()
+    attempt(HistoryTooLarge())
+    assert not pending() and not remote.writes
+    reason = "The default branch is too large to download in 30 seconds"
+    assert f"Publication refused for task 1: {reason}" in caplog.text
+    if final:
+        view = runner.engine.view(1)
+        assert view.state == State.FAILED and view.reason == reason
 
 
 # PUB-6

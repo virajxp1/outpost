@@ -25,6 +25,7 @@ from outpost.adapters.git import GitUnavailable, git, index_pack, require_commit
 from outpost.adapters.github import (
     Base,
     GitHubApp,
+    HistoryTooLarge,
     InstallationStop,
     Live,
     NotShown,
@@ -54,6 +55,9 @@ _PUSH = _METADATA | {"contents": "write"}
 _DRAFT = _READ | {"pull_requests": "write"}
 _REMOVE = _PUSH | {"pull_requests": "write"}
 _END_SECONDS = 60
+_TRANSFER_SECONDS = 30
+# An outage sends less than this in that time. New tasks refuse a larger base.
+_LARGE_BYTES = 16 << 20
 _SUCCESS = {"GET": 200, "POST": 201, "PUT": 201, "PATCH": 200, "DELETE": 204}
 _REPLY_BYTES = 2 << 20
 # GitHub can take a few seconds to list a change.
@@ -62,6 +66,10 @@ _EMPTY_LISTINGS = 3
 # GitHub can refuse a new token for a few seconds.
 _SETTLE = (0, 1, 2, 3)
 _NOT_REVOKED = "GitHub token not revoked. Uninstall the App or wait one hour"
+
+
+class _TimedOut(OSError):
+    """Git was still busy when its time was up."""
 
 
 class Rejected(OSError):
@@ -894,15 +902,29 @@ def _download(path: Path, token: SecretStr, repository: str, *commits: str) -> N
     """Fetch exact commits, so a branch that moves meanwhile does not matter.
 
     Try twice. Git may learn of a new token later, and a worker asks only once.
+    Raise HistoryTooLarge if the time ran out while much data was coming.
     """
     source = f"https://github.com/{repository}.git"
     options = ("--no-tags", "--no-recurse-submodules", "--no-write-fetch-head")
-    try:
-        _network(path, token, "fetch", *options, source, *commits)
-        return
-    except OSError:
+    for last in (False, True):
+        before = _received(path)
+        try:
+            _network(path, token, "fetch", *options, source, *commits)
+            return
+        except _TimedOut:
+            if _received(path) - before > _LARGE_BYTES:
+                raise HistoryTooLarge from None
+            if last:
+                raise
+        except OSError:
+            if last:
+                raise
         time.sleep(2)
-    _network(path, token, "fetch", *options, source, *commits)
+
+
+def _received(path: Path) -> int:
+    """Git keeps what arrived in a temporary pack, also after it was stopped."""
+    return sum(pack.stat().st_size for pack in path.glob("objects/pack/*"))
 
 
 def _network(path: Path, token: SecretStr, *args: str) -> None:
@@ -927,6 +949,8 @@ def _network(path: Path, token: SecretStr, *args: str) -> None:
                 "core.hooksPath=/dev/null",
                 "-c",
                 "http.followRedirects=false",
+                "-c",  # Always store a pack, which shows how much arrived.
+                "fetch.unpackLimit=1",
                 *args,
             ],
             cwd=path,
@@ -935,8 +959,10 @@ def _network(path: Path, token: SecretStr, *args: str) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=True,
-            timeout=30,
+            timeout=_TRANSFER_SECONDS,
         )
+    except subprocess.TimeoutExpired:
+        raise _TimedOut("Git transfer unavailable") from None
     except (OSError, subprocess.SubprocessError):
         raise OSError("Git transfer unavailable") from None
 

@@ -62,6 +62,13 @@ class TransportFault(Exception):
     """The transport broke its contract. Carries only the error's type name."""
 
 
+class HistoryTooLarge(InspectionUnavailable):
+    """Much data came, but not all in time. A slow hour can also cause this."""
+
+    def __init__(self) -> None:
+        super().__init__("The default branch is too large to download in 30 seconds")
+
+
 @dataclass(frozen=True)
 class Live:
     """What GitHub shows now, after every rule passed."""

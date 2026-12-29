@@ -1,7 +1,8 @@
 """Pace repeated admission and delivery attempts for each task."""
 
+from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 _MAX_DELAY = 300
 
@@ -9,7 +10,7 @@ _MAX_DELAY = 300
 @dataclass
 class _Attempts:
     failures: int = 0
-    faults: int = 0
+    kinds: Counter[str] = field(default_factory=Counter[str])
     at: float = 0
 
 
@@ -31,18 +32,20 @@ class Retries:
         # A clock rollback must not strand the task.
         return not 0 <= self._clock() - attempts.at < delay
 
-    def failed(self, number: int, *, fault: bool = False) -> int:
-        """Schedule the next attempt. Return the unexpected faults so far."""
+    def failed(self, number: int, kind: str | None = None) -> int:
+        """Schedule the next attempt. Return the failures of this kind so far."""
         attempts = self._tasks.setdefault(number, _Attempts())
         attempts.failures += 1
-        attempts.faults += fault
         attempts.at = self._clock()
-        return attempts.faults
+        if kind is None:
+            return attempts.failures
+        attempts.kinds[kind] += 1
+        return attempts.kinds[kind]
 
     def forgive(self, number: int) -> None:
-        """Drop the delay added by outages. Keep the fault count."""
+        """Drop the delay added by outages. Keep the count of each kind."""
         if attempts := self._tasks.get(number):
-            attempts.failures = attempts.faults
+            attempts.failures = attempts.kinds.total()
 
     def clear(self, number: int) -> None:
         self._tasks.pop(number, None)
