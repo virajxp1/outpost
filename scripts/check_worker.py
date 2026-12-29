@@ -22,14 +22,17 @@ from outpost.adapters.git import git
 from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
 from outpost.kernel.routes import task_path
+from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.tasks import State, TaskRequest
 from outpost.listeners import serve
-from outpost.worker.main import Job, run
+from outpost.worker import real
+from outpost.worker.main import Job, run, run_real
 from outpost.worker.opencode import EXECUTABLE
 from outpost.worker.repository import ANSWER, TEST_COMMAND
 from outpost.worker.tools import TOOLS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+import support_long  # noqa: E402
 from support_chat import TRACE  # noqa: E402
 from support_live import repository_turn  # noqa: E402
 from support_worker import FILES, FIXED, LIVE_FILE, commit  # noqa: E402
@@ -71,12 +74,14 @@ printf PASS
 class Local(Fake):
     """The core owns the Docker lifetime, even if the agent dies."""
 
-    def __init__(self, stack):
+    def __init__(self, stack, *, real=False):
         super().__init__()
-        self.stack = stack
+        self.stack, self.real = stack, real
 
     def boot(self, snapshot):
-        self.worker = self.stack.enter_context(launch(snapshot, opencode=True))
+        self.worker = self.stack.enter_context(
+            launch(snapshot, opencode=True, real=self.real)
+        )
         return nullcontext(self.worker)
 
     def delete(self, session_id):
@@ -212,20 +217,20 @@ def drive(core, backend, prompt, scenario, record, transport=None):
         record.agents.append(agent)
 
     try:
-        run(
+        (run_real if scenario == "real" else run)(
             transport.request if transport is not None else request,
             job.base,
             prompt,
             started=started,
             launch=backend.boot,
             activity=lambda: record.activity.append(monotonic()),
-            live_model=LIVE_MODEL if scenario == "live" else None,
+            live_model=LIVE_MODEL if scenario in ("live", "real") else None,
         )
     except OSError as error:
         if not expected(scenario, record, error):
             raise
     else:
-        assert scenario in ("success", "live")
+        assert scenario in ("success", "live", "real")
     finally:
         # The core hides provider failures from the worker. Surface them here.
         if record.failure:
@@ -458,7 +463,78 @@ def provider(scenario, record):
     )
 
 
+def check_real(root, backend):
+    """Read files over many turns with a nearly full context, then change one."""
+    record = Record()
+    script = support_long.steps()
+
+    def upstream(encoded, abort):
+        index = len(record.calls)
+        record.calls.append(json.loads(encoded))
+        return support_long.turn(
+            index, script[index], LIVE_MODEL, support_long.used(index)
+        )
+
+    source = root / "source"
+    base, _ = support_long.commit(source)
+    git(source, "branch", BRANCH, base)
+    remote = Unpublished(base)
+    remote.bundle = git(
+        source, "bundle", "create", "--version=2", "-", f"refs/heads/{BRANCH}"
+    )
+    route = OpenRouter(
+        "fixture", True, real.TOOLS, 4096, 10, 50, len, upstream, REAL_REPOSITORY
+    )
+    core = Core(
+        root / "queue",
+        SecretStr(SECRET),
+        POLICY,
+        remote.app(),
+        backend,
+        {},
+        chat_routes={LIVE_MODEL: route},
+    )
+    engine = core.runner.engine
+    engine.set_daily_budget(500)
+    task = TaskRequest(
+        repository=REPO,
+        prompt="Fix the price.",
+        budget_cents=500,
+        time_limit_seconds=300,
+    )
+    engine.submit(task)
+    core.runner.tick()
+    job, contact = drive(core, backend, task.prompt, "real", record)
+    assert engine.get(1).state == State.SHIPPING and contact() == 401
+
+    # A summary or a title request would be one more call.
+    assert len(record.calls) == len(script)
+    messages = record.calls[-1]["messages"]
+    calls = [call for row in messages for call in row.get("tool_calls") or []]
+    written = [call["function"]["arguments"] for call in calls]
+    assert written == support_long.sent_calls(script)
+    results = [row["content"] for row in messages if row["role"] == "tool"]
+    assert support_long.LINK not in results[0].split()
+    assert "partial" in results[3] and "3" in results[3]
+    assert "жж Keep prices whole." in results[4] and "no link" in results[5]
+    assert len(results[9]) < 20_000 and "waited" in results[10]
+    assert support_long.NEW.strip() in results[11]
+
+    work = engine.accepted_work(1)
+    git(source, "bundle", "unbundle", "-", data=work.data)
+    assert git(source, "rev-parse", work.tip + "^").decode().strip() == job.base
+    changed = git(source, "diff", "--name-only", "-z", job.base, work.tip)
+    assert changed.decode() == support_long.PAGE + "\0"
+    shown = git(source, "show", f"{work.tip}:{support_long.PAGE}")
+    assert shown == support_long.NEW.encode()
+    core.runner.tick()
+    assert backend.deleted == [job.session_id] and not backend.present()
+    print(f"real: {len(script)} calls, one changed file, no summary request")
+
+
 if __name__ == "__main__":
+    with TemporaryDirectory() as directory, ExitStack() as stack:
+        check_real(Path(directory), Local(stack, real=True))
     for scenario in ("success", "live", "kill", "refuse", "cancel"):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             check(Path(directory), Local(stack), scenario)
