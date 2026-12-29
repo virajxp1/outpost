@@ -4,6 +4,7 @@ from sqlalchemy import SQLColumnExpression
 from sqlmodel import Session, col, func, select
 
 from outpost.db.queue import Event, Task
+from outpost.kernel.stops import Stop
 from outpost.kernel.tasks import State
 
 _LABELS = {
@@ -13,7 +14,7 @@ _LABELS = {
     b"building": "building",
     b"editing": "editing",
     b"installing": "installing",
-}
+} | {reason.value.encode(): reason.value for reason in Stop}
 
 
 def record(db: Session, task: Task, now: float, data: bytes) -> None:

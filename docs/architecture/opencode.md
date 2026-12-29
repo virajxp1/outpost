@@ -41,6 +41,32 @@ opens before each reply, so the agent never finds the port closed. A random
 server password and the configuration travel over stdin. Model discovery and
 updates are disabled. No provider key is configured.
 
+## Long sessions
+
+The [long recorder](../../scripts/record_long.py) captures 13 requests in a
+repository with difficult names, including a command of 130 seconds. Run it the
+same way, then compare `tests/fixtures/opencode/long.json`. It stores the last
+request and the length of each earlier one, because every request repeats the
+whole history. Restore the tools from `trace.json`. The
+[replay](../../tests/test_long_recording.py) feeds each request to the worker.
+
+The recording and the source of the pin show what the
+[worker](../spec/real-repositories.md) must allow for:
+
+- **Read tools.** `read`, `grep` and `glob` exist, but the pin hides a tool whose
+  permission is denied everywhere. The agent reads with `shell` instead.
+- **Slow commands.** OpenCode moves a command to the background after two
+  minutes, and no setting changes that. Only the call's own `timeout` does, so
+  the worker adds one that is longer than its own five-minute wait.
+- **Summaries.** Near a full context OpenCode asks the model for a summary in a
+  separate request. `compaction.auto: false` prevents it. The same session with
+  a reported context of 190,000 tokens stopped at a summary request without that
+  setting, and finished in 13 requests with it.
+- **Midnight.** The system message shows the date in the container's time zone.
+  When the date changes, OpenCode adds a user message.
+- **Slow replies.** OpenCode repeats a request that gets no HTTP response for five
+  minutes, so the worker sends the response head at once.
+
 ## How to read the trace
 
 The [trace](../../tests/fixtures/opencode/trace.json) stores provider POST
@@ -108,10 +134,11 @@ scoped core endpoint. The container receives neither the token nor a
 provider key. Each model request signals agent activity. The heartbeat
 thread never calls that callback.
 
-The core owns the container and requests its deletion. Without a live model
+The core owns the container and requests its deletion. It has a separate path for [real repositories](../spec/real-repositories.md),
+which nothing selects yet. On the other path, without a live model
 the worker accepts only the fixture repository. With one it accepts a
 [small text repository](../spec/worker.md) and still drives the same three
 turns: one edit, one test, one closing message. It replaces the four recorded
 tool definitions with an exact edit and `sh test.sh`, because the model would
 otherwise be offered tools that OpenCode denies. A task that needs more turns,
-more than one edited file or a larger repository fails.
+more than one edited file or a larger repository fails there.

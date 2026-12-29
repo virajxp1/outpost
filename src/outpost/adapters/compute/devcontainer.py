@@ -369,11 +369,20 @@ chmod 444 "$dir/data" &&
 
 @contextmanager
 def launch(
-    snapshot: Snapshot, *, opencode: bool = False, session_id: str | None = None
+    snapshot: Snapshot,
+    *,
+    opencode: bool = False,
+    session_id: str | None = None,
+    real: bool = False,
 ) -> Generator[Worker]:
-    """With a session ID, the core can remove the container by itself."""
-    config = parse(snapshot)
-    with Docker().devcontainer(opencode=opencode, session_id=session_id) as (host, cid):
+    """With a session ID, the core can remove the container by itself.
+
+    A real repository's own container settings are never used.
+    """
+    config = Devcontainer(()) if real else parse(snapshot)
+    with Docker().devcontainer(
+        opencode=opencode or real, session_id=session_id, scratch=real
+    ) as (host, cid):
         worker = Worker(host, cid)
         try:
             worker.run(("tar", "-xf", "-"), data=snapshot.tar())

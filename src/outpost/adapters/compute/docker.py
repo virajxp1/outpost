@@ -325,7 +325,11 @@ class Docker:
         return f"--mount=type=image,source={source},target={OPENCODE_ROOT}"
 
     def devcontainer(
-        self, *, opencode: bool = False, session_id: str | None = None
+        self,
+        *,
+        opencode: bool = False,
+        session_id: str | None = None,
+        scratch: bool = False,
     ) -> AbstractContextManager[tuple[str, str]]:
         labels = (
             f"outpost.devcontainer={uuid4().hex}",
@@ -346,6 +350,11 @@ class Docker:
                     "--tmpfs=/outbox:rw,noexec,nosuid,nodev,size=17m,mode=1777,nr_inodes=1024",
                 )
                 if opencode
+                else ()
+            ),
+            *(
+                ("--tmpfs=/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777",)
+                if scratch
                 else ()
             ),
             "--entrypoint=/bin/sleep",

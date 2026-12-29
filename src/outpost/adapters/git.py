@@ -166,6 +166,8 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_NO_REPLACE_OBJECTS": "1",
+                # Real names hold brackets, which Git would read as a pattern.
+                "GIT_LITERAL_PATHSPECS": "1",
                 "GIT_ALLOW_PROTOCOL": "file",
                 "GIT_TERMINAL_PROMPT": "0",
             },

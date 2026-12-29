@@ -5,33 +5,38 @@ inside the devcontainer and reach it only through exec streams.
 """
 
 import json
-import shlex
 import sys
-from collections.abc import Callable, Generator
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Callable, Generator, Sequence
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, time
 
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
+from outpost.adapters.compute.docker import DEVCONTAINER_SECONDS
 from outpost.features.bundles import MAX_BASE_BYTES
 from outpost.kernel.compute import WorkerBootstrap
 from outpost.kernel.files import MAX_BYTES, timeout, valid_name
 from outpost.kernel.routes import task_path
+from outpost.kernel.spending import REAL_REPOSITORY
+from outpost.kernel.stops import Stop, Stopped
 from outpost.listeners import pinned_request
 from outpost.worker import activity as reports
+from outpost.worker import real
 from outpost.worker.exchange import Exchange
 from outpost.worker.opencode import Agent, approved_edit, repair, server
 from outpost.worker.repository import (
-    MAX_ANSWER,
     TEST_COMMAND,
     checkout,
+    checkout_real,
+    commit_file,
     editable,
     proposal,
+    read_file,
 )
 from outpost.worker.tools import instructions, live_chat
 
@@ -56,12 +61,6 @@ def test_output(data: bytes) -> tuple[bytes, bool]:
     if not separator:
         raise OSError("missing test status")
     return output, status == b"0" and output == b"PASS"
-
-
-def read_file(name: str) -> str:
-    """Read one file past the size limit by one byte. Refuse a symbolic link."""
-    quoted = shlex.quote(name)
-    return f"[ -f {quoted} ] && [ ! -L {quoted} ] && head -c {MAX_ANSWER + 1} {quoted}"
 
 
 class Job(WorkerBootstrap):
@@ -103,7 +102,10 @@ class Job(WorkerBootstrap):
 
 
 @contextmanager
-def contact(request: Request, agent: Agent) -> Generator[Callable[[], None]]:
+def contact(
+    request: Request, agent: Agent, *, finished: Event | None = None
+) -> Generator[Callable[[], None]]:
+    """Once finished is set, contact continues without the agent."""
     stop = Event()
     refused = Event()
 
@@ -115,7 +117,7 @@ def contact(request: Request, agent: Agent) -> Generator[Callable[[], None]]:
         due = monotonic() + INTERVAL
         while not stop.wait(max(0, due - monotonic())):
             # Contact must not outlive the agent, even during a model call.
-            if agent.exited():
+            if agent.exited() and not (finished and finished.is_set()):
                 return
             try:
                 request("heartbeat", b"")
@@ -241,9 +243,137 @@ def run(
                     request("result", bundle)
 
 
+def run_real(
+    request: Request,
+    base: str,
+    prompt: str,
+    *,
+    launch: Launch,
+    live_model: str,
+    checks: Sequence[str] = (),
+    started: Callable[[Agent], None] = lambda _: None,
+    activity: Callable[[], None],
+) -> None:
+    """Let the agent work over many turns, then submit the one file it changed.
+
+    Report a fixed reason before stopping. The core judges only the result.
+    """
+    began = monotonic()
+
+    def explain(reason: str) -> None:
+        with suppress(OSError):  # The session may already be closed.
+            request("log", reason.encode())
+
+    try:
+        _run_real(request, base, prompt, launch, live_model, checks, started, activity)
+    except Stopped as error:
+        explain(str(error))
+        raise
+    except Exception:
+        # Docker ends the container at its limit, which looks like any failure.
+        ended = monotonic() - began >= DEVCONTAINER_SECONDS
+        explain(Stop.TIME if ended else Stop.FAILED)
+        raise
+
+
+def real_environment() -> str:
+    """Keep OpenCode's own files out of the repository."""
+    zone = real.steady_zone(time(), DEVCONTAINER_SECONDS)
+    return "HOME=/tmp TMPDIR=/tmp" + (f" TZ={zone}" if zone else "")
+
+
+def _real_base(request: Request) -> bytes:
+    try:
+        return request("base", b"")
+    except PermissionError:
+        raise Stopped(Stop.BASE) from None
+
+
+def _run_real(
+    request: Request,
+    base: str,
+    prompt: str,
+    launch: Launch,
+    live_model: str,
+    checks: Sequence[str],
+    started: Callable[[Agent], None],
+    activity: Callable[[], None],
+) -> None:
+    told: set[bytes] = set()
+
+    def progress(label: bytes) -> None:
+        """Repeat nothing. The core keeps few lines, and a reason comes last."""
+        if label not in told:
+            told.add(label)
+            _progress(request, label)
+
+    chat = real.Conversation(live_model)
+    finished = Event()
+    with TemporaryDirectory() as directory:
+        repo = Path(directory) / "objects.git"
+        bundle_base = _real_base(request)
+        progress(b"checkout")
+        snapshot, links = checkout_real(repo, bundle_base, base)
+        del bundle_base
+        text = real.instructions(prompt, snapshot, links, checks)
+        with launch(snapshot) as worker:
+            exchange = Exchange(worker, request, progress)
+            exchange.refresh()
+
+            def model(body: bytes) -> bytes:
+                data = chat.request(body)
+                activity()
+                try:
+                    reply: object = json.loads(request("model", data))["text"]
+                except PermissionError:
+                    raise Stopped(Stop.REFUSED) from None
+                except OSError:
+                    raise Stopped(Stop.PROVIDER) from None
+                if not isinstance(reply, str):
+                    raise Stopped(Stop.REPLY)
+                exchange.refresh()
+                return chat.reply(reply)
+
+            with (
+                server(
+                    worker, settings=real.config(), environment=real_environment()
+                ) as agent,
+            ):
+                request("ready", b"")
+                with contact(request, agent, finished=finished) as check:
+                    started(agent)
+                    progress(b"editing")
+                    agent.converse(text, model, REAL_REPOSITORY.calls)
+                    check()
+                    finished.set()
+                    agent.kill()
+                    worker.run(real.STOP_ALL)
+                    name, data, new = real.changed_file(worker, snapshot, links)
+                    bundle = commit_file(repo, base, data, name, new=new)
+                    reports.edit(request, name, repo)
+                    check()
+                    request("checkpoint", bundle)
+                    check()
+                    exchange.collect()
+                    check()
+                    request("result", bundle)
+
+
 def main() -> None:
     try:
         job = Job.model_validate_json(sys.stdin.buffer.read())
+        if job.real_repository:
+            assert job.live_model is not None  # The job's own rules require it.
+            run_real(
+                job.request,
+                job.base,
+                job.prompt,
+                launch=partial(launch, session_id=job.session_id, real=True),
+                live_model=job.live_model,
+                checks=job.checks,
+                activity=lambda: None,
+            )
+            return
         run(
             job.request,
             job.base,

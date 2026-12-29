@@ -583,7 +583,7 @@ def _worker_posts(
                 "log": 1024,
                 "ready": 0,
                 "heartbeat": 0,
-                "model": JSON_LIMIT,
+                "model": gateway.request_bytes,
                 "checkpoint": MAX_BASE_BYTES,
                 "result": MAX_BASE_BYTES,
             }

@@ -1,0 +1,41 @@
+"""Why a worker for a real repository gave up. The owner sees this exact text."""
+
+from enum import StrEnum
+
+
+class Stop(StrEnum):
+    INTAKE = "the repository has over 2,000 files or 32 MiB"
+    BASE = (
+        "the core could not supply the repository, for example because its history "
+        "is over 16 MiB, 50,000 objects or 64 MiB unpacked"
+    )
+    HISTORY = "the repository's history leaves no room for a change within 16 MiB"
+    MODULE = "the repository has a submodule"
+    NAME = "a file name has characters that Outpost does not support"
+    PROMPT = "the task and AGENTS.md are too long for one request"
+    CALLS = "the agent used all 40 model calls"
+    COMMAND = "a command ran for more than five minutes"
+    SIZE = "the conversation grew over 192 KiB"
+    REQUEST = "the agent sent a request that Outpost does not know"
+    REFUSED = (
+        "the core refused a model call, for example because its reply was over "
+        "4,096 tokens or had several tool calls"
+    )
+    PROVIDER = "the model provider or the core did not answer"
+    REPLY = "the core returned a reply that Outpost does not know"
+    AGENT = "the agent stopped before it finished"
+    UNCHANGED = "the agent finished without changing a file"
+    FILES = "the agent changed more than one file"
+    DELETED = "the agent deleted a file"
+    LINK = "the agent replaced a symbolic link"
+    UNREADABLE = "the changed file could not be read"
+    TIME = "the container reached its limit of 30 minutes"
+    FAILED = "the worker, its container or a check by the core failed"
+    CONTENT = "the changed file is not plain text of at most 256 KiB"
+
+
+class Stopped(OSError):
+    """End the session with a fixed reason. Never quote the repository."""
+
+    def __init__(self, reason: Stop) -> None:
+        super().__init__(reason.value)

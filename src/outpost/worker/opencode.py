@@ -18,11 +18,13 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from http.client import HTTPException, HTTPResponse, parse_headers
 from io import BufferedReader, RawIOBase
+from itertools import count
 from typing import Any, cast
 
 from outpost.adapters.compute.devcontainer import Worker
 from outpost.adapters.compute.docker import OPENCODE_ROOT, DockerError
 from outpost.kernel.chat import unique_fields
+from outpost.kernel.stops import Stop, Stopped
 from outpost.kernel.validation import POSITIVE_INT_PATTERN
 from outpost.worker import repository
 
@@ -35,17 +37,26 @@ HOST = "127.0.0.1"
 API_PORT = 4096
 MODEL_PORT = 4097
 TIMEOUT = 15
+# How long a real repository's command may keep the worker waiting.
+COMMAND_SECONDS = 300
 MAX_REPLY = 1 << 20
+# The newest message can hold the diff of the largest file, escaped as JSON.
+_MAX_MESSAGE = 80 << 20
+# OpenCode's own request also holds its longer tool definitions.
+MAX_BODY = 256 << 10
+REPLY_HEAD = b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
 LISTEN = "0A"
 ESTABLISHED = "01"
 
-_START = f"""
+_SETTINGS = f"""
 IFS= read -r OPENCODE_SERVER_PASSWORD
 IFS= read -r OPENCODE_CONFIG_CONTENT
 export OPENCODE_SERVER_PASSWORD OPENCODE_CONFIG_CONTENT
-export TMPDIR="$PWD" SHELL=/bin/sh LD_LIBRARY_PATH={OPENCODE_ROOT}/usr/lib
+export SHELL=/bin/sh LD_LIBRARY_PATH={OPENCODE_ROOT}/usr/lib
 export OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1
 export OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_PROJECT_CONFIG=1
+"""
+_SERVE = f"""
 echo $$
 exec {EXECUTABLE} serve --hostname {HOST} --port {API_PORT} </dev/null
 """
@@ -66,18 +77,22 @@ def config(sources: Sequence[str] = (repository.FIXTURE_SOURCE,)) -> dict[str, o
             ),
             {"action": "shell", "resource": repository.TEST_COMMAND, "effect": "allow"},
         ],
-        "providers": {
-            "fixture": {
-                "package": "@opencode/ai/providers/openai-compatible",
-                "settings": {"baseURL": f"http://{HOST}:{MODEL_PORT}/v1"},
-                "models": {
-                    repository.MODEL: {
-                        "capabilities": {"tools": True},
-                        "limit": {"context": 65536, "output": 1024},
-                    }
-                },
-            }
-        },
+        "providers": providers(65536, 1024),
+    }
+
+
+def providers(context: int, output: int) -> dict[str, object]:
+    return {
+        "fixture": {
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": {"baseURL": f"http://{HOST}:{MODEL_PORT}/v1"},
+            "models": {
+                repository.MODEL: {
+                    "capabilities": {"tools": True},
+                    "limit": {"context": context, "output": output},
+                }
+            },
+        }
     }
 
 
@@ -220,7 +235,10 @@ class Agent:
         with suppress(DockerError):
             self.worker.run(("kill", "-9", self.pid))
 
-    def api(self, path: str, data: object = None) -> dict[str, Any]:
+    def api(
+        self, path: str, data: object = None, *, most: int | None = None
+    ) -> dict[str, Any]:
+        most = most or MAX_REPLY
         body = b"" if data is None else json.dumps(data).encode()
         auth = base64.b64encode(f"opencode:{self.password}".encode()).decode()
         head = (
@@ -235,12 +253,12 @@ class Agent:
             response = HTTPResponse(cast(Any, _Channel(pipe)))
             try:
                 response.begin()
-                reply = response.read(MAX_REPLY + 1)
+                reply = response.read(most + 1)
             except HTTPException:
                 raise OSError("Invalid OpenCode reply") from None
         if response.status != 200:
             raise OSError(f"{path} returned {response.status}")
-        if len(reply) > MAX_REPLY:
+        if len(reply) > most:
             raise OSError("Oversized OpenCode reply")
         try:
             return json.loads(reply, object_pairs_hook=unique_fields)
@@ -266,20 +284,26 @@ class Agent:
             self.wait_model_socket(LISTEN)
             yield listener
 
-    def _receive(self, connection: subprocess.Popen[bytes]) -> bytes:
+    def _receive(
+        self, connection: subprocess.Popen[bytes], limit: int = repository.MAX_REQUEST
+    ) -> bytes:
         pipe = BufferedReader(Pipe(connection, self.process))
-        line = pipe.readline(repository.MAX_REQUEST)
+        line = pipe.readline(limit)
+        if not line:  # The container ended, or the listener did.
+            raise OSError("Interrupted model request")
         try:
             headers = parse_headers(pipe)
             length = int(headers["Content-Length"] or 0)
         except (HTTPException, ValueError):
-            raise OSError("Invalid model request") from None
+            raise Stopped(Stop.REQUEST) from None
         if (
             line != b"POST /v1/chat/completions HTTP/1.1\r\n"
             or "Authorization" in headers
-            or not 0 < length <= repository.MAX_REQUEST
+            or length <= 0
         ):
-            raise OSError("Unexpected model request")
+            raise Stopped(Stop.REQUEST)
+        if length > limit:
+            raise Stopped(Stop.SIZE)
         body = pipe.read(length)
         if len(body) != length:
             raise OSError("Interrupted model request")
@@ -306,8 +330,7 @@ class Agent:
                 if turn + 1 < turns:
                     # Listen again before the agent can send its next request.
                     waiting.append(stack.enter_context(self._listen()))
-                head = b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
-                _send(connection, head + reply(body))
+                _send(connection, REPLY_HEAD + reply(body))
                 hold(path)
                 assert connection.stdin is not None
                 connection.stdin.close()
@@ -315,19 +338,74 @@ class Agent:
             _idle(self.api, path)
         return path
 
+    def _next(self, connection: subprocess.Popen[bytes], path: str) -> bool:
+        """Wait for the agent's next request. Return False once it has finished."""
+        assert connection.stdout is not None
+        deadline = time.monotonic() + COMMAND_SECONDS
+        pause = 0.05
+        while not select.select([connection.stdout], [], [], pause)[0]:
+            if self.exited():
+                raise OSError("OpenCode stopped")
+            # Only the newest message, since a long history exceeds one reply.
+            rows = self.api(path + "/message?limit=1", most=_MAX_MESSAGE)["data"]
+            if rows and rows[0]["type"] == "idle":
+                if rows[0]["outcome"] != "succeeded":
+                    raise Stopped(Stop.AGENT)
+                return False
+            if time.monotonic() > deadline:
+                raise Stopped(Stop.COMMAND)
+            pause = min(2 * pause, 1)
+        return True
+
+    def converse(self, text: str, reply: Callable[[bytes], bytes], calls: int) -> None:
+        """Prompt a new session and answer until the agent reports success."""
+        with ExitStack() as cleanup:
+
+            def listen() -> tuple[ExitStack, subprocess.Popen[bytes]]:
+                client = cleanup.enter_context(ExitStack())
+                return client, client.enter_context(self._listen())
+
+            previous = ExitStack()
+            client, connection = listen()
+            path = prompt(self.api, text)
+            for answered in count():
+                if not self._next(connection, path):
+                    return
+                # Closing kills the exec client. By now its reply has arrived.
+                previous.close()
+                if answered == calls:
+                    raise Stopped(Stop.CALLS)
+                body = self._receive(connection, MAX_BODY)
+                # Start the reply now. OpenCode repeats a request that gets no
+                # answer for five minutes, and the core would charge for both.
+                _send(connection, REPLY_HEAD)
+                data = reply(body)
+                previous, asked = client, connection
+                # Listen again before the agent can send its next request.
+                client, connection = listen()
+                _send(asked, data)
+                assert asked.stdin is not None
+                asked.stdin.close()
+
 
 @contextmanager
 def server(
-    worker: Worker, sources: Sequence[str] = (repository.FIXTURE_SOURCE,)
+    worker: Worker,
+    sources: Sequence[str] = (repository.FIXTURE_SOURCE,),
+    *,
+    settings: dict[str, object] | None = None,
+    environment: str = 'TMPDIR="$PWD"',
 ) -> Generator[Agent]:
     """Start the pinned executable. The launch must have mounted its image."""
+    settings = settings or config(sources)
+    start = f"{_SETTINGS}export {environment}{_SERVE}"
     digest = worker.run(("sha256sum", EXECUTABLE)).decode()
     if digest.split()[:1] != [SHA256]:
         raise OSError(f"Expected the SHA-256 of OpenCode {VERSION} for Linux arm64")
     password = secrets.token_urlsafe()
-    with worker.stream(("sh", "-c", _START)) as process:
+    with worker.stream(("sh", "-c", start)) as process:
         # Pass both through stdin to keep them out of host process listings.
-        _send(process, f"{password}\n{json.dumps(config(sources))}\n".encode())
+        _send(process, f"{password}\n{json.dumps(settings)}\n".encode())
         pipe = BufferedReader(Pipe(process, process))
         pid = pipe.readline(16).decode().strip()
         if not re.fullmatch(POSITIVE_INT_PATTERN, pid):

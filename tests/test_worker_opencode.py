@@ -9,6 +9,7 @@ import pytest
 from test_opencode_contract import load_trace
 
 from outpost.adapters.compute.devcontainer import Worker
+from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import opencode
 from outpost.worker.opencode import Agent, require_success, server
 from outpost.worker.tools import instructions
@@ -32,8 +33,9 @@ def post(
 class Container:
     """Replace each exec with a local process that emits a fixed output."""
 
-    def __init__(self, serve: str, api: str = "", model: str = "") -> None:
-        self.outputs = {"sh": serve, "nc": api, "nc -l": model}
+    def __init__(self, serve: str, api: str = "", model: str | None = "") -> None:
+        self.outputs = {"sh": serve, "nc": api, "nc -l": model or ""}
+        self.dead = model is None
         self.digest = DIGEST
         self.commands: list[tuple[str, ...]] = []
         self.open = 0
@@ -49,6 +51,8 @@ class Container:
         self.commands.append(command)
         key = "nc -l" if "-l" in command else command[0]
         script = "import sys; print(end=sys.argv[1], flush=True); sys.stdin.read()"
+        if self.dead and key == "nc -l":
+            script = "pass"
         with subprocess.Popen(
             [sys.executable, "-c", script, self.outputs[key]],
             stdin=subprocess.PIPE,
@@ -176,6 +180,43 @@ def test_bad_model_request(request_text: str, monkeypatch: pytest.MonkeyPatch) -
 
     with running(container) as agent, pytest.raises(OSError):
         agent.exchange("repair", 1, reply)
+
+
+# REAL-4
+@pytest.mark.parametrize(
+    "request_text",
+    [post("Authorization: Bearer x\r\n"), post(path="/v1/responses"), post(body="")],
+)
+def test_unknown_http_request_has_a_reason(request_text: str) -> None:
+    container = Container("", http('{"data":{"id":"ses_1"}}'), request_text)
+    with running(container) as agent, pytest.raises(Stopped, match=Stop.REQUEST.value):
+        agent.exchange("repair", 1, lambda _: b"")
+
+
+# REAL-1
+def test_a_large_edit_fits_one_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OpenCode's newest message can hold a whole changed file."""
+    monkeypatch.setattr(opencode, "MAX_REPLY", 5)
+    with running(Container("", http('{"data":[]}'))) as agent:
+        with pytest.raises(OSError, match="Oversized"):
+            agent.api("session")
+        assert agent.api("session", most=100) == {"data": []}
+
+
+# REAL-4
+def test_dead_container_is_not_an_unknown_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listener ends with the container and sends nothing."""
+    container = Container("", http('{"data":[]}'), None)
+
+    def prompt(*_: object) -> str:
+        return "session/ses_1"
+
+    monkeypatch.setattr(opencode, "prompt", prompt)
+    with running(container) as agent, pytest.raises(OSError) as caught:
+        agent.converse("repair", lambda _: b"", 40)
+    assert not isinstance(caught.value, Stopped)
 
 
 # WORKER-5

@@ -16,8 +16,8 @@ process enforces the latest value.
 
 ## Limits for real repositories
 
-[Fixed limits](../../src/outpost/kernel/spending.py) for the time when Outpost
-works on a real repository. Nothing selects them yet. The disposable
+[Fixed limits](../../src/outpost/kernel/spending.py) for
+[work in a real repository](real-repositories.md). Nothing selects them yet. The disposable
 repository keeps its smaller budget, output, key and [worker](worker.md) limits.
 
 | ID | Behavior | Verification |
