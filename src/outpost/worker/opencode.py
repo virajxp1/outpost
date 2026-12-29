@@ -284,6 +284,8 @@ class Agent:
     ) -> bytes:
         pipe = BufferedReader(Pipe(connection, self.process))
         line = pipe.readline(limit)
+        if not line:  # The container ended, or the listener did.
+            raise OSError("Interrupted model request")
         try:
             headers = parse_headers(pipe)
             length = int(headers["Content-Length"] or 0)

@@ -177,6 +177,7 @@ def test_prompt_lists_names_only(tmp_path: Path) -> None:
     assert text.startswith("Fix the price.\n") and "Keep prices whole." in text
     assert all(f"\n{name}\n" in text for name in FILES)
     assert "A shop." not in text and "price = 1" not in text
+    assert "refuses a change to dependencies" in text
     assert "npm run lint" in text and "40 model calls" in text
     assert f"\n{LINK} (symbolic link, left out)\n" in text
     assert "Your commands can read /inbox/NAME" in text
@@ -242,6 +243,34 @@ def test_result_refused(tmp_path: Path, kind: str, reason: Stop) -> None:
     seen = execute(tmp_path, tamper(kind))
     assert isinstance(seen.failure, Stopped) and str(seen.failure) == reason.value
     assert seen.logs[-1] == reason.value and not seen.uploads
+
+
+# REAL-5
+def test_too_many_files_to_list(tmp_path: Path) -> None:
+    with patch.object(real, "FOUND_BYTES", 200):
+        seen = execute(tmp_path, lambda f: (f / ("n" * 200)).write_text("x"))
+    assert seen.logs[-1] == Stop.FILES.value
+
+
+# REAL-4 REAL-5
+@pytest.mark.parametrize("ends", ["sha256sum", "find", "[ -f"])
+def test_container_ends_before_the_result(ends: str) -> None:
+    """A lost container must not look like a bad file."""
+    worker = MagicMock()
+    base = Snapshot.of({"a.txt": b"a"})
+    alive = True
+
+    def run(command: tuple[str, ...], *, data: bytes = b"") -> bytes:
+        nonlocal alive
+        text = " ".join(command)
+        alive = alive and ends not in text
+        if not alive:
+            raise DockerError("command failed or exceeded limits")
+        return b"./a.txt\0" if "find" in text else b""
+
+    worker.run.side_effect = run
+    with pytest.raises(DockerError):
+        real.changed_file(worker, base, frozenset())
 
 
 # REAL-5

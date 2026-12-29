@@ -122,6 +122,9 @@ def instructions(
         f"what you need. A command may run for {COMMAND_SECONDS // 60} minutes and "
         f"shows at most {OUTPUT_BYTES >> 10} KiB. Leave exactly one file changed or "
         "added, as plain text of at most 256 KiB. There is no network.",
+        "Outpost refuses a change to dependencies, lockfiles, AGENTS.md, dotfiles and "
+        "the settings of CI, hosting, editors or agents. If the task needs one, say so "
+        "and stop.",
         file_instructions("Your commands"),
         "Checks for this repository:\n" + "\n".join(checks) if checks else "",
         "The repository's AGENTS.md:\n" + rules.decode(errors="replace")
@@ -212,7 +215,7 @@ class Conversation:
 STOP_ALL = ("sh", "-c", "kill -9 -1; true")
 # GNU's own check mode quotes a name with brackets, so compare the digests here.
 _DIGESTS = "xargs -0 sha256sum -- 2>/dev/null; true"
-_FOUND = ("find", ".", "!", "-type", "d", "-print0")
+FOUND_BYTES = 1 << 20  # The most that one container command may return.
 
 
 def changed_file(
@@ -223,14 +226,18 @@ def changed_file(
     The container can lie about all of this. The core checks the commit.
     """
     base = {name: hashlib.sha256(data).hexdigest() for name, data, _ in snapshot.files}
+    list_files = f"find . ! -type d -print0 | head -c {FOUND_BYTES}"
+    rows = worker.run(("sh", "-c", _DIGESTS), data="\0".join(base).encode())
+    output = worker.run(("sh", "-c", list_files))
+    if len(output) == FOUND_BYTES:
+        raise Stopped(Stop.FILES)
     try:
-        rows = worker.run(("sh", "-c", _DIGESTS), data="\0".join(base).encode())
         read = (row.partition("  ") for row in rows.decode().split("\n"))
         same = {name for digest, _, name in read if base.get(name) == digest}
-        output = worker.run(_FOUND).decode()
-    except (DockerError, UnicodeDecodeError):
-        raise Stopped(Stop.UNREADABLE) from None
-    found = {path.removeprefix("./") for path in output.split("\0")[:-1]}
+        paths = output.decode().split("\0")[:-1]
+    except UnicodeDecodeError:
+        raise Stopped(Stop.NAME) from None
+    found = {path.removeprefix("./") for path in paths}
     # A link's name may now be a file or a folder with files.
     if any(
         path == link or path.startswith(f"{link}/") for path in found for link in links
@@ -247,6 +254,7 @@ def changed_file(
     try:
         data = worker.run(("sh", "-c", read_file(name, MAX_FILE_BYTES)))
     except DockerError:
+        worker.run(("true",))  # Raise again if the container itself is gone.
         raise Stopped(Stop.UNREADABLE) from None
     if len(data) > MAX_FILE_BYTES or not is_text(data):
         raise Stopped(Stop.CONTENT)

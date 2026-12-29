@@ -49,7 +49,11 @@ class Container:
     def stream(self, command: tuple[str, ...]) -> Generator[subprocess.Popen[bytes]]:
         self.commands.append(command)
         key = "nc -l" if "-l" in command else command[0]
-        script = "import sys; print(end=sys.argv[1], flush=True); sys.stdin.read()"
+        # Without output, end at once like a command in a dead container.
+        script = (
+            "import sys; print(end=sys.argv[1], flush=True); "
+            "sys.argv[1] and sys.stdin.read()"
+        )
         with subprocess.Popen(
             [sys.executable, "-c", script, self.outputs[key]],
             stdin=subprocess.PIPE,
@@ -188,6 +192,22 @@ def test_unknown_http_request_has_a_reason(request_text: str) -> None:
     container = Container("", http('{"data":{"id":"ses_1"}}'), request_text)
     with running(container) as agent, pytest.raises(Stopped, match=Stop.REQUEST.value):
         agent.exchange("repair", 1, lambda _: b"")
+
+
+# REAL-4
+def test_dead_container_is_not_an_unknown_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listener ends with the container and sends nothing."""
+    container = Container("", http('{"data":[]}'), "")
+
+    def prompt(*_: object) -> str:
+        return "session/ses_1"
+
+    monkeypatch.setattr(opencode, "prompt", prompt)
+    with running(container) as agent, pytest.raises(OSError) as caught:
+        agent.converse("repair", lambda _: b"", 40)
+    assert not isinstance(caught.value, Stopped)
 
 
 # WORKER-5
