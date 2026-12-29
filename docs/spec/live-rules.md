@@ -14,13 +14,14 @@ Every refusal has exactly one of four outcomes:
 
 | Outcome | When | Effect |
 | --- | --- | --- |
-| Refuse the task | The fault lies in this task, its branch, its draft or its base | The task ends with a plain reason. Other tasks go on. |
-| Pause the repository | A rule failed, or GitHub's answer does not show that it holds | Refuse new, continued and queued tasks with the reason. Hold finished work until a fresh check passes. |
+| Refuse the task | The task's branch or draft changed, its history is gone, or its repository is too large | The task ends with a plain reason. Other tasks go on. |
+| Pause the repository | A rule failed, or GitHub's answer does not show that it holds | Refuse new, continued and queued tasks with the reason. End a running task at its next model call or base transfer. Hold finished work and pinned checkpoints until a fresh check passes. |
 | Stop everything | The App or its token has more access than agreed, or a reply about that access is malformed | Leave a persistent stop. Nothing uses the App until the owner acts. |
 | Retry | GitHub or Git gave no answer | Keep the work and ask again later (PUB-5). |
 
 An unknown state never counts as safe. A pause leaves no lasting mark: the
-next check that passes ends it.
+next check that passes ends it. If a start finds the App with more access, the
+core exits instead of leaving a stop, and looks again at the next start.
 
 ## Rules
 
@@ -28,7 +29,7 @@ next check that passes ends it.
 | --- | --- | --- |
 | RULES-1 | A0: require the same name and numeric ID, public, not archived, disabled or a fork, and owned by the owner's personal account. Any other state pauses. Apply this and RULES-2 and RULES-3 before each task, base transfer, push and draft. | [test_each_rule_alone_pauses, test_released_after_a_fresh_check](../../tests/test_live_policy.py) |
 | RULES-2 | A1: require both rulesets in the form of RCHECK-4, with the App's own bypass state `never`, and no rule over the task's branch. Require the App's view of both to be the one that the owner's check saw. Otherwise pause. | [test_each_rule_alone_pauses](../../tests/test_live_policy.py) |
-| RULES-3 | A2: before each task apply the [workflow policy](workflows.md) to the default branch's tip. Before each push and draft also apply it to the tested commit and to the merge of both, because two safe versions can merge into an unsafe one. Read the files of the exact commits from Git. A fault pauses. | [test_each_rule_alone_pauses, test_unsafe_candidate, test_unsafe_merge_result](../../tests/test_live_policy.py) |
+| RULES-3 | A2: before each task apply the [workflow policy](workflows.md) to the default branch's tip. Before each push and draft also apply it to the tested commit and to the merge of both, because two safe versions can merge into an unsafe one. Read the files of the exact commits from Git. A fault pauses, also one in the tested commit alone, because the owner can still accept that workflow. | [test_each_rule_alone_pauses, test_unsafe_candidate, test_unsafe_merge_result](../../tests/test_live_policy.py) |
 | RULES-4 | Repeat RULES-1, RULES-2 and the owner's check directly before each write, after the write token exists. List the task's pull requests again there too. A setting that changed since the first check stops the write. | [test_change_between_check_and_write](../../tests/test_live_policy.py), [test_change_after_the_write_token](../../tests/test_github_tokens.py) |
 | RULES-5 | For a model call apply RULES-1 alone, with three requests: create a token, read the repository, revoke the token. | [test_public_uses_three_requests, test_public_applies_rule_a0](../../tests/test_live_policy.py) |
 | RULES-6 | When GitHub or Git does not answer any one of the requests, write nothing further, keep the work and retry. This never counts as a pause or a stop. | [test_outage_at_every_request, test_wider_access_still_stops_everything](../../tests/test_live_policy.py) |

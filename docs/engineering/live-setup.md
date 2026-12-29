@@ -174,8 +174,8 @@ To see whether the core may work on the repository, and until when, run
 uv run --locked outpost repo status --core URL --token-file FILE
 ```
 
-- `PAUSED` names the reason. Correct it on GitHub or run the repository check
-  again. Finished work waits for up to seven days and goes on by itself.
+- `PAUSED` names the reason, as of the last use of GitHub. Correct it there,
+  then run the repository check again. Finished work waits for up to seven days and goes on by itself.
 - `STOPPED` means the App reached more than agreed. Uninstall the App, find
   the cause and install it again. Then put the new installation ID in
   `live.json`, check the repository and delete `tasks.db.installation-stop`.

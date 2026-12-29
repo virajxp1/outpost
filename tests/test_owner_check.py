@@ -22,6 +22,7 @@ from outpost.features.owner_check import (
     record_check,
 )
 from outpost.features.repo_check import Approvals, Facts, Fault, Result
+from outpost.kernel.tasks import owner_reason
 
 DAY = 24 * 3600
 NOW = 1_800_000_000.0
@@ -141,6 +142,8 @@ def test_other_settings_do_not_count(
 ) -> None:
     save(folder, times)
     paused(reader(folder, times, subject), "for other settings")
+    problem = reader(folder, times, subject).status().problem
+    assert problem and owner_reason(problem) == problem  # Nothing is cut off.
 
 
 # OCHECK-3

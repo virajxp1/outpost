@@ -39,8 +39,9 @@ def _pause(faults: Iterable[Fault]) -> None:
     for fault in found:
         _log.error("Rule %s failed: %s. %s", fault.rule, fault.what, fault.fix)
     more = f" (and {len(found) - 1} more)" if len(found) > 1 else ""
+    what = found[0].what.rstrip(".")
     raise RepositoryPaused(
-        f"Rule {found[0].rule}: {found[0].what}{more}. Run outpost repo check"
+        f"Rule {found[0].rule}: {what}{more}. Run outpost repo check"
     )
 
 

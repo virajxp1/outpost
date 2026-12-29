@@ -236,7 +236,7 @@ def test_each_rule_alone_pauses(site: Site, name: str, tmp_path: Path) -> None:
     for use in uses:
         with pytest.raises(RepositoryPaused) as caught, installation.access() as app:
             use(app)
-        assert reason in str(caught.value)
+        assert reason in str(caught.value) and ".." not in str(caught.value)
         # The status reads the owner's check itself, so no copy can go stale.
         kept = isinstance(caught.value, CheckNeeded) or installation.paused
         assert kept is True or reason in (kept or "")

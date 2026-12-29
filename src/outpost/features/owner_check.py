@@ -280,8 +280,8 @@ class OwnerCheck:
             return None, None, "The owner's last repository check found a fault"
         if record.subject != self._subject:
             problem = (
-                "The owner's repository check is for other settings. Restart the core "
-                "if you changed live.json"
+                "The repository check is for other settings. If live.json changed, "
+                "restart the core"
             )
             return None, None, problem
         if age >= OWNER_CHECK_SECONDS:
