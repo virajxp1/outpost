@@ -727,7 +727,11 @@ def test_exempt_bot_is_allowed(folder: Path) -> None:
     sample = Sample()
     bot = {"actor_type": "Integration", "actor_id": 9, "bypass_mode": "exempt"}
     actors(1, bot)(sample)
-    assert run(sample, folder)[0] == 0
+    code, output = run(sample, folder)
+    assert code == 0
+    # Nothing else shows the owner who else may update the default branch.
+    link = f"https://github.com/{REPO}/rules/1"
+    assert f"- Apps exempt from ruleset outpost-branches: 1. See {link}\n" in output
 
 
 # RCHECK-5: neither view stands in for the other.

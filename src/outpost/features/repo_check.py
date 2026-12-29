@@ -334,15 +334,24 @@ def _covering(app: AppView, repository: str, branch: str) -> Iterator[Fault]:
 
 
 def _owner_side(
-    owner: OwnerView, repository: str, app_id: int, seen: Mapping[str, str]
+    owner: OwnerView,
+    repository: str,
+    app_id: int,
+    seen: Mapping[str, str],
+    notes: list[str],
 ) -> Iterator[Fault]:
     for name in (BRANCHES, TAGS):
-        actors = _bypass_actors(owner, repository, app_id, name, seen)
+        actors = _bypass_actors(owner, repository, app_id, name, seen, notes)
         yield from _guarded("A1", actors)
 
 
 def _bypass_actors(
-    owner: OwnerView, repository: str, app_id: int, name: str, seen: Mapping[str, str]
+    owner: OwnerView,
+    repository: str,
+    app_id: int,
+    name: str,
+    seen: Mapping[str, str],
+    notes: list[str],
 ) -> Iterator[Fault]:
     """GitHub leaves this list out of the App's view. Missing is not empty."""
     rule = _named(owner, repository, name)
@@ -372,6 +381,11 @@ def _bypass_actors(
             "apps. Set each to exempt. Never list the Outpost App, another role, "
             "a person or deploy keys. Change the list at "
             f"https://github.com/{repository}/rules/{rule.id}.",
+        )
+    elif others:
+        notes.append(
+            f"Apps exempt from ruleset {name}: {len(others)}. "
+            f"See https://github.com/{repository}/rules/{rule.id}"
         )
 
 
@@ -1024,7 +1038,7 @@ def check_repository(
     faults.add("A1", _installation(source, repo.owner.id), _APP_FIX)
     seen: dict[str, str] = {}  # Rulesets that the App can read.
     faults.add("A1", _app_side(source, repository, repo.id, seen), _APP_FIX)
-    faults.add("A1", _owner_side(owner, repository, source.app_id, seen))
+    faults.add("A1", _owner_side(owner, repository, source.app_id, seen, notes))
     faults.add("A2", _repository_secrets(owner, repository))
     objects = _remembering(owner)
     revisions = _all_revisions(objects, repository, tips)
