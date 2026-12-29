@@ -23,6 +23,7 @@ from outpost.adapters.github import (
     GitHubApp,
     InspectionUnavailable,
     InstallationStop,
+    NotShown,
     RepositoryPaused,
     Target,
     TaskDenied,
@@ -301,6 +302,31 @@ def test_public_applies_rule_a0(site: Site, name: str) -> None:
     FAULTS[name][0](site)
     with pytest.raises(RepositoryPaused, match="A0"):
         site.app.public(REPO)
+
+
+# GATE-11
+@pytest.mark.parametrize("call", ["GET /repos/", "POST /app/"])
+@pytest.mark.parametrize(
+    ("answer", "kind"),
+    [
+        ("GitHub answered HTTP 403 to GET", NotShown),
+        ("GitHub answered HTTP 404 to GET", NotShown),
+        ("GitHub answered HTTP 301 to GET", RepositoryPaused),
+        ("GitHub sent a malformed reply", RepositoryPaused),
+    ],
+)
+def test_public_names_an_odd_refusal(
+    site: Site, call: str, answer: str, kind: type[RepositoryPaused]
+) -> None:
+    def odd(auth: Any, path: str, method: str = "GET", body: Any = None) -> Any:
+        if f"{method} {path}".startswith(call):
+            raise InstallationStop(answer)
+        return site.github(auth, path, method, body)
+
+    with patch.object(github_live, "request", odd):
+        with pytest.raises(RepositoryPaused) as paused:
+            site.app.public(REPO)
+    assert type(paused.value) is kind
 
 
 # --- When the default branch moves --------------------------------------------

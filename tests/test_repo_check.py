@@ -746,7 +746,14 @@ def test_views_stay_separate(folder: Path) -> None:
     assert len(faults) == 2 and all("The App can bypass it" in f for f in faults)
     assert all(token == "jwt" or token == SECRET for token, _, _ in sample.app_calls)
     app_paths = {path.split("?")[0] for _, _, path in sample.app_calls}
-    for settings in ("secrets", "environments", "runners", "hooks", "collaborators", "keys"):
+    for settings in (
+        "secrets",
+        "environments",
+        "runners",
+        "hooks",
+        "collaborators",
+        "keys",
+    ):
         assert not any(settings in path for path in app_paths)
 
 

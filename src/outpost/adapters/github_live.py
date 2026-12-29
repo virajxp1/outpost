@@ -27,6 +27,7 @@ from outpost.adapters.github import (
     GitHubApp,
     InstallationStop,
     Live,
+    NotShown,
     Pull,
     RepositoryPaused,
     Rules,
@@ -133,7 +134,8 @@ def _as_app(
 
 def _no_answer(error: InstallationStop) -> RepositoryPaused:
     """A reply that shows nothing is unsafe, but it is no sign of excess access."""
-    return RepositoryPaused(error.reason)
+    odd = any(code in error.reason for code in ("HTTP 403", "HTTP 404"))
+    return (NotShown if odd else RepositoryPaused)(error.reason)
 
 
 def request(

@@ -7,6 +7,7 @@ from threading import Event
 
 from outpost.adapters.github import (
     InspectionUnavailable,
+    NotShown,
     RepositoryDenied,
     RepositoryPaused,
 )
@@ -15,6 +16,7 @@ from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import owner_reason
 
 _DELAYS = (1, 2, 4, 8, 15)
+_CONFIRM_SECONDS = 2
 _log = logging.getLogger(__name__)
 
 
@@ -32,24 +34,32 @@ class PublicGate:
 
         Without an answer, ask again until the task ends. Its own time limit
         applies, since the runner ends it and the next check then refuses.
+        A single 403 or 404 can be GitHub's own error, so only a second ends it.
         """
-        waits = 0
+        waits, doubted = 0, False
         while True:
+            delay = _DELAYS[min(waits, len(_DELAYS) - 1)]
             try:
                 with self.installation.access(whole=False) as app:
-                    app.public(self.repository)
-                return
+                    try:
+                        app.public(self.repository)
+                        return
+                    except NotShown as error:
+                        # Caught in here, so that the owner sees no pause yet.
+                        if doubted:
+                            raise
+                        doubted, delay = True, _CONFIRM_SECONDS
+                        _log.warning("Asking again for task %d. %s", number, error)
             except InspectionUnavailable:
-                pass
+                if not waits:
+                    _log.warning("A model call of task %d waits for GitHub", number)
+                waits += 1
             except RepositoryPaused as error:
                 reason = owner_reason(str(error))
                 self.engine.refuse_active(number, session, token, reason)
                 raise refused() from None
             except RepositoryDenied:
                 raise refused() from None
-            if not waits:
-                _log.warning("A model call of task %d waits for GitHub", number)
-            if self.stop.wait(_DELAYS[min(waits, len(_DELAYS) - 1)]):
+            if self.stop.wait(delay):
                 raise OSError("The core is stopping")
-            waits += 1
             self.engine.check_worker(number, session, token)

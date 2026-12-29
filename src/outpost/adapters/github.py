@@ -34,6 +34,10 @@ class RepositoryPaused(RepositoryDenied):
         super().__init__(f"Repository paused. {reason}")
 
 
+class NotShown(RepositoryPaused):
+    """GitHub answered 403 or 404. A single one can be an error of its own."""
+
+
 class CheckNeeded(RepositoryPaused):
     """The owner's own check does not count. Its status always shows this live."""
 
