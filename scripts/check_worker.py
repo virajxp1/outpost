@@ -6,6 +6,7 @@ import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +22,7 @@ from outpost.adapters.compute.devcontainer import launch
 from outpost.adapters.git import git
 from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
+from outpost.kernel.images import IMAGES, Environment
 from outpost.kernel.routes import task_path
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.tasks import State, TaskRequest
@@ -42,6 +44,9 @@ from test_openrouter import events  # noqa: E402
 from test_repositories import BRANCH, POLICY, REPO, Fixture  # noqa: E402
 from test_runner import Fake  # noqa: E402
 from test_worker_repository import fixture  # noqa: E402
+
+
+NODE = Environment(image="node-22-alpine")
 
 
 class Unpublished(Fixture):
@@ -74,13 +79,13 @@ printf PASS
 class Local(Fake):
     """The core owns the Docker lifetime, even if the agent dies."""
 
-    def __init__(self, stack, *, real=False):
+    def __init__(self, stack, *, image=None):
         super().__init__()
-        self.stack, self.real = stack, real
+        self.stack, self.image = stack, image
 
     def boot(self, snapshot):
         self.worker = self.stack.enter_context(
-            launch(snapshot, opencode=True, real=self.real)
+            launch(snapshot, opencode=True, image=self.image)
         )
         return nullcontext(self.worker)
 
@@ -109,7 +114,8 @@ def inspect_agent(agent, scenario):
         docker._call("--host", worker.host, "inspect", worker.container_id)
     )[0]
     assert details["HostConfig"]["NetworkMode"] == "none"
-    assert details["Config"]["Image"] == docker.ALPINE
+    image = IMAGES[NODE.image].reference if scenario == "real" else docker.ALPINE
+    assert details["Config"]["Image"] == image
     (mount,) = [m for m in details["Mounts"] if m["Type"] != "tmpfs"]
     assert mount["Type"] == "image" and not mount["RW"]
     pinned = docker._call(
@@ -217,7 +223,8 @@ def drive(core, backend, prompt, scenario, record, transport=None):
         record.agents.append(agent)
 
     try:
-        (run_real if scenario == "real" else run)(
+        execute = partial(run_real, environment=NODE) if scenario == "real" else run
+        execute(
             transport.request if transport is not None else request,
             job.base,
             prompt,
@@ -518,6 +525,7 @@ def check_real(root, backend):
     assert support_long.LINK not in results[0].split()
     assert "partial" in results[3] and "3" in results[3]
     assert "жж Keep prices whole." in results[4] and "no link" in results[5]
+    assert "library path: unset" in results[5]
     assert len(results[9]) < 20_000 and "waited" in results[10]
     assert support_long.NEW.strip() in results[11]
 
@@ -538,7 +546,7 @@ def check_real(root, backend):
 
 if __name__ == "__main__":
     with TemporaryDirectory() as directory, ExitStack() as stack:
-        check_real(Path(directory), Local(stack, real=True))
+        check_real(Path(directory), Local(stack, image=NODE.image))
     for scenario in ("success", "live", "kill", "refuse", "cancel"):
         with TemporaryDirectory() as directory, ExitStack() as stack:
             check(Path(directory), Local(stack), scenario)

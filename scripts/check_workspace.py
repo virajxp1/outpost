@@ -53,7 +53,7 @@ def check(packages):
             workspace.changes(worker, base)
         worker.run(("sh", "-ec", undo))
 
-    with launch(base.snapshot, real=True) as worker:
+    with launch(base.snapshot, image="node-22-alpine") as worker:
         refuse(worker, "true", Stop.UNCHANGED, "true")
         worker.run(("tar", "-xf", "-"), data=packages)
         count = int(worker.run(("sh", "-c", "find node_modules ! -type d | wc -l")))
