@@ -8,7 +8,7 @@ the lock when a process ends, so a crash cannot keep files or space.
 import fcntl
 import os
 from collections.abc import Collection, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from hashlib import sha512
 from pathlib import Path
@@ -19,6 +19,7 @@ from outpost.adapters.npm import (
     Package,
     PackageRefused,
     PackagesUnavailable,
+    PackageTooLarge,
     Registry,
 )
 from outpost.kernel.validation import SESSION_ID
@@ -139,21 +140,24 @@ class PackageCache:
     def _make_room(self, wanted: Collection[str]) -> None:
         """Reserve a full share for this task. Remove the oldest unused files."""
         live = self._live()
-        spare = self._limits.cache_bytes - self._limits.task_bytes * (len(live) + 1)
-        if spare < 0:
-            raise PackagesUnavailable("Other tasks use all of the package cache")
         with os.scandir(self._files) as rows:
             found = {
                 row.name: row.stat(follow_symlinks=False)
                 for row in rows
                 if DIGEST.fullmatch(row.name)
             }
-        # More than a full share here would make the sum of the shares wrong.
-        if (
-            sum(found[digest].st_size for digest in wanted if digest in found)
-            > self._limits.task_bytes
-        ):
+
+        def size(digests: Collection[str]) -> int:
+            return sum(found[name].st_size for name in digests if name in found)
+
+        share = self._limits.task_bytes
+        if size(wanted) > share:
             raise self._too_much()
+        # Other tasks can store more of a waiting task's list than its own share.
+        reserved = share + sum(max(share, size(digests)) for digests in live)
+        spare = self._limits.cache_bytes - reserved
+        if spare < 0:
+            raise PackagesUnavailable("Other tasks use all of the package cache")
         used = set(wanted).union(*live)
         idle = [digest for digest in found if digest not in used]
         for digest in sorted(idle, key=lambda name: -found[name].st_mtime_ns):
@@ -199,13 +203,28 @@ class PackageCache:
         if not missing:
             return
         with registry.connect(self._limits.seconds) as connection:
-            for package in missing:
+            for index, package in enumerate(missing, 1):
+                limit = min(left, self._limits.file_bytes)
                 with os.fdopen(_open(part, os.O_CREAT | os.O_EXCL), "wb") as file:
-                    limit = min(left, self._limits.file_bytes)
-                    left -= connection.save(package, file, limit)
+                    try:
+                        left -= connection.save(package, file, limit)
+                    except PackageTooLarge:
+                        if limit < self._limits.file_bytes:
+                            raise self._too_much() from None
+                        raise
                 # A crash can still damage it. Every use checks the hash again.
                 with self._locked():
+                    if self._stored(missing[index:]) > left:
+                        raise self._too_much()
                     part.replace(self._files / package.digest)
+
+    def _stored(self, packages: Collection[Package]) -> int:
+        """Return the size of those that other tasks have stored meanwhile."""
+        total = 0
+        for package in packages:
+            with suppress(FileNotFoundError):
+                total += (self._files / package.digest).lstat().st_size
+        return total
 
 
 def _open(path: Path, flags: int = 0) -> int:

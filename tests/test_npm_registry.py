@@ -103,15 +103,11 @@ def test_wrong_bytes(standin: Standin) -> None:
         standin.replies[package().path] = answer(bad)
         with pytest.raises(PackageRefused, match="SHA-512"):
             save(standin)
-    # A file that stops early without a stated length is only caught by its hash.
-    standin.replies[package().path] = lambda: [b"HTTP/1.1 200 OK\r\n\r\n" + good[:3]]
-    with pytest.raises(PackageRefused, match="SHA-512"):
-        save(standin)
     for status in ("404 Not Found", "403 Forbidden", "206 Partial Content"):
         standin.replies[package().path] = answer(good, status)
         with pytest.raises(PackageRefused, match=status[:3]):
             save(standin)
-    assert len(standin.requests) == 8  # A refusal is never tried again.
+    assert len(standin.requests) == 7  # A refusal is never tried again.
 
 
 # PKG-8
@@ -126,27 +122,36 @@ def test_too_large(standin: Standin) -> None:
             connection.save(item, file, 199_999)
     assert file.getvalue() == b""  # Refused from the stated length alone.
 
+
+# PKG-8
+@pytest.mark.parametrize(
+    "head",
+    [
+        "",
+        "Content-Length: -1\r\n",
+        "Content-Length: x\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Transfer-Encoding: chunked\r\nContent-Length: 7\r\n",
+    ],
+)
+@pytest.mark.parametrize("start", ["7", "-1", "-5", "7fffffffffffffff"])
+def test_size_must_be_stated(standin: Standin, head: str, start: str) -> None:
+    """http.client reads without a limit after a chunk size of -1."""
     sent = 0
 
     def endless() -> Iterable[bytes]:
         nonlocal sent
-        yield b"HTTP/1.1 200 OK\r\n\r\n"
-        while sent < 200 << 20:
+        yield f"HTTP/1.1 200 OK\r\n{head}\r\n{start}\r\n".encode()
+        while sent < 50 << 20:
             sent += 1 << 16
             yield b"x" * (1 << 16)
 
-    def chunked() -> Iterable[bytes]:
-        yield b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-        yield b"30d40\r\n" + data + b"\r\n0\r\n\r\n"
-
-    for reply in (endless, chunked):
-        standin.replies[item.path] = reply
-        file = io.BytesIO()
-        with standin.registry().connect(20) as connection:
-            with pytest.raises(PackageRefused, match="large"):
-                connection.save(item, file, 199_999)
-        assert len(file.getvalue()) <= 199_999
-    assert sent < 100 << 20
+    standin.replies[package().path] = endless
+    file = io.BytesIO()
+    with standin.registry().connect(20) as connection:
+        with pytest.raises(PackagesUnavailable, match="size"):
+            connection.save(package(), file, LIMIT)
+    assert file.getvalue() == b"" and sent < 50 << 20
 
 
 # PKG-9
@@ -177,7 +182,6 @@ def test_dropped_connection_is_tried_again(standin: Standin) -> None:
         answer(b"", "500 Oops"),
         answer(b"", "503 Busy"),
         answer(b"", "429 Slow down"),
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
         b"HTTP/1.1 200 OK\r\n" + b"X: y\r\n" * 200 + b"\r\n",
     ],
 )
@@ -206,6 +210,23 @@ def test_deadline_ends_a_slow_reply(standin: Standin, start: bytes) -> None:
     with pytest.raises(PackagesUnavailable, match="time"):
         save(standin, seconds=1)
     assert monotonic() - started < 5
+
+
+# PKG-9
+def test_deadline_ends_a_closing_reply(standin: Standin) -> None:
+    """http.client lets go of the connection before it reads such a body."""
+
+    def drip() -> Iterable[bytes]:
+        yield b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 40\r\n\r\n"
+        for _ in range(40):
+            yield b"x"
+            sleep(0.1)
+
+    standin.replies[package().path] = drip
+    started = monotonic()
+    with pytest.raises(PackagesUnavailable, match="time"):
+        save(standin, seconds=0.5)
+    assert monotonic() - started < 2
 
 
 # PKG-9

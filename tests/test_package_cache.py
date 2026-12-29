@@ -7,7 +7,7 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from itertools import count
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from time import sleep
 
 import pytest
@@ -146,7 +146,7 @@ def test_task_limits(root: Path, standin: Standin) -> None:
     with pytest.raises(PackageRefused, match='"huge@1.3.0".*large'):
         fill(cache, standin, huge)
     # Files that are already here count towards the same limit.
-    with pytest.raises(PackageRefused, match="too large"):
+    with pytest.raises(PackageRefused, match="in total"):
         fill(cache, standin, A, B, big)
     assert big.digest not in stored(root) and clean(root)
 
@@ -208,6 +208,45 @@ def test_total_size_never_passes_the_limit(root: Path, standin: Standin) -> None
     for start in range(0, 12, 3):
         with cache.hold(items[start : start + 3], standin.registry()):
             assert sum(p.stat().st_size for p in (root / "files").iterdir()) <= 600
+
+
+# PKG-16
+def test_long_list_cannot_protect_more_than_the_limit(
+    root: Path, standin: Standin
+) -> None:
+    """Other tasks can store files from the list of one that is still waiting."""
+    limits = Limits(packages=9, file_bytes=200, task_bytes=300, cache_bytes=600)
+    items: list[Package] = []
+    for number in range(9):
+        data = bytes([number]) * 100
+        items.append(package(f"p{number}", data=data))
+        standin.serve((items[-1], data))
+    first, last = Event(), Event()
+
+    def wait() -> list[bytes]:
+        first.set()
+        last.wait(20)
+        return [answer(b"\0" * 100)]
+
+    standin.replies[items[0].path] = wait
+    with ThreadPoolExecutor(1) as pool:
+        slow = pool.submit(fill, PackageCache(root, limits), standin, *items[:7])
+        try:
+            assert first.wait(20)
+            other = PackageCache(root, limits)
+            fill(other, standin, *items[1:4])
+            fill(other, standin, *items[1:4])
+            with pytest.raises(PackageRefused, match="in total"):
+                fill(other, standin, *items[1:5])
+            fill(other, standin, *items[4:7])
+            assert len(stored(root)) == 6
+            with pytest.raises(PackagesUnavailable, match="use"):
+                fill(other, standin, *items[7:])
+        finally:
+            last.set()
+        with pytest.raises(PackageRefused, match="in total"):
+            slow.result(20)
+    assert len(stored(root)) == 6 and clean(root)
 
 
 # PKG-17

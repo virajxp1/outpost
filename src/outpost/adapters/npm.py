@@ -49,6 +49,10 @@ class PackageRefused(Exception):
         super().__init__(f"Dependencies refused: {where}{reason}")
 
 
+class PackageTooLarge(PackageRefused):
+    """The registry states a size above the limit."""
+
+
 class PackagesUnavailable(OSError):
     """Nothing is wrong with the task. A later try can work."""
 
@@ -152,6 +156,7 @@ class Registry:
         finally:
             timer.cancel()
             client.close()
+            client.release()
 
 
 class _Client(HTTPSConnection):
@@ -183,7 +188,7 @@ class _Client(HTTPSConnection):
             raw.settimeout(_STALL_SECONDS)
             # A second handle can end the connection without touching TLS state.
             with self._guard:
-                self._drop()
+                self._release()
                 self._handle = socket.socket(fileno=os.dup(raw.fileno()))
                 if self.stopped:
                     raise ConnectionError("Out of time")
@@ -196,11 +201,6 @@ class _Client(HTTPSConnection):
     def expired(self) -> bool:
         return self.stopped or monotonic() >= self._deadline
 
-    def _drop(self) -> None:
-        if self._handle is not None:
-            self._handle.close()
-            self._handle = None
-
     def stop(self) -> None:
         with self._guard:
             self.stopped = True
@@ -208,10 +208,15 @@ class _Client(HTTPSConnection):
                 with suppress(OSError):
                     self._handle.shutdown(socket.SHUT_RDWR)
 
-    def close(self) -> None:
-        super().close()
+    def _release(self) -> None:
+        if self._handle is not None:
+            self._handle.close()
+            self._handle = None
+
+    def release(self) -> None:
+        """Not part of close, which http.client calls before it reads some replies."""
         with self._guard:
-            self._drop()
+            self._release()
 
 
 class Connection:
@@ -254,22 +259,22 @@ class Connection:
 
     def _read(self, package: Package, limit: int) -> Iterator[bytes]:
         """Yield at most limit bytes. Report every network fault as an outage."""
-        large = PackageRefused("the file is too large", package.label)
         try:
             self._client.request("GET", package.path, headers={"User-Agent": "outpost"})
             reply = self._client.getresponse()
             _check_status(reply, package)
-            expected, size = reply.length, 0
-            if expected is not None and expected > limit:
-                raise large
-            while data := reply.read(min(_CHUNK, limit - size + 1)):
-                size += len(data)
-                if size > limit:
-                    raise large
+            # Without a length http.client can read far past the limit in one call.
+            if reply.chunked or reply.length is None:
+                raise PackagesUnavailable(f"{HOST} did not state the size of a file")
+            left = reply.length
+            if left > limit:
+                raise PackageTooLarge("the file is too large", package.label)
+            while data := reply.read(_CHUNK):
+                left -= len(data)
                 yield data
-            if expected is not None and size != expected:
+            if left:
                 raise PackagesUnavailable(f"{HOST} sent an incomplete file")
-        except (OSError, HTTPException) as error:
+        except (OSError, HTTPException, ValueError) as error:
             if isinstance(error, PackagesUnavailable):
                 raise
             raise PackagesUnavailable(f"Cannot download from {HOST}") from None
