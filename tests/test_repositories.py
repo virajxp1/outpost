@@ -12,6 +12,7 @@ from outpost.adapters.git import git
 from outpost.adapters.github import GitHubApp
 from outpost.features import repositories
 from outpost.features.bundles import export_base
+from outpost.features.installation import Installation
 from outpost.features.repositories import Base, RepositoryDenied, RepositoryPolicy
 
 OWNER = "tester"
@@ -369,6 +370,31 @@ def test_incomplete_history(tmp_path: Path, branch: tuple[Fixture, str]) -> None
     with pytest.raises(RepositoryDenied):
         POLICY.prepare(remote.app(), OWNER, REPO, root)
     assert not list(root.iterdir())
+
+
+# REPO-3
+@pytest.mark.parametrize("limit", ["MAX_BASE_BYTES", "_MAX_OBJECTS", "_MAX_EXPANDED"])
+def test_a_large_repository_refuses_only_the_task(
+    tmp_path: Path,
+    branch: tuple[Fixture, str],
+    monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+) -> None:
+    remote, _ = branch
+    root = tmp_path / "mirrors"
+    root.mkdir()
+    installation = Installation(tmp_path / "queue", remote.app())
+    module = "features.repositories" if limit[0] != "_" else "adapters.git"
+    with monkeypatch.context() as small:
+        small.setattr(f"outpost.{module}.{limit}", 1)
+        with (
+            pytest.raises(RepositoryDenied, match="too large to transfer"),
+            installation.access() as app,
+        ):
+            POLICY.prepare(app, OWNER, REPO, root)
+    assert not list(root.iterdir()) and not list(tmp_path.glob("*stop*"))
+    with installation.access() as app:
+        assert POLICY.prepare(app, OWNER, REPO, root).base.branch == BRANCH
 
 
 # REPO-3

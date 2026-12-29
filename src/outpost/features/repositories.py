@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from outpost.adapters.git import (
     BundleError,
     GitUnavailable,
+    TooLarge,
     git,
     index_pack,
     require_commit,
@@ -29,6 +30,7 @@ from outpost.features.bundles import MAX_BASE_BYTES
 from outpost.kernel.validation import SHA1_PATTERN, TASK_REF, slug_text
 
 Published = Mapping[str, tuple[str, ...]]
+_TOO_LARGE = "The repository is too large to transfer"
 _NONE: Published = MappingProxyType({})
 
 
@@ -371,15 +373,13 @@ class RepositoryPolicy:
         data = app.fetch(base.repository, base.branch)
         ref = f"refs/heads/{base.branch}"
         header = f"# v2 git bundle\n{base.sha} {ref}\n\n".encode()
-        if (
-            type(data) is not bytes
-            or len(data) > MAX_BASE_BYTES
-            or not data.startswith(header + b"PACK")
-        ):
+        if type(data) is not bytes or not data.startswith(header + b"PACK"):
             if continuation:
                 # Anyone with access may move a task branch during the transfer.
                 raise RepositoryDenied("Continuation branch transfer refused")
             raise InstallationStop("GATE-3: expected only the reviewed default branch")
+        if len(data) > MAX_BASE_BYTES:
+            raise RepositoryDenied(_TOO_LARGE)
 
         path = Path(mkdtemp(dir=root))
         try:
@@ -398,6 +398,9 @@ class RepositoryPolicy:
             if git(path, "fsck", "--unreachable", "--no-progress"):
                 raise RepositoryDenied("Unexpected objects outside reviewed history")
             return Mirror(base, path)
+        except TooLarge:
+            rmtree(path)
+            raise RepositoryDenied(_TOO_LARGE) from None
         except (BundleError, RepositoryDenied, OSError):
             rmtree(path)
             raise InstallationStop("GATE-3: invalid base transfer") from None

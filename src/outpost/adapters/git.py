@@ -120,6 +120,10 @@ class BundleError(Exception):
     """The handoff failed. Never forward Git diagnostics from worker data."""
 
 
+class TooLarge(BundleError):
+    """The history is over an intake limit. It says nothing about its source."""
+
+
 class GitUnavailable(BundleError):
     """Git could not run to completion. Retry without trusting any output."""
 
@@ -364,17 +368,17 @@ def _expanded(directory: Path, base: str | None = None) -> None:
     else:
         ids = git(directory, "rev-list", "--objects", "--no-object-names", base)
         if ids.count(b"\n") > _MAX_OBJECTS:
-            raise BundleError("Too many objects")
+            raise TooLarge("Too many objects")
         sizes = git(directory, *check, data=ids)
     if sum(map(int, sizes.splitlines())) > _MAX_EXPANDED:
-        raise BundleError("Too much expanded data")
+        raise TooLarge("Too much expanded data")
 
 
 def index_pack(directory: Path, data: bytes, start: int) -> None:
     """Index a bundle's pack and enforce intake limits in a fresh repository."""
     # Check the pack header before invoking index-pack.
     if int.from_bytes(data[start + 8 : start + 12]) > _MAX_OBJECTS:
-        raise BundleError("Too many objects")
+        raise TooLarge("Too many objects")
     # File mode rejects trailing bytes that Git permits on a stream.
     pack = directory / "objects/pack" / f"pack-{data[-20:].hex()}.pack"
     pack.write_bytes(data[start:])
