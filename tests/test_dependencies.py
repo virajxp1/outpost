@@ -1,8 +1,13 @@
 """The core serves one task's packages to its worker, and nothing else."""
 
+import asyncio
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from threading import Event
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,9 +18,10 @@ from test_cli_flow import SECRET
 from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake
 
+from outpost import app
 from outpost.adapters.git import git
 from outpost.app import Core
-from outpost.features.dependencies import Dependencies
+from outpost.features.dependencies import Dependencies, PackageFile
 from outpost.features.packages import PackageCache
 from outpost.kernel.routes import task_path
 from outpost.kernel.tasks import State, TaskRequest
@@ -65,6 +71,7 @@ class Session:
         )
         self.cache, self.backend = PackageCache(root / "cache"), Fake()
         self.files, self.leases = root / "cache/files", root / "cache/leases"
+        self.dependencies = Dependencies(self.cache, (".", "web"), standin.registry())
         self.core = Core(
             root / "queue",
             SecretStr(SECRET),
@@ -72,7 +79,7 @@ class Session:
             remote.app(),
             self.backend,
             {},
-            dependencies=Dependencies(self.cache, (".", "web"), standin.registry()),
+            dependencies=self.dependencies,
         )
         self.engine = self.core.runner.engine
         self.engine.set_daily_budget(100)
@@ -124,7 +131,8 @@ def test_worker_learns_nothing_about_other_files(
     asked = [OTHER.digest, "0" * 128, A.digest.upper(), "x", "..", "%2e%2e%2fleases"]
     replies = [session.get(f"packages/{name}") for name in asked]
     seen = {(r.status_code, r.content, *sorted(r.headers.items())) for r in replies[:4]}
-    assert len(seen) == 1 and before.status_code == 403
+    assert len(seen) == 1 and before.status_code == 503
+    assert replies[0].status_code == 403
     assert all(reply.status_code in (403, 404) for reply in replies)
     # No method can change the cache.
     for method in ("PUT", "POST", "DELETE", "PATCH"):
@@ -213,6 +221,75 @@ def test_end_of_a_session_frees_the_cache(tmp_path: Path, standin: Standin) -> N
     session.core.runner.tick()
     assert session.backend.deleted == [session.session]
     assert not list(session.leases.iterdir())
+
+
+# INSTALL-5
+def test_ended_download_does_not_block_the_next_task(
+    tmp_path: Path, standin: Standin
+) -> None:
+    session = Session(tmp_path, standin)
+    session.submit()
+    waiting, finish = Event(), Event()
+
+    def slow() -> list[bytes]:
+        waiting.set()
+        assert finish.wait(20)
+        return [answer(b"a" * 100)]
+
+    standin.replies[A.path] = slow
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(session.get, "packages")
+        assert waiting.wait(10)
+        # A repeated request neither waits nor starts a second download.
+        assert session.get("packages").status_code == 503
+        assert len(standin.requests) == 1
+        session.engine.cancel(1)
+        session.core.runner.tick()
+        standin.serve((A, b"a" * 100))
+        job, token = session.backend.launches[1]
+        reply = session.client.get(
+            task_path(2, job.session_id, "packages"),
+            headers={"Authorization": f"Bearer {token.get_secret_value()}"},
+        )
+        assert reply.status_code == 200 and not first.done()
+        finish.set()
+        assert first.result(timeout=20).status_code == 401
+    assert len(list(session.leases.iterdir())) == 1
+
+
+# INSTALL-2
+def test_slow_readers_cannot_fill_the_cores_memory(
+    tmp_path: Path, standin: Standin
+) -> None:
+    session = Session(tmp_path, standin)
+    session.get("packages")
+    held = session.dependencies
+    open_reads = [held.read(session.session, A.digest) for _ in range(4)]
+    assert session.get(f"packages/{A.digest}").status_code == 503
+    open_reads[0].done()
+    for _ in range(9):  # Each finished reply gives its place back.
+        assert session.get(f"packages/{A.digest}").content == b"a" * 100
+
+
+# INSTALL-2
+def test_file_counts_as_open_until_it_is_sent() -> None:
+    data, sent = b"x" * (5 << 19), list[bytes]()
+    done = MagicMock()
+
+    async def send(message: Any) -> None:
+        done.assert_not_called()
+        sent.append(message.get("body", b""))
+        if fail and len(sent) == 2:
+            raise OSError("the worker is gone")
+
+    for fail in (False, True):
+        sent.clear()
+        done.reset_mock()
+        reply = app._PackageReply(PackageFile(data, done))  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(OSError) if fail else nullcontext():
+            asyncio.run(reply({}, AsyncMock(), send))
+        done.assert_called_once()
+        assert fail or (b"".join(sent) == data and max(map(len, sent)) == 1 << 20)
 
 
 # INSTALL-5

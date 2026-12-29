@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import Field, SecretStr, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
+from starlette.types import Receive, Scope, Send
 
 from outpost.adapters.git import ChangeRefused
 from outpost.adapters.github import (
@@ -40,7 +41,7 @@ from outpost.features.bundles import (
     BundleError,
     export_base,
 )
-from outpost.features.dependencies import Dependencies
+from outpost.features.dependencies import Dependencies, PackageFile
 from outpost.features.files import DEFAULT_LIMITS, FileLimits, Files
 from outpost.features.gateway import Gateway, ModelRefused, Route
 from outpost.features.handoff import Assignment, Work
@@ -362,6 +363,31 @@ def _bytes(data: bytes) -> Response:
     )
 
 
+# How much of a package waits for a slow worker.
+_PART = 1 << 20
+
+
+class _PackageReply(Response):
+    """Send a file in parts, and count it as open until the worker has read it."""
+
+    def __init__(self, file: PackageFile) -> None:
+        super().__init__(headers={"Cache-Control": "no-store"})
+        self._file = file
+        self.headers["Content-Length"] = str(len(file.data))
+        self.headers["Content-Type"] = "application/octet-stream"
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        start = {"type": "http.response.start", "status": 200}
+        part = {"type": "http.response.body", "more_body": True}
+        try:
+            await send(start | {"headers": self.raw_headers})
+            for at in range(0, len(self._file.data), _PART):
+                await send(part | {"body": self._file.data[at : at + _PART]})
+            await send(part | {"body": b"", "more_body": False})
+        finally:
+            self._file.done()
+
+
 def _package_routes(
     app: FastAPI,
     engine: TaskEngine,
@@ -387,9 +413,13 @@ def _package_routes(
     def package(number: int, session: str, digest: str, request: Request) -> Response:
         token = _bearer(request)
         engine.check_worker(number, session, token)
-        data = dependencies.read(session, digest)
-        engine.check_worker(number, session, token)
-        return _bytes(data)
+        file = dependencies.read(session, digest)
+        try:
+            engine.check_worker(number, session, token)
+        except BaseException:
+            file.done()
+            raise
+        return _PackageReply(file)
 
 
 def _activity_routes(owner: FastAPI, listener: FastAPI, files: Files, key: str) -> None:
