@@ -104,7 +104,7 @@ def test_truncated(tmp_path: Path) -> None:
         assert worker.post(url, content=data).is_success
         return b""
 
-    activity.edit(post, "dir/" * 70 + "a", _repo(tmp_path, b"x" * 4096, b"y" * 4096))
+    activity.edit(post, ["dir/" * 70 + "a"], _repo(tmp_path, b"x" * 4096, b"y" * 4096))
     activity.result(post, b"x" * 3000, False)
     feed = owner.get(ROOT).json()
     assert feed["limited"]
@@ -157,7 +157,7 @@ def test_repeated_lines(tmp_path: Path) -> None:
         return b""
 
     lines = b"pass\n" * 100
-    activity.edit(post, "a", _repo(tmp_path, lines * 3, lines + b"x=1\n" + lines * 2))
+    activity.edit(post, ["a"], _repo(tmp_path, lines * 3, lines + b"x=1\n" + lines * 2))
     edit = json.loads(reports[0])
     assert (edit["added"], edit["removed"]) == (1, 0)
     assert "+x=1" in edit["diff"]
@@ -217,7 +217,7 @@ def test_hunk_heading(tmp_path: Path) -> None:
 
     context = b"x" * 70 + b" sk-abcdefghijklmnop\n\n\n\n"
     before = context + b"old\n" + b"\n" * 4 + context + b"old\n"
-    activity.edit(post, "a", _repo(tmp_path, before, before.replace(b"old", b"new")))
+    activity.edit(post, ["a"], _repo(tmp_path, before, before.replace(b"old", b"new")))
     diff = json.loads(reports[0])["diff"]
     assert "sk-" not in diff
     assert diff.count("@@ -") == diff.count("-old\n+new") == 2

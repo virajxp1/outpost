@@ -73,6 +73,7 @@ jobs:
           check check_local.py uv run --locked --extra core python scripts/check_local.py
           check check_worker.py uv run --locked --extra core python scripts/check_worker.py
           check check_devcontainer.py uv run --locked --extra core python scripts/check_devcontainer.py
+          check check_workspace.py uv run --locked --extra core python scripts/check_workspace.py
 
   image:
     name: Cloud image rehearsal

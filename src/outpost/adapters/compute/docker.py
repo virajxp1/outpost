@@ -87,6 +87,10 @@ class DockerError(ComputeError):
     """Docker could not start, verify or remove the local worker."""
 
 
+class TooMuchOutput(DockerError):
+    """The command sent more than its caller accepts."""
+
+
 @contextmanager
 def client_environment() -> Generator[dict[str, str]]:
     """Keep Docker CLI proxy credentials out of containers after socket lookup."""

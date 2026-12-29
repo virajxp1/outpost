@@ -1,8 +1,9 @@
-"""Admit the recorded fixture or a small repository. Commit one edited file."""
+"""Admit a repository from the core, and commit what the agent changed."""
 
 import re
 import shlex
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from posixpath import dirname, join, normpath
@@ -18,6 +19,8 @@ from outpost.adapters.git import (
     AUTHOR_FLAGS,
     MESSAGE,
     BundleError,
+    ChangeRefused,
+    check_changes,
     git,
     index_pack,
     require_commit,
@@ -39,7 +42,7 @@ def file_instructions(reader: str) -> str:
     )
 
 
-_ROOM = 1 << 20  # One changed file, its folders and a different packing.
+_ROOM = 2 << 20  # The largest change, its folders and a different packing.
 TEST_COMMAND = "sh test.sh"
 MODEL = "synthetic"
 FIXTURE = {
@@ -56,6 +59,7 @@ MAX_REQUEST = 64 << 10
 _PATH = re.compile(rf"(?:{PATH_SEGMENT_PATTERN}/)*{PATH_SEGMENT_PATTERN}")
 _MODES = ("100644", "100755")
 _LINK, _MODULE = "120000", "160000"
+_RESULT = "refs/heads/result"
 _MAX_LINKS = 5
 # Names that web frameworks and dotfiles use, on one line of the prompt.
 _REAL_SEGMENT = r"[A-Za-z0-9_.@+()\[\]][A-Za-z0-9_.@+()\[\]-]*"
@@ -92,7 +96,11 @@ def _import(repo: Path, data: bytes, base: str) -> None:
 
 
 def valid_path(path: str) -> bool:
-    return len(path) <= 1024 and _REAL_PATH.fullmatch(path) is not None
+    return (
+        len(path) <= 1024
+        and _REAL_PATH.fullmatch(path) is not None
+        and not {".", "..", ".git"} & set(path.lower().split("/"))
+    )
 
 
 @dataclass(frozen=True)
@@ -164,10 +172,10 @@ def _blobs(repo: Path, ids: list[str]) -> list[bytes]:
     return blobs
 
 
-def read_file(name: str, limit: int = MAX_ANSWER) -> str:
+def read_file(name: str) -> str:
     """Read one file past the size limit by one byte. Refuse a symbolic link."""
     quoted = shlex.quote(name)
-    return f"[ -f {quoted} ] && [ ! -L {quoted} ] && head -c {limit + 1} {quoted}"
+    return f"[ -f {quoted} ] && [ ! -L {quoted} ] && head -c {MAX_ANSWER + 1} {quoted}"
 
 
 def _small(repo: Path, base: str) -> Snapshot:
@@ -237,31 +245,45 @@ def proposal(repo: Path, base: str, answer: bytes, name: str = ANSWER) -> bytes:
     return commit_file(repo, base, answer, name)
 
 
-def commit_file(
-    repo: Path, base: str, answer: bytes, name: str, *, new: bool = False
+def commit_file(repo: Path, base: str, answer: bytes, name: str) -> bytes:
+    """Commit only this file, preserving its mode and the rest of the base tree."""
+    mode = git(repo, "ls-tree", "--format=%(objectmode)", base, "--", name)
+    return _commit(repo, base, {name: (answer, mode.strip() == b"100755")})
+
+
+def commit_files(
+    repo: Path, base: str, files: Mapping[str, tuple[bytes, bool] | None]
+) -> tuple[bytes, ChangeRefused | None]:
+    """Commit a whole change. Say already here if the core will refuse it."""
+    data = _commit(repo, base, files)
+    tip = git(repo, "rev-parse", _RESULT).decode().strip()
+    try:
+        check_changes(repo, [tip])
+    except ChangeRefused as refusal:
+        return data, refusal
+    return data, None
+
+
+def _commit(
+    repo: Path, base: str, files: Mapping[str, tuple[bytes, bool] | None]
 ) -> bytes:
-    """Commit only this file, preserving the rest of the base tree."""
-    mode = b"100644"
-    if not new:
-        mode = git(repo, "ls-tree", "--format=%(objectmode)", base, "--", name)
+    removed: list[str] = []
+    written: list[str] = []
+    for name, file in files.items():
+        if file is None:
+            removed.append(f"0 {'0' * 40}\t{name}\0")
+            continue
+        blob = git(repo, "hash-object", "-w", "--stdin", data=file[0]).decode().strip()
+        written.append(f"{_MODES[file[1]]} {blob}\t{name}\0")
     git(repo, "read-tree", base)
-    blob = git(repo, "hash-object", "-w", "--stdin", data=answer).decode().strip()
-    entry = f"{mode.decode().strip()},{blob},{name}"
-    git(repo, "update-index", *(("--add",) if new else ()), "--cacheinfo", entry)
+    # Remove first, since a folder can take the name of a deleted file.
+    entries = "".join(removed + written).encode()
+    git(repo, "update-index", "-z", "--index-info", data=entries)
     tree = git(repo, "write-tree").decode().strip()
-    tip = git(
-        repo,
-        *AUTHOR_FLAGS,
-        "commit-tree",
-        tree,
-        "-p",
-        base,
-        "-m",
-        MESSAGE.strip(),
-    )
-    ref = "refs/heads/result"
-    git(repo, "update-ref", ref, tip.decode().strip())
-    data = git(repo, "bundle", "create", "--version=2", "-", ref)
+    commit = ("commit-tree", tree, "-p", base, "-m", MESSAGE.strip())
+    tip = git(repo, *AUTHOR_FLAGS, *commit).decode().strip()
+    git(repo, "update-ref", _RESULT, tip)
+    data = git(repo, "bundle", "create", "--version=2", "-", _RESULT)
     if len(data) > MAX_BASE_BYTES:
         raise Stopped(Stop.HISTORY)
     return data

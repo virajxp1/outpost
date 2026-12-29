@@ -3,6 +3,7 @@
 from sqlalchemy import SQLColumnExpression
 from sqlmodel import Session, col, func, select
 
+from outpost.adapters.git import RULES, refusal_text
 from outpost.db.queue import Event, Task
 from outpost.kernel.stops import Stop
 from outpost.kernel.tasks import State
@@ -14,7 +15,7 @@ _LABELS = {
     b"building": "building",
     b"editing": "editing",
     b"installing": "installing",
-} | {reason.value.encode(): reason.value for reason in Stop}
+} | {text.encode(): text for text in (*Stop, *map(refusal_text, RULES))}
 
 
 def record(db: Session, task: Task, now: float, data: bytes) -> None:

@@ -464,7 +464,7 @@ def provider(scenario, record):
 
 
 def check_real(root, backend):
-    """Read files over many turns with a nearly full context, then change one."""
+    """Read files over many turns with a nearly full context, then change several."""
     record = Record()
     script = support_long.steps()
 
@@ -525,12 +525,15 @@ def check_real(root, backend):
     git(source, "bundle", "unbundle", "-", data=work.data)
     assert git(source, "rev-parse", work.tip + "^").decode().strip() == job.base
     changed = git(source, "diff", "--name-only", "-z", job.base, work.tip)
-    assert changed.decode() == support_long.PAGE + "\0"
+    names = ["README.md", support_long.PAGE, "lib/new.ts", support_long.SCRIPT]
+    assert changed.decode().split("\0")[:-1] == names
+    form = ("ls-tree", "--format=%(objectmode)", work.tip)
+    assert git(source, *form, support_long.SCRIPT) == b"100755\n"
     shown = git(source, "show", f"{work.tip}:{support_long.PAGE}")
     assert shown == support_long.NEW.encode()
     core.runner.tick()
     assert backend.deleted == [job.session_id] and not backend.present()
-    print(f"real: {len(script)} calls, one changed file, no summary request")
+    print(f"real: {len(script)} calls, four changed files, no summary request")
 
 
 if __name__ == "__main__":

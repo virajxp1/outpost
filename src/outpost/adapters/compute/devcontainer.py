@@ -19,6 +19,7 @@ from outpost.adapters.compute.docker import (
     ALPINE,
     Docker,
     DockerError,
+    TooMuchOutput,
     client_environment,
 )
 from outpost.kernel import files
@@ -26,6 +27,7 @@ from outpost.kernel import files
 MAX_FILES = 2000
 MAX_BYTES = 32 << 20
 MAX_CONFIG_BYTES = 64 << 10
+MAX_OUTPUT = 1 << 20
 CONFIG_PATHS = (".devcontainer/devcontainer.json", ".devcontainer.json")
 _KEYS = {"name", "image", "build", "postCreateCommand"}
 
@@ -228,7 +230,7 @@ def parse(snapshot: Snapshot) -> Devcontainer:
     return Devcontainer(tuple(commands))
 
 
-def _exec(command: list[str], data: bytes) -> bytes:
+def _exec(command: list[str], data: bytes, most: int = MAX_OUTPUT) -> bytes:
     """Bound even a noisy or stalled repository command on the host."""
     deadline = monotonic() + files.timeout(60)
     try:
@@ -257,8 +259,8 @@ def _exec(command: list[str], data: bytes) -> bytes:
                                 return bytes(output)
                             break
                         output.extend(chunk)
-                        if len(output) > 1 << 20:
-                            break
+                        if len(output) > most:
+                            raise TooMuchOutput("command sent too much")
                 finally:
                     if process.poll() is None:
                         process.kill()
@@ -287,8 +289,10 @@ class Worker:
             *command,
         ]
 
-    def run(self, command: tuple[str, ...], *, data: bytes = b"") -> bytes:
-        return _exec(self._command(command), data)
+    def run(
+        self, command: tuple[str, ...], *, data: bytes = b"", most: int = MAX_OUTPUT
+    ) -> bytes:
+        return _exec(self._command(command), data, most)
 
     def _admin(self, args: tuple[str, ...], data: bytes = b"") -> bytes:
         # Only fixed commands on root-owned tmpfs mounts, outside the checkout.

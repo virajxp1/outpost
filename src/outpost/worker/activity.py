@@ -1,4 +1,4 @@
-"""Optional diagnostics from the worker's one edit and clean test run."""
+"""Optional diagnostics from the worker's one change and clean test run."""
 
 import json
 import re
@@ -9,6 +9,7 @@ from outpost.adapters.git import GitUnavailable, git
 from outpost.kernel.redaction import clean
 from outpost.worker.repository import TEST_COMMAND
 
+_MOST_LINES = 65536  # The core's own limit.
 type Sender = Callable[[str, bytes], bytes]
 
 
@@ -36,37 +37,45 @@ def send(
         pass
 
 
-def edit(request: Sender, name: str, repo: Path) -> None:
-    # The proposal commits exactly one file. Count only lines inside its hunks.
+def edit(request: Sender, names: list[str], repo: Path) -> None:
+    """Report the whole change as one entry. Count only lines inside its hunks."""
     try:
         patch = git(
             repo,
             "diff",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-renames",
             "--minimal",
             "refs/heads/result^",
             "refs/heads/result",
         ).decode()
     except (GitUnavailable, UnicodeError):
         return
-    _, marker, body = patch.partition("\n@@ ")
-    if not marker:
+    files: list[str] = []
+    lines: list[str] = []
+    # Every line of a file's contents starts with a space or a sign.
+    for part in re.split(r"^diff --git .*\n", patch, flags=re.MULTILINE)[1:]:
+        head, marker, body = part.partition("\n@@ ")
+        if not marker:
+            continue
+        paths = [row for row in head.split("\n") if row.startswith(("--- ", "+++ "))]
+        # Git can shorten function headings mid-token before we can redact them.
+        hunks = re.sub(
+            r"^(@@ [^@\n]+ @@).*", r"\1", marker[1:] + body, flags=re.MULTILINE
+        )
+        files.append("\n".join([*paths, hunks]))
+        lines += hunks.split("\n")
+    if not files:
         return
-    # Git can shorten function headings mid-token before we can redact them.
-    hunks = re.sub(
-        r"^(@@ [^@\n]+ @@).*", r"\1", marker.lstrip("\n") + body, flags=re.MULTILINE
-    )
-    lines = hunks.split("\n")
-    diff = f"--- a/{name}\n+++ b/{name}\n{hunks}"
-    name = clean(name)
+    name = clean(names[0] if len(names) == 1 else f"{len(names)} files")
     fields: dict[str, object] = {
         "kind": "edit",
         "path": name[:256],
-        "added": sum(line.startswith("+") for line in lines),
-        "removed": sum(line.startswith("-") for line in lines),
+        "added": min(sum(line.startswith("+") for line in lines), _MOST_LINES),
+        "removed": min(sum(line.startswith("-") for line in lines), _MOST_LINES),
     }
-    send(request, fields, "diff", diff, 4096, len(name) > 256)
+    send(request, fields, "diff", "".join(files), 4096, len(name) > 256)
 
 
 def result(request: Sender, output: bytes, passed: bool) -> None:
