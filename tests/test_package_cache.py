@@ -117,6 +117,18 @@ def test_changed_file_is_never_served(root: Path, standin: Standin) -> None:
     assert outside.read_bytes() == b"a" * 100
 
 
+# PKG-13
+@pytest.mark.parametrize("extra", [100, 250, 5000])
+def test_grown_file_is_repaired(root: Path, standin: Standin, extra: int) -> None:
+    """Its size on disk must not count against the task."""
+    cache = PackageCache(root, SMALL)
+    fill(cache, standin, A, B, C)
+    with (root / "files" / A.digest).open("ab") as file:
+        file.write(b"x" * extra)
+    with cache.hold([A, B, C], standin.registry()) as held:
+        assert held.read(A.digest) == b"a" * 100
+
+
 # PKG-14
 def test_failed_download_leaves_nothing(root: Path, standin: Standin) -> None:
     cache = PackageCache(root)
@@ -139,6 +151,9 @@ def test_task_limits(root: Path, standin: Standin) -> None:
     cache = PackageCache(root, SMALL)
     with pytest.raises(PackageRefused, match="3 packages"):
         fill(cache, standin, A, B, C, D)
+    # Names count even if they share one file.
+    with pytest.raises(PackageRefused, match="3 packages"):
+        fill(cache, standin, *(Package(name, "1.0.0", A.digest) for name in "wxyz"))
     assert standin.dialed == []
     fill(cache, standin, A, B, C)  # Exactly 300 bytes.
     big, huge = package("big", data=b"x" * 150), package("huge", data=b"y" * 201)

@@ -8,7 +8,7 @@ the lock when a process ends, so a crash cannot keep files or space.
 import fcntl
 import os
 from collections.abc import Collection, Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha512
 from pathlib import Path
@@ -69,7 +69,7 @@ class PackageCache:
     ) -> Generator[TaskPackages]:
         """Download what is missing, then keep every file until the block ends."""
         wanted = {package.digest: package for package in packages}
-        if len(wanted) > self._limits.packages:
+        if len(packages) > self._limits.packages:
             raise PackageRefused(
                 f"a task may use at most {self._limits.packages} packages"
             )
@@ -140,22 +140,23 @@ class PackageCache:
     def _make_room(self, wanted: Collection[str]) -> None:
         """Reserve a full share for this task. Remove the oldest unused files."""
         live = self._live()
+        found: dict[str, os.stat_result] = {}
         with os.scandir(self._files) as rows:
-            found = {
-                row.name: row.stat(follow_symlinks=False)
-                for row in rows
-                if DIGEST.fullmatch(row.name)
-            }
+            for row in rows:
+                if not DIGEST.fullmatch(row.name):
+                    continue
+                info = row.stat(follow_symlinks=False)
+                if info.st_size > self._limits.file_bytes:
+                    os.unlink(row.path)  # Damaged, since no such file is stored.
+                else:
+                    found[row.name] = info
 
-        def size(digests: Collection[str]) -> int:
-            return sum(found[name].st_size for name in digests if name in found)
+        # A list can cover more than a share: other tasks store files from it too.
+        def reserved(digests: Collection[str]) -> int:
+            size = sum(found[name].st_size for name in digests if name in found)
+            return max(self._limits.task_bytes, size)
 
-        share = self._limits.task_bytes
-        if size(wanted) > share:
-            raise self._too_much()
-        # Other tasks can store more of a waiting task's list than its own share.
-        reserved = share + sum(max(share, size(digests)) for digests in live)
-        spare = self._limits.cache_bytes - reserved
+        spare = self._limits.cache_bytes - sum(map(reserved, [wanted, *live]))
         if spare < 0:
             raise PackagesUnavailable("Other tasks use all of the package cache")
         used = set(wanted).union(*live)
@@ -203,7 +204,9 @@ class PackageCache:
         if not missing:
             return
         with registry.connect(self._limits.seconds) as connection:
-            for index, package in enumerate(missing, 1):
+            waiting = {package.digest for package in missing}
+            for package in missing:
+                waiting.remove(package.digest)
                 limit = min(left, self._limits.file_bytes)
                 with os.fdopen(_open(part, os.O_CREAT | os.O_EXCL), "wb") as file:
                     try:
@@ -214,17 +217,14 @@ class PackageCache:
                         raise
                 # A crash can still damage it. Every use checks the hash again.
                 with self._locked():
-                    if self._stored(missing[index:]) > left:
+                    if self._stored(waiting) > left:
                         raise self._too_much()
                     part.replace(self._files / package.digest)
 
-    def _stored(self, packages: Collection[Package]) -> int:
+    def _stored(self, digests: set[str]) -> int:
         """Return the size of those that other tasks have stored meanwhile."""
-        total = 0
-        for package in packages:
-            with suppress(FileNotFoundError):
-                total += (self._files / package.digest).lstat().st_size
-        return total
+        present = digests.intersection(os.listdir(self._files))
+        return sum((self._files / digest).lstat().st_size for digest in present)
 
 
 def _open(path: Path, flags: int = 0) -> int:

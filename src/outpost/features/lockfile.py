@@ -52,25 +52,41 @@ def read_lockfile(repository: Path, base: str, folder: str, *, first: str) -> by
     prefix = "" if folder == "." else folder + "/"
     path = prefix + _LOCKFILE
 
-    def listed(commit: str) -> bytes:
-        names = (path, prefix + _SHRINKWRAP)
-        return git(repository, "ls-tree", "-z", "--full-tree", commit, "--", *names)
-
-    found = listed(base)
-    if found != listed(first):
+    found = _listed(repository, base, prefix)
+    if found != _listed(repository, first, prefix):
         raise PackageRefused("the lockfile changed since the first task", path)
-    rows = [row.partition(b"\t") for row in found.split(b"\0") if row]
-    if any(name.endswith(_SHRINKWRAP.encode()) for _, _, name in rows):
-        # npm 11 prefers this file. Later versions ignore it.
-        raise PackageRefused(f"remove {_SHRINKWRAP} and use {_LOCKFILE}", path)
-    if not rows:
-        raise PackageRefused(f"No {_LOCKFILE} in the install folder", path)
-    mode, _, blob = rows[0][0].decode("ascii").split(" ")
-    if mode not in ("100644", "100755"):
-        raise PackageRefused("the lockfile must be a regular file", path)
+    blob = _only_file(found, path)
     if int(git(repository, "cat-file", "-s", blob)) > MAX_LOCKFILE_BYTES:
         raise PackageRefused("the lockfile is too large", path)
     return git(repository, "cat-file", "blob", blob)
+
+
+def _listed(repository: Path, commit: str, prefix: str) -> dict[str, list[str]]:
+    """Return the mode, type and ID that a folder lists for each lockfile name."""
+    # List the whole folder. A search for one name can miss it in a tree that a
+    # hostile client wrote out of order.
+    args = ("ls-tree", "-z", "--full-tree", commit, "--", *filter(None, [prefix]))
+    found: dict[str, list[str]] = {_LOCKFILE: [], _SHRINKWRAP: []}
+    for row in git(repository, *args).split(b"\0"):
+        meta, _, name = row.partition(b"\t")
+        for wanted, rows in found.items():
+            if name == (prefix + wanted).encode():
+                rows.append(meta.decode("ascii"))
+    return found
+
+
+def _only_file(found: dict[str, list[str]], path: str) -> str:
+    if found[_SHRINKWRAP]:
+        # npm 11 prefers this file. Later versions ignore it.
+        raise PackageRefused(f"remove {_SHRINKWRAP} and use {_LOCKFILE}", path)
+    if not found[_LOCKFILE]:
+        raise PackageRefused(f"No {_LOCKFILE} in the install folder", path)
+    if len(found[_LOCKFILE]) > 1:
+        raise PackageRefused("the folder lists the lockfile twice", path)
+    mode, _, blob = found[_LOCKFILE][0].split(" ")
+    if mode not in ("100644", "100755"):
+        raise PackageRefused("the lockfile must be a regular file", path)
+    return blob
 
 
 def select_packages(data: bytes, platform: Platform = WORKER) -> tuple[Package, ...]:

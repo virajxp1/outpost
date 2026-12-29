@@ -184,6 +184,8 @@ class _Client(HTTPSConnection):
 
     def connect(self) -> None:
         raw = self._dial()
+        # Start the next try elsewhere, in case this address only half works.
+        self._addresses = self._addresses[1:] + self._addresses[:1]
         try:
             raw.settimeout(_STALL_SECONDS)
             # A second handle can end the connection without touching TLS state.

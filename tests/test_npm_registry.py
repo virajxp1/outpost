@@ -346,6 +346,27 @@ def test_next_address_is_tried(standin: Standin) -> None:
     assert file.getvalue() == b"tarball"
 
 
+# PKG-10
+def test_retry_starts_with_another_address(standin: Standin) -> None:
+    standin.serve((package(), b"tarball"))
+    broken = "104.16.0.36"
+    standin.answers = [broken, ADDRESS]
+    registry = standin.registry()
+
+    def dial(address: str, seconds: float) -> socket.socket:
+        if address == broken:
+            ours, theirs = socket.socketpair()
+            theirs.close()
+            return ours
+        return standin.dial(address, seconds)
+
+    registry.dial = dial
+    file = io.BytesIO()
+    with registry.connect(20) as connection:
+        connection.save(package(), file, LIMIT)
+    assert file.getvalue() == b"tarball"
+
+
 # PKG-6
 def test_certificate_must_match(standin: Standin, tmp_path: Path) -> None:
     standin.serve((package(), b"tarball"))

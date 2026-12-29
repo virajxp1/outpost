@@ -397,6 +397,30 @@ def test_unusable_lockfile_in_git(repo: Path) -> None:
 
 
 # PKG-1
+@pytest.mark.parametrize("folder", [".", "apps/web"])
+def test_hostile_tree_order(repo: Path, folder: str) -> None:
+    """Git stops early in a tree that is out of order when it looks for one name."""
+
+    def write(kind: bytes, data: bytes) -> str:
+        args = ("hash-object", "-w", "--literally", "-t", kind.decode(), "--stdin")
+        return git(repo, *args, data=data).decode().strip()
+
+    blob = bytes.fromhex(write(b"blob", lockfile({AT: entry()})))
+    for names in (
+        (b"package-lock.json", b"zzz", b"npm-shrinkwrap.json"),
+        (b"package-lock.json", b"package-lock.json"),
+        (b"zzz", b"package-lock.json", b"package-lock.json"),
+    ):
+        tree = write(b"tree", b"".join(b"100644 " + n + b"\0" + blob for n in names))
+        for part in reversed(folder.split("/") if folder != "." else []):
+            row = f"40000 {part}".encode() + b"\0" + bytes.fromhex(tree)
+            tree = write(b"tree", row)
+        tip = git(repo, "commit-tree", tree, "-m", "x").decode().strip()
+        with pytest.raises(PackageRefused):
+            read_lockfile(repo, tip, folder, first=tip)
+
+
+# PKG-1
 def test_shrinkwrap_beside_a_lockfile(repo: Path) -> None:
     """Old npm versions prefer it and new ones ignore it, so refuse both."""
     both = {"package-lock.json": lockfile({}), "npm-shrinkwrap.json": lockfile({})}
