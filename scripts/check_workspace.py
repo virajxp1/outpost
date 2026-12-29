@@ -72,7 +72,7 @@ mkdir -p dist lib && echo built > dist/a.js && echo new > lib/new.js
             )
         )
         worker.run(STOP_ALL)
-        # An agent can use all of the space and all of the names in /tmp.
+        # An agent can use all of the space in /tmp.
         fill = "cat /dev/zero > /tmp/full 2>/dev/null; ! echo x > /tmp/more"
         worker.run(("sh", "-c", f"({fill}) 2>/dev/null"))
         started = monotonic()

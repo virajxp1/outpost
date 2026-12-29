@@ -4,7 +4,7 @@ from enum import StrEnum
 
 NAME_RULE = (
     "only A-Z, a-z, 0-9 and _ . @ + ( ) [ ] - in each part, "
-    "without a - at the start of a part"
+    "without a - at the start of a part and without a part named .git"
 )
 
 

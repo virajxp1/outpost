@@ -119,8 +119,9 @@ def instructions(prompt: str, base: Base, checks: Sequence[str]) -> str:
         f"together at most {MAX_CHANGE_BYTES >> 20} MiB. Before you finish, delete "
         "build output and scratch files that the repository does not ignore. A path "
         f"may have {NAME_RULE}.",
-        "Installed packages in node_modules, .venv and venv are left out of the "
-        "change. Outpost refuses a change to a package folder that has files in Git.",
+        "New files that the repository ignores are left out of the change, and so are "
+        "installed packages in node_modules, .venv and venv. Outpost refuses any other "
+        "change to a package folder that has files in Git.",
         "Outpost refuses a change to dependencies, lockfiles, AGENTS.md, dotfiles and "
         "the settings of CI, hosting, editors or agents. If the task needs one, say so "
         "and stop.",

@@ -773,13 +773,14 @@ def test_name_rule_matches_the_check(tmp_path: Path) -> None:
     listed = set("_ . @ + ( ) [ ] -".split())
     assert NAME_RULE == (
         "only A-Z, a-z, 0-9 and _ . @ + ( ) [ ] - in each part, "
-        "without a - at the start of a part"
+        "without a - at the start of a part and without a part named .git"
     )
     allowed = listed | set(ascii_letters + digits)
     assert {chr(n) for n in range(0x250) if valid_path(f"a{chr(n)}b")} == allowed | {
         "/"
     }
     assert not valid_path("-a") and not valid_path("a/-b")
+    assert not valid_path("a/.git/b") and valid_path("a/.github/b")
     assert NAME_RULE in Stop.NAME
     found = checkout_real(*grown(tmp_path, {"x": b""}))
     assert f"may have {NAME_RULE}." in real.instructions("Do it.", found, ())
@@ -788,8 +789,9 @@ def test_name_rule_matches_the_check(tmp_path: Path) -> None:
 # REAL-11
 def test_prompt_explains_package_folders(tmp_path: Path) -> None:
     text = real.instructions("Do it.", checkout_real(*grown(tmp_path, {"x": b""})), ())
-    assert "Installed packages in node_modules, .venv and venv are left out" in text
-    assert "refuses a change to a package folder that has files in Git" in text
+    assert "New files that the repository ignores are left out of the change" in text
+    assert "so are installed packages in node_modules, .venv and venv" in text
+    assert "any other change to a package folder that has files in Git" in text
 
 
 def test_limits_match_the_core() -> None:
