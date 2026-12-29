@@ -195,6 +195,8 @@ def git(directory: Path, *args: str, data: bytes = b"", literal: bool = True) ->
     except subprocess.CalledProcessError as error:
         # Only a negative predicate proves a publication conflict. A fatal
         # exit (for example ENOSPC during init) says nothing about ancestry.
+        if error.returncode == 1 and args[0] == "merge-tree":
+            return error.stdout  # A tree that holds conflict markers.
         if error.returncode == 1 and args[0] in _PREDICATES:
             raise BundleError(f"Git {args[0]} failed") from None
         raise GitUnavailable(f"Git {args[0]} unavailable") from None

@@ -9,7 +9,7 @@ import os
 import subprocess
 import time
 from base64 import b64encode, urlsafe_b64encode
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from http.client import HTTPException, HTTPSConnection
@@ -23,13 +23,16 @@ from pydantic import SecretStr
 
 from outpost.adapters.git import GitUnavailable, git, index_pack, require_commit
 from outpost.adapters.github import (
-    AccessMissing,
+    Base,
     GitHubApp,
     InstallationStop,
+    Live,
     Pull,
-    RepositoryDenied,
+    RepositoryPaused,
+    Rules,
     Snapshot,
     Target,
+    TaskDenied,
 )
 from outpost.adapters.openssl import OpenSslError, run_openssl
 from outpost.kernel.validation import TASK_REF
@@ -37,7 +40,9 @@ from outpost.private import private_regular
 
 API_VERSION = "2026-03-10"
 MANY_PAGES = "GitHub returned more than one page"
-# Only `outpost repo check` asks for these three so far.
+OVERSIZED = "Oversized GitHub reply"
+_MORE = "GATE-2: installation covers another repository"
+# Only `outpost repo check` needs these three so far.
 _READS = {"checks": "read", "statuses": "read", "deployments": "read"}
 GRANTS = {"contents": "write", "pull_requests": "write", "metadata": "read"} | _READS
 # What each token may do. None ever holds all of GRANTS.
@@ -48,7 +53,6 @@ _PUSH = _METADATA | {"contents": "write"}
 _DRAFT = _READ | {"pull_requests": "write"}
 _REMOVE = _PUSH | {"pull_requests": "write"}
 _END_SECONDS = 60
-_LIMITS = "GATE-2: expected one reviewed branch and exact write grants"
 _SUCCESS = {"GET": 200, "POST": 201, "PUT": 201, "PATCH": 200, "DELETE": 204}
 _REPLY_BYTES = 2 << 20
 # GitHub can take a few seconds to list a change.
@@ -61,6 +65,10 @@ _NOT_REVOKED = "GitHub token not revoked. Uninstall the App or wait one hour"
 
 class Rejected(OSError):
     """GitHub answered 422 to a write, so this request changed nothing."""
+
+
+class OutOfReach(Rejected):
+    """GitHub issues no such token, so the App lacks the repository or the access."""
 
 
 def refuse_outpost(repository: str) -> None:
@@ -77,7 +85,7 @@ def _jwt(app_id: int, key: Path) -> SecretStr:
     try:
         private_regular(key)
     except FileNotFoundError:
-        raise InstallationStop("Missing App private key") from None
+        raise RepositoryPaused("app.pem is missing") from None
     except PermissionError:
         raise InstallationStop(
             "Only you may have access to the App's private key"
@@ -94,7 +102,7 @@ def _jwt(app_id: int, key: Path) -> SecretStr:
             error="Cannot sign with the App's private key",
         )
     except OpenSslError:
-        raise InstallationStop("Cannot sign with the App's private key") from None
+        raise RepositoryPaused("Cannot sign with the App's private key") from None
     return SecretStr((data + b"." + _encode(signature)).decode())
 
 
@@ -110,12 +118,22 @@ def _as_app(
     A signature lasts minutes and can expire if the computer sleeps before the
     request leaves. GitHub then did nothing, so sign again once.
     """
+    signed = _jwt(app_id, key)
     try:
-        return request(_jwt(app_id, key), path, method, body)
+        return request(signed, path, method, body)
     except InstallationStop as error:
         if not _refused(error):
-            raise
-    return request(_jwt(app_id, key), path, method, body)
+            raise _no_answer(error) from None
+    signed = _jwt(app_id, key)
+    try:
+        return request(signed, path, method, body)
+    except InstallationStop as error:
+        raise _no_answer(error) from None
+
+
+def _no_answer(error: InstallationStop) -> RepositoryPaused:
+    """A reply that shows nothing is unsafe, but it is no sign of excess access."""
+    return RepositoryPaused(error.reason)
 
 
 def request(
@@ -172,7 +190,7 @@ def request(
             return None
         data = response.read(_REPLY_BYTES + 1)
         if len(data) > _REPLY_BYTES:
-            raise InstallationStop("Oversized GitHub reply")
+            raise InstallationStop(OVERSIZED)
         try:
             return json.loads(data)
         except ValueError:  # A dropped connection can shorten the body.
@@ -196,8 +214,8 @@ def _use(
 ) -> Any:
     """Send one request of an operation with its short token.
 
-    A dead token says nothing about the safeguards, so another operation may
-    try again with a new one. Never repeat a write here.
+    A dead token says nothing about the rules, so another operation may try again
+    with a new one. Any other refusal pauses the repository. Never repeat a write.
     """
     for delay in _SETTLE if method == "GET" else (0,):
         time.sleep(delay)
@@ -205,7 +223,7 @@ def _use(
             return request(token, path, method, body)
         except InstallationStop as error:
             if not _refused(error):
-                raise
+                raise _no_answer(error) from None
     raise OSError("GitHub does not accept this operation's token")
 
 
@@ -274,61 +292,92 @@ def installed_scope(
         "repositories": [repository],
         "permissions": GRANTS,
     }
-    if info["suspended_at"] is None and lacks_reads(grants):
+    if lacks_reads(grants):
         if scope | {"permissions": GRANTS} == expected:
-            raise AccessMissing(
+            raise RepositoryPaused(
                 "The App lacks agreed read access. In the App's settings set Checks, "
                 "Commit statuses and Deployments to read-only and change nothing "
                 "else. Then accept the change at "
                 "https://github.com/settings/installations"
             )
-    if info["suspended_at"] is not None or scope != expected:
+    if scope != expected:
+        if _within(scope, expected):
+            raise RepositoryPaused("The App has less access than agreed")
         raise InstallationStop("GATE-2: unexpected installation scope")
+    if info["suspended_at"] is not None:
+        raise RepositoryPaused(
+            "The App's installation is suspended. Unsuspend it at "
+            "https://github.com/settings/installations"
+        )
     return scope
 
 
-def check_repositories(token: SecretStr, repository: str) -> int:
+def _within(scope: dict[str, Any], expected: dict[str, Any]) -> bool:
+    """True if only permissions differ and none is wider than agreed."""
+    if scope | {"permissions": GRANTS} != expected:
+        return False
+    levels = {"read": 1, "write": 2}
+    return all(
+        level in levels and levels[level] <= levels.get(GRANTS.get(name, ""), 0)
+        for name, level in scope["permissions"].items()
+    )
+
+
+def check_repositories(
+    token: SecretStr, repository: str, repository_id: int | None = None
+) -> int:
     """GATE-2: require this repository and no other. Return its ID.
 
     Pass a token for the whole installation. A narrower one hides the others.
+    With the agreed ID, a new name for the same repository only pauses it.
     """
-    found = _use(token, "/installation/repositories?per_page=100")
+    try:
+        found = _use(token, "/installation/repositories?per_page=100")
+    except RepositoryPaused as error:
+        if error.reason in (MANY_PAGES, OVERSIZED):
+            raise InstallationStop(_MORE) from None
+        raise
     if not isinstance(found, dict):
         raise InstallationStop("GATE-2: malformed repository reply")
     data = cast(dict[str, Any], found)
-    rows = data.get("repositories")
-    if not isinstance(rows, list):
-        raise InstallationStop("GATE-2: malformed repository reply")
-    raw_rows = cast(list[Any], rows)
-    if not all(isinstance(item, dict) for item in raw_rows):
-        raise InstallationStop("GATE-2: malformed repository reply")
     try:
         rows = [
             (item["full_name"], item["id"])
-            for item in cast(list[dict[str, Any]], raw_rows)
+            for item in cast(list[dict[str, Any]], data["repositories"])
         ]
+        total = data["total_count"]
     except (KeyError, TypeError):
         raise InstallationStop("GATE-2: malformed repository reply") from None
-    if data.get("total_count") != 1 or [name for name, _ in rows] != [repository]:
-        raise InstallationStop("GATE-2: installation covers another repository")
-    number = rows[0][1]
+    if (total, rows) == (0, []):
+        raise RepositoryPaused("The App is not installed on this repository")
+    if total != 1 or len(rows) != 1:
+        raise InstallationStop(_MORE)
+    name, number = rows[0]
     if type(number) is not int:
         raise InstallationStop("GATE-2: malformed repository reply")
+    if name != repository:
+        if number == repository_id:
+            raise RepositoryPaused("The repository was renamed on GitHub")
+        raise InstallationStop(_MORE)
     return number
 
 
 @contextmanager
 def _listing(
-    installation_id: int, app_id: int, key: Path, repository: str
+    installation_id: int,
+    app_id: int,
+    key: Path,
+    repository: str,
+    repository_id: int | None = None,
 ) -> Generator[tuple[SecretStr, int]]:
     """Check the scope. Yield a token that can only list it and the repository's ID."""
     missing = None
     try:
         installed_scope(installation_id, app_id, key, repository)
-    except AccessMissing as error:
-        missing = error  # A second repository still outranks a missing read.
+    except RepositoryPaused as error:
+        missing = error  # A second repository still outranks missing access.
     with _scoped(installation_id, app_id, key, _METADATA, None) as token:
-        number = check_repositories(token, repository)
+        number = check_repositories(token, repository, repository_id)
         if missing is not None:
             raise missing
         yield token, number
@@ -395,8 +444,8 @@ def _scoped(
         body["repository_ids"] = [repository_id]
     try:
         issued = _as_app(app_id, key, path, "POST", body)
-    except Rejected:
-        raise  # GitHub issued no token, so none was lost.
+    except Rejected as error:  # GitHub issued no token, so none was lost.
+        raise OutOfReach(str(error)) from None
     except (OSError, KeyboardInterrupt):
         logging.getLogger(__name__).error(
             "GitHub token reply was lost. Uninstall the App or wait one hour"
@@ -574,7 +623,6 @@ class _Reader:
 
     listing: SecretStr = field(repr=False)
     token: SecretStr = field(repr=False)
-    repository_id: int
 
 
 @dataclass
@@ -582,25 +630,37 @@ class _Transport:
     number: int
     app_id: int
     key: Path = field(repr=False)
-    evidence: dict[str, Any] = field(repr=False)
+    repository_id: int
+    rules: Rules = field(repr=False)
     previous: Snapshot | None = None
     previous_key: tuple[str, str] | None = None
     ended: bool = False
     busy: Lock = field(default_factory=Lock, repr=False)
 
     @contextmanager
-    def reading(
-        self, repository: str, permissions: dict[str, str]
-    ) -> Generator[_Reader]:
-        app = (self.number, self.app_id, self.key)
+    def _operation(self) -> Generator[tuple[int, int, Path]]:
         with self.busy:
             if self.ended:
                 raise OSError("GitHub access has ended")
-            with (
-                _listing(*app, repository) as (listing, number),
-                _scoped(*app, permissions, number) as token,
-            ):
-                yield _Reader(listing, token, number)
+            try:
+                yield self.number, self.app_id, self.key
+            except OutOfReach:
+                raise RepositoryPaused(
+                    "The App cannot reach this repository with the agreed access"
+                ) from None
+
+    @contextmanager
+    def reading(
+        self, repository: str, permissions: dict[str, str]
+    ) -> Generator[_Reader]:
+        with (
+            self._operation() as app,
+            _listing(*app, repository, self.repository_id) as (listing, number),
+        ):
+            if number != self.repository_id:
+                raise RepositoryPaused("Another repository now has this name")
+            with _scoped(*app, permissions, number) as token:
+                yield _Reader(listing, token)
 
     def end(self) -> None:
         """Let a running operation revoke its tokens. Start no other."""
@@ -610,77 +670,50 @@ class _Transport:
         else:
             logging.getLogger(__name__).error(_NOT_REVOKED)
 
-    def inspect(self, repository: str) -> dict[str, Any]:
-        with self.reading(repository, _READ) as reader:
-            return self._inspect(reader, repository)
-
-    def _inspect(self, reader: _Reader, repository: str) -> dict[str, Any]:
-        token = reader.token
-        installed = installed_scope(self.number, self.app_id, self.key, repository)
-        check_repositories(reader.listing, repository)
-        root = f"/repos/{repository}"
-        repo = _use(token, root)
-        reviewed = self.evidence["handoff"]
-        branch = reviewed["default_branch"]
-        tags = _use(token, root + "/tags?per_page=100")
-        if (
-            not isinstance(repo, dict)
-            or not isinstance(tags, list)
-            or tags != []
-            or cast(dict[str, Any], repo).get("full_name") != repository
-            or cast(dict[str, Any], repo).get("default_branch") != branch
+    def public(self, repository: str) -> None:
+        """Three requests: create a token, read the repository, revoke the token."""
+        with (
+            self._operation() as app,
+            _scoped(*app, _METADATA, self.repository_id) as token,
         ):
-            raise InstallationStop("GATE-3: repository drift")
-        branches = _use(token, root + "/branches?per_page=100")
-        if not isinstance(branches, list):
-            raise InstallationStop("GATE-3: malformed repository reply")
-        raw_branches = cast(list[Any], branches)
-        if not all(isinstance(item, dict) for item in raw_branches):
-            raise InstallationStop("GATE-3: malformed repository reply")
-        branch_rows = cast(list[dict[str, Any]], raw_branches)
-        refs: dict[str, dict[str, object]] = {}
-        protected = False
-        for item in branch_rows:
-            name, commit = item.get("name"), item.get("commit")
-            if (
-                not isinstance(name, str)
-                or not isinstance(commit, dict)
-                or not isinstance(cast(dict[str, Any], commit).get("sha"), str)
-            ):
-                raise InstallationStop("GATE-3: malformed repository reply")
-            refs["refs/heads/" + name] = {
-                "sha": cast(dict[str, Any], commit)["sha"],
-                "workflows": [],
-            }
-            if name == branch and item.get("protected") is True:
-                protected = True
-        if len(refs) != len(branch_rows) or not protected:
-            raise InstallationStop("GATE-3: missing protection")
-        return dict(
-            self.evidence,
-            handoff=dict(reviewed, refs=refs),
-            installed=installed,
-            installation_id=self.number,
-            credential_type="installation",
-        )
+            self.rules.public(_reads(token))
 
-    def fetch(self, repository: str, branch: str) -> bytes:
-        ref = f"refs/heads/{branch}"
+    def inspect(self, repository: str, ref: str | None) -> Live:
+        with self.reading(repository, _READ) as reader:
+            return self._review(reader, repository, ref)
+
+    def _review(self, reader: _Reader, repository: str, ref: str | None) -> Live:
+        """Read the App's access again too, since it can change at any time."""
+        installed_scope(self.number, self.app_id, self.key, repository)
+        check_repositories(reader.listing, repository, self.repository_id)
+        return self.rules.review(_reads(reader.token), ref)
+
+    def fetch(self, repository: str, base: Base) -> bytes:
         try:
             with _workspace() as path:
                 with self.reading(repository, _READ) as reader:
-                    _use(reader.token, f"/repos/{repository}")  # Wait until it works.
-                    _download(path, reader.token, repository, ref)
-                return git(path, "bundle", "create", "--version=2", "-", ref)
+                    live = self._review(reader, repository, None)
+                    wanted = {live.tip}
+                    if base.ref != "refs/heads/" + live.default:
+                        wanted.add(base.commit)
+                    _download(path, reader.token, repository, *sorted(wanted))
+                self.rules.history(path, base.origin, live.tip)
+                git(path, "update-ref", base.ref, base.commit)
+                return git(path, "bundle", "create", "--version=2", "-", base.ref)
         except GitUnavailable:
             raise OSError("Git transfer unavailable") from None
 
     def snapshot(self, repository: str, ref: str) -> Snapshot:
         with self.reading(repository, _LIST) as reader:
-            return self._snapshot(reader, repository, ref)
+            live = self._review(reader, repository, ref)
+            pulls = self._pulls(reader.token, repository, ref)
+            if live != self._review(reader, repository, ref):
+                raise OSError("Inconsistent inventory")
+        self.previous = Snapshot(live, pulls)
+        self.previous_key = (repository, ref)
+        return self.previous
 
-    def _snapshot(self, reader: _Reader, repository: str, ref: str) -> Snapshot:
-        evidence = self._inspect(reader, repository)
+    def _pulls(self, token: SecretStr, repository: str, ref: str) -> tuple[Pull, ...]:
         params = urlencode(
             dict(
                 state="all",
@@ -688,11 +721,14 @@ class _Transport:
                 per_page=100,
             )
         )
-        pulls = _use(reader.token, f"/repos/{repository}/pulls?{params}")
+        pulls = _use(token, f"/repos/{repository}/pulls?{params}")
         if type(pulls) is not list:
-            raise InstallationStop("GATE-3: missing pulls")
+            raise RepositoryPaused("GitHub sent no list of pull requests")
+        rows = cast(list[dict[str, Any]], pulls)
         try:
-            result = tuple(
+            if any(p["auto_merge"] is not None for p in rows if p["state"] == "open"):
+                raise TaskDenied("Someone turned on auto-merge for the draft")
+            return tuple(
                 Pull(
                     p["head"]["repo"]["full_name"],
                     "refs/heads/" + p["head"]["ref"],
@@ -703,29 +739,13 @@ class _Transport:
                     p["draft"],
                     p["state"] == "open",
                 )
-                for p in cast(list[dict[str, Any]], pulls)
+                for p in rows
             )
         except (KeyError, TypeError):
-            raise InstallationStop("GATE-3: malformed pull reply") from None
-        if evidence != self._inspect(reader, repository):
-            raise OSError("Inconsistent inventory")
-        self.previous = Snapshot(evidence, result)
-        self.previous_key = (repository, ref)
-        return self.previous
+            raise RepositoryPaused("GitHub sent a malformed pull request") from None
 
     def apply(self, target: Target, bundle: bytes | None) -> None:
-        app = (self.number, self.app_id, self.key)
         writes = _DRAFT if bundle is None else _PUSH
-        # Create the write token first. The last check must sit next to the write.
-        with (
-            self.reading(target.repository, _LIST) as reader,
-            _scoped(*app, writes, reader.repository_id) as token,
-        ):
-            self._apply(reader, token, target, bundle)
-
-    def _apply(
-        self, reader: _Reader, token: SecretStr, target: Target, bundle: bytes | None
-    ) -> None:
         previous = self.previous
         if (
             not TASK_REF.fullmatch(target.ref)
@@ -734,48 +754,75 @@ class _Transport:
             or self.previous_key != (target.repository, target.ref)
             or previous.pulls != ((target.draft,) if target.draft else ())
             or (target.draft is not None and bundle is None)
-            or previous != self._snapshot(reader, target.repository, target.ref)
+            or (previous.live.default, previous.live.head)
+            != (target.default, target.head)
         ):
             raise OSError("Publication changed")
-        current = cast(dict[str, Any], previous.evidence)["handoff"]
-        if current["refs"].get(target.ref, {}).get("sha") != target.head:
-            raise OSError("Head changed")
-        reviewed = self.evidence["handoff"]
-        if (
-            target.base != reviewed["tip"]
-            or target.default != reviewed["default_branch"]
-        ):
-            raise InstallationStop("GATE-3: conflicting target")
-        if bundle is None:
-            if target.head != target.tip:
-                raise InstallationStop("GATE-3: unverified draft head")
-            _open_draft(token, target)
-            return
+        if bundle is None and target.head != target.tip:
+            raise TaskDenied("The branch does not hold the tested commit")
         try:
             with _workspace() as path:
-                header = f"# v2 git bundle\n{target.tip} {target.ref}\n\n".encode()
-                if not bundle.startswith(header + b"PACK"):
-                    raise InstallationStop("GATE-3: unexpected publication artifact")
-                index_pack(path, bundle, len(header))
-                require_commit(path, target.tip)
-                require_commit(path, target.head or target.base)
-                git(
-                    path,
-                    "merge-base",
-                    "--is-ancestor",
-                    target.head or target.base,
-                    target.tip,
-                )
-                _network(
-                    path,
-                    token,
-                    "push",
-                    f"--force-with-lease={target.ref}:{target.head or ''}",
-                    f"https://github.com/{target.repository}.git",
-                    f"{target.tip}:{target.ref}",
-                )
+                self._apply(path, writes, target, bundle, previous)
         except GitUnavailable:
             raise OSError("Git transfer unavailable") from None
+
+    def _same_pulls(self, reader: _Reader, target: Target, previous: Snapshot) -> None:
+        if previous.pulls != self._pulls(reader.token, target.repository, target.ref):
+            raise OSError("Publication changed")
+
+    def _apply(
+        self,
+        path: Path,
+        writes: dict[str, str],
+        target: Target,
+        bundle: bytes | None,
+        previous: Snapshot,
+    ) -> None:
+        app = (self.number, self.app_id, self.key)
+        if bundle is not None:
+            _unpack(path, target, bundle)
+        with self.reading(target.repository, _LIST) as reader:
+            # This also waits until GitHub knows the token, which Git does not.
+            self._same_pulls(reader, target, previous)
+            wanted = {previous.live.tip}
+            if bundle is None:
+                wanted.add(target.tip)
+            # The slow checks come first. They judge exact commits, and the last
+            # review below refuses to go on if a branch has left them.
+            _download(path, reader.token, target.repository, *sorted(wanted))
+            self.rules.change(path, target, previous.live.tip)
+            self._same_pulls(reader, target, previous)
+            # Create the write token before the last review, which must sit next
+            # to the write.
+            with _scoped(*app, writes, self.repository_id) as token:
+                if previous.live != self._review(reader, target.repository, target.ref):
+                    raise OSError("Publication changed")
+                if bundle is None:
+                    _open_draft(token, target)
+                else:
+                    _network(
+                        path,
+                        token,
+                        "push",
+                        f"--force-with-lease={target.ref}:{target.head or ''}",
+                        f"https://github.com/{target.repository}.git",
+                        f"{target.tip}:{target.ref}",
+                    )
+
+
+def _unpack(path: Path, target: Target, bundle: bytes) -> None:
+    header = f"# v2 git bundle\n{target.tip} {target.ref}\n\n".encode()
+    if not bundle.startswith(header + b"PACK"):
+        raise TaskDenied("Unexpected publication artifact")
+    index_pack(path, bundle, len(header))
+    start = target.head or target.base
+    require_commit(path, target.tip)
+    require_commit(path, start)
+    git(path, "merge-base", "--is-ancestor", start, target.tip)
+
+
+def _reads(token: SecretStr) -> Callable[[str], object]:
+    return lambda path: cast(object, _use(token, "/" + path))
 
 
 def _draft_ok(pull: dict[str, Any], target: Target) -> bool:
@@ -821,7 +868,7 @@ def _open_draft(token: SecretStr, target: Target) -> None:
         if type(number) is int:
             with suppress(OSError, InstallationStop):
                 _close(token, f"/repos/{target.repository}", number)
-    raise OSError("GATE-3: unconfirmed draft")
+    raise OSError("GitHub did not confirm the draft")
 
 
 @contextmanager
@@ -832,16 +879,19 @@ def _workspace() -> Generator[Path]:
         yield path
 
 
-def _download(path: Path, token: SecretStr, repository: str, ref: str) -> None:
-    """Try twice. Git may learn of a new token later, and a worker asks only once."""
+def _download(path: Path, token: SecretStr, repository: str, *commits: str) -> None:
+    """Fetch exact commits, so a branch that moves meanwhile does not matter.
+
+    Try twice. Git may learn of a new token later, and a worker asks only once.
+    """
     source = f"https://github.com/{repository}.git"
-    options = ("--no-tags", "--no-recurse-submodules")
+    options = ("--no-tags", "--no-recurse-submodules", "--no-write-fetch-head")
     try:
-        _network(path, token, "fetch", *options, source, f"{ref}:{ref}")
+        _network(path, token, "fetch", *options, source, *commits)
         return
     except OSError:
         time.sleep(2)
-    _network(path, token, "fetch", *options, source, f"{ref}:{ref}")
+    _network(path, token, "fetch", *options, source, *commits)
 
 
 def _network(path: Path, token: SecretStr, *args: str) -> None:
@@ -882,38 +932,15 @@ def _network(path: Path, token: SecretStr, *args: str) -> None:
 
 @contextmanager
 def installation(
-    installation_id: int, app_id: int, key: Path, evidence: dict[str, Any]
+    installation_id: int,
+    app_id: int,
+    key: Path,
+    repository: str,
+    repository_id: int,
+    rules: Rules,
 ) -> Generator[GitHubApp]:
-    """The caller verifies the owner's evidence first. This adds the live limits."""
-    raw = evidence.get("handoff")
-    if (
-        not isinstance(raw, dict)
-        or raw != evidence.get("recorded")
-        or raw != evidence.get("before_install")
-    ):
-        raise InstallationStop(_LIMITS)
-    review = cast(dict[str, Any], raw)
-    try:
-        ref = f"refs/heads/{review['default_branch']}"
-        repository = review["repository"]
-        if not isinstance(repository, str) or "/" not in repository:
-            raise InstallationStop(_LIMITS)
-        if (
-            review["refs"] != {ref: {"sha": review["tip"], "workflows": []}}
-            or review["requested"]["permissions"] != GRANTS
-        ):
-            raise InstallationStop(_LIMITS)
-        from outpost.features.repositories import RepositoryPolicy
-
-        policy = RepositoryPolicy(repository.split("/")[0], repository)
-        policy.preflight(evidence["recorded"], evidence["before_install"])
-    except InstallationStop:
-        raise
-    except RepositoryDenied as error:
-        raise InstallationStop(str(error)) from None
-    except (KeyError, TypeError):
-        raise InstallationStop(_LIMITS) from None
-    transport = _Transport(installation_id, app_id, key, evidence)
+    """Serve one repository. The rules decide what may happen to it."""
+    transport = _Transport(installation_id, app_id, key, repository_id, rules)
     with transport.reading(repository, _READ):
         pass  # Refuse a wrong App before the core starts.
     try:

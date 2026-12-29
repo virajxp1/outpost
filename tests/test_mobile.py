@@ -296,11 +296,13 @@ def test_private_access_needs_identity(tmp_path: Path) -> None:
     assert known.get("/panel/api/tasks").status_code == 200
 
 
-# PANEL-5
+# PANEL-5 PANEL-13
 def test_adapter_routes(core: Core) -> None:
     client = signed(core)
     assert client.get("/panel/api/repositories").json() == {"repositories": [REPO]}
     assert client.get("/panel/api/spend/today").json()["limit_cents"] == 100
+    standing = client.get("/panel/api/repositories/status").json()
+    assert standing["paused"] is None and standing["stopped"] is False
     reply = client.post("/panel/api/tasks", json=TASK, headers=write(1))
     assert reply.status_code == 201 and reply.json() == {"number": 1}
     base = "/panel/api/tasks/1"

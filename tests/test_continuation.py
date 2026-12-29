@@ -5,18 +5,20 @@ from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 from support import Clock, accept, example_bundle
 from test_bundles import bundle, commit, git
 from test_core_api import TASK, wired
-from test_publication import REF, REPO, Backend, Remote
+from test_publication import FAILED_RULE, REF, REPO, Backend, Remote
 from test_repositories import POLICY
 from test_runner import Fake, save_checkpoint
 
-from outpost.adapters.github import Target
+from outpost.adapters.github import Base, Target
 from outpost.app import Core
+from outpost.features.installation import stop_marker
 from outpost.features.runner import Runner
 from outpost.features.tasks import SessionDenied, TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
@@ -36,9 +38,9 @@ def request(n: int) -> TaskRequest:
 class Review(Remote):
     lag = False
 
-    def fetch(self, repository: str, branch: str) -> bytes:
+    def fetch(self, repository: str, base: Base) -> bytes:
         self.authenticate(repository, "fetch")
-        assert branch == "outpost/1"
+        assert (base.ref, base.origin) == (REF, self.base)
         return example_bundle()[2].replace(b"refs/heads/result", REF.encode(), 1)
 
     def apply(self, target: Target, bundle: bytes | None) -> None:
@@ -122,7 +124,7 @@ def test_chain(tmp_path: Path, clock: Clock) -> None:
         3,
     ]
     assert remote.writes == ["push", "draft", "push", "push"]
-    assert remote.snapshots()[-1]["tip"] == remote.base
+    assert remote.live(None).tip == remote.base
     check_refusals(engine, remote)
 
 
@@ -205,17 +207,24 @@ def deliver(engine: TaskEngine, remote: Review, path: Path, n: int) -> str | Non
     publisher = Backend(engine, remote, path).publisher
     if n > 1:
         # Other tasks can still be admitted before the push.
-        POLICY.check(remote.app(), POLICY.owner, REPO, engine.published(REPO))
+        POLICY.check(remote.app(), POLICY.owner, REPO)
         tip = remote.pulls[0].tip
-        del remote.refs()[REF]
-        assert publisher.publish(work) is None
-        remote.move("e" * 40)
-        assert publisher.publish(work) is None
-        remote.move(tip)
-        pull = remote.pulls[0]
-        remote.pulls[0] = replace(pull, number=99)
-        assert publisher.publish(work) is None
-        remote.pulls[0] = pull
+
+        # Look at each refusal without ending the task.
+        def refused(*_: object) -> None:
+            engine.retries.clear(n)
+
+        with patch.object(engine, "refuse_publication", side_effect=refused) as refuse:
+            del remote.refs()[REF]
+            assert publisher.publish(work) is None
+            remote.move("e" * 40)
+            assert publisher.publish(work) is None
+            remote.move(tip)
+            pull = remote.pulls[0]
+            remote.pulls[0] = replace(pull, number=99)
+            assert publisher.publish(work) is None
+            remote.pulls[0] = pull
+        assert refuse.call_count == 3
     url = publisher.publish(work)
     assert publisher.publish(work) == url
     return url
@@ -471,9 +480,10 @@ def test_refusal_reasons(tmp_path: Path) -> None:
     remote.pulls[0] = draft
     reply = owner.post(CONTINUE, json=dict(FOLLOW, context="  "))
     assert reply.status_code == 422
-    remote.move("e" * 40, "refs/heads/other")
-    assert "handoff drift" in reason()
-    assert reason() == "Installation stopped"
+    remote.paused = FAILED_RULE
+    assert FAILED_RULE in reason()
+    remote.paused = ""
+    assert owner.post(CONTINUE, json=FOLLOW).status_code == 201
     assert remote.writes == ["push", "draft"]
 
 
@@ -523,8 +533,8 @@ def test_move_during_transfer_is_no_stop(
     job, secret = backend.launches[-1]
     fetch = remote.fetch
 
-    def moved(repository: str, branch: str) -> bytes:
-        data = fetch(repository, branch)
+    def moved(repository: str, base: Base) -> bytes:
+        data = fetch(repository, base)
         return data.replace(job.base.encode(), b"e" * 40, 1)
 
     monkeypatch.setattr(remote, "fetch", moved)
@@ -532,8 +542,12 @@ def test_move_during_transfer_is_no_stop(
     headers = {"Authorization": "Bearer " + secret.get_secret_value()}
     worker = TestClient(core.worker)
     assert worker.get(url, headers=headers).status_code == 403
+    # Only this task ends. Its branch can be continued again at once.
+    view = core.runner.engine.view(2)
+    assert view.state == State.FAILED and "another base" in (view.reason or "")
+    assert not stop_marker(tmp_path / "db").exists()
     monkeypatch.setattr(remote, "fetch", fetch)
-    assert worker.get(url, headers=headers).status_code == 200
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
 
 
 # PUB-8

@@ -378,14 +378,34 @@ def serve(
     def ready(url: str) -> None:
         typer.echo(f"--core {url} --token-file {root / core.OWNER_TOKEN}")
 
-    def warn(limits: str) -> None:
-        typer.echo(limits, err=True)
+    def warn(text: str) -> None:
+        typer.echo(text, err=True)
 
     try:
-        core.run(root, stop, ready, accept_limits=warn if accept_key_limits else None)
+        limits = warn if accept_key_limits else None
+        core.run(root, stop, ready, accept_limits=limits, notify=warn)
     except Exception as error:
         typer.echo(f"Core stopped. {core.explain(error)}", err=True)
         raise typer.Exit(1) from None
+
+
+@repo.command("status")
+def repo_status(core: RequiredCore, token_file: RequiredToken) -> None:
+    """Show whether a running core may use its repository, and until when."""
+    with _service():
+        found = _remote(core, token_file).standing()
+    if found.stopped:
+        typer.echo(f"STOPPED {found.repository}. See the setup steps.")
+    elif found.paused:
+        typer.echo(f"PAUSED {found.repository}. {found.paused}")
+    else:
+        until = found.checked_until
+        typer.echo(
+            f"READY {found.repository}"
+            + (f". The repository check counts until {until}." if until else "")
+        )
+    if found.stopped or found.paused:
+        raise typer.Exit(1)
 
 
 @repo.command("check")
@@ -395,9 +415,13 @@ def repo_check(
         Path, typer.Option(help="Private folder with live.json and app.pem.")
     ],
 ) -> None:
-    """Say whether a repository is ready. Reads your settings and changes nothing."""
+    """Say whether a repository is ready. Changes nothing on GitHub.
+
+    Saves the result in the folder if its core works on this repository.
+    """
     try:
         from outpost import live as core
+        from outpost.features.owner_check import when
         from outpost.features.repo_check import report
         from outpost.kernel.redaction import redact
     except ModuleNotFoundError as error:
@@ -408,12 +432,14 @@ def repo_check(
     if slug_text(repository) is None:
         raise typer.BadParameter("Name the repository as OWNER/REPO")
     try:
-        result = core.check(settings.resolve(), repository)
+        result, until = core.check(settings.resolve(), repository)
     except Exception as error:
         typer.echo(f"Not checked. {core.explain(error)}", err=True)
         raise typer.Exit(1) from None
     for line in report(result):
         typer.echo(redact(line))
+    if until is not None:
+        typer.echo(f"\nThe core accepts this check until {when(until)}.")
     if not result.ready:
         raise typer.Exit(1)
 

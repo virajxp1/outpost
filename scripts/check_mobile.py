@@ -37,6 +37,7 @@ from test_repositories import POLICY, REPO
 from test_runner import Fake
 
 from outpost.app import Core
+from outpost.features.owner_check import Status
 from outpost.kernel.tasks import State
 
 STARTING = Lock()
@@ -90,6 +91,7 @@ class Site:
         self.cert, self.key, _ = identity(root)
         self.remote = Review()
         self.backend = Fake()
+        self.status = Status(None, None)
         self.clock = Clock(time())
         self.port = port
         self.start()
@@ -98,7 +100,15 @@ class Site:
         app = self.remote.app()
         # core_clock patches a module, and the two groups start in parallel.
         with STARTING, core_clock(self.clock):
-            self.core = Core(self.path, SecretStr(KEY), POLICY, app, self.backend, {})
+            self.core = Core(
+                self.path,
+                SecretStr(KEY),
+                POLICY,
+                app,
+                self.backend,
+                {},
+                owner_check=lambda: self.status,
+            )
         self.engine = self.core.runner.engine
         self.engine.set_daily_budget(1500)
         self.socket = socket()
@@ -1021,8 +1031,26 @@ def paging(browser, site):
     step("older tasks load, Back keeps the place, unknown numbers show the list")
 
 
+def standing(browser, site):
+    """Say above the tasks whether the core may use the repository."""
+    with visit(browser, site, PHONE) as page:
+        line = page.locator("#standing")
+        expect(line).to_be_hidden()
+        site.status = Status(1_800_000_000.0, None)
+        expect(line).to_have_text(
+            "Repository check counts until 2027-01-15 08:00 UTC", timeout=15_000
+        )
+        site.status = Status(None, ATTACK)
+        expect(line).to_contain_text("Paused: ", timeout=15_000)
+        assert line.locator("*").count() == 0  # Only text, never markup.
+        site.status = Status(None, None)
+        expect(line).to_be_hidden(timeout=15_000)
+    step("the repository's check, pause and return show above the tasks")
+
+
 LIVE = (
     sign_in,
+    standing,
     lifecycle,
     lost_replies,
     interrupted,

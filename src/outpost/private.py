@@ -1,6 +1,7 @@
 """Stdlib-only owner-only filesystem checks shared by CLI and core features."""
 
 import os
+import secrets
 import stat
 from contextlib import suppress
 from pathlib import Path
@@ -126,3 +127,17 @@ def private_read(path: Path, limit: int) -> bytes:
     if len(data) > limit:
         raise OversizedFile("Private file exceeds its size limit")
     return data
+
+
+def replace_private_file(path: Path, data: bytes) -> None:
+    """Replace a mode-0600 file in one step. A crash leaves the old or new one."""
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
+    if not create_private_file(temporary, data):
+        raise OSError("Temporary path already exists")
+    try:
+        os.replace(temporary, path)
+    except BaseException:
+        with suppress(OSError):
+            temporary.unlink()
+        raise
+    sync_directory(path.parent)

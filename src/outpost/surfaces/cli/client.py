@@ -13,6 +13,7 @@ from outpost.kernel.tasks import (
     FINAL,
     MAX_ROWID,
     Extension,
+    Repository,
     State,
     TaskRequest,
     TaskView,
@@ -48,6 +49,16 @@ class Conflict(ServiceError):
 class _Submitted(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
     number: int = Field(ge=1, le=MAX_ROWID)
+
+
+class Standing(BaseModel):
+    """Whether the core may use its repository now."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+    repository: Repository
+    stopped: bool
+    paused: str | None = Field(pattern=r"^[ -~]{1,200}$")
+    checked_until: str | None = Field(pattern=r"^[0-9: UTC-]{1,30}$")
 
 
 def read_token(path: Path) -> SecretStr:
@@ -174,6 +185,10 @@ class Client:
                 "The core is unavailable. The task may have been queued. "
                 "Check status for the next task number before you submit again."
             ) from None
+        except Conflict:
+            raise ServiceError(
+                "Not queued. The repository is paused. See outpost repo status."
+            ) from None
         try:
             number = _Submitted.model_validate_json(data).number
         except ValidationError:
@@ -184,6 +199,14 @@ class Client:
             repository=request.repository,
             draft_url=None,
         )
+
+    def standing(self) -> Standing:
+        try:
+            return Standing.model_validate_json(
+                self._call("GET", "/repositories/status")
+            )
+        except ValidationError:
+            raise ServiceError("Unexpected reply from the core.") from None
 
     def status(self, number: int) -> TaskView:
         return self._view("GET", f"/tasks/{number}", number)

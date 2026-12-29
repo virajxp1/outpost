@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import suppress
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -19,6 +20,7 @@ from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.installation import stop_marker
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import FINAL, State
+from outpost.surfaces.cli.client import Client, Unavailable, read_token
 
 PROMPT = "lib/add.sh must print the sum of its two arguments. Fix it."
 BUDGET_CENTS = 10
@@ -45,6 +47,7 @@ def _last(path):
 
 def _submit(root, repository, url, core):
     """Use the installed command, as the owner would."""
+    owner = Client(url, read_token(root / live.OWNER_TOKEN))
     command = subprocess.Popen(
         [
             *("outpost", "submit", repository, "--wait"),
@@ -64,6 +67,10 @@ def _submit(root, repository, url, core):
                 # The command alone would wait forever after either stop.
                 if core.done() or stop_marker(root / live.QUEUE).exists():
                     raise live.SetupError("The core stopped GitHub access or ended")
+                # A paused repository holds the work for days.
+                with suppress(Unavailable):
+                    if paused := owner.standing().paused:
+                        raise live.SetupError(paused)
                 if monotonic() > deadline:
                     raise live.SetupError("The task did not end in time")
                 sleep(0.25)

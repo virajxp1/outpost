@@ -44,6 +44,11 @@ class Branch(Reply):
     commit: Commit
 
 
+class Ref(Reply):
+    ref: str
+    object: Commit
+
+
 class Pull(Reply):
     head: Commit
 
@@ -78,6 +83,8 @@ class Ruleset(RulesetRow):
     # Each is shown to some callers only, so its absence is handled by name.
     bypass_actors: list[Actor] | None = None
     current_user_can_bypass: str | None = None
+    # Whether an edit to the hidden bypass list changes this is not proven.
+    updated_at: str | None = None
 
 
 class BranchRule(Reply):

@@ -10,13 +10,12 @@ from io import BytesIO
 from pathlib import Path
 from threading import Event
 from time import sleep
-from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, event
 from sqlmodel import Session, SQLModel, create_engine, select
-from support import Clock, accept, example_bundle
+from support import Clock, example_bundle
 from test_bundles import bundle, commit
 from test_cli_flow import SECRET, Service, invoke, serving, view
 from test_continuation import (
@@ -29,12 +28,12 @@ from test_continuation import (
     ship,
 )
 from test_core_api import TASK, wired
-from test_publication import REF, REPO
+from test_publication import FAILED_RULE, REF, REPO
 from test_repositories import BRANCH
 from test_runner import Fake, save_checkpoint
 from typer.testing import CliRunner
 
-from outpost.adapters.git import GitUnavailable
+from outpost.adapters.github import InstallationStop
 from outpost.app import Core
 from outpost.db.queue import Task
 from outpost.features.handoff import Work
@@ -117,11 +116,8 @@ def test_refusal_frees_queue(
     assert [e.state for e in engine.history(2)] == [State.QUEUED, State.FAILED]
     assert owner.post("/tasks/2/cancel").status_code == 409
     launches = len(backend.launches)
-    if change == "diverged":
-        # REPO-5 still stops the installation for a branch Outpost did not push.
-        assert drive(core, clock, 3, seconds=5) == State.QUEUED
-        assert (tmp_path / "db.installation-stop").exists()
-        return
+    # Someone else's push ends this draft's continuation and nothing more.
+    assert not (tmp_path / "db.installation-stop").exists()
     assert drive(core, clock, 3, seconds=1) == State.STARTING
     assert len(backend.launches) == launches + 1
 
@@ -158,23 +154,35 @@ def test_refused_attempt_leaves_parent_continuable(ready: Ready, clock: Clock) -
     assert drive(core, clock, 3, seconds=1) == State.STARTING
 
 
-# CONT-4 REPO-5
-def test_merged_draft_waits_for_fresh_evidence(
-    ready: Ready, tmp_path: Path, clock: Clock
-) -> None:
-    core, _, _, remote = ready
+# CONT-4
+def test_merged_draft_refuses_its_continuation(ready: Ready, clock: Clock) -> None:
+    """The merge moves the default branch too, which is no fault."""
+    core, _, owner, remote = ready
     remote.pulls[0] = replace(remote.pulls[0], open=False)
-    default = remote.refs()[f"refs/heads/{BRANCH}"]
-    default["sha"] = "d" * 40
-    assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
-    assert (tmp_path / "db.installation-stop").exists()
-    # The operator recorded fresh evidence and restarted the core.
-    move_default(remote, "d" * 40)
-    (tmp_path / "db.installation-stop").unlink()
-    core, _, owner = restarted(tmp_path, remote, clock)
+    remote.advance()
     assert drive(core, clock, 2) == State.FAILED
     reason = owner.get("/tasks/2").json()["reason"]
     assert reason == "Draft of task 1 was closed, merged or changed"
+    assert owner.post("/tasks", json=TASK).status_code == 201
+
+
+# CONT-4 TASK-20
+def test_pause_ends_queued_tasks(ready: Ready, clock: Clock) -> None:
+    core, _, owner, remote = ready
+    assert owner.post("/tasks", json=TASK).json() == {"number": 3}
+    remote.paused = FAILED_RULE
+    for number in (2, 3):
+        assert drive(core, clock, number) == State.FAILED
+        reason = owner.get(f"/tasks/{number}").json()["reason"]
+        assert reason == f"Repository paused. {FAILED_RULE}"
+    for path, body in (("/tasks", TASK), (CONTINUE, FOLLOW)):
+        reply = owner.post(path, json=body)
+        assert reply.status_code == 409 and FAILED_RULE in reply.json()["detail"]
+    assert core.runner.engine.last_number() == 3
+    # Nothing latches. The next check decides.
+    remote.paused = ""
+    assert owner.post("/tasks", json=TASK).json() == {"number": 4}
+    assert drive(core, clock, 4, seconds=1) == State.STARTING
 
 
 # CONT-4 TASK-20
@@ -211,31 +219,20 @@ def test_late_listing_is_not_a_refusal(ready: Ready, clock: Clock) -> None:
 
 
 # CONT-4 TASK-15
-@pytest.mark.parametrize("cause", ["github", "git", "stop"])
-def test_outage_or_stop_keeps_task(
-    ready: Ready, clock: Clock, monkeypatch: pytest.MonkeyPatch, cause: str
-) -> None:
+@pytest.mark.parametrize("cause", ["github", "stop"])
+def test_outage_or_stop_keeps_task(ready: Ready, clock: Clock, cause: str) -> None:
     core, _, owner, remote = ready
-
-    def timed_out(*_: object) -> bytes:
-        raise GitUnavailable("timeout")
-
-    with monkeypatch.context() as patch:
-        if cause == "github":
-            remote.fail_at = "list"
-        elif cause == "git":
-            patch.setattr("outpost.features.repositories.git", timed_out)
-        else:
-            remote.move("e" * 40, "refs/heads/other")
-        assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
+    if cause == "github":
+        remote.fail_at = "list"
+    else:
+        remote.fault = InstallationStop("GATE-2: unexpected installation scope")
+    assert drive(core, clock, 2, seconds=3600, step=300) == State.QUEUED
     assert owner.get("/tasks/2").json()["reason"] is None
     clock.now += 300
-    if cause == "stop":
-        remote.move("b" * 40, "refs/heads/other")
-        assert drive(core, clock, 2, seconds=5) == State.QUEUED
-    else:
-        remote.fail_at = ""
-        assert drive(core, clock, 2, seconds=1) == State.STARTING
+    remote.fail_at, remote.fault = "", None
+    # Only the owner can lift a stop.
+    expected = State.QUEUED if cause == "stop" else State.STARTING
+    assert drive(core, clock, 2, seconds=5) == expected
 
 
 # TASK-20
@@ -722,15 +719,6 @@ def test_pushed_but_damaged_checkpoint_is_not_trusted(
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 3}
 
 
-def move_default(remote: Review, sha: str) -> None:
-    """The owner merged other work, then recorded fresh evidence."""
-    for snapshot in remote.snapshots():
-        snapshot.update(tip=sha, reviewed_revision=sha)
-        refs = cast(dict[str, dict[str, object]], snapshot["refs"])
-        refs[f"refs/heads/{BRANCH}"]["sha"] = sha
-    remote.base = sha
-
-
 # CONT-2 PUB-2 PUB-8
 @pytest.mark.parametrize("when", ["before request", "before claim", "before push"])
 def test_continue_after_default_moved(tmp_path: Path, when: str) -> None:
@@ -738,7 +726,7 @@ def test_continue_after_default_moved(tmp_path: Path, when: str) -> None:
 
     def moved(step: str) -> None:
         if step == when:
-            move_default(remote, "d" * 40)
+            remote.advance()
 
     moved("before request")
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 2}
@@ -761,39 +749,6 @@ def test_continue_after_default_moved(tmp_path: Path, when: str) -> None:
     # Only the original branch moved.
     assert remote.writes == ["push", "draft", "push"]
     assert remote.refs()[f"refs/heads/{BRANCH}"]["sha"] == "d" * 40
-
-
-# CONT-2 REPO-2 REPO-5
-@pytest.mark.parametrize("fresh", ["handoff", "reviewed_revision"])
-def test_moved_default_needs_fresh_evidence(tmp_path: Path, fresh: str) -> None:
-    core, _, owner, remote = finished(tmp_path)
-    if fresh == "handoff":
-        snapshot = remote.snapshots()[-1]
-        snapshot.update(tip="d" * 40, reviewed_revision="d" * 40)
-        remote.refs()[f"refs/heads/{BRANCH}"]["sha"] = "d" * 40
-    else:
-        move_default(remote, "d" * 40)
-        for snapshot in remote.snapshots():
-            snapshot["reviewed_revision"] = example_bundle()[0]
-    reply = owner.post(CONTINUE, json=FOLLOW)
-    assert reply.status_code == 409 and "GATE-1" in reply.json()["detail"]
-    assert (tmp_path / "db.installation-stop").exists()
-    assert core.runner.engine.last_number() == 1
-
-
-# PUB-2
-def test_root_still_needs_assigned_default(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    remote = Review()
-    core, backend, owner = restarted(tmp_path, remote)
-    assert owner.post("/tasks", json=TASK).status_code == 201
-    core.runner.tick()
-    accept(core.runner.engine, 1, *backend.ready(core.runner.engine))
-    move_default(remote, "d" * 40)
-    core.runner.tick()
-    assert core.runner.engine.get(1).state == State.FAILED and not remote.writes
-    assert "Default branch moved" in caplog.text
 
 
 # CONT-5

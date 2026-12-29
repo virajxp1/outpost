@@ -14,6 +14,7 @@ from outpost.kernel.spending import SpendingLimits
 from outpost.kernel.tasks import MAX_INT32, within
 
 _MILLION = 1_000_000
+type Gate = Callable[[int, str, str, Callable[[], Exception]], None]
 
 
 class ModelRefused(Exception):
@@ -94,7 +95,10 @@ class Gateway:
         routes: Mapping[str, Route],
         *,
         chat_routes: Mapping[str, OpenRouter] | None = None,
+        gate: Gate | None = None,
     ) -> None:
+        """Ask the gate before each call reserves money. It raises to refuse."""
+        self._gate = gate
         self._engine = engine
         self._routes = dict(routes)
         self._chat_routes = dict(chat_routes or {})
@@ -146,6 +150,8 @@ class Gateway:
             payload, lambda: self._engine.check_worker(number, session_id, token)
         )
         cents = route.estimate(request)
+        if self._gate is not None:
+            self._gate(number, session_id, token, ModelRefused)
         reservation = self._engine.reserve_for_worker(
             number, session_id, token, cents, route.limits
         )

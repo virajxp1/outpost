@@ -100,6 +100,16 @@ def is_draft_url(repository: str, url: str) -> bool:
     return re.fullmatch(pattern, url) is not None
 
 
+_REASON = 200
+
+
+def owner_reason(text: str) -> str:
+    """Fit a refusal into TaskView. Names on GitHub can hold any character."""
+    plain = text.encode("ascii", "backslashreplace").decode()
+    plain = "".join(c if c.isprintable() else " " for c in plain)
+    return plain if len(plain) <= _REASON else plain[: _REASON - 3] + "..."
+
+
 class TaskView(BaseModel):
     """What the owner may see of a task. Never add the prompt or session."""
 
@@ -112,7 +122,7 @@ class TaskView(BaseModel):
     repository: Repository
     draft_url: str | None
     # Why the core refused to start it. Printable, as it reaches a terminal.
-    reason: str | None = Field(default=None, pattern=r"^[ -~]{1,200}$")
+    reason: str | None = Field(default=None, pattern=rf"^[ -~]{{1,{_REASON}}}$")
 
     @model_validator(mode="after")
     def match_draft(self) -> Self:

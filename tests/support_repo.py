@@ -16,7 +16,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from pydantic import SecretStr
-from support_live import BASE
+from support_live import BASE, account, ruleset
 
 from outpost.adapters import github_live, github_reads
 from outpost.adapters.github import InstallationStop
@@ -41,30 +41,6 @@ FOLDER = ".github/workflows"
 
 def blob_id(data: bytes) -> str:
     return sha1(b"blob %d\0" % len(data) + data).hexdigest()
-
-
-def account(login: str = "tester", number: int = OWNER_ID, kind: str = "User") -> Any:
-    return {"login": login, "id": number, "type": kind}
-
-
-def ruleset(number: int, name: str, target: str, exclude: list[str]) -> Any:
-    kinds = ["creation", "deletion"] + ["non_fast_forward"] * (target == "branch")
-    return {
-        "id": number,
-        "name": name,
-        "target": target,
-        "source_type": "Repository",
-        "source": REPO,
-        "enforcement": "active",
-        "conditions": {"ref_name": {"include": ["~ALL"], "exclude": exclude}},
-        "rules": [{"type": kind} for kind in kinds]
-        + [
-            {
-                "type": "update",
-                "parameters": {"update_allows_fetch_and_merge": False},
-            }
-        ],
-    }
 
 
 def repository() -> Any:

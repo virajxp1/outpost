@@ -142,6 +142,32 @@ def serving(service: Service, *, truncate: bool = False) -> Generator[str]:
         server.server_close()
 
 
+# CLI-18
+@pytest.mark.parametrize(
+    ("changes", "code", "shown"),
+    [
+        ({}, 0, f"READY {REPO}. The repository check counts until 2027-01-15."),
+        ({"paused": "Rule A1: x"}, 1, f"PAUSED {REPO}. Rule A1: x"),
+        ({"paused": "x", "stopped": True}, 1, f"STOPPED {REPO}. See the setup steps."),
+    ],
+)
+def test_repository_status(
+    token: Path, changes: dict[str, object], code: int, shown: str
+) -> None:
+    standing = dict(
+        repository=REPO, stopped=False, paused=None, checked_until="2027-01-15"
+    )
+    with serving(Service((200, standing | changes))) as core:
+        assert invoke(core, token, "repo", "status") == (code, shown + "\n", "")
+
+
+# CLI-18
+def test_paused_submission(token: Path) -> None:
+    with serving(Service((409, {"reason": "Rule A1: x"}))) as core:
+        code, out, err = invoke(core, token, *SUBMIT, prompt=PROMPT)
+    assert code == 1 and not out and "outpost repo status" in err
+
+
 # CLI-10 CLI-11
 def test_submit_and_wait(token: Path) -> None:
     service = Service(

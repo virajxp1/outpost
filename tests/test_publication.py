@@ -1,7 +1,6 @@
 """Exercise real queue restarts against an offline installation."""
 
 import logging
-from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -10,20 +9,21 @@ from typing import cast
 import pytest
 from support import Clock, accept, core, example_bundle
 from test_bundles import bundle, commit, git
-from test_repositories import BRANCH, POLICY, REPO, Fixture
+from test_repositories import BRANCH, NUMBER, POLICY, REPO, Fixture
 from test_runner import Fake, save_checkpoint
 
 from outpost.adapters.git import BundleError
-from outpost.adapters.github import Pull, Snapshot, Target
+from outpost.adapters.github import Live, Pull, Snapshot, Target, TaskDenied
 from outpost.features.handoff import Work
-from outpost.features.installation import Installation
-from outpost.features.publication import Publisher
+from outpost.features.installation import Installation, stop_marker
+from outpost.features.publication import HOLD_SECONDS, Publisher
 from outpost.features.runner import Runner
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import Signal, State, TaskRequest
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
 REF = "refs/heads/outpost/1"
+FAILED_RULE = "Rule A1: Ruleset outpost-branches is missing"
 
 
 class Remote(Fixture):
@@ -34,47 +34,36 @@ class Remote(Fixture):
         self.writes: list[str] = []
         self.crash = ""
         self.race = ""
-        self.reviewed: object = None
-        self.fault: Exception | None = None
-
-    def inspect(self, repository: str) -> object:
-        evidence = super().inspect(repository)
-        self.reviewed = deepcopy(evidence)
-        return evidence
-
-    def refs(self) -> dict[str, dict[str, object]]:
-        return cast(dict[str, dict[str, object]], self.snapshots()[-1]["refs"])
+        self.reviewed: Live | None = None
 
     def move(self, sha: str, ref: str = REF) -> None:
-        self.refs()[ref] = {"sha": sha, "workflows": []}
+        self.refs()[ref] = {"sha": sha}
+
+    def advance(self, sha: str = "d" * 40) -> None:
+        """Someone adds a commit to the default branch."""
+        self.move(sha, f"refs/heads/{self.default}")
 
     def snapshot(self, repository: str, ref: str) -> Snapshot:
         self.authenticate(repository, "list")
-        if self.fault is not None:
-            raise self.fault
         if self.race == "read":
-            cast(dict[str, object], self.snapshots()[-1]["protection"])["active"] = (
-                False
-            )
-            self.pulls.append(
-                Pull(REPO, REF, example_bundle()[1], BRANCH, 8, REPO, True, True)
-            )
+            self.paused = FAILED_RULE
+            self.authenticate(repository, "list")
         # Return a pull against any unrelated ref too, so the publisher must check.
         pulls = tuple(p for p in self.pulls if p.ref == ref or "/outpost/" not in p.ref)
-        return Snapshot(deepcopy(self.inspect(repository)), pulls)
+        self.reviewed = self.live(ref)
+        return Snapshot(self.reviewed, pulls)
 
     def apply(self, target: Target, bundle: bytes | None) -> None:
         self.authenticate(target.repository, "write")
         ref, tip = target.ref, target.tip
         assert (target.default, target.base) == (BRANCH, self.base)
-        if self.race == "protection":
-            cast(dict[str, object], self.snapshots()[-1]["protection"])["active"] = (
-                False
-            )
+        if self.race == "rule":
+            self.paused = FAILED_RULE
+            self.authenticate(target.repository, "write")
         if self.race == "head":
             self.move("e" * 40)
         if (
-            self.evidence != self.reviewed
+            self.live(ref) != self.reviewed
             or self.refs().get(ref, {}).get("sha") != target.head
             or any(p.ref == ref for p in self.pulls)
         ):
@@ -150,44 +139,139 @@ def test_restart(job: Job, tmp_path: Path, clock: Clock, effect: str) -> None:
     assert len(remote.pulls) == 1
     assert engine.get(1).draft_url == f"https://github.com/{REPO}/pull/8"
     assert [e.state for e in engine.history(1)].count(State.SUCCEEDED) == 1
-    assert remote.snapshots()[-1]["tip"] == example_bundle()[0]
+    assert remote.live(None).tip == example_bundle()[0]
 
 
 # PUB-2
-@pytest.mark.parametrize("fault", ["repository", "head", "draft", "gate", "corrupt"])
+@pytest.mark.parametrize("fault", ["head", "draft", "history", "corrupt"])
 def test_refusal(
     job: Job, tmp_path: Path, fault: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     runner, remote, sid, token = job
     accept(runner.engine, 1, sid, token)
-    if fault == "repository":
-        remote.snapshots()[-1]["repository"] = "tester/other"
-    elif fault == "head":
+    if fault == "head":
         remote.move("f" * 40)
     elif fault == "draft":
         remote.move(example_bundle()[1])
         remote.pulls.append(
             Pull(REPO, REF, example_bundle()[1], "wrong", 1, REPO, True, True)
         )
-    elif fault == "gate":
-        remote.snapshots()[-1]["repository_secrets"] = 1
+    elif fault == "history":
+        remote.fault = TaskDenied("The default branch no longer holds the commit")
     else:
         next(tmp_path.glob("db.work-*/*.bundle")).write_bytes(b"bad")
     runner.tick()
     assert not remote.writes
-    assert runner.engine.get(1).state == (
-        State.SHIPPING if fault == "corrupt" else State.FAILED
-    )
+    view = runner.engine.view(1)
+    assert view.state == (State.SHIPPING if fault == "corrupt" else State.FAILED)
     levels = [r.levelno for r in caplog.records if "refused for task 1" in r.message]
-    if fault == "corrupt":
-        assert not levels
-    elif fault in ("repository", "gate"):
-        assert levels == [logging.CRITICAL]
-        assert "suspend or uninstall the App" in caplog.text
+    assert levels == ([] if fault == "corrupt" else [logging.ERROR])
+    assert (view.reason is None) is (fault == "corrupt")
+    assert not stop_marker(tmp_path / "db").exists()
+
+
+# PUB-2 PUB-9
+@pytest.mark.parametrize("fault", ["rule", "repository"])
+def test_held_until_a_fresh_check(
+    job: Job, clock: Clock, tmp_path: Path, fault: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed rule holds finished work. Nothing is lost and nothing is sent."""
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    if fault == "rule":
+        remote.paused = FAILED_RULE
     else:
-        assert levels == [logging.ERROR]
-    if fault == "gate":
-        assert "handoff drift" in caplog.text
+        remote.number += 1
+    for _ in range(5):
+        runner.tick()
+        clock.now += 300
+    assert runner.engine.get(1).state == State.SHIPPING and not remote.writes
+    assert "Holding the work of task 1" in caplog.text
+    assert not stop_marker(tmp_path / "db").exists()
+    remote.paused, remote.number = "", NUMBER
+    runner.tick()
+    assert runner.engine.get(1).state == State.SUCCEEDED
+    assert remote.writes == ["push", "draft"]
+
+
+# PUB-9
+def test_held_between_push_and_draft(job: Job, clock: Clock) -> None:
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    remote.crash = "push"
+    with pytest.raises(SystemExit):
+        runner.tick()
+    remote.paused = FAILED_RULE
+    runner.tick()
+    assert runner.engine.get(1).state == State.SHIPPING and remote.writes == ["push"]
+    remote.paused = ""
+    clock.now += 300
+    runner.tick()
+    assert runner.engine.get(1).state == State.SUCCEEDED
+    assert remote.writes == ["push", "draft"]
+
+
+# PUB-9
+def test_held_for_seven_days(job: Job, clock: Clock) -> None:
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    remote.paused = FAILED_RULE
+    clock.now += HOLD_SECONDS - 1
+    runner.tick()
+    assert runner.engine.get(1).state == State.SHIPPING
+    clock.now += 1
+    runner.tick()
+    clock.now += 1
+    runner.tick()
+    view = runner.engine.view(1)
+    assert view.state == State.FAILED and view.reason
+    assert view.reason.startswith("Held for seven days. Rule A1")
+    remote.paused = ""
+    clock.now += 300
+    runner.tick()
+    assert runner.engine.get(1).state == State.FAILED and not remote.writes
+
+
+# PUB-9
+def test_partial_work_held_then_released(job: Job, clock: Clock) -> None:
+    runner, remote, sid, token = job
+    save_checkpoint(runner.engine, 1, sid, token)
+    remote.paused = FAILED_RULE
+    clock.now = 60
+    runner.tick()
+    assert not runner.engine.get(1).recovered and not remote.writes
+    remote.paused = ""
+    clock.now += 300
+    runner.tick()
+    assert runner.engine.get(1).recovered and remote.writes == ["push"]
+
+
+# PUB-9
+def test_partial_work_held_for_seven_days(job: Job, clock: Clock) -> None:
+    runner, remote, sid, token = job
+    save_checkpoint(runner.engine, 1, sid, token)
+    remote.paused = FAILED_RULE
+    clock.now = 60
+    runner.tick()
+    clock.now += HOLD_SECONDS
+    runner.tick()
+    calls = len(remote.calls)
+    clock.now += 300
+    runner.tick()
+    task = runner.engine.get(1)
+    assert (task.state, task.recovered) == (State.LOST, True)
+    assert len(remote.calls) == calls and not remote.writes
+
+
+# PUB-2
+def test_default_moved_on_top(job: Job) -> None:
+    """The transport proves that the base is still in the branch's history."""
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    remote.advance()
+    runner.tick()
+    assert runner.engine.get(1).state == State.SUCCEEDED
+    assert remote.writes == ["push", "draft"]
 
 
 # PUB-2
@@ -224,7 +308,7 @@ def test_conflicting_pull(
 
 
 # PUB-2
-@pytest.mark.parametrize("operation", ["inspect", "list", "write"])
+@pytest.mark.parametrize("operation", ["list", "write"])
 def test_retry(job: Job, operation: str) -> None:
     runner, remote, sid, token = job
     accept(runner.engine, 1, sid, token)
@@ -300,34 +384,29 @@ def test_checkpoint_refusal(
     clock.now = 60
     runner.tick()
     task = runner.engine.get(1)
-    assert task.state == State.LOST and not task.recovered and not remote.writes
+    # It ends here. Trying again could only repeat the refusal.
+    assert task.state == State.LOST and task.recovered and not remote.writes
+    calls = len(remote.calls)
+    for _ in range(3):
+        clock.now += 300
+        runner.tick()
+    assert len(remote.calls) == calls and runner.engine.get(1).recovery_digest
     assert f"Publication refused for task 1: {reason}" in caplog.text
 
 
 # PUB-2
-@pytest.mark.parametrize("race", ["head", "protection"])
+@pytest.mark.parametrize("race", ["head", "rule"])
 def test_head_race(job: Job, race: str) -> None:
+    """Both change between the check and the write."""
     runner, remote, sid, token = job
     accept(runner.engine, 1, sid, token)
     remote.race = race
     runner.tick()
     assert runner.engine.get(1).state == State.SHIPPING
     runner.tick()
-    assert not remote.writes and runner.engine.get(1).state == State.FAILED
-
-
-# PUB-2
-@pytest.mark.parametrize("grant", ["contents", "pull_requests"])
-def test_read_only(job: Job, grant: str) -> None:
-    runner, remote, sid, token = job
-    accept(runner.engine, 1, sid, token)
-    for scope in [
-        remote.evidence["installed"],
-        *(s["requested"] for s in remote.snapshots()),
-    ]:
-        cast(dict[str, dict[str, str]], scope)["permissions"][grant] = "read"
-    runner.tick()
-    assert not remote.writes and runner.engine.get(1).state == State.FAILED
+    assert not remote.writes
+    expected = State.FAILED if race == "head" else State.SHIPPING
+    assert runner.engine.get(1).state == expected
 
 
 # PUB-2
@@ -361,7 +440,7 @@ def test_inconsistent_read(job: Job) -> None:
     remote.move(example_bundle()[1])
     remote.race = "read"
     runner.tick()
-    assert runner.engine.get(1).state == State.FAILED and not remote.writes
+    assert runner.engine.get(1).state == State.SHIPPING and not remote.writes
 
 
 def second(job: Job, tmp_path: Path) -> str:
@@ -410,29 +489,18 @@ def test_two_pending(
 
 # PUB-4
 @pytest.mark.parametrize(
-    ("ref", "sha"),
-    [
-        (REF, "e" * 40),
-        (REF, "other"),
-        (REF, "base"),
-        ("refs/heads/outpost/9", "tip"),
-        ("refs/heads/outpost/01", "tip"),
-        ("refs/tags/outpost/1", "tip"),
-        ("refs/heads/new", "tip"),
-    ],
+    "ref", ["refs/heads/outpost/9", "refs/tags/outpost/1", "refs/heads/new", REF]
 )
-def test_real_drift(
-    job: Job, tmp_path: Path, ref: str, sha: str, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_other_refs_are_not_compared(job: Job, tmp_path: Path, ref: str) -> None:
+    """Rule A1 keeps Outpost from every other name, so a move there is no fault."""
     runner, remote, _, _ = job
-    base, tip, _ = example_bundle()
-    other = second(job, tmp_path)
+    second(job, tmp_path)
     runner.engine.finish_publication(1, f"https://github.com/{REPO}/pull/8")
-    remote.move(tip)
-    remote.move({"other": other, "base": base, "tip": tip}.get(sha, sha), ref)
+    remote.move("e" * 40, ref)
     runner.tick()
-    assert not remote.writes and runner.engine.get(2).state == State.FAILED
-    assert "handoff drift" in caplog.text
+    assert runner.engine.get(2).state == State.SUCCEEDED
+    assert remote.writes == ["push", "draft"]
+    assert remote.refs()[ref]["sha"] == "e" * 40
 
 
 # PUB-4
@@ -459,7 +527,7 @@ def test_blocked_checkpoint_backs_off(
 ) -> None:
     runner, remote, sid, token = job
     save_checkpoint(runner.engine, 1, sid, token)
-    remote.move("f" * 40)
+    remote.paused = FAILED_RULE
     clock.now = 60
     times: list[float] = []
     for _ in range(300):
@@ -469,10 +537,10 @@ def test_blocked_checkpoint_backs_off(
             times.append(clock.now - 60)
         clock.now += 1
     assert times == [0, 1, 3, 7, 15, 31, 63, 127, 255]
-    # Waiting is silent. Each attempt logs its refusal and the runner's notice.
+    # Waiting is silent. Each attempt logs the pause and the runner's notice.
     pending = [r for r in caplog.records if "pending for task 1" in r.message]
     assert len(pending) == len(times)
-    del remote.refs()[REF]
+    remote.paused = ""
     clock.now += 300
     runner.tick()
     assert runner.engine.get(1).recovered and remote.writes == ["push"]

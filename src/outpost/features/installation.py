@@ -7,11 +7,11 @@ from pathlib import Path
 from threading import Lock
 
 from outpost.adapters.github import (
-    AccessMissing,
     GitHubApp,
     InspectionUnavailable,
     InstallationStop,
     RepositoryDenied,
+    RepositoryPaused,
 )
 
 
@@ -35,19 +35,26 @@ class Installation:
         self._app = app
         self._lock = Lock()
         self._stopped = False
+        self.paused: str | None = None  # Why the last use paused, for the owner.
+
+    @property
+    def stopped(self) -> bool:
+        return self._stopped or self._marker.exists()
 
     @contextmanager
     def access(self) -> Generator[GitHubApp]:
         with self._lock:
-            if self._stopped or self._marker.exists():
+            if self.stopped:
                 raise InstallationHalted("Installation stopped")
             try:
                 yield self._app
-            except AccessMissing as error:
-                logging.getLogger(__name__).error("Access is waiting: %s", error)
-                raise  # Less access than agreed is no danger.
+                self.paused = None
+            except RepositoryPaused as error:
+                self.paused = error.reason
+                logging.getLogger(__name__).error("%s", error)
+                raise  # A fresh check may pass, so leave no lasting stop.
             except InspectionUnavailable:
-                raise  # An outage says nothing about the safeguards.
+                raise  # An outage says nothing about the rules.
             except InstallationStop:
                 self._stopped = True
                 logging.getLogger(__name__).critical(

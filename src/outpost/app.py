@@ -8,6 +8,7 @@ from io import BytesIO, FileIO
 from pathlib import Path
 from secrets import compare_digest
 from tempfile import TemporaryDirectory, TemporaryFile
+from threading import Event
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import Field, SecretStr, ValidationError
@@ -19,6 +20,8 @@ from outpost.adapters.github import (
     GitHubApp,
     InspectionUnavailable,
     RepositoryDenied,
+    RepositoryPaused,
+    TaskDenied,
 )
 from outpost.adapters.openrouter import OpenRouter
 from outpost.features import activity
@@ -38,6 +41,8 @@ from outpost.features.files import DEFAULT_LIMITS, FileLimits, Files
 from outpost.features.gateway import Gateway, ModelRefused, Route
 from outpost.features.handoff import Assignment, Work
 from outpost.features.installation import Installation
+from outpost.features.owner_check import Status, when
+from outpost.features.public_gate import PublicGate
 from outpost.features.publication import FOREIGN_REPOSITORY, Publisher
 from outpost.features.reconciliation import CloudSetup
 from outpost.features.repositories import RepositoryNotAllowed, RepositoryPolicy
@@ -53,6 +58,7 @@ from outpost.kernel.tasks import (
     TaskRefused,
     TaskRequest,
     TaskView,
+    owner_reason,
 )
 from outpost.surfaces.files import INERT_HEADERS, file_routes
 from outpost.surfaces.mobile import mobile_routes
@@ -146,6 +152,8 @@ def _admission(
             raise OSError("Inspection unavailable") from None
         except RepositoryNotAllowed:
             raise TaskRefused(FOREIGN_REPOSITORY) from None
+        except (RepositoryPaused, TaskDenied) as error:
+            raise TaskRefused(owner_reason(str(error))) from None
         except RepositoryDenied:
             return None
 
@@ -211,7 +219,10 @@ class Core:
         file_limits: FileLimits = DEFAULT_LIMITS,
         chat_routes: Mapping[str, OpenRouter] | None = None,
         access: PrivateAccess | None = None,
+        stop: Event | None = None,
+        owner_check: Callable[[], Status] | None = None,
     ) -> None:
+        """Set `stop` to end calls that wait for GitHub when the core stops."""
         key = owner_key(owner_token)
         path = path.resolve()
         self.owner = _surface()
@@ -222,8 +233,7 @@ class Core:
 
         def approve(task: TaskRequest) -> str:
             with installation.access() as app:
-                published = engine.published(task.repository)
-                return policy.check(app, policy.owner, task.repository, published).sha
+                return policy.check(app, policy.owner, task.repository).tip
 
         def continuation_base(number: int) -> tuple[str, str | None]:
             return self.publisher.continuation_base(number)
@@ -252,9 +262,11 @@ class Core:
             reconciler=reconciler,
             after_sweep=sweep,
         )
-        gateway = Gateway(engine, routes, chat_routes=chat_routes)
+        gate = PublicGate(engine, installation, policy.repository, stop or Event())
+        gateway = Gateway(engine, routes, chat_routes=chat_routes, gate=gate)
 
         _index_routes(self.owner, engine, key, policy.repository)
+        _standing_route(self.owner, key, policy.repository, installation, owner_check)
         _owner_routes(self.owner, engine, key, approve, access)
 
         file_routes(
@@ -272,36 +284,52 @@ class Core:
 
         _activity_routes(self.owner, self.worker, files, key)
 
-        @self.worker.get(prefix + "base")
-        def base(number: int, session: str, request: Request) -> Response:
-            token = _bearer(request)
-            engine.check_worker(number, session, token)
-            assigned = engine.assignment(number)
-            if assigned is None or assigned.repository != policy.repository:
-                raise SessionDenied
-            with TemporaryDirectory(dir=path.parent) as root:
-                with installation.access() as app:
+        _base_route(self.worker, engine, policy, installation, path.parent)
+        _worker_posts(self.worker, engine, gateway, prefix, access)
+
+
+def _base_route(
+    app: FastAPI,
+    engine: TaskEngine,
+    policy: RepositoryPolicy,
+    installation: Installation,
+    folder: Path,
+) -> None:
+    @app.get(TASK_PREFIX + "base")
+    def base(number: int, session: str, request: Request) -> Response:
+        token = _bearer(request)
+        engine.check_worker(number, session, token)
+        assigned = engine.assignment(number)
+        if assigned is None or assigned.repository != policy.repository:
+            raise SessionDenied
+        first = engine.assignment(assigned.root)
+        if first is None:
+            raise SessionDenied
+        with TemporaryDirectory(dir=folder) as root:
+            try:
+                with installation.access() as github:
                     mirror = policy.prepare(
-                        app,
+                        github,
                         policy.owner,
                         assigned.repository,
                         Path(root),
-                        engine.published(assigned.repository),
-                        continuation=(assigned.ref, assigned.base)
+                        assigned.base,
+                        continuation=(assigned.ref, first.base)
                         if assigned.continued
                         else None,
                     )
-                if mirror.base.sha != assigned.base:
-                    raise RepositoryDenied
-                data = export_base(mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES)
-            engine.check_worker(number, session, token)
-            return Response(
-                data,
-                media_type="application/octet-stream",
-                headers={"Cache-Control": "no-store"},
-            )
-
-        _worker_posts(self.worker, engine, gateway, prefix, access)
+            except (RepositoryPaused, TaskDenied) as error:
+                # The task cannot start, so end it now and say why.
+                reason = owner_reason(str(error))
+                engine.refuse_active(number, session, token, reason)
+                raise
+            data = export_base(mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES)
+        engine.check_worker(number, session, token)
+        return Response(
+            data,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 def _activity_routes(owner: FastAPI, listener: FastAPI, files: Files, key: str) -> None:
@@ -456,6 +484,27 @@ def _index_routes(app: FastAPI, engine: TaskEngine, key: str, repository: str) -
         return {"repositories": [repository]}
 
 
+def _standing_route(
+    app: FastAPI,
+    key: str,
+    repository: str,
+    installation: Installation,
+    owner_check: Callable[[], Status] | None,
+) -> None:
+    @app.get("/repositories/status")
+    def standing(request: Request) -> dict[str, object]:
+        """Say why the repository is paused and how long the owner's check counts."""
+        _owner_only(request, key)
+        status = owner_check() if owner_check else Status(None, None)
+        paused = status.problem or installation.paused
+        return {
+            "repository": repository,
+            "stopped": installation.stopped,
+            "paused": owner_reason(paused) if paused else None,
+            "checked_until": when(status.until) if status.until else None,
+        }
+
+
 def _event_routes(app: FastAPI, engine: TaskEngine, key: str) -> None:
     @app.get("/tasks/{number:int}/events")
     def updates(number: int, request: Request, after: int = 0) -> dict[str, object]:
@@ -551,7 +600,10 @@ def _owner_routes(
             task = TaskRequest.model_validate_json(await _body(request, JSON_LIMIT))
         except ValidationError:
             raise HTTPException(422) from None
-        await run_in_threadpool(approve, task)
+        try:
+            await run_in_threadpool(approve, task)
+        except (RepositoryPaused, TaskDenied) as error:
+            raise HTTPException(409, owner_reason(str(error))) from None
         queued = await run_in_threadpool(engine.submit, task, origin="owner")
         return {"number": queued.number}
 

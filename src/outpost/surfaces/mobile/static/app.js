@@ -149,6 +149,14 @@ function line(task) {
   return row.node
 }
 
+function drawStanding({ stopped, paused, checked_until: until }) {
+  const news = stopped ? 'GitHub access is stopped. Follow the setup steps to start it again.'
+    : paused ? `Paused: ${paused}`
+      : until ? `Repository check counts until ${until}` : ''
+  $('standing').hidden = !news
+  text($('standing'), news)
+}
+
 function drawList() {
   const names = [...new Set([...repositories, ...rows.map(task => task.repository)])]
   const active = task => Number(ACTIVE.has(task.state))
@@ -348,8 +356,9 @@ async function refresh() {
   const mine = ++turn
   clearTimeout(timer)
   try {
-    const [{ found, before }, today, known] = await Promise.all([
-      list(), get('spend/today'), repositories.length ? { repositories } : get('repositories'),
+    const [{ found, before }, today, standing, known] = await Promise.all([
+      list(), get('spend/today'), get('repositories/status'),
+      repositories.length ? { repositories } : get('repositories'),
     ])
     if (mine !== turn) return
     rows = found
@@ -357,6 +366,7 @@ async function refresh() {
     repositories = known.repositories
     drawList()
     drawToday(today)
+    drawStanding(standing)
     const number = selected()
     const task = number && await one(number, found)
     const [log, received, reported] = task ? await Promise.all([
