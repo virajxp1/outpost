@@ -3,7 +3,9 @@
 import re
 import shlex
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
+from posixpath import dirname, join, normpath
 
 from outpost.adapters.compute.devcontainer import (
     MAX_BYTES,
@@ -54,6 +56,7 @@ MAX_REQUEST = 64 << 10
 _PATH = re.compile(rf"(?:{PATH_SEGMENT_PATTERN}/)*{PATH_SEGMENT_PATTERN}")
 _MODES = ("100644", "100755")
 _LINK, _MODULE = "120000", "160000"
+_MAX_LINKS = 5
 # Names that web frameworks and dotfiles use, on one line of the prompt.
 _REAL_SEGMENT = r"[A-Za-z0-9_.@+()\[\]][A-Za-z0-9_.@+()\[\]-]*"
 _REAL_PATH = re.compile(rf"(?:{_REAL_SEGMENT}/)*{_REAL_SEGMENT}")
@@ -92,10 +95,17 @@ def valid_path(path: str) -> bool:
     return len(path) <= 1024 and _REAL_PATH.fullmatch(path) is not None
 
 
-def checkout_real(
-    repo: Path, data: bytes, base: str
-) -> tuple[Snapshot, frozenset[str]]:
-    """Import a real repository. Return its files and the links left out of them."""
+@dataclass(frozen=True)
+class Base:
+    """The assigned commit of a real repository."""
+
+    snapshot: Snapshot
+    links: frozenset[str] = frozenset()  # Left out of the container.
+    rules: bytes = b""  # The root AGENTS.md.
+
+
+def checkout_real(repo: Path, data: bytes, base: str) -> Base:
+    """Import a real repository. The container never receives its links."""
     # The result repeats this history, so refuse before a model call costs money.
     if len(data) > MAX_BASE_BYTES - _ROOM:
         raise Stopped(Stop.HISTORY)
@@ -113,12 +123,30 @@ def checkout_real(
     if len(files) > MAX_REAL_FILES or sum(int(row[2]) for row in files) > MAX_BYTES:
         raise Stopped(Stop.INTAKE)
     blobs = _blobs(repo, [oid for _, oid, _, _ in files])
-    return Snapshot(
+    snapshot = Snapshot(
         tuple(
             (path, blob, mode == "100755")
             for (mode, _, _, path), blob in zip(files, blobs, strict=True)
         )
-    ), links
+    )
+    return Base(snapshot, links, _rules(repo, base, snapshot, links))
+
+
+def _rules(repo: Path, base: str, snapshot: Snapshot, links: frozenset[str]) -> bytes:
+    """Follow a linked AGENTS.md, but only to a text file in the same commit."""
+    path = "AGENTS.md"
+    if path not in links:
+        return snapshot.get(path) or b""
+    for _ in range(_MAX_LINKS):
+        if path not in links:
+            data = snapshot.get(path)
+            if data is None or not is_text(data):
+                break
+            return data
+        target = git(repo, "cat-file", "blob", f"{base}:{path}")
+        # Joining an absolute target drops the folder, so no file has that name.
+        path = normpath(join(dirname(path), target.decode(errors="replace")))
+    raise Stopped(Stop.RULES)
 
 
 def _blobs(repo: Path, ids: list[str]) -> list[bytes]:

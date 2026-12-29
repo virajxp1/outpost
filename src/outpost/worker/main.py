@@ -313,10 +313,10 @@ def _run_real(
         repo = Path(directory) / "objects.git"
         bundle_base = _real_base(request)
         progress(b"checkout")
-        snapshot, links = checkout_real(repo, bundle_base, base)
+        found = checkout_real(repo, bundle_base, base)
         del bundle_base
-        text = real.instructions(prompt, snapshot, links, checks)
-        with launch(snapshot) as worker:
+        text = real.instructions(prompt, found, checks)
+        with launch(found.snapshot) as worker:
             exchange = Exchange(worker, request, progress)
             exchange.refresh()
 
@@ -348,7 +348,9 @@ def _run_real(
                     finished.set()
                     agent.kill()
                     worker.run(real.STOP_ALL)
-                    name, data, new = real.changed_file(worker, snapshot, links)
+                    name, data, new = real.changed_file(
+                        worker, found.snapshot, found.links
+                    )
                     bundle = commit_file(repo, base, data, name, new=new)
                     reports.edit(request, name, repo)
                     check()

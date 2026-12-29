@@ -12,6 +12,7 @@ class Stop(StrEnum):
     HISTORY = "the repository's history leaves no room for a change within 16 MiB"
     MODULE = "the repository has a submodule"
     NAME = "a file name has characters that Outpost does not support"
+    RULES = "AGENTS.md is a link that does not lead to a text file in the repository"
     PROMPT = "the task and AGENTS.md are too long for one request"
     CALLS = "the agent used all 40 model calls"
     COMMAND = "a command ran for more than five minutes"

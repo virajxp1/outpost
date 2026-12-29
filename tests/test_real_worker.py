@@ -37,7 +37,7 @@ from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import main, opencode, real, repository
 from outpost.worker.opencode import COMMAND_SECONDS, Agent
-from outpost.worker.repository import checkout_real
+from outpost.worker.repository import Base, checkout_real
 
 MODEL = "vendor/model"
 MOST = 192 << 10
@@ -190,12 +190,12 @@ def test_prompt_lists_names_only(tmp_path: Path) -> None:
 # REAL-2
 def test_prompt_is_bounded() -> None:
     names = {f"{n:04}/{'a' * 40}.txt": b"" for n in range(2000)}
-    text = real.instructions("Do it.", Snapshot.of(names), frozenset(), ())
+    text = real.instructions("Do it.", Base(Snapshot.of(names)), ())
     listed = [line for line in text.splitlines() if line.endswith("a.txt")]
     assert sum(len(line) + 1 for line in listed) <= 16 << 10
     assert f"{2000 - len(listed)} more" in text
     with stopped(Stop.PROMPT):
-        real.instructions("x" * MOST, Snapshot.of({}), frozenset(), ())
+        real.instructions("x" * MOST, Base(Snapshot.of({})), ())
 
 
 def tamper(kind: str) -> Work:
@@ -561,9 +561,9 @@ def test_zone_reaches_only_the_agent() -> None:
 # REAL-8
 def test_intake(tmp_path: Path) -> None:
     base, bundle = commit(tmp_path / "source")
-    snapshot, links = checkout_real(tmp_path / "objects.git", bundle, base)
-    assert {name: data for name, data, _ in snapshot.files} == FILES
-    assert links == {LINK}
+    found = checkout_real(tmp_path / "objects.git", bundle, base)
+    assert {name: data for name, data, _ in found.snapshot.files} == FILES
+    assert found.links == {LINK} and found.rules == FILES["AGENTS.md"]
 
 
 def grown(tmp_path: Path, files: dict[str, bytes]) -> tuple[Path, bytes, str]:
@@ -584,7 +584,7 @@ def grown(tmp_path: Path, files: dict[str, bytes]) -> tuple[Path, bytes, str]:
 def test_file_count(tmp_path: Path, count: int) -> None:
     args = grown(tmp_path, {f"many/{n}": b"" for n in range(count)})
     if count + len(FILES) <= 2000:
-        assert len(checkout_real(*args)[0].files) == 2000
+        assert len(checkout_real(*args).snapshot.files) == 2000
     else:
         with stopped(Stop.INTAKE):
             checkout_real(*args)
@@ -604,6 +604,54 @@ def test_file_count(tmp_path: Path, count: int) -> None:
 def test_intake_refused(tmp_path: Path, files: dict[str, bytes], reason: Stop) -> None:
     with stopped(reason):
         checkout_real(*grown(tmp_path, files))
+
+
+def linked(tmp_path: Path, links: dict[str, str]) -> tuple[Path, bytes, str]:
+    source = tmp_path / "source"
+    commit(source)
+    for name, target in links.items():
+        (source / name).unlink(missing_ok=True)
+        (source / name).parent.mkdir(exist_ok=True)
+        (source / name).symlink_to(target)
+    git(source, "add", "-A")
+    git(source, *AUTHOR, "commit", "-m", "links")
+    base = git(source, "rev-parse", "HEAD").decode().strip()
+    bundle = git(source, "bundle", "create", "--version=2", "-", "refs/heads/base")
+    return tmp_path / "objects.git", bundle, base
+
+
+# REAL-2
+@pytest.mark.parametrize(
+    "links",
+    [
+        {"AGENTS.md": "README.md"},
+        {"AGENTS.md": "docs/../README.md"},
+        {"AGENTS.md": "docs/rules", "docs/rules": "../README.md"},
+    ],
+    ids=["file", "dots", "chain"],
+)
+def test_linked_rules_reach_the_prompt(tmp_path: Path, links: dict[str, str]) -> None:
+    found = checkout_real(*linked(tmp_path, links))
+    text = real.instructions("Do it.", found, ())
+    assert "The repository's AGENTS.md:\nA shop.\n" in text
+
+
+# REAL-2
+@pytest.mark.parametrize(
+    "links",
+    [
+        {"AGENTS.md": "missing.md"},
+        {"AGENTS.md": "app"},
+        {"AGENTS.md": "../README.md"},
+        {"AGENTS.md": "/etc/hosts"},
+        {"AGENTS.md": "logo.png"},
+        {"AGENTS.md": "other", "other": "AGENTS.md"},
+    ],
+    ids=["missing", "folder", "outside", "absolute", "binary", "loop"],
+)
+def test_linked_rules_refused(tmp_path: Path, links: dict[str, str]) -> None:
+    with stopped(Stop.RULES):
+        checkout_real(*linked(tmp_path, links))
 
 
 # REAL-8

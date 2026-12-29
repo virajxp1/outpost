@@ -19,6 +19,7 @@ from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import opencode
 from outpost.worker.opencode import COMMAND_SECONDS
 from outpost.worker.repository import (
+    Base,
     file_instructions,
     is_text,
     read_file,
@@ -105,12 +106,9 @@ def _names(snapshot: Snapshot, links: frozenset[str]) -> str:
     return "".join(lines) + (f"({rest} more, use ls)\n" if rest else "")
 
 
-def instructions(
-    prompt: str, snapshot: Snapshot, links: frozenset[str], checks: Sequence[str]
-) -> str:
+def instructions(prompt: str, base: Base, checks: Sequence[str]) -> str:
     """Name the files. The agent reads their contents with its shell."""
     limits = REAL_REPOSITORY
-    rules = snapshot.get("AGENTS.md")
     parts = [
         prompt,
         "Work in the current directory. Read files with shell commands such as ls, "
@@ -128,10 +126,10 @@ def instructions(
         "and stop.",
         file_instructions("Your commands"),
         "Checks for this repository:\n" + "\n".join(checks) if checks else "",
-        "The repository's AGENTS.md:\n" + rules.decode(errors="replace")
-        if rules
+        "The repository's AGENTS.md:\n" + base.rules.decode(errors="replace")
+        if base.rules
         else "",
-        "Files:\n" + _names(snapshot, links),
+        "Files:\n" + _names(base.snapshot, base.links),
     ]
     text = "\n\n".join(part for part in parts if part)
     # Leave half of the conversation for the work itself.
