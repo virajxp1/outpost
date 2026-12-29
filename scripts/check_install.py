@@ -227,7 +227,7 @@ def check_attack():
     wrong = dict.fromkeys(listed, sha512(other).hexdigest())
     assert attempt(files, wrong, Stop.INSTALL) == []
     # The container's server knows no other address.
-    assert attempt(files, {}, Stop.INSTALL) == []
+    assert attempt(files, {}, Stop.LOCKFILE) == []
     old = files | {"package.json": b'{"dependencies": {"other": "1.0.0"}}'}
     assert attempt(old, listed, Stop.LOCKFILE) == []
     print("attack: no install script ran, and no wrong file was installed")

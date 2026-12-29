@@ -98,6 +98,7 @@ def test_worker_checks_the_hash_again() -> None:
     ("code", "reason"),
     [
         (b"EUSAGE", Stop.LOCKFILE),
+        (b"E404", Stop.LOCKFILE),
         (b"ENOSPC", Stop.SPACE),
         (b"EINTEGRITY", Stop.INSTALL),
         (b"private text", Stop.INSTALL),

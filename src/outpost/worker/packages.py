@@ -57,7 +57,12 @@ kill "$server"
 cd / && rm -rf {_FOLDER} || exit 1
 printf '%s' "$code"
 """
-_REASONS = {b"EUSAGE": Stop.LOCKFILE, b"ENOSPC": Stop.SPACE}
+# npm asks for a file that is not listed only if package.json names other packages.
+_REASONS = {
+    b"EUSAGE": Stop.LOCKFILE,
+    b"E404": Stop.LOCKFILE,
+    b"ENOSPC": Stop.SPACE,
+}
 
 
 def require_untracked(base: Base, folders: Sequence[str]) -> None:
