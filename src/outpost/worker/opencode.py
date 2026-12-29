@@ -40,6 +40,8 @@ TIMEOUT = 15
 # How long a real repository's command may keep the worker waiting.
 COMMAND_SECONDS = 300
 MAX_REPLY = 1 << 20
+# The newest message can hold the diff of the largest file, escaped as JSON.
+_MAX_MESSAGE = 80 << 20
 # OpenCode's own request also holds its longer tool definitions.
 MAX_BODY = 256 << 10
 REPLY_HEAD = b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
@@ -233,7 +235,10 @@ class Agent:
         with suppress(DockerError):
             self.worker.run(("kill", "-9", self.pid))
 
-    def api(self, path: str, data: object = None) -> dict[str, Any]:
+    def api(
+        self, path: str, data: object = None, *, most: int | None = None
+    ) -> dict[str, Any]:
+        most = most or MAX_REPLY
         body = b"" if data is None else json.dumps(data).encode()
         auth = base64.b64encode(f"opencode:{self.password}".encode()).decode()
         head = (
@@ -248,12 +253,12 @@ class Agent:
             response = HTTPResponse(cast(Any, _Channel(pipe)))
             try:
                 response.begin()
-                reply = response.read(MAX_REPLY + 1)
+                reply = response.read(most + 1)
             except HTTPException:
                 raise OSError("Invalid OpenCode reply") from None
         if response.status != 200:
             raise OSError(f"{path} returned {response.status}")
-        if len(reply) > MAX_REPLY:
+        if len(reply) > most:
             raise OSError("Oversized OpenCode reply")
         try:
             return json.loads(reply, object_pairs_hook=unique_fields)
@@ -342,7 +347,7 @@ class Agent:
             if self.exited():
                 raise OSError("OpenCode stopped")
             # Only the newest message, since a long history exceeds one reply.
-            rows = self.api(path + "/message?limit=1")["data"]
+            rows = self.api(path + "/message?limit=1", most=_MAX_MESSAGE)["data"]
             if rows and rows[0]["type"] == "idle":
                 if rows[0]["outcome"] != "succeeded":
                     raise Stopped(Stop.AGENT)

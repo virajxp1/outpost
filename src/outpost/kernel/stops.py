@@ -5,6 +5,7 @@ from enum import StrEnum
 
 class Stop(StrEnum):
     INTAKE = "the repository has over 2,000 files or 32 MiB"
+    HISTORY = "the repository's history leaves no room for a change within 16 MiB"
     MODULE = "the repository has a submodule"
     NAME = "a file name has characters that Outpost does not support"
     PROMPT = "the task and AGENTS.md are too long for one request"
@@ -12,7 +13,11 @@ class Stop(StrEnum):
     COMMAND = "a command ran for more than five minutes"
     SIZE = "the conversation grew over 192 KiB"
     REQUEST = "the agent sent a request that Outpost does not know"
-    REFUSED = "the core refused a model call or its reply"
+    REFUSED = (
+        "the core refused a model call, for example because its reply was over "
+        "4,096 tokens or had several tool calls"
+    )
+    PROVIDER = "the model provider or the core did not answer"
     REPLY = "the core returned a reply that Outpost does not know"
     AGENT = "the agent stopped before it finished"
     UNCHANGED = "the agent finished without changing a file"

@@ -34,7 +34,7 @@ from outpost.adapters.git import MAX_FILE_BYTES, BundleError, git
 from outpost.kernel.chat import parse_chat
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import Stop, Stopped
-from outpost.worker import main, opencode, real
+from outpost.worker import main, opencode, real, repository
 from outpost.worker.opencode import COMMAND_SECONDS, Agent
 from outpost.worker.repository import checkout_real
 
@@ -79,6 +79,7 @@ def execute(
     work: Work,
     *,
     deny: str = "",
+    lost: str = "",
     script: list[Any] | None = None,
     prompt: str = "Fix the price.",
     files: bytes = b"[]",
@@ -102,6 +103,8 @@ def execute(
     def send(action: str, body: bytes) -> bytes:
         if action == deny:
             raise PermissionError(action)
+        if action == lost:
+            raise OSError(action)
         if action == "model":
             seen.chats.append(json.loads(body))
             index = len(seen.chats) - 1
@@ -288,6 +291,22 @@ def test_core_refusal(tmp_path: Path) -> None:
     seen = execute(tmp_path, edit, deny="model")
     assert str(seen.failure) == Stop.REFUSED.value and not seen.uploads
     assert seen.logs[-1] == Stop.REFUSED.value
+    # The core gives one answer for each reply that it withholds.
+    assert f"{REAL_REPOSITORY.output_tokens:,} tokens" in Stop.REFUSED
+
+
+# REAL-4
+def test_provider_failure(tmp_path: Path) -> None:
+    seen = execute(tmp_path, edit, lost="model")
+    assert seen.logs[-1] == Stop.PROVIDER.value and not seen.uploads
+
+
+# REAL-8
+def test_history_leaves_no_room(tmp_path: Path) -> None:
+    with patch.object(repository, "MAX_BASE_BYTES", 1 << 20):
+        seen = execute(tmp_path, edit)
+    assert seen.logs[-1] == Stop.HISTORY.value
+    assert not seen.chats and not seen.uploads
 
 
 # REAL-3
@@ -386,12 +405,13 @@ class Session:
         process.poll.return_value = None
         self.agent = Agent(MagicMock(), "42", process, "secret")
 
-    def api(self, path: str, data: object = None) -> dict[str, Any]:
+    def api(self, path: str, data: object = None, *, most: int = 0) -> dict[str, Any]:
         if path == "session":
             return {"data": {"id": "s"}}
         if path.endswith("/prompt"):
             self.due = self.silences[0]
             return {}
+        assert most > 64 << 20 >> 1  # Room for the largest file, with escapes.
         self.polls.append(path)
         self.clock.now += 1
         done = self.clock.now >= self.due and len(self.silences) == 1

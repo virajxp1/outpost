@@ -322,6 +322,8 @@ def _run_real(
                     reply: object = json.loads(request("model", data))["text"]
                 except PermissionError:
                     raise Stopped(Stop.REFUSED) from None
+                except OSError:
+                    raise Stopped(Stop.PROVIDER) from None
                 if not isinstance(reply, str):
                     raise Stopped(Stop.REPLY)
                 exchange.refresh()

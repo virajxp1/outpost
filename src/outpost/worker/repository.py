@@ -37,6 +37,7 @@ def file_instructions(reader: str) -> str:
     )
 
 
+_ROOM = 1 << 20  # One changed file, its folders and a different packing.
 TEST_COMMAND = "sh test.sh"
 MODEL = "synthetic"
 FIXTURE = {
@@ -95,6 +96,9 @@ def checkout_real(
     repo: Path, data: bytes, base: str
 ) -> tuple[Snapshot, frozenset[str]]:
     """Import a real repository. Return its files and the links left out of them."""
+    # The result repeats this history, so refuse before a model call costs money.
+    if len(data) > MAX_BASE_BYTES - _ROOM:
+        raise Stopped(Stop.HISTORY)
     _import(repo, data, base)
     form = "--format=%(objectmode) %(objectname) %(objectsize) %(path)"
     listing = git(repo, "ls-tree", "-r", "-z", form, base)
@@ -231,5 +235,5 @@ def commit_file(
     git(repo, "update-ref", ref, tip.decode().strip())
     data = git(repo, "bundle", "create", "--version=2", "-", ref)
     if len(data) > MAX_BASE_BYTES:
-        raise BundleError("Proposal too large")
+        raise Stopped(Stop.HISTORY)
     return data

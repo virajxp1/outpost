@@ -101,7 +101,7 @@ class Gateway:
 
     @property
     def request_bytes(self) -> int:
-        """The HTTP limit for a model request. The route then applies its own."""
+        """The HTTP limit for a model request: the largest that any route needs."""
         limits = [route.limits for route in self._chat_routes.values()]
         return max([JSON_LIMIT, *(item.request_bytes for item in limits if item)])
 
