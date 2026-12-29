@@ -16,6 +16,7 @@
 | How does the phone control panel work, and why does it sign in that way? | [Control panel](spec/mobile.md) |
 | How does the agent work in a real repository? | [Real repositories](spec/real-repositories.md) |
 | Is my repository safe for Outpost? | [Repository check](spec/repo-check.md) |
+| When does Outpost pause or stop? | [Live repository rules](spec/live-rules.md) |
 | What network and storage rules constrain the first cloud deployment? | [Cloud policy](spec/cloud.md) |
 
 Keep each fact in one place and link to it. Follow the

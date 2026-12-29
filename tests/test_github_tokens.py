@@ -6,22 +6,23 @@ from collections.abc import Callable, Generator
 from contextlib import suppress
 from pathlib import Path
 from threading import Event, Thread
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 from support import proposal
-from support_live import GitHub, evidence, offline
+from support_live import GitHub, installed
 from test_repositories import GRANTS, OLD_GRANTS, OWNER, POLICY, READS, REPO
 
 from outpost.adapters import github_live
 from outpost.adapters.git import git
 from outpost.adapters.github import (
-    AccessMissing,
+    Base,
     GitHubApp,
     InspectionUnavailable,
     InstallationStop,
     RepositoryDenied,
+    RepositoryPaused,
     Target,
 )
 from outpost.features.installation import Installation, stop_marker
@@ -53,10 +54,7 @@ def remote(tmp_path: Path) -> Remote:
 @pytest.fixture
 def app(remote: Remote, tmp_path: Path) -> Generator[GitHubApp]:
     github = remote[0]
-    with (
-        offline(github),
-        github_live.installation(17, 3, tmp_path, evidence(github)) as app,
-    ):
+    with installed(github, tmp_path) as app:
         assert not github.tokens  # Nothing is held between operations.
         github.minted.clear()
         github.calls.clear()
@@ -68,7 +66,8 @@ def inspect(app: GitHubApp, remote: Remote) -> object:
 
 
 def fetch(app: GitHubApp, remote: Remote) -> object:
-    return app.fetch(REPO, remote[0].default)
+    commit = remote[0].refs[remote[0].default]
+    return app.fetch(REPO, Base(f"refs/heads/{remote[0].default}", commit, commit))
 
 
 def snapshot(app: GitHubApp, remote: Remote) -> object:
@@ -154,7 +153,7 @@ def test_runs_past_an_hour(app: GitHubApp, remote: Remote, tmp_path: Path) -> No
         github.now += 3601  # Longer than any token lives.
         operation(app, remote)
         assert not github.tokens
-    assert POLICY.publication_head(app, REPO, REF, final=True, published={})[1]
+    assert POLICY.publication_head(app, REPO, REF)[0].head
     assert len(github.pulls) == 1
 
 
@@ -220,10 +219,10 @@ def test_base_transfer_waits_for_git(app: GitHubApp, remote: Remote) -> None:
     """A worker asks once, so a new token must not fail its task."""
     github = remote[0]
     github.git_unknown = 1
-    assert app.fetch(REPO, github.default).startswith(b"# v2 git bundle")
+    assert cast(bytes, fetch(app, remote)).startswith(b"# v2 git bundle")
     github.git_unknown = 99
     with pytest.raises(InspectionUnavailable):
-        app.fetch(REPO, github.default)
+        fetch(app, remote)
     assert github.transfers == 4 and not github.tokens
 
 
@@ -232,15 +231,14 @@ def test_base_transfer_waits_for_git(app: GitHubApp, remote: Remote) -> None:
 def test_sleep_before_an_app_request(
     app: GitHubApp, remote: Remote, operation: Operation, access: object
 ) -> None:
-    """The App's signature lasts minutes. Sign again once, then stop."""
+    """The App's signature lasts minutes. Sign again once, then pause."""
     github = remote[0]
     ready(app, remote, operation)
     github.unsigned = 1
     operation(app, remote)
     github.unsigned = 2
-    with pytest.raises(InstallationStop, match="401") as caught:
+    with pytest.raises(RepositoryPaused, match="401"):
         app.inspect(REPO)
-    assert not isinstance(caught.value, InspectionUnavailable)
 
 
 # REPO-8
@@ -381,7 +379,7 @@ def test_crash_before_revoking(
         operation(app, remote)
     left = dict(github.tokens)
     assert left and all(token.repositories == [REPO] for token in left.values())
-    with github_live.installation(17, 3, tmp_path, evidence(github)) as fresh:
+    with installed(github, tmp_path) as fresh:
         snapshot(fresh, remote)
     assert github.tokens == left
     assert all(token.expires <= github.now + 3600 for token in left.values())
@@ -450,12 +448,12 @@ def widen(github: GitHub, change: str) -> None:
     match change:
         case "repository":
             github.repositories.append("tester/other")
-        case "suspended":
-            github.suspended = "2026-01-01T00:00:00Z"
         case "extra":
             github.permissions["actions"] = "read"
         case "write":
             github.permissions["checks"] = "write"
+        case "malformed":
+            github.permissions["checks"] = cast(Any, ["read"])
         case "extra-old":
             github.permissions = OLD_GRANTS | {"administration": "read"}
         case "write-old":
@@ -463,10 +461,8 @@ def widen(github: GitHub, change: str) -> None:
         case "repository-old":
             github.permissions = dict(OLD_GRANTS)
             github.repositories.append("tester/other")
-        case "narrow":
-            github.permissions["contents"] = "read"
         case _:
-            del github.permissions["pull_requests"]
+            raise AssertionError(change)
 
 
 # REPO-7
@@ -475,14 +471,12 @@ def widen(github: GitHub, change: str) -> None:
     "change",
     [
         "repository",
-        "suspended",
         "extra",
         "write",
+        "malformed",
         "extra-old",
         "write-old",
         "repository-old",
-        "narrow",
-        "missing-write",
     ],
 )
 def test_other_installation_stops(
@@ -493,7 +487,7 @@ def test_other_installation_stops(
     access: object,
     change: str,
 ) -> None:
-    """Every difference but a missing read stays a stop that outlives the run."""
+    """Wider access is a stop that outlives the run."""
     github = remote[0]
     ready(app, remote, operation)
     pulls = len(github.pulls)
@@ -508,6 +502,43 @@ def test_other_installation_stops(
     assert not github.tokens and len(github.pulls) == pulls
     # Only the listing token may exist before the scope is confirmed.
     assert [token.permissions for _, token in github.minted] in ([], [METADATA])
+
+
+# REPO-7
+@OPERATIONS
+@pytest.mark.parametrize("change", ["suspended", "narrow", "missing-write"])
+def test_less_access_pauses(
+    app: GitHubApp,
+    remote: Remote,
+    tmp_path: Path,
+    operation: Operation,
+    access: object,
+    change: str,
+) -> None:
+    """Less access than agreed is no danger, so nothing latches."""
+    github = remote[0]
+    ready(app, remote, operation)
+    pulls, transfers = len(github.pulls), github.transfers
+    if change == "suspended":
+        github.suspended = "2026-01-01T00:00:00Z"
+    elif change == "narrow":
+        github.permissions["contents"] = "read"
+    else:
+        del github.permissions["pull_requests"]
+    installation = Installation(tmp_path / "db", app)
+    fix = "Unsuspend it" if change == "suspended" else "less access than agreed"
+    with (
+        pytest.raises(RepositoryPaused, match=fix),
+        installation.access() as guarded,
+    ):
+        operation(guarded, remote)
+    assert not stop_marker(tmp_path / "db").exists() and installation.paused
+    assert not github.tokens and len(github.pulls) == pulls
+    assert github.transfers == transfers
+    github.suspended, github.permissions = None, dict(GRANTS)
+    with installation.access() as guarded:
+        operation(guarded, remote)
+    assert installation.paused is None
 
 
 # REPO-9
@@ -528,7 +559,7 @@ def test_missing_read_waits(
     for name in missing:
         del github.permissions[name]
     installation = Installation(tmp_path / "db", app)
-    with pytest.raises(AccessMissing) as caught, installation.access() as guarded:
+    with pytest.raises(RepositoryPaused) as caught, installation.access() as guarded:
         operation(guarded, remote)
     message = str(caught.value)
     assert "Checks, Commit statuses and Deployments" in message
@@ -546,9 +577,8 @@ def test_start_with_the_old_permissions(remote: Remote, tmp_path: Path) -> None:
     github = remote[0]
     github.permissions = dict(OLD_GRANTS)
     with (
-        offline(github),
-        pytest.raises(AccessMissing, match="read-only"),
-        github_live.installation(17, 3, tmp_path, evidence(github)),
+        pytest.raises(RepositoryPaused, match="read-only"),
+        installed(github, tmp_path),
     ):
         pytest.fail("connected")
     assert not github.tokens and len(github.minted) == 1
@@ -571,7 +601,7 @@ def test_tokens_stay_private(
     github = remote[0]
     ready(app, remote, operation)
     if fault:
-        setattr(github, fault, f"/repos/{REPO}/branches")
+        setattr(github, fault, f"/repos/{REPO}/branches/main")
     shown = ""
     try:
         with patch.object(github_live, "_network", github.network):
@@ -595,7 +625,7 @@ def test_write_token_before_the_last_check(app: GitHubApp, remote: Remote) -> No
     seen: list[str] = []
     github.on_push = lambda: seen.extend(github.calls)
     push(app, remote)
-    assert seen[-1] == f"GET /repos/{REPO}/branches"
+    assert seen[-1] == f"GET /repos/{REPO}/git/ref/heads/outpost/1"
     assert MINT not in seen[seen.index(f"GET /repos/{REPO}") :]
 
 
@@ -612,8 +642,8 @@ def test_end_waits_for_the_operation(remote: Remote, tmp_path: Path) -> None:
             assert leave.wait(10)
         return answer(method, path, body)
 
-    with offline(github), patch.object(github, "answer", slow):
-        with github_live.installation(17, 3, tmp_path, evidence(github)) as app:
+    with patch.object(github, "answer", slow):
+        with installed(github, tmp_path) as app:
             worker = Thread(target=app.snapshot, args=[REPO, REF])
             worker.start()
             assert inside.wait(10) and github.tokens
@@ -633,4 +663,67 @@ def test_policy_accepts_the_shared_permissions(
     from outpost.features.repo_check import AGREED
 
     assert remote[0].permissions == AGREED == github_live.GRANTS == GRANTS
-    assert POLICY.prepare(app, OWNER, REPO, tmp_path).base.branch == "main"
+    commit = remote[0].refs["main"]
+    assert POLICY.prepare(app, OWNER, REPO, tmp_path, commit).base.commit == commit
+
+
+def wider_access(github: GitHub) -> None:
+    github.permissions["actions"] = "write"
+
+
+def suspended(github: GitHub) -> None:
+    github.suspended = "2026-01-01T00:00:00Z"
+
+
+def unprotected(github: GitHub) -> None:
+    del github.rulesets[1]
+
+
+def renamed_default(github: GitHub) -> None:
+    github.refs["other"] = github.refs[github.default]
+    github.default = "other"
+
+
+def foreign_pull(github: GitHub) -> None:
+    head = {"ref": "outpost/1", "sha": "e" * 40, "repo": {"full_name": REPO}}
+    base = {"ref": github.default, "repo": {"full_name": REPO}}
+    github.pulls.append(
+        dict(
+            number=1, head=head, base=base, draft=False, state="closed", auto_merge=None
+        )
+    )
+
+
+# REPO-8 RULES-4
+@pytest.mark.parametrize("operation", [push, draft])
+@pytest.mark.parametrize(
+    "change",
+    [wider_access, suspended, unprotected, renamed_default, foreign_pull],
+)
+def test_change_after_the_write_token(
+    app: GitHubApp,
+    remote: Remote,
+    operation: Operation,
+    change: Callable[[GitHub], None],
+) -> None:
+    """Only the last read can still see this. Without it the write goes out."""
+    github = remote[0]
+    ready(app, remote, operation)
+    mint = github.mint
+
+    def then_change(body: Any) -> dict[str, Any]:
+        reply = mint(body)
+        if "write" in body["permissions"].values():
+            change(github)
+        return reply
+
+    # The transport first fetches the commits that it judges.
+    transfers = github.transfers + 1
+    with (
+        patch.object(github, "mint", then_change),
+        pytest.raises((OSError, InstallationStop, RepositoryPaused)),
+    ):
+        operation(app, remote)
+    pulls = 1 if change is foreign_pull else 0
+    assert github.transfers == transfers and len(github.pulls) == pulls
+    assert not github.tokens

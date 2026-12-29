@@ -109,6 +109,10 @@ def test_opencode_mount(monkeypatch: pytest.MonkeyPatch):
         "--tmpfs=/outbox:rw,noexec,nosuid,nodev,size=17m,mode=1777,nr_inodes=1024",
     ]
     assert [a for a in started if "label" not in a] == expected
+    # OCHECK-4: no option gives the agent a folder of this computer.
+    assert not [
+        a for a in started if a.startswith(("-v", "--volume", "--mount=type=b"))
+    ]
     image = "unexpected"
     calls.clear()
     with pytest.raises(docker.DockerError), docker.Docker().devcontainer(opencode=True):

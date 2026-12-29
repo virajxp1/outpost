@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pytest
@@ -9,10 +10,19 @@ from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake
 
 from outpost.adapters.git import git
+from outpost.adapters.github import (
+    Base,
+    CheckNeeded,
+    InstallationStop,
+    RepositoryPaused,
+)
 from outpost.app import Core
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.gateway import Route
+from outpost.features.owner_check import Status
 from outpost.kernel.tasks import State
+
+STOP = InstallationStop("GATE-2: unexpected installation scope")
 
 
 @pytest.mark.usefixtures("validation_cli")
@@ -112,12 +122,11 @@ def test_private_failure(tmp_path: Path) -> None:
     assert owner.post("/tasks", content=b"x" * 65537).status_code == 413
     assert remote.calls == []
     assert owner.post("/tasks", json=task).status_code == 201
-    saved = remote.evidence.copy()
-    remote.evidence.clear()
+    remote.fault = STOP
     core.runner.engine.set_daily_budget(100)
     core.runner.tick()
     assert core.runner.engine.get(1).state == State.QUEUED
-    remote.evidence.update(saved)
+    remote.fault = None
     calls = remote.calls.copy()
     core.runner.tick()
     reopened = Core(tmp_path / "db", SecretStr(key), POLICY, remote.app(), Fake(), {})
@@ -363,10 +372,10 @@ def test_admit_after_publication(tmp_path: Path) -> None:
 def test_publisher_stop_blocks_core(tmp_path: Path) -> None:
     remote = Remote()
     core, owner = shipping(tmp_path / "db", remote)
-    remote.move("e" * 40, "refs/heads/new")
+    remote.fault = STOP
     core.runner.tick()
     assert core.runner.engine.get(1).state == State.FAILED
-    del remote.refs()["refs/heads/new"]
+    remote.fault = None
     calls = remote.calls.copy()
     assert owner.post("/tasks", json=TASK).status_code == 403
     _, _, owner = wired(tmp_path / "db", remote)
@@ -379,9 +388,9 @@ def test_publisher_stop_blocks_core(tmp_path: Path) -> None:
 def test_core_stop_blocks_publisher(tmp_path: Path) -> None:
     remote = Remote()
     core, owner = shipping(tmp_path / "db", remote)
-    remote.move("e" * 40, "refs/heads/new")
+    remote.fault = STOP
     assert owner.post("/tasks", json=TASK).status_code == 403
-    del remote.refs()["refs/heads/new"]
+    remote.fault = None
     calls = remote.calls.copy()
     core.runner.tick()
     reopened, _, _ = wired(tmp_path / "db", remote)
@@ -427,7 +436,7 @@ def test_admission_outage_backs_off(tmp_path: Path, clock: Clock) -> None:
     assert len(backend.launches) == 1
 
 
-# API-4 REPO-5
+# API-4
 @pytest.mark.usefixtures("validation_cli")
 @pytest.mark.parametrize("temporary", [True, False])
 def test_base_transfer_failure(
@@ -445,8 +454,8 @@ def test_base_transfer_failure(
     worker.headers["Authorization"] = "Bearer " + token
     path = f"/tasks/2/{task.session_id}/base"
 
-    def fail(repository: str, branch: str) -> bytes:
-        raise ConnectionResetError if temporary else ValueError
+    def fail(repository: str, base: Base) -> bytes:
+        raise ConnectionResetError if temporary else STOP
 
     monkeypatch.setattr(remote, "fetch", fail)
     assert worker.get(path).status_code == 403
@@ -484,3 +493,87 @@ def test_base_after_publication(tmp_path: Path) -> None:
     reply = worker.get(f"/tasks/{job.number}/{job.session_id}/base")
     assert reply.status_code == 200 and base.encode() in reply.content
     assert not (tmp_path / "db.installation-stop").exists()
+
+
+# API-7
+def test_repository_status(tmp_path: Path) -> None:
+    """The owner sees a pause, its end and the time until the next one."""
+    remote = Remote()
+    now = Status(until=1_800_000_000.0, problem=None)
+    core = Core(
+        tmp_path / "db",
+        SecretStr("s" * 32),
+        POLICY,
+        remote.app(),
+        Fake(),
+        {},
+        owner_check=lambda: now,
+    )
+    owner = TestClient(core.owner)
+    path = "/repositories/status"
+    assert owner.get(path).status_code == 401
+    assert TestClient(core.worker).get(path).status_code == 404
+    owner.headers["Authorization"] = "Bearer " + "s" * 32
+    good = dict(
+        repository=REPO,
+        stopped=False,
+        paused=None,
+        checked_until="2027-01-15 08:00 UTC",
+    )
+    assert owner.get(path).json() == good
+
+    now = Status(None, "The check is over 24 hours old")
+    old = {"paused": now.problem, "checked_until": None}
+    assert owner.get(path).json() == good | old
+    now = Status(until=1_800_000_000.0, problem=None)
+
+    remote.paused = "Rule A1: a ruleset is missing"
+    refused = owner.post("/tasks", json=TASK)
+    assert (refused.status_code, refused.json()) == (
+        409,
+        {"detail": f"Repository paused. {remote.paused}"},
+    )
+    assert owner.get(path).json() == good | {"paused": remote.paused}
+    # A model call proves less, so it does not end the pause.
+    remote.paused, reason = "", remote.paused
+    with core.publisher.installation.access(whole=False) as app:
+        app.public(REPO)
+    assert owner.get(path).json() == good | {"paused": reason}
+    core.runner.engine.set_daily_budget(100)
+    assert owner.post("/tasks", json=TASK).status_code == 201
+    assert owner.get(path).json() == good
+
+    remote.fault = STOP
+    assert owner.post("/tasks", json=TASK).status_code == 403
+    assert owner.get(path).json() == good | {"stopped": True}
+
+
+# API-7
+def test_a_fresh_check_ends_the_shown_pause(tmp_path: Path) -> None:
+    """Nobody should be told to run the check that just passed."""
+    remote, now = Remote(), Status(None, "The check is over 24 hours old")
+    core = Core(
+        tmp_path / "db",
+        SecretStr("s" * 32),
+        POLICY,
+        remote.app(),
+        Fake(),
+        {},
+        owner_check=lambda: now,
+    )
+    owner = TestClient(core.owner, headers={"Authorization": "Bearer " + "s" * 32})
+
+    def shown() -> object:
+        return owner.get("/repositories/status").json()["paused"]
+
+    remote.fault = CheckNeeded(now.problem or "")
+    assert owner.post("/tasks", json=TASK).status_code == 409
+    assert shown() == now.problem
+    now = Status(time.time() + 86400, None, time.time() - 60)
+    assert shown() is None
+
+    remote.fault = RepositoryPaused("Rule A1: a ruleset is missing")
+    assert owner.post("/tasks", json=TASK).status_code == 409
+    assert shown() == "Rule A1: a ruleset is missing"
+    now = Status(time.time() + 86400, None, time.time() + 1)
+    assert shown() is None

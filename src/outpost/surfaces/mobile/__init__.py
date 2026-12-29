@@ -56,7 +56,7 @@ _FILE = f"{_TASK}/files/{FILE_NAME}"
 # Everything the panel may ask of the owner API. Live session access is not here.
 _ALLOWED = {
     "GET": re.compile(
-        rf"tasks|repositories|spend/today|{_TASK}/(?:events|activity|files)|{_FILE}(?:/text)?"
+        rf"tasks|repositories(?:/status)?|spend/today|{_TASK}/(?:events|activity|files)|{_FILE}(?:/text)?"
     ),
     "POST": re.compile(rf"tasks|{_TASK}/(?:cancel|extend|continue)"),
     "PUT": re.compile(_FILE),

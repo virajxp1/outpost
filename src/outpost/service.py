@@ -1,6 +1,6 @@
 """Serve one queue as its only writer."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from contextlib import nullcontext
 from functools import partial
@@ -16,6 +16,7 @@ from outpost.db.lock import core_lock
 from outpost.features.access import AccessCleanupError, PrivateAccess, cancel_task
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.gateway import Route
+from outpost.features.owner_check import Status
 from outpost.features.reconciliation import CloudSetup
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute
@@ -43,6 +44,7 @@ def run_core(
     started: Future[tuple[int, int]] | None = None,
     locked: bool = False,
     discord: DiscordConfig | None = None,
+    owner_check: Callable[[], Status] | None = None,
 ) -> None:
     """Take the queue before restart recovery and keep it until both ports close."""
     lock = nullcontext() if locked else core_lock(path)
@@ -58,6 +60,8 @@ def run_core(
                 file_limits=file_limits,
                 chat_routes=chat_routes,
                 access=access,
+                stop=stop,
+                owner_check=owner_check,
             )
             serve(
                 core.owner,

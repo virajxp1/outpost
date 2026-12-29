@@ -1,7 +1,6 @@
 """The live core and its check, with both services and the container in memory."""
 
 import json
-import os
 import signal
 import time
 from collections.abc import Callable, Generator
@@ -16,9 +15,18 @@ import pytest
 from pydantic import ValidationError
 from support import Clock, core_clock
 from support_chat import request
-from support_live import KEY, MODEL, GitHub, live_folder, rehearsal, script
+from support_live import (
+    KEY,
+    MODEL,
+    SUBJECT,
+    GitHub,
+    live_folder,
+    owner_check,
+    rehearsal,
+    script,
+)
 from support_worker import FIXED, replies
-from test_repositories import OLD_GRANTS, READS, REPO
+from test_repositories import NUMBER, OLD_GRANTS, READS, REPO
 from test_runner import Fake
 from typer.testing import CliRunner
 
@@ -29,6 +37,7 @@ from outpost.adapters.compute.docker import DockerError
 from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.handoff import Assignment
 from outpost.features.installation import stop_marker
+from outpost.features.owner_check import FILE, OwnerCheck
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import FINAL, State, TaskRequest
 from outpost.surfaces.cli import app
@@ -109,8 +118,8 @@ def folder(
     tmp_path: Path, remote: GitHub, fake_validation_cli: Path
 ) -> Generator[Path]:
     root = live_folder(tmp_path, remote)
-    # Keep evidence age relative to the fixture, with a ticking service deadline.
-    now = (root / "handoff.json").stat().st_mtime
+    # Keep the check's age relative to the fixture, with a ticking deadline.
+    now = json.loads((root / FILE).read_bytes())["checked_at"]
     start = time.monotonic()
     agent = MagicMock()
     agent.exited.return_value = False
@@ -118,6 +127,7 @@ def folder(
     agent.api.return_value = replies("lib/add.sh")
     with (
         core_clock(Clock(now)),
+        patch.object(live, "SERVED", {(REPO, NUMBER): live.DISPOSABLE}),
         patch.object(
             live, "time", SimpleNamespace(time=lambda: now + (time.monotonic() - start))
         ),
@@ -173,15 +183,16 @@ def test_failed_task_is_removed(folder: Path, remote: GitHub) -> None:
     remote.deny = f"POST /repos/{REPO}/pulls"
     with (
         rehearsal(remote),
-        pytest.raises(SystemExit, match="stopped GitHub|without a draft"),
+        pytest.raises(SystemExit, match="HTTP 403|HTTP|denied"),
     ):
         CHECK.main([str(folder), "--live"])
     assert "DELETE /repos/tester/sample/git/refs/heads/outpost/1" in remote.calls
     assert remote.refs == base and not remote.pulls
     engine = TaskEngine(folder / live.QUEUE, create=False)
     assert engine.get(1).state == State.FAILED and not engine.pending_publications()
-    # The stop outlives this run, before any further connection.
-    assert stop_marker(folder / live.QUEUE).exists()
+    # A refused draft held the work, which this check then gave up.
+    assert not stop_marker(folder / live.QUEUE).exists()
+    stop_marker(folder / live.QUEUE).touch()
     remote.calls.clear()
     with rehearsal(remote), pytest.raises(SystemExit, match="earlier run stopped"):
         CHECK.main([str(folder), "--live"])
@@ -216,7 +227,7 @@ def test_unreachable_cleanup_names_branch_and_cause(
         CHECK.main([str(folder), "--live"])
     message = str(failed.value.code)
     assert f"delete outpost/1 on {REPO} yourself" in message and "503" in message
-    assert "First error: The" in message
+    assert "First error: denied" in message
 
 
 # LIVE-4
@@ -243,15 +254,12 @@ def test_rehearsal_refuses_real_connections(remote: GitHub) -> None:
 def damage(folder: Path, name: str) -> None:
     path = folder / name
     match name:
-        case "handoff.json":
-            old = path.stat().st_mtime - 3601
-            os.utime(path, (old, old))
         case "router-key" | "app.pem":
             path.chmod(0o640)
-        case "before_install.json":
-            path.write_text(path.read_text().replace('"disposable": true', '"x": 1'))
         case "live.json":
             path.write_text(path.read_text().replace(REPO, "virajxp1/Outpost"))
+        case "repo-check.json":
+            path.chmod(0o644)
         case _:
             folder.chmod(0o750)
 
@@ -260,10 +268,9 @@ def damage(folder: Path, name: str) -> None:
 @pytest.mark.parametrize(
     ("name", "message"),
     [
-        ("handoff.json", "over an hour old"),
+        ("repo-check.json", "check is missing or unreadable"),
         ("router-key", "readable only by you"),
         ("app.pem", "readable only by you"),
-        ("before_install.json", "GATE-1 through GATE-6"),
         ("live.json", "Check live.json"),
         ("folder", "chmod 700"),
     ],
@@ -280,9 +287,6 @@ def test_unsafe_setup(folder: Path, remote: GitHub, name: str, message: str) -> 
         "live.json",
         "app.pem",
         "router-key",
-        "recorded.json",
-        "before_install.json",
-        "handoff.json",
     ],
 )
 def test_missing_file(folder: Path, remote: GitHub, name: str) -> None:
@@ -447,12 +451,78 @@ def test_folder_must_be_real_directory(folder: Path, tmp_path: Path) -> None:
         live.load(link)
 
 
-# LIVE-2
-def test_future_handoff_is_refused(folder: Path, remote: GitHub) -> None:
-    path = folder / "handoff.json"
-    future = path.stat().st_mtime + 3600
-    os.utime(path, (future, future))
-    refuse(folder, remote, "over an hour old")
+# LIVE-2 LIVE-8
+@pytest.mark.parametrize(
+    ("hours", "message"),
+    [(-24, "over 24 hours old"), (1, "dated in the future")],
+)
+def test_check_must_be_recent(
+    folder: Path, remote: GitHub, hours: int, message: str
+) -> None:
+    owner_check(remote, folder, clock=lambda: time.time() + hours * 3600)
+    refuse(folder, remote, message)
+
+
+# LIVE-2 LIVE-9
+@pytest.mark.parametrize(
+    "allowed",
+    [("virajxp1/outpost-sandbox", NUMBER), (REPO, NUMBER + 1), ("other/x", 1)],
+)
+def test_only_the_disposable_repository(
+    folder: Path, remote: GitHub, allowed: tuple[str, int]
+) -> None:
+    """Both the name and the ID must match."""
+    served = {allowed: live.DISPOSABLE}
+    with patch.object(live, "SERVED", served):
+        refuse(folder, remote, "works only on")
+
+
+# LIVE-9
+def test_only_the_sandbox_is_served_with_the_strict_rules() -> None:
+    sandbox = ("virajxp1/outpost-sandbox", 1507786477)
+    assert live.SERVED == {sandbox: live.DISPOSABLE}
+    assert not live.DISPOSABLE.real_repository and live.DISPOSABLE != live.REAL
+
+
+# LIVE-2 LIVE-9
+def test_repository_id_is_required(folder: Path, remote: GitHub) -> None:
+    config = json.loads((folder / "live.json").read_bytes())
+    del config["repo_check"]
+    (folder / "live.json").write_text(json.dumps(config))
+    refuse(folder, remote, "repo_check.repository_id")
+
+
+# LIVE-8
+def test_clock_set_back_between_runs(folder: Path, remote: GitHub) -> None:
+    """The folder remembers that an earlier core already saw a later time."""
+    OwnerCheck(folder, SUBJECT, clock=lambda: time.time() + 25 * 3600).status()
+    refuse(folder, remote, "over 24 hours old")
+
+
+# LIVE-8
+def test_owner_hears_before_and_when_the_check_ends(
+    folder: Path, remote: GitHub
+) -> None:
+    said: list[str] = []
+    stop = Event()
+
+    def tell(text: str) -> None:
+        said.append(text)
+        clock.time.return_value += 22.5 * 3600 if len(said) == 1 else 1.5 * 3600
+        if len(said) == 3:
+            stop.set()
+
+    with (
+        rehearsal(remote),
+        jumping(folder) as clock,
+        patch.object(live, "check_route"),
+        patch.object(live, "_RUN_SECONDS", 99 * 3600),
+    ):
+        live.run(folder, stop, lambda _: None, notify=tell)
+    assert len(said) == 3
+    assert said[0].startswith("The repository check counts until 20")
+    assert "Run it again before then" in said[1]
+    assert said[2].startswith("Paused. The owner's repository check is over 24 hours")
 
 
 # LIVE-2
@@ -582,7 +652,7 @@ def test_stops_before_the_certificate_expires(folder: Path, remote: GitHub) -> N
 def jumping(folder: Path) -> Generator[MagicMock]:
     """The live core's clock, moved by hand."""
     with patch.object(live, "time") as clock:
-        clock.time.return_value = (folder / "handoff.json").stat().st_mtime
+        clock.time.return_value = json.loads((folder / FILE).read_bytes())["checked_at"]
         yield clock
 
 
@@ -700,18 +770,6 @@ def test_app_with_the_old_permissions(folder: Path, remote: GitHub) -> None:
         CHECK.main([str(folder), "--live"])
 
 
-# LIVE-2, REPO-9
-@pytest.mark.parametrize("name", ["recorded", "before_install", "handoff"])
-def test_records_with_the_old_permissions(
-    folder: Path, remote: GitHub, name: str
-) -> None:
-    path = folder / f"{name}.json"
-    record = json.loads(path.read_text())
-    record["requested"]["permissions"] = OLD_GRANTS
-    path.write_text(json.dumps(record))
-    refuse(folder, remote, f"{name}.json lists the App's old permissions")
-
-
 # LIVE-2
 def test_images_need_arm64_and_a_pull() -> None:
     def call(*args: str) -> str:
@@ -734,9 +792,10 @@ def test_images_need_arm64_and_a_pull() -> None:
 # LIVE-3, CLI-14
 def test_serve_command(folder: Path) -> None:
     def run(
-        root: Path, stop: Event, ready: Callable[[str], None], *, accept_limits: object
+        root: Path, stop: Event, ready: Callable[[str], None], **options: Any
     ) -> None:
-        assert accept_limits is None
+        assert options["accept_limits"] is None
+        options["notify"]("The repository check counts until 2030")
         ready("http://127.0.0.1:1")
         assert not stop.is_set()
 
@@ -849,8 +908,8 @@ def test_unsafe_discord_token(folder: Path, remote: GitHub, damage: str) -> None
 # LIVE-6
 def test_discord_keeps_other_checks(folder: Path, remote: GitHub) -> None:
     enable_discord(folder)
-    damage(folder, "handoff.json")
-    refuse(folder, remote, "over an hour old")
+    damage(folder, "repo-check.json")
+    refuse(folder, remote, "check is missing or unreadable")
 
 
 # LIVE-4 LIVE-6

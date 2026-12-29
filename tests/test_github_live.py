@@ -9,20 +9,22 @@ from unittest.mock import patch
 import pytest
 from pydantic import SecretStr
 from support import proposal
-from support_live import GitHub, Reply, Socket, evidence, offline
-from test_repositories import OWNER, POLICY, REPO
+from support_live import GitHub, Reply, Socket, installed, offline
+from test_repositories import NUMBER, OWNER, POLICY, REPO
 
 from outpost.adapters import github_live
 from outpost.adapters.git import GitUnavailable, git
 from outpost.adapters.github import (
+    Base,
     GitHubApp,
     InspectionUnavailable,
     InstallationStop,
-    RepositoryDenied,
+    RepositoryPaused,
     Target,
+    TaskDenied,
     TransportFault,
 )
-from outpost.features.installation import Installation
+from outpost.features.installation import Installation, stop_marker
 
 REF = "refs/heads/outpost/1"
 
@@ -40,13 +42,14 @@ def remote(tmp_path: Path) -> tuple[GitHub, str, bytes]:
 
 @pytest.fixture
 def app(remote: tuple[GitHub, str, bytes], tmp_path: Path) -> Generator[GitHubApp]:
-    github = remote[0]
-    with (
-        offline(github),
-        github_live.installation(17, 3, tmp_path, evidence(github)) as app,
-    ):
+    with installed(remote[0], tmp_path) as app:
         yield app
-    assert not github.tokens
+    assert not remote[0].tokens
+
+
+def start_of(github: GitHub) -> Base:
+    commit = github.refs[github.default]
+    return Base(f"refs/heads/{github.default}", commit, commit)
 
 
 def target(github: GitHub, tip: str, head: str | None) -> Target:
@@ -58,13 +61,13 @@ def test_publish(
     remote: tuple[GitHub, str, bytes], app: GitHubApp, tmp_path: Path
 ) -> None:
     github, tip, bundle = remote
-    base = POLICY.prepare(app, OWNER, REPO, tmp_path).base
-    assert (base.branch, base.sha) == (github.default, github.refs[github.default])
+    start = github.refs[github.default]
+    base = POLICY.prepare(app, OWNER, REPO, tmp_path, start).base
+    assert base == Base(f"refs/heads/{github.default}", start, start)
     app.snapshot(REPO, REF)
     app.apply(target(github, tip, None), bundle)
     assert git(github.source, "rev-parse", REF).decode().strip() == tip
-    head = POLICY.publication_head(app, REPO, REF, final=True, published={})[1]
-    assert head == tip
+    assert POLICY.publication_head(app, REPO, REF)[0].head == tip
     app.apply(target(github, tip, tip), None)
     (pull,) = app.snapshot(REPO, REF).pulls
     assert (pull.number, pull.tip, pull.draft, pull.open) == (1, tip, True, True)
@@ -74,7 +77,7 @@ def test_publish(
 
 
 # PUB-7
-@pytest.mark.parametrize("change", ["protection", "head", "unseen", "base", "ref"])
+@pytest.mark.parametrize("change", ["ruleset", "head", "unseen", "base", "ref"])
 def test_no_write_after_change(
     remote: tuple[GitHub, str, bytes], app: GitHubApp, change: str
 ) -> None:
@@ -82,15 +85,15 @@ def test_no_write_after_change(
     goal = target(github, tip, None)
     if change != "unseen":
         app.snapshot(REPO, REF)
-    if change == "protection":
-        github.protected = False
+    if change == "ruleset":
+        del github.rulesets[1]
     elif change == "head":
         github.refs["outpost/1"] = "c" * 40
     elif change == "base":
         goal = Target(REPO, github.default, "c" * 40, REF, None, tip)
     elif change == "ref":
         goal = Target(REPO, github.default, goal.base, "refs/heads/main", None, tip)
-    with pytest.raises((OSError, InstallationStop)):
+    with pytest.raises((OSError, TaskDenied, RepositoryPaused, TransportFault)):
         app.apply(goal, bundle)
     assert git(github.source, "for-each-ref", REF) == b"" and not github.pulls
 
@@ -116,72 +119,6 @@ def test_refuse_unrelated_history(
     with pytest.raises(TransportFault):
         app.apply(target(github, tip, None), bundle)
     assert git(github.source, "for-each-ref", REF) == b""
-
-
-# REPO-7
-@pytest.mark.parametrize(
-    "change",
-    [
-        "grant",
-        "repository",
-        "default",
-        "protection",
-        "tag",
-        "suspended",
-    ],
-)
-def test_drift(
-    remote: tuple[GitHub, str, bytes], app: GitHubApp, change: str, tmp_path: Path
-) -> None:
-    github = remote[0]
-    if change == "grant":
-        github.permissions["actions"] = "write"
-    elif change == "repository":
-        github.repositories.append("tester/other")
-    elif change == "default":
-        github.default = "other"
-    elif change == "tag":
-        github.tags.append("v1")
-    elif change == "suspended":
-        github.suspended = "2026-01-01T00:00:00Z"
-    else:
-        github.protected = False
-    with pytest.raises(InstallationStop):
-        POLICY.prepare(app, OWNER, REPO, tmp_path)
-
-
-# REPO-7
-def test_stop_survives_publication(
-    remote: tuple[GitHub, str, bytes], app: GitHubApp
-) -> None:
-    """A failed safeguard must stop the installation, not just this task."""
-    remote[0].protected = False
-    with pytest.raises(InstallationStop, match="GATE-3: missing protection"):
-        app.snapshot(REPO, REF)
-    with pytest.raises(InstallationStop, match="GATE-3: missing protection"):
-        app.inspect(REPO)
-
-
-def test_inspect_stop_latches(
-    remote: tuple[GitHub, str, bytes], app: GitHubApp, tmp_path: Path
-) -> None:
-    marker = tmp_path / "queue.db.installation-stop"
-    with (
-        pytest.raises(InstallationStop, match="GATE-3: missing protection"),
-        Installation(tmp_path / "queue.db", app).access() as guarded,
-    ):
-        remote[0].protected = False
-        guarded.inspect(REPO)
-    assert marker.exists()
-
-
-def test_policy_stop_names_gate_once(
-    remote: tuple[GitHub, str, bytes], app: GitHubApp, tmp_path: Path
-) -> None:
-    remote[0].protected = False
-    with pytest.raises(InstallationStop, match="GATE-3: missing protection") as caught:
-        POLICY.prepare(app, OWNER, REPO, tmp_path)
-    assert str(caught.value).count("Immediately withhold") == 1
 
 
 def connect(reply: Reply) -> Socket:
@@ -259,13 +196,13 @@ def void(_: bytes) -> None: ...
 
 # PUB-7
 def test_inconsistent_reads(remote: tuple[GitHub, str, bytes], app: GitHubApp) -> None:
-    """The branches change while the pulls are read."""
+    """Someone pushes to the task branch while the pulls are read."""
     github = remote[0]
     read = github.read
 
     def racing(route: str, query: dict[str, list[str]]) -> Any:
         if route == "/pulls":
-            github.refs["late"] = "c" * 40
+            github.refs["outpost/1"] = "c" * 40
         return read(route, query)
 
     with patch.object(github, "read", racing), pytest.raises(OSError):
@@ -296,7 +233,7 @@ def test_only_the_confirmed_tip(
     else:
         goal, data = target(github, tip, None), bundle.replace(b"outpost/1", b"other/1")
     app.snapshot(REPO, REF)
-    with pytest.raises(InstallationStop):
+    with pytest.raises(TaskDenied):
         app.apply(goal, data)
     assert not github.pulls and not git(github.source, "for-each-ref", REF)
 
@@ -366,6 +303,69 @@ def test_malformed_installation_reply(
         app.inspect(REPO)
 
 
+def _listed(github: GitHub, reply: Any) -> Any:
+    read = github.read
+
+    def listed(path: str, query: dict[str, list[str]]) -> Any:
+        if path != "/installation/repositories":
+            return read(path, query)
+        if isinstance(reply, Exception):
+            raise reply
+        return {"total_count": len(reply), "repositories": reply}
+
+    return patch.object(github, "read", listed)
+
+
+# REPO-7
+@pytest.mark.parametrize(
+    "reply",
+    [
+        InstallationStop(github_live.MANY_PAGES),
+        InstallationStop(github_live.OVERSIZED),
+        [{"full_name": "tester/other", "id": NUMBER + 1}],
+        [{"full_name": REPO, "id": NUMBER}, {"full_name": "tester/other", "id": 9}],
+    ],
+)
+def test_access_to_other_repositories_stops(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp, tmp_path: Path, reply: Any
+) -> None:
+    """Too many repositories to list are also more than the agreed one."""
+    with (
+        _listed(remote[0], reply),
+        pytest.raises(InstallationStop, match="GATE-2"),
+        Installation(tmp_path / "db", app).access() as guarded,
+    ):
+        guarded.inspect(REPO)
+    assert stop_marker(tmp_path / "db").exists()
+
+
+# REPO-7
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        (list[Any](), "not installed on this repository"),
+        ([{"full_name": "tester/renamed", "id": NUMBER}], "renamed"),
+    ],
+)
+def test_a_lost_or_renamed_repository_only_pauses(
+    remote: tuple[GitHub, str, bytes],
+    app: GitHubApp,
+    tmp_path: Path,
+    reply: Any,
+    reason: str,
+) -> None:
+    """The App reaches nothing beyond the agreed repository, so nothing is at risk."""
+    installation = Installation(tmp_path / "db", app)
+    with (
+        _listed(remote[0], reply),
+        pytest.raises(RepositoryPaused, match=reason),
+        installation.access() as guarded,
+    ):
+        guarded.inspect(REPO)
+    with installation.access() as guarded:  # A fresh check passes.
+        assert guarded.inspect(REPO).repository == REPO
+
+
 # REPO-7
 def test_malformed_token_reply(remote: tuple[GitHub, str, bytes]) -> None:
     github = remote[0]
@@ -395,7 +395,7 @@ def test_network_missing_git(tmp_path: Path) -> None:
 
 
 # REPO-7
-@pytest.mark.parametrize("route", ["", "/branches", "/tags"])
+@pytest.mark.parametrize("route", ["", "/rulesets", "/branches/main", "/rulesets/1"])
 def test_malformed_inventory(
     remote: tuple[GitHub, str, bytes], app: GitHubApp, route: str
 ) -> None:
@@ -407,7 +407,7 @@ def test_malformed_inventory(
             return None
         return read(path, query)
 
-    with patch.object(github, "read", broken), pytest.raises(InstallationStop):
+    with patch.object(github, "read", broken), pytest.raises(RepositoryPaused):
         app.inspect(REPO)
 
 
@@ -423,7 +423,7 @@ def test_malformed_pull_reply(
             return [{"number": 1}]
         return read(path, query)
 
-    with patch.object(github, "read", broken), pytest.raises(InstallationStop):
+    with patch.object(github, "read", broken), pytest.raises(RepositoryPaused):
         app.snapshot(REPO, REF)
 
 
@@ -436,7 +436,7 @@ def test_git_unavailable_is_retryable(
         patch.object(github_live, "git", side_effect=GitUnavailable("down")),
         pytest.raises(InspectionUnavailable),
     ):
-        app.fetch(REPO, github.default)
+        app.fetch(REPO, start_of(github))
     app.snapshot(REPO, REF)
     with (
         patch.object(github_live, "git", side_effect=GitUnavailable("down")),
@@ -444,29 +444,6 @@ def test_git_unavailable_is_retryable(
     ):
         app.apply(target(github, tip, None), bundle)
     assert not isinstance(failed.value, TransportFault)
-
-
-# REPO-7
-@pytest.mark.parametrize("change", ["handoff", "refs", "grants", "preflight"])
-def test_live_limits(remote: tuple[GitHub, str, bytes], change: str) -> None:
-    github = remote[0]
-    review: dict[str, Any] = evidence(github)
-    if change == "handoff":
-        review["handoff"] = review["handoff"] | {"access": []}
-    elif change == "refs":
-        review["handoff"]["refs"]["refs/heads/x"] = {"sha": "c" * 40, "workflows": []}
-    elif change == "grants":
-        review["handoff"]["requested"]["permissions"]["contents"] = "read"
-    else:
-        broken = review["handoff"] | {"disposable": False}
-        review = {name: broken for name in review}
-    with (
-        offline(github),
-        pytest.raises(RepositoryDenied),
-        github_live.installation(17, 3, Path(), review),
-    ):
-        pytest.fail("connected")
-    assert not github.calls
 
 
 # REPO-4

@@ -1403,6 +1403,37 @@ class TaskEngine:
                 raise ValueError("invalid draft URL for this repository")
             return _transition(db, task, State.SUCCEEDED, self._clock(), draft_url)
 
+    def refuse_publication(self, number: int, reason: str) -> None:
+        """End finished work that can never be published, and tell the owner why."""
+        with self._queue.write() as db:
+            task = _get(db, number)
+            if task.state != State.SHIPPING:
+                raise TaskConflict("task is not shipping")
+            _transition(db, task, State.FAILED, self._clock(), reason=reason)
+        self.retries.clear(number)
+
+    def refuse_active(
+        self, number: int, session_id: str, token: str, reason: str
+    ) -> None:
+        """End a running task whose repository may no longer be used."""
+        with self._queue.write() as db:
+            task = _worker_session(db, number, session_id, token)
+            now = max(self._clock(), _report_floor(task, include_contact=True))
+            if not _expire_due(db, task, now):
+                _transition(db, task, State.FAILED, now, reason=reason)
+        _log.error("Task %d refused: %s", number, reason)
+
+    def held_seconds(self, number: int) -> float:
+        """How long finished or partial work has waited for its delivery."""
+        with Session(self._queue.engine) as db:
+            task = _get(db, number)
+            since = db.exec(
+                select(func.min(Event.at)).where(
+                    Event.number == number, Event.state == task.state
+                )
+            ).one()
+        return self._clock() - since
+
     def starting(self) -> Sequence[Task]:
         with Session(self._queue.engine) as db:
             return db.exec(

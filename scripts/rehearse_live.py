@@ -3,16 +3,20 @@
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import check_live_cli
 
+from outpost import live
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from support_live import GitHub, live_folder, rehearsal  # noqa: E402
+from support_live import NUMBER, REPO, GitHub, live_folder, rehearsal  # noqa: E402
 
 
 def main():
     remote = GitHub()
-    with TemporaryDirectory() as directory, rehearsal(remote) as model:
+    served = patch.object(live, "SERVED", {(REPO, NUMBER): live.DISPOSABLE})
+    with TemporaryDirectory() as directory, served, rehearsal(remote) as model:
         folder = live_folder(Path(directory), remote)
         check_live_cli.main([str(folder), "--live"])
         assert not model.replies and list(remote.refs) == [remote.default]

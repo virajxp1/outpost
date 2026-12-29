@@ -3,7 +3,7 @@
 `check_workflows` accepts a complete mapping of repository-relative workflow
 paths to bytes at one public repository commit. Any problem blocks. This
 function reads no files, runs no steps and makes no requests. The
-[repository check](repo-check.md) calls it. Live publication does not yet. Callers must establish snapshot completeness,
+[repository check](repo-check.md) and the [live rules](live-rules.md) call it. Callers must establish snapshot completeness,
 check the candidate, the default revision and their merge result, and verify repository settings.
 A hostile snapshot within the limits can take about 20 seconds of CPU time, so
 callers must run this off the event loop.

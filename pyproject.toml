@@ -46,4 +46,6 @@ typeCheckingMode = "strict"
 pythonVersion = "3.12"
 
 [tool.pytest.ini_options]
+# Show every thread when a test hangs. CI stops a job after five minutes.
+faulthandler_timeout = 100
 tmp_path_retention_policy = "failed"

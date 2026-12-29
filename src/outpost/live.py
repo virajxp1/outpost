@@ -9,7 +9,7 @@ import secrets
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import closing, nullcontext, suppress
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -29,7 +29,7 @@ from pydantic import (
 
 from outpost.adapters.compute.docker import DockerError, require_images
 from outpost.adapters.github import RepositoryDenied
-from outpost.adapters.github_live import installation, lacks_reads, refuse_outpost
+from outpost.adapters.github_live import installation, refuse_outpost
 from outpost.adapters.github_reads import AppAccess, OwnerView, read_as_owner
 from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import (
@@ -43,7 +43,17 @@ from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.identity import IdentityDenied, create_gateway_identity
 from outpost.features.installation import stop_marker
+from outpost.features.live_policy import LiveRules
 from outpost.features.local import LocalCompute
+from outpost.features.owner_check import (
+    CheckRunning,
+    OwnerCheck,
+    Status,
+    Subject,
+    discard_check,
+    record_check,
+    when,
+)
 from outpost.features.repo_check import Approvals, Result, check_repository
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.tasks import TaskEngine
@@ -54,9 +64,9 @@ from outpost.kernel.spending import REAL_REPOSITORY, SpendingLimits
 from outpost.kernel.tasks import MAX_INT32, Repository
 from outpost.kernel.validation import slug_text
 from outpost.private import (
-    create_private_file,
     private_directory,
     private_regular,
+    replace_private_file,
 )
 from outpost.service import run_core
 from outpost.surfaces.cli.client import read_token
@@ -74,8 +84,7 @@ OWNER_TOKEN = "owner-token"
 APP_KEY = "app.pem"
 DISCORD_TOKEN = "discord-token"
 _LOCAL = "127.0.0.1"
-_EVIDENCE = ("recorded", "before_install", "handoff")
-_EVIDENCE_SECONDS = 3600
+_WARN_SECONDS = 2 * 3600
 # The worker listener's certificate lasts one day. Stop before it expires.
 _RUN_SECONDS = 23 * 3600
 # How often to confirm zero retention, and how long to work without an answer.
@@ -111,6 +120,9 @@ DISPOSABLE = Profile(TOOLS, 1024)
 REAL = Profile(
     REAL_TOOLS, REAL_REPOSITORY.output_tokens, True, REAL_REPOSITORY, REAL_KEY
 )
+# Every repository that a core may work on, by name and by GitHub's own ID. Each
+# names its rules, so nothing falls back to others. Real repositories stay off.
+SERVED = {("virajxp1/outpost-sandbox", 1507786477): DISPOSABLE}
 
 
 class DiscordSettings(BaseModel):
@@ -139,7 +151,6 @@ class Settings(BaseModel):
     daily_cents: Amount
     files: FileLimits = DEFAULT_LIMITS
     discord: DiscordSettings | None = None
-    # Only `outpost repo check` reads this so far.
     repo_check: Approvals | None = None
 
     @field_validator("model")
@@ -163,15 +174,26 @@ class Settings(BaseModel):
         refuse_outpost(self.repository)
         return self
 
-    @property
-    def policy(self) -> RepositoryPolicy:
-        return RepositoryPolicy(self.repository.split("/")[0], self.repository)
+    def subject(self, approvals: Approvals) -> Subject:
+        return Subject(
+            self.repository,
+            approvals.repository_id,
+            self.app_id,
+            self.installation_id,
+            approvals,
+        )
 
 
 def explain(error: BaseException) -> str:
     """Name the cause with fixed text and field names, never values."""
     match error:
-        case SetupError() | RepositoryDenied() | CoreRunning() | DockerError():
+        case (
+            SetupError()
+            | RepositoryDenied()
+            | CoreRunning()
+            | CheckRunning()
+            | DockerError()
+        ):
             return _redact(str(error))
         case ValidationError():
             fields = {".".join(map(str, item["loc"])) for item in error.errors()}
@@ -199,43 +221,30 @@ def load(root: Path) -> Settings:
     return Settings.model_validate(_json(root / "live.json"))
 
 
-def check(root: Path, repository: str) -> Result:
-    """Check one repository against the core's settings. Change nothing."""
+def check(root: Path, repository: str) -> tuple[Result, float | None]:
+    """Check one repository against the core's settings. Change nothing on GitHub.
+
+    Save the result if the core works on this repository. Return the time until
+    which it counts.
+    """
     config = load(root)
     _key(root / APP_KEY)
     app = AppAccess(config.installation_id, config.app_id, root / APP_KEY)
     owner = OwnerView(read_as_owner)
-    return check_repository(
-        repository, config.repository, config.repo_check, owner, app
+    look = partial(
+        check_repository,
+        repository,
+        config.repository,
+        config.repo_check,
+        owner,
+        app,
     )
-
-
-def _lists_old_permissions(record: Any) -> bool:
-    try:
-        return lacks_reads(record["requested"]["permissions"])
-    except (KeyError, TypeError):
-        return False  # The full check of the evidence reports this.
-
-
-def _evidence(root: Path, policy: RepositoryPolicy) -> dict[str, Any]:
-    """Verify the owner's gate records before any credential is used."""
-    found = {name: _json(root / f"{name}.json") for name in _EVIDENCE}
-    for name in _EVIDENCE:
-        if _lists_old_permissions(found[name]):
-            raise SetupError(
-                f"{name}.json lists the App's old permissions. Set the App's new "
-                "ones, then delete and record all three files again. See the setup "
-                "steps"
-            )
-    policy.preflight(found["recorded"], found["before_install"])
-    if found["handoff"] != found["recorded"]:
-        raise SetupError("handoff.json differs from recorded.json")
-    age = time.time() - (root / "handoff.json").stat().st_mtime
-    if age < 0 or age > _EVIDENCE_SECONDS:
-        raise SetupError(
-            "handoff.json is over an hour old or from the future. Record it again"
-        )
-    return found
+    if repository != config.repository:
+        return look(), None
+    if config.repo_check is None:
+        discard_check(root)  # The settings no longer confirm the repository.
+        return look(), None
+    return record_check(root, config.subject(config.repo_check), look)
 
 
 def _secret(path: Path) -> SecretStr:
@@ -280,15 +289,7 @@ def _owner(root: Path) -> SecretStr:
             if path.is_dir():
                 raise
             path.unlink()
-    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
-    if not create_private_file(temporary, (secrets.token_hex(32) + "\n").encode()):
-        raise OSError("Owner token temporary path already exists")
-    try:
-        os.replace(temporary, path)
-    except BaseException:
-        with suppress(OSError):
-            temporary.unlink()
-        raise
+    replace_private_file(path, (secrets.token_hex(32) + "\n").encode())
     return _secret(path)
 
 
@@ -305,7 +306,7 @@ def _route(
     root: Path,
     config: Settings,
     accept_limits: Callable[[str], None] | None,
-    profile: Profile = DISPOSABLE,
+    profile: Profile,
 ) -> OpenRouter:
     if profile.real_repository and accept_limits is not None:
         raise SetupError("A real repository cannot use a key with other limits")
@@ -326,7 +327,53 @@ def _route(
     )
 
 
-def _serve_until(stop: Event, checked: float, confirm: Callable[[], None]) -> None:
+def _served(config: Settings) -> tuple[Subject, Profile]:
+    """Refuse any other repository. GitHub's reply must show the same ID."""
+    if config.repo_check is None:
+        raise SetupError(
+            "Set repo_check.repository_id in live.json. See the setup steps"
+        )
+    subject = config.subject(config.repo_check)
+    profile = SERVED.get((subject.repository, subject.repository_id))
+    if profile is None:
+        names = " or ".join(f"{name} with ID {number}" for name, number in SERVED)
+        raise SetupError(
+            f"Outpost works only on {names}. Correct repository "
+            "and repo_check.repository_id in live.json"
+        )
+    return subject, profile
+
+
+class _Notices:
+    """Tell the owner before the saved check ends, and when it does."""
+
+    def __init__(self, owner_check: OwnerCheck, notify: Callable[[str], None]) -> None:
+        self._check = owner_check
+        self._notify = notify
+        self._told: tuple[str, object] | None = None
+
+    def __call__(self) -> None:
+        status = self._check.status()
+        if status.problem is not None:
+            news, text = ("paused", status.problem), f"Paused. {status.problem}"
+        else:
+            assert status.until is not None
+            soon = status.until - time.time() < _WARN_SECONDS
+            # The end moves by moments with the clock, so compare whole minutes.
+            news = ("soon" if soon else "counts", round(status.until / 60))
+            text = f"The repository check counts until {when(status.until)}"
+            text += ". Run it again before then" if soon else ""
+        if news != self._told:
+            self._told = news
+            self._notify(text)
+
+
+def _serve_until(
+    stop: Event,
+    checked: float,
+    confirm: Callable[[], None],
+    tick: Callable[[], None] = lambda: None,
+) -> None:
     """Return at either end. Raise once the provider may retain prompts.
 
     Pass the time of the first check of the route.
@@ -334,6 +381,7 @@ def _serve_until(stop: Event, checked: float, confirm: Callable[[], None]) -> No
     # Compare clock times, since a wait pauses while a laptop sleeps.
     due, failing = checked + _ROUTE_SECONDS, None
     while not stop.wait(1) and (now := time.time()) < checked + _RUN_SECONDS:
+        tick()
         if now < due:
             continue
         try:
@@ -358,15 +406,17 @@ def run(
     accept_limits: Callable[[str], None] | None = None,
     locked: bool = False,
     commands: bool = True,
+    notify: Callable[[str], None] = lambda _: None,
 ) -> None:
     """Serve until stop is set. Call ready with the owner URL once it answers.
+
+    notify gets each change of how long the owner's check counts.
 
     accept_limits is the owner's override in check_key. Without commands, check
     the Discord settings but take no work from the channel.
     """
     config = load(root)
-    policy = config.policy
-    evidence = _evidence(root, policy)
+    subject, profile = _served(config)
     _key(root / APP_KEY)
     discord = _discord(root, config)
     require_images()
@@ -381,13 +431,14 @@ def run(
         _run_locked(
             root,
             config,
-            policy,
-            evidence,
+            subject,
+            profile,
             path,
             stop,
             ready,
             accept_limits,
             discord if commands else None,
+            notify,
         )
 
 
@@ -405,6 +456,7 @@ def _start_core(
     model: str,
     files: FileLimits,
     discord: DiscordConfig | None,
+    owner_check: Callable[[], Status],
 ) -> Future[None]:
     core: Future[None] = Future()
 
@@ -430,6 +482,7 @@ def _start_core(
                 started=started,
                 locked=True,
                 discord=discord,
+                owner_check=owner_check,
             )
         except BaseException as error:
             core.set_exception(error)
@@ -450,28 +503,34 @@ def _wait_core(core: Future[None]) -> None:
 def _run_locked(
     root: Path,
     config: Settings,
-    policy: RepositoryPolicy,
-    evidence: dict[str, Any],
+    subject: Subject,
+    profile: Profile,
     path: Path,
     stop: Event,
     ready: Callable[[str], None],
     accept_limits: Callable[[str], None] | None,
     discord: DiscordConfig | None,
+    notify: Callable[[str], None],
 ) -> None:
     if stop.is_set():
         raise SetupError("Stopped before starting")
+    owner_check = OwnerCheck(root, subject, clock=lambda: time.time())
+    if (problem := owner_check.status().problem) is not None:
+        raise SetupError(problem)
+    name, number = subject.repository, subject.repository_id
+    policy = RepositoryPolicy(name.split("/")[0], name, number)
     owner = _owner(root)
-    profile = DISPOSABLE
     checked = time.time()
     route = _route(root, config, accept_limits, profile)
     router_key = _secret(root / "router-key")
     if stop.is_set():
         raise SetupError("Stopped before starting")
     TaskEngine(path).set_daily_budget(config.daily_cents)
-    app = (config.installation_id, config.app_id, root / APP_KEY)
+    app = (config.installation_id, config.app_id, root / APP_KEY, name, number)
+    rules = LiveRules(subject, owner_check)
     started: Future[tuple[int, int]] = Future()
     # Order matters: stop the core, then its workers, then GitHub access.
-    with TemporaryDirectory() as folder, installation(*app, evidence) as github:
+    with TemporaryDirectory() as folder, installation(*app, rules) as github:
         if stop.is_set():
             raise SetupError("Stopped before starting")
         cert, key, pin = _certificate(Path(folder))
@@ -496,6 +555,7 @@ def _run_locked(
                 config.model,
                 config.files,
                 discord,
+                owner_check.status,
             )
             try:
                 try:
@@ -509,6 +569,7 @@ def _run_locked(
                     partial(
                         check_route, router_key, config.model, config.provider, stop
                     ),
+                    _Notices(owner_check, notify),
                 )
                 expired = not stop.is_set()
             finally:

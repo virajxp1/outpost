@@ -13,7 +13,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
-from outpost.adapters.github import InstallationStop, RepositoryDenied
+from outpost.adapters.github import (
+    InstallationStop,
+    RepositoryDenied,
+    RepositoryPaused,
+)
 from outpost.adapters.github_live import (
     API_VERSION,
     MANY_PAGES,
@@ -85,7 +89,7 @@ def _readable(what: str) -> Generator[None]:
             "App for another repository, make a separate App and folder instead, "
             "because serve would stop.",
         ) from None
-    except InstallationStop as error:
+    except (InstallationStop, RepositoryPaused) as error:
         reason = error.reason  # Without its advice to uninstall the App.
         if reason == MANY_PAGES:
             fix = "Delete those you no longer need until at most 100 remain."

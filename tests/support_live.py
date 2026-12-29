@@ -2,6 +2,8 @@
 
 import json
 import re
+import time
+from base64 import b64encode
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,11 +19,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from pydantic import SecretStr
 from support_worker import FILES, FIXED, LIVE_FILE, commit
 from test_openrouter import events
-from test_repositories import GRANTS, OWNER, REPO, Fixture
+from test_repositories import GRANTS, NUMBER, OWNER, REPO
 
 from outpost.adapters import github_live, openrouter_live
 from outpost.adapters.git import git
-from outpost.adapters.github import InstallationStop
+from outpost.adapters.github import GitHubApp, InstallationStop
+from outpost.adapters.github_reads import AppView
+from outpost.features.live_policy import LiveRules
+from outpost.features.owner_check import OwnerCheck, Subject, record_check
+from outpost.features.repo_check import Approvals, Facts, Result, app_rulesets
 from outpost.worker.repository import ANSWER
 from outpost.worker.repository import MODEL as SYNTHETIC_MODEL
 
@@ -36,6 +42,30 @@ def script(name: str) -> ModuleType:
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def account(login: str = "tester", number: int = 7, kind: str = "User") -> Any:
+    return {"login": login, "id": number, "type": kind}
+
+
+def ruleset(number: int, name: str, target: str, exclude: list[str]) -> Any:
+    kinds = ["creation", "deletion"] + ["non_fast_forward"] * (target == "branch")
+    return {
+        "id": number,
+        "name": name,
+        "target": target,
+        "source_type": "Repository",
+        "source": REPO,
+        "enforcement": "active",
+        "conditions": {"ref_name": {"include": ["~ALL"], "exclude": exclude}},
+        "rules": [{"type": kind} for kind in kinds]
+        + [
+            {
+                "type": "update",
+                "parameters": {"update_allows_fetch_and_merge": False},
+            }
+        ],
+    }
 
 
 class Reply(BytesIO):
@@ -104,7 +134,18 @@ class GitHub:
 
     def __init__(self) -> None:
         self.default = "main"
-        self.protected = True
+        self.protected = True  # Only the smoke check reads this.
+        # The App's view, which leaves out the bypass list.
+        self.rulesets: dict[int, dict[str, Any]] = {
+            number: ruleset(number, name, target, exclude)
+            | {"current_user_can_bypass": "never", "updated_at": "2026-01-01T00:00:00Z"}
+            for number, name, target, exclude in (
+                (1, "outpost-branches", "branch", ["refs/heads/outpost/*"]),
+                (2, "outpost-tags", "tag", []),
+            )
+        }
+        self.covering: list[int] = []  # Other rulesets on outpost/* branches.
+        self.facts: dict[str, Any] = {}  # Changes to the repository's own reply.
         self.permissions: dict[str, str] = dict(GRANTS)
         self.repositories = [REPO]
         self.refs: dict[str, str] = {"main": BASE}
@@ -115,7 +156,6 @@ class GitHub:
         self.deny = ""
         self.down = ""
         self.source = Path()
-        self.tags: list[str] = []
         self.suspended: str | None = None
         self.on_push: Callable[[], None] = lambda: None
         self.now = 0.0
@@ -186,6 +226,8 @@ class GitHub:
         wanted: dict[str, str] = body["permissions"]
         ids: list[int] | None = body.get("repository_ids")
         installed = {self.number(name): name for name in self.repositories}
+        if self.suspended:
+            raise InstallationStop("GitHub answered HTTP 403 to POST")
         if (
             not all(
                 self.permissions.get(name) in (level, "write")
@@ -203,7 +245,7 @@ class GitHub:
 
     @staticmethod
     def number(name: str) -> int:
-        return 100 + sum(name.encode())
+        return NUMBER if name == REPO else 100 + sum(name.encode())
 
     def row(self, name: str) -> dict[str, Any]:
         return {"id": self.number(name), "full_name": name}
@@ -230,6 +272,15 @@ class GitHub:
             return self.matching(route.removeprefix("/git/matching-refs/heads/"))
         if re.fullmatch("/pulls/[0-9]+", route):
             return self.pulls[int(route[7:]) - 1]
+        if route.startswith("/rules/branches/"):
+            return [{"type": "update", "ruleset_id": n} for n in self.covering]
+        if route.startswith("/rulesets/"):
+            return self.rulesets[int(route.rsplit("/", 1)[1])]
+        if route.startswith("/git/trees/"):
+            return self.tree(route.rsplit("/", 1)[1])
+        if route.startswith("/git/blobs/"):
+            data = git(self.source, "cat-file", "blob", route.rsplit("/", 1)[1])
+            return {"content": b64encode(data).decode(), "encoding": "base64"}
         if route.startswith("/branches/"):
             return self.branch(unquote(route.removeprefix("/branches/")))
         return self.read_exact(route, query)
@@ -244,15 +295,38 @@ class GitHub:
                 rows = [self.row(name) for name in self.repositories if name in scope]
                 return {"total_count": len(rows), "repositories": rows}
             case "":
-                return {"full_name": REPO, "default_branch": self.default}
-            case "/tags":
-                return self.tags
+                return self.repository()
+            case "/rulesets":
+                keys = ("id", "name", "target", "enforcement")
+                return [{k: rule[k] for k in keys} for rule in self.rulesets.values()]
             case "/branches":
                 return [self.branch(name) for name in self.refs]
             case "/pulls":
                 return self.pulls_for(query)
             case _:
                 raise InstallationStop(f"Unexpected GET {route}")
+
+    def repository(self) -> dict[str, Any]:
+        return {
+            "id": NUMBER,
+            "full_name": REPO,
+            "private": False,
+            "visibility": "public",
+            "archived": False,
+            "disabled": False,
+            "fork": False,
+            "default_branch": self.default,
+            "owner": account(OWNER),
+        } | self.facts
+
+    def tree(self, sha: str) -> dict[str, Any]:
+        rows: list[dict[str, Any]] = []
+        if self.source.name:  # Some tests hold no Git objects.
+            for line in git(self.source, "ls-tree", "-z", sha).split(b"\0")[:-1]:
+                info, name = line.decode().split("\t", 1)
+                mode, kind, item = info.split()
+                rows.append({"path": name, "mode": mode, "type": kind, "sha": item})
+        return {"sha": sha, "truncated": False, "tree": rows}
 
     def pulls_for(self, query: dict[str, list[str]]) -> list[dict[str, Any]]:
         return [
@@ -308,21 +382,21 @@ class GitHub:
             raise OSError("Git transfer unavailable")
         issued = self.tokens[token.get_secret_value()]
         level = "write" if args[0] == "push" else "read"
-        assert issued.permissions == {"metadata": "read", "contents": level}
+        assert issued.permissions["contents"] == level
         assert issued.repositories == [REPO] and self.now < issued.expires
-        assert args[-2] == f"https://github.com/{REPO}.git"
+        address = f"https://github.com/{REPO}.git"
+        assert address in args
         if args[0] == "push":
             self.on_push()
-        git(folder, *args[:-2], str(self.source), args[-1])
+        git(folder, *(str(self.source) if a == address else a for a in args))
         if args[0] == "push":
             tip, ref = args[-1].split(":")
             self.refs[ref.removeprefix("refs/heads/")] = tip
 
     def branch(self, name: str) -> dict[str, Any]:
-        protected = name == self.default and self.protected
         return {
             "name": name,
-            "protected": protected,
+            "protected": name == self.default and self.protected,
             "commit": {"sha": self.refs[name]},
         }
 
@@ -334,6 +408,7 @@ class GitHub:
             "number": len(self.pulls) + 1,
             "draft": True,
             "state": "open",
+            "auto_merge": None,
             "head": head,
             "base": {"ref": self.default, "repo": repo},
         }
@@ -355,15 +430,39 @@ def offline(remote: GitHub) -> Generator[None]:
         yield
 
 
-def evidence(remote: GitHub) -> dict[str, Any]:
-    """What the owner's gate check would record for this remote."""
-    review = Fixture(remote.refs[remote.default]).snapshots()[0]
-    ref = f"refs/heads/{remote.default}"
-    review["default_branch"] = remote.default
-    review["protection"] |= {"branch": remote.default}  # pyright: ignore[reportOperatorIssue]
-    review["refs"] = {ref: {"sha": remote.refs[remote.default], "workflows": []}}
-    review["environments"] = []
-    return {name: review for name in ("recorded", "before_install", "handoff")}
+SUBJECT = Subject(REPO, NUMBER, 3, 17, Approvals(repository_id=NUMBER))
+
+
+def owner_check(
+    remote: GitHub,
+    folder: Path,
+    *,
+    subject: Subject = SUBJECT,
+    environments: frozenset[str] = frozenset(),
+    clock: Callable[[], float] = time.time,
+) -> float:
+    """Save what a passing `outpost repo check` would find now."""
+    seen: dict[str, str] = {}
+    view = AppView(lambda path: remote.answer("GET", "/" + path, None))
+    assert not list(app_rulesets(view, REPO, NUMBER, seen))
+    facts = Facts(remote.default, environments, seen)
+    result = Result(REPO, remote.default, None, (), (), facts)
+    until = record_check(folder, subject, lambda _: result, clock=clock)[1]
+    assert until
+    return until
+
+
+def live_rules(folder: Path, subject: Subject = SUBJECT) -> LiveRules:
+    return LiveRules(subject, OwnerCheck(folder, subject))
+
+
+@contextmanager
+def installed(remote: GitHub, folder: Path) -> Generator[GitHubApp]:
+    """The real transport and rules after a passing check by the owner."""
+    owner_check(remote, folder)
+    app = (17, 3, folder, REPO, NUMBER)
+    with offline(remote), github_live.installation(*app, live_rules(folder)) as github:
+        yield github
 
 
 MODEL = "vendor/live-model"
@@ -428,10 +527,10 @@ def live_folder(root: Path, remote: GitHub) -> Path:
         "input_price": 10,
         "output_price": 50,
         "daily_cents": 20,
+        "repo_check": {"repository_id": NUMBER},
     }
-    files = {"live": settings, **evidence(remote)}
-    for name, data in files.items():
-        (folder / f"{name}.json").write_text(json.dumps(data))
+    (folder / "live.json").write_text(json.dumps(settings))
+    owner_check(remote, folder)
     for name in ("router-key", "app.pem"):
         (folder / name).touch(mode=0o600)
         (folder / name).write_text(KEY)

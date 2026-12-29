@@ -1,128 +1,42 @@
 # Disposable test repository
 
-The [roadmap](../product/roadmap.md) gates the first GitHub connection on one
-throwaway repository, so a mistake cannot reach a real project. An operator
-starts this checklist and evidence form before installing the Outpost GitHub
-App on the repository, and hands Outpost a credential only after every row
-reads Pass. Installing the App grants the requested access immediately, so
-complete GATE-1 and GATE-3 through GATE-6 before starting GATE-2.
-Verify the requested grants before installing, then verify the actual
-installation before marking GATE-2 Pass. Synthetic content only: no
-credentials, no private code, nothing anyone would miss if the repository
-were deleted.
+The core connects to one throwaway repository first, so a mistake cannot
+reach a real project. It holds synthetic content only: no credentials, no
+private code, nothing anyone would miss if the repository were deleted. The
+core serves only `virajxp1/outpost-sandbox` ([LIVE-9](../spec/live.md#live-core)).
 
-## Operator checklist
+## What you confirm yourself
 
-Verify each safeguard in the repository's GitHub settings and record where
-you saw it. A setting that is unknown or cannot be verified is a stop, not
-a pass.
+No program can check these. A row that is unknown is a stop, not a pass.
 
-| ID | Safeguard | Pass when | Stop when |
-| --- | --- | --- | --- |
-| GATE-1 | Throwaway repository | The repository was created only for this test. A history check over the full clone shows only synthetic commits, and the collaborator and access lists name only the test owner, with no other GitHub App installed. Nothing is lost if the repository is deleted. | The history or access checks show real code, other collaborators, another GitHub App or a second purpose. |
-| GATE-2 | App limited to one repository | Pre-install: the install screen selects the correct account and "Only select repositories" naming exactly `OWNER/REPO`, and the requested grants cover only this repository's Contents and Pull requests, read-only Checks, Commit statuses and Deployments, and the mandatory read-only Metadata — no unrelated organization access, and no Administration, Workflows or other grants. Apply the final checks below. Install once only if all other rows pass. Post-install, before any handoff: the installation page confirms exactly the requested repositories and permissions, and the credential handed to Outpost is that installation's. [Installation grants access immediately](https://docs.github.com/en/apps/using-github-apps/reviewing-and-modifying-installed-github-apps), so verify at once; on any mismatch or unknown, withhold the credential and suspend or uninstall the installation. | Pre-install: the screen or the requested grants cover another repository or unrelated organization access, request Administration or Workflows write, or the only credential available is broader than the installation, such as a personal access token. Post-install: the actual scope or credential mismatches the request or cannot be verified — withhold the credential, suspend or uninstall the installation, and stop. |
-| GATE-3 | Protected default branch | Settings → Branches or the active rulesets name the actual default branch, and a rule protects it: merge through a pull request with at least one approval, dismissal of stale approvals, no force pushes, no deletion, and no bypass actor, including administrators and the Outpost App. [Contents write also permits merging](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps), and a pull request's author [cannot approve it](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/reviewing-changes-in-pull-requests/approving-a-pull-request-with-required-reviews). This covers only the App's own pull requests. Pull requests write also permits reviews, so assume that a stolen App token could approve and merge another account's pull request. Accept that only for a repository with nothing to lose. | Protection is missing on the actual default branch, no approval is required, an approval survives a later push, or a rule exists that the App or another actor bypasses. |
-| GATE-4 | Read-only workflow token | "Workflow permissions" is the read-only default, and every workflow and job `permissions:` key in `.github/workflows/*` resolves to read-only or none. Where the fork policy applies, fork runs receive neither write tokens nor secrets. | A workflow or job requests any write scope, an effective scope cannot be resolved from the reviewed files and settings, or a fork run may receive a write token or secrets. |
-| GATE-5 | Secrets limited to the default branch | Under "Secrets and variables → Actions" there are zero repository secrets and zero accessible organization secrets; verified zero secrets passes. Every secret-bearing environment restricts deployments to "Selected branches and tags" naming exactly the default branch and zero tags; environments without secrets may remain unrestricted. | Any repository or accessible organization secret exists; a secret-bearing environment has no deployment restriction, or its selection names another branch or any tag. |
-| GATE-6 | No risky triggers | Inspect every event in every `.github/workflows/*.yml` and `*.yaml` file. A conservative sample policy is `on: [push, pull_request]` and nothing else. | Any workflow declares `pull_request_target` or `workflow_run`, which stops unconditionally even when mixed with other events, or any other or unknown event, such as `issue_comment`. These triggers can run with greater privileges on data a contributor controls. |
+| ID | Safeguard | Pass when |
+| --- | --- | --- |
+| GATE-1 | Throwaway repository | The repository was created only for this test. A look through the full history shows only synthetic commits. Only the owner has access, and no other GitHub App is installed on it. Nothing is lost if the repository is deleted. |
+| GATE-2 | App limited to one repository | Before you click **Install**, the screen names the correct account, **Only select repositories** and exactly this repository. It requests Contents and Pull requests write, and read-only Metadata, Checks, Commit statuses and Deployments, and nothing else. [Installation grants access immediately](https://docs.github.com/en/apps/using-github-apps/reviewing-and-modifying-installed-github-apps). If anything differs afterwards, uninstall the App at once. |
 
-## Check the settings with a script
+## What Outpost checks
 
-Use a public repository without workflows, secrets, environments or tags.
-The App cannot read protection, Actions or secret settings, and must not be
-given that access. This [script](../../scripts/check_gates.py) reads them
-through your own [GitHub CLI](https://cli.github.com/) login and changes
-nothing.
+The [repository check](../spec/repo-check.md) reads every other setting with
+your own GitHub login: both rulesets and who they exempt, workflows, secrets,
+environments and runners. Its result counts for 24 hours. The core reads what
+the App can see again [before each task and each write](../spec/live-rules.md).
+The [setup steps](live-setup.md#prepare-the-sandbox) say what to run.
 
-1. In the repository open **Settings**, **Branches**, **Add classic branch
-   protection rule**. Enter the default branch name.
-2. Turn on **Require a pull request before merging**, **Require approvals**
-   with 1, **Dismiss stale pull request approvals when new commits are
-   pushed** and **Do not allow bypassing the above settings**. Leave force
-   pushes and deletions off. Click **Create**.
-3. Record the evidence. Confirm that every listed commit is synthetic:
-
-   ```sh
-   uv run --locked python scripts/check_gates.py OWNER/REPO --disposable \
-     --synthetic --out ~/outpost-live/recorded.json
-   ```
-
-4. Repeat it right before you install the App, and again right before
-   Outpost gets the credential. Both must match the first file:
-
-   ```sh
-   uv run --locked python scripts/check_gates.py OWNER/REPO --disposable \
-     --synthetic --out ~/outpost-live/before_install.json \
-     --same-as ~/outpost-live/recorded.json
-   uv run --locked python scripts/check_gates.py OWNER/REPO --disposable \
-     --synthetic --out ~/outpost-live/handoff.json \
-     --same-as ~/outpost-live/recorded.json
-   ```
-
-The files are the evidence for every row except GATE-2, which you check on
-the App's install page. The script also cannot list other GitHub Apps
-installed on the repository, so check that under the repository's installed
-applications yourself. A repository the script refuses needs the manual
-form below.
-
-Resolve effective `GITHUB_TOKEN` permissions with
-[how permissions are calculated for a workflow job](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#how-permissions-are-calculated-for-a-workflow-job),
-and check the repository options with
-[managing GitHub Actions settings for a repository](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository).
-
-## Evidence form
-
-Copy this form into the PR or run record that documents the connection.
-Label the evidence “Disposable test repository” to distinguish these IDs
-from gateway requirements. For GATE-4 and GATE-6 inspect workflows at every
-branch and tag tip. Record each ref and commit ID, then
-fill one row per safeguard with the observed value and the settings page
-where you saw it. For GATE-1, history and access checks prove the
-repository is throwaway; a file list or creation date does not. For
-GATE-4, resolve and record the effective permissions. Never record secret
-values.
-
-| Field | Value |
-| --- | --- |
-| Repository | |
-| Default branch | |
-| Reviewed branches, tags and commit IDs | |
-| History and access checks | |
-
-| ID | Observed value | Evidence (where seen) | Result |
-| --- | --- | --- | --- |
-| GATE-1 | | | |
-| GATE-2 | | | |
-| GATE-3 | | | |
-| GATE-4 | | | |
-| GATE-5 | | | |
-| GATE-6 | | | |
-
-## Stop before connecting
-
-Immediately before installation and again immediately before credential
-handoff, recheck settings and access against the evidence. Account for the
-expected GATE-2 installation at handoff. Compare the complete current list
-of branches and tags and their commit IDs with the recorded list. Stop on
-any addition, deletion, moved tip, unexpected settings or access change,
-or incomplete verification. Repeat the checklist with fresh evidence
-before retrying.
-
-Connect only when every row reads Pass and the final checks pass.
-For any stop, record the reason and affected IDs. Before installation,
-leave the App uninstalled. For every stop after installation, including
-ref changes even if all rows still pass, immediately suspend or uninstall
-the App and withhold credentials. Resolve the cause before retrying or
-discard the repository.
+[Contents write also permits merging](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps),
+and a pull request's author
+[cannot approve it](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/reviewing-changes-in-pull-requests/approving-a-pull-request-with-required-reviews).
+The rulesets therefore keep the App out of every branch but `outpost/*`.
 
 ## Isolated ruleset experiment
 
 Use [sandbox_rules.py](../../scripts/sandbox_rules.py) only with separate
 owner authorization for the public, synthetic `virajxp1/outpost-sandbox`.
 This does not qualify a repository for the runner. Keep the runner stopped.
-Reserve exclusive use through cleanup. Verify the history, access, other
-Apps and Actions settings above. The starting state has only `main`, one
-classic rule named by that exact pattern, no rulesets and no open PRs.
+Reserve exclusive use through cleanup. Verify GATE-1 and GATE-2 above and that
+Actions hold no secrets. The starting state has only `main`, one
+classic rule named by that exact pattern, no rulesets and no open PRs. The
+[live core](live-setup.md#prepare-the-sandbox) needs both rulesets, so delete
+them for this run and create them again afterwards.
 
 Sign in with the owner's GitHub CLI login including workflow access. Install
 `outpost-sandbox-67feee94` only on this repository. Give it the permissions

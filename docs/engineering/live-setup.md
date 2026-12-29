@@ -59,9 +59,15 @@ request refuses a higher price.
    and nothing else. Protected branches on GitHub Free
    [need a public repository](https://docs.github.com/en/rest/branches/branch-protection).
    Add no workflows, secrets, environments or collaborators.
-2. Protect the default branch and
-   [record the evidence](test-repository.md#check-the-settings-with-a-script).
-   Record it again before step 5 and before step 6.
+2. Protect the default branch. In the repository open **Settings**,
+   **Branches**, **Add classic branch protection rule**. Enter the default
+   branch name. Turn on **Require a pull request before merging**, **Require
+   approvals** with 1, **Dismiss stale pull request approvals when new commits
+   are pushed** and **Do not allow bypassing the above settings**. Leave force
+   pushes and deletions off. Click **Create**. Only this smoke check needs the
+   rule. The core requires two [rulesets](#prepare-the-sandbox) instead. Then
+   go through the
+   [checklist](test-repository.md#what-you-confirm-yourself).
 3. Create the App. Click your picture, then **Settings**, **Developer
    settings**, **GitHub Apps**, **New GitHub App**.
    - Enter any name and your repository's address as the homepage.
@@ -102,18 +108,17 @@ first, because it leaves a lasting stop when it sees the new permissions.
    statuses** and **Deployments** to **Read-only**. Save.
 2. Open [your installations](https://github.com/settings/installations), then
    the App, and accept the new permissions.
-3. Delete `recorded.json`, `before_install.json` and `handoff.json` and
-   [record them again](test-repository.md#check-the-settings-with-a-script),
-   because they list the App's permissions too.
 
 ## Live task
 
-Run this only after both checks above pass.
+Run this only after both checks above pass. The core serves only
+`virajxp1/outpost-sandbox` ([LIVE-9](../spec/live.md#live-core)).
 
 1. Start Docker and pull the three images listed in the
    [README](../../README.md#return-a-draft-from-a-local-core).
-2. Save the settings as `~/outpost-live/live.json` with your own repository
-   and IDs. Prices are US cents per million tokens. The daily limit is in cents:
+2. Save the settings as `~/outpost-live/live.json` with the repository and
+   your App's IDs. `repository_id` is GitHub's number for the repository:
+   `gh api repos/OWNER/REPO --jq .id` prints it. Prices are US cents per million tokens. The daily limit is in cents:
 
    ```json
    {
@@ -124,7 +129,8 @@ Run this only after both checks above pass.
      "provider": "amazon-bedrock",
      "input_price": 10,
      "output_price": 50,
-     "daily_cents": 20
+     "daily_cents": 20,
+     "repo_check": {"repository_id": 789}
    }
    ```
 
@@ -134,16 +140,13 @@ Run this only after both checks above pass.
    defaults.
 
    The [repository check](../spec/repo-check.md) uses the same App and folder
-   for this repository and adds the optional `repo_check` setting. To check
-   another repository, make a separate App and a separate folder such as
+   for this repository. To check another repository, make a separate App and a separate folder such as
    `~/outpost-check`, because the live core stops if its App reaches two.
 
    To start tasks from your phone, complete the
    [Discord setup](discord.md) and add the `discord` setting it prints.
 
-3. Delete `handoff.json` and
-   [record it again](test-repository.md#check-the-settings-with-a-script).
-   The core refuses a record over an hour old.
+3. [Check the repository](#prepare-the-sandbox) until it says `READY`.
 4. Run the check. It submits one task, verifies the draft and removes it:
 
    ```sh
@@ -160,21 +163,56 @@ printf '%s\n' 'Fix lib/add.sh' | uv run --locked outpost submit OWNER/REPO \
   --seconds 600 --budget-cents 10 --wait --core URL --token-file FILE
 ```
 
-Stop the core with Ctrl-C before you merge a draft, change the repository's
-settings or push to it. A change that the gate files do not list stops GitHub
-access until you repeat the setup. Create the OpenRouter key shortly before
-the start, because tasks fail once it has expired. The core stops after 23
-hours. To run it again:
+You can merge drafts, push and work on other branches while the core runs.
+Create the OpenRouter key shortly before the start, because tasks fail once it
+has expired. The core stops after 23 hours. Start it again with the same
+command.
 
-1. Close or merge the draft and delete its `outpost/` branch. The gate script
-   accepts only the default branch.
-2. If you closed it, delete `handoff.json` and record that file again. If you
-   merged it, the default branch moved, so delete and record all three files.
+To see whether the core may work on the repository, and until when, run
+
+```sh
+uv run --locked outpost repo status --core URL --token-file FILE
+```
+
+- `PAUSED` names the reason, as of the last use of GitHub. Correct it there,
+  then run the repository check again. Finished work waits for up to seven days and goes on by itself.
+- `STOPPED` means the App reached more than agreed. Uninstall the App, find
+  the cause and install it again. Then put the new installation ID in
+  `live.json`, check the repository and delete `tasks.db.installation-stop`.
 
 Keep the folder as long as you use the repository, because it numbers the
-branches. If a run stops GitHub access, uninstall the App, find the cause,
-record all three gate files again and install the App again. Then put the new
-installation ID in `live.json` and delete `tasks.db.installation-stop`.
+branches.
+
+### Prepare the sandbox
+
+Do this once for `virajxp1/outpost-sandbox`, with the core stopped:
+
+1. Add `"repo_check": {"repository_id": 1507786477}` to
+   `~/outpost-live/live.json`.
+2. Run the check:
+
+   ```sh
+   uv run --locked --extra core outpost repo check virajxp1/outpost-sandbox \
+     --settings ~/outpost-live
+   ```
+
+3. It refuses and prints one command for each missing ruleset,
+   `outpost-branches` and `outpost-tags`. Run both commands. They create the
+   rulesets as you, and exempt only repository admins.
+4. Correct anything else it names. Repeat step 2 until it says `READY` and
+   prints until when the core accepts the result.
+5. Delete `recorded.json`, `before_install.json` and `handoff.json` if you have
+   them. Nothing reads them any more.
+
+**Every day of use:** repeat step 2. The result counts for 24 hours. The core
+warns two hours before that ends. You can run the check while the core works,
+and it takes effect at once. Restart the core after a change to `live.json`.
+
+Run the check again after you change a ruleset, the default branch, a secret,
+an environment, a runner, a webhook or who has access. The core cannot see most
+of these by itself, so it learns of them only at your next check. Turn off
+auto-merge on every open pull request before you loosen a ruleset, because a
+waiting one could then merge.
 
 ### Example files
 

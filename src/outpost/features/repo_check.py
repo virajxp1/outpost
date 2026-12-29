@@ -58,12 +58,22 @@ class Fault:
 
 
 @dataclass(frozen=True)
+class Facts:
+    """What the core needs later but cannot read, or must notice changing."""
+
+    branch: str
+    environments: frozenset[str]  # Those that admit the default branch alone.
+    rulesets: Mapping[str, str]  # Each name and the digest of the App's view.
+
+
+@dataclass(frozen=True)
 class Result:
     repository: str
     branch: str | None
     commit: str | None
     faults: tuple[Fault, ...]
     notes: tuple[str, ...]
+    facts: Facts | None = None
 
     @property
     def ready(self) -> bool:
@@ -172,6 +182,15 @@ def _identity(
 # --- A1 -----------------------------------------------------------------------
 
 
+def default_branch(branch: str) -> Iterator[Fault]:
+    if branch.lower().startswith("outpost/"):
+        yield Fault(
+            "A1",
+            "The default branch is one that Outpost may write to",
+            "Rename it so that it does not start with outpost/.",
+        )
+
+
 def _kinds(name: str) -> list[str]:
     kinds = ["creation", "update", "deletion"]
     return [*kinds, "non_fast_forward"] if name == BRANCHES else kinds
@@ -258,8 +277,12 @@ def _named[V: (OwnerView, AppView)](
     return rule
 
 
-def _app_rulesets(
-    app: AppView, repository: str, repo_id: int, seen: set[str]
+def app_rulesets(
+    app: AppView,
+    repository: str,
+    repo_id: int,
+    seen: dict[str, str],
+    branch: str = "outpost/1",
 ) -> Iterator[Fault]:
     """Only the App can say what the App is allowed to do."""
     if app_read(app, f"repos/{repository}", gh.RepositoryId).id != repo_id:
@@ -271,17 +294,17 @@ def _app_rulesets(
     # One unreadable answer must not hide what the others show.
     for name in (BRANCHES, TAGS):
         yield from _guarded("A1", _app_ruleset(app, repository, name, seen), _APP_FIX)
-    yield from _guarded("A1", _covering(app, repository), _APP_FIX)
+    yield from _guarded("A1", _covering(app, repository, branch), _APP_FIX)
 
 
 def _app_ruleset(
-    app: AppView, repository: str, name: str, seen: set[str]
+    app: AppView, repository: str, name: str, seen: dict[str, str]
 ) -> Iterator[Fault]:
     rule = _named(app, repository, name)
     if rule is None:
         yield Fault("A1", f"Ruleset {name} is missing", _apply(repository, name))
         return
-    seen.add(name)
+    seen[name] = _digest(rule.model_dump_json().encode())
     if wrongs := list(_ruleset_wrongs(rule, name)):
         yield Fault(
             "A1",
@@ -298,8 +321,7 @@ def _app_ruleset(
         )
 
 
-def _covering(app: AppView, repository: str) -> Iterator[Fault]:
-    branch = "outpost/1"
+def _covering(app: AppView, repository: str, branch: str) -> Iterator[Fault]:
     path = f"repos/{repository}/rules/branches/{quote(branch, safe='')}"
     blocking = {item.ruleset_id for item in _rows(app, path, gh.BranchRule)}
     for number in sorted(blocking):
@@ -312,15 +334,24 @@ def _covering(app: AppView, repository: str) -> Iterator[Fault]:
 
 
 def _owner_side(
-    owner: OwnerView, repository: str, app_id: int, seen: set[str]
+    owner: OwnerView,
+    repository: str,
+    app_id: int,
+    seen: Mapping[str, str],
+    notes: list[str],
 ) -> Iterator[Fault]:
     for name in (BRANCHES, TAGS):
-        actors = _bypass_actors(owner, repository, app_id, name, seen)
+        actors = _bypass_actors(owner, repository, app_id, name, seen, notes)
         yield from _guarded("A1", actors)
 
 
 def _bypass_actors(
-    owner: OwnerView, repository: str, app_id: int, name: str, seen: set[str]
+    owner: OwnerView,
+    repository: str,
+    app_id: int,
+    name: str,
+    seen: Mapping[str, str],
+    notes: list[str],
 ) -> Iterator[Fault]:
     """GitHub leaves this list out of the App's view. Missing is not empty."""
     rule = _named(owner, repository, name)
@@ -350,6 +381,11 @@ def _bypass_actors(
             "apps. Set each to exempt. Never list the Outpost App, another role, "
             "a person or deploy keys. Change the list at "
             f"https://github.com/{repository}/rules/{rule.id}.",
+        )
+    elif others:
+        notes.append(
+            f"Apps exempt from ruleset {name}: {len(others)}. "
+            f"See https://github.com/{repository}/rules/{rule.id}"
         )
 
 
@@ -394,10 +430,10 @@ def _installation(source: AppSource, account: int) -> Iterator[Fault]:
 
 
 def _app_side(
-    source: AppSource, repository: str, repo_id: int, seen: set[str]
+    source: AppSource, repository: str, repo_id: int, seen: dict[str, str]
 ) -> Iterator[Fault]:
     with source.view(repo_id) as app:
-        yield from _app_rulesets(app, repository, repo_id, seen)
+        yield from app_rulesets(app, repository, repo_id, seen)
 
 
 # --- A2 -----------------------------------------------------------------------
@@ -411,6 +447,7 @@ class Revision:
 
 
 Accepted = Mapping[str, Sequence[str]]
+type View = OwnerView | AppView
 
 
 def _digest(data: bytes) -> str:
@@ -512,13 +549,13 @@ async def check_change(
     return await asyncio.to_thread(_revisions, revisions, environments, accepted)
 
 
-def _workflow_entries(owner: OwnerView, repository: str, commit: str) -> gh.Entries:
+def _workflow_entries(view: View, repository: str, commit: str) -> gh.Entries:
     """List the workflow folder. An absent folder is an answer, not a failure."""
     entries: gh.Entries = []
     sha = commit
     for name in (".github", "workflows", None):
         path = f"repos/{repository}/git/trees/{sha}"
-        tree = owner_read(owner, path, gh.Tree)
+        tree = _read(view, path, gh.Tree)
         # GitHub answers a commit ID with the commit's own tree.
         if tree.truncated:
             raise Unreadable(
@@ -543,9 +580,9 @@ def _workflow_entries(owner: OwnerView, repository: str, commit: str) -> gh.Entr
 
 
 def read_revision(
-    owner: OwnerView, repository: str, commit: str, *, at_tag: bool = False
+    view: View, repository: str, commit: str, *, at_tag: bool = False
 ) -> Revision:
-    entries = _workflow_entries(owner, repository, commit)
+    entries = _workflow_entries(view, repository, commit)
     if at_tag:  # GitHub ignores everything else, and nobody can remove it there.
         entries = [e for e in entries if e.path.endswith((".yml", ".yaml"))]
     sizes = [item.size or 0 for item in entries]
@@ -563,7 +600,7 @@ def read_revision(
                 "Replace it with a regular file or remove it.",
             )
         blob = f"repos/{repository}/git/blobs/{item.sha}"
-        files[path] = owner_read(owner, blob, gh.Blob).data(item.sha, blob)
+        files[path] = _read(view, blob, gh.Blob).data(item.sha, blob)
     return Revision(files)
 
 
@@ -636,8 +673,8 @@ def _ci(
     branches: Mapping[str, Revision | Unreadable],
     tags: Mapping[str, Revision | Unreadable],
     accepted: Accepted,
+    limited: set[str],
 ) -> Iterator[Fault]:
-    limited: set[str] = set()
     try:
         yield from _limited_environments(owner, repository, branch, limited)
         environments = frozenset(limited)
@@ -916,16 +953,51 @@ def _parallel[T](work: Callable[[str], T], items: list[str]) -> list[T]:
 # --- The check ----------------------------------------------------------------
 
 
+class _Faults(list[Fault]):
+    """Collects faults. Reports each before it reads on, in case that crashes."""
+
+    def __init__(self, on_fault: Callable[[], None]) -> None:
+        super().__init__()
+        self._on_fault = on_fault
+
+    def add(self, rule: str, items: Iterable[Fault], fix: str = _READ_FIX) -> None:
+        def reported() -> Iterator[Fault]:
+            for item in items:
+                self._on_fault()
+                yield item
+
+        if faults := _guarded(rule, reported(), fix):
+            self._on_fault()  # They may end with an unreadable answer.
+            self += faults
+
+
+def _tags(
+    view: OwnerView, repository: str, faults: _Faults
+) -> dict[str, Revision | Unreadable]:
+    try:
+        rows = _rows(view, f"repos/{repository}/tags", gh.Branch)
+        commits = {item.name: item.commit.sha for item in rows}
+        return _all_revisions(view, repository, commits, at_tag=True)
+    except Unreadable as error:
+        faults.add("A2", [_unreadable("A2", error)])
+        return {}
+
+
 def check_repository(
     repository: str,
     listed: str,
     approvals: Approvals | None,
     owner: OwnerView,
     source: AppSource,
+    on_fault: Callable[[], None] = lambda: None,
 ) -> Result:
-    """Check every rule once. `listed` is the repository in the core's settings."""
+    """Check every rule once. `listed` is the repository in the core's settings.
+
+    Call on_fault as soon as a rule fails, so a crash later cannot hide it.
+    """
 
     def refused(*faults: Fault) -> Result:
+        on_fault()
         return Result(repository, None, None, faults, ())
 
     try:
@@ -960,41 +1032,32 @@ def check_repository(
     known = approvals or Approvals(repository_id=repo.id)
     notes: list[str] = []
     branch = repo.default_branch
-    faults = _guarded("A0", _identity(owner, repository, repo, approvals))
-    if branch.lower().startswith("outpost/"):
-        faults.append(
-            Fault(
-                "A1",
-                "The default branch is one that Outpost may write to",
-                "Rename it so that it does not start with outpost/.",
-            )
-        )
-    faults += _guarded("A1", _installation(source, repo.owner.id), _APP_FIX)
-    seen: set[str] = set()  # Rulesets that the App can read.
-    faults += _guarded("A1", _app_side(source, repository, repo.id, seen), _APP_FIX)
-    faults += _owner_side(owner, repository, source.app_id, seen)
-    faults += _guarded("A2", _repository_secrets(owner, repository))
+    faults = _Faults(on_fault)
+    faults.add("A0", _identity(owner, repository, repo, approvals))
+    faults.add("A1", default_branch(branch))
+    faults.add("A1", _installation(source, repo.owner.id), _APP_FIX)
+    seen: dict[str, str] = {}  # Rulesets that the App can read.
+    faults.add("A1", _app_side(source, repository, repo.id, seen), _APP_FIX)
+    faults.add("A1", _owner_side(owner, repository, source.app_id, seen, notes))
+    faults.add("A2", _repository_secrets(owner, repository))
     objects = _remembering(owner)
     revisions = _all_revisions(objects, repository, tips)
-    try:
-        found = _rows(owner, f"{root}/tags", gh.Branch)
-        commits = {item.name: item.commit.sha for item in found}
-        tags = _all_revisions(objects, repository, commits, at_tag=True)
-    except Unreadable as error:
-        faults.append(_unreadable("A2", error))
-        tags = {}
+    tags = _tags(objects, repository, faults)
     accepted = known.accepted_workflows
-    faults += _guarded("A2", _ci(owner, repository, branch, revisions, tags, accepted))
-    faults += _guarded("A4", _runners(owner, repository))
-    faults += _guarded("A4", _apps(owner, repository, source.app_id, known))
+    limited: set[str] = set()
+    ci = _ci(owner, repository, branch, revisions, tags, accepted, limited)
+    faults.add("A2", ci)
+    faults.add("A4", _runners(owner, repository))
+    faults.add("A4", _apps(owner, repository, source.app_id, known))
     try:
         notes.extend(_listed(owner, repository))
     except Unreadable as error:
-        faults.append(_unreadable("A4", error))
+        faults.add("A4", [_unreadable("A4", error)])
     notes.extend(_differing(revisions, branch))
     # Both views can show the same fault.
     unique = tuple(dict.fromkeys(faults))
-    return Result(repository, branch, tip, unique, tuple(notes))
+    facts = Facts(branch, frozenset(limited), seen)
+    return Result(repository, branch, tip, unique, tuple(notes), facts)
 
 
 def report(result: Result) -> Generator[str]:

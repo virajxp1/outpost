@@ -1,7 +1,16 @@
-"""Core-only GitHub App boundary. The network transport is in github_live."""
+"""Core-only GitHub App boundary. The network transport is in github_live.
+
+Every refusal has one of four outcomes. Its class decides which:
+
+- TaskDenied and plain RepositoryDenied end one task.
+- RepositoryPaused refuses tasks and holds finished work until a fresh check.
+- InstallationStop stops every use of the credential until the owner acts.
+- InspectionUnavailable and OSError retry later.
+"""
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 
@@ -9,8 +18,28 @@ class RepositoryDenied(Exception):
     """No base may be issued. Never forward transport diagnostics."""
 
 
+class TaskDenied(RepositoryDenied):
+    """This task can never be published. Others are not affected."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason  # Fixed core text, which may cross the boundary.
+        super().__init__(reason)
+
+
+class RepositoryPaused(RepositoryDenied):
+    """A rule failed or could not be read. Hold the work until it passes."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason  # Core text and names on GitHub, never a secret.
+        super().__init__(f"Repository paused. {reason}")
+
+
+class CheckNeeded(RepositoryPaused):
+    """The owner's own check does not count. Its status always shows this live."""
+
+
 class InstallationStop(RepositoryDenied):
-    """Operator action required. The fixture adapter never changes an installation."""
+    """The credential may reach more than agreed. The owner must act."""
 
     def __init__(self, reason: str) -> None:
         # Fixed core text, which may cross the adapter boundary.
@@ -25,28 +54,49 @@ class InspectionUnavailable(InstallationStop):
     """Transient inspection or transfer failure. Never a persistent stop."""
 
 
-class AccessMissing(InspectionUnavailable):
-    """The App lacks agreed read access. Work waits until the owner grants it."""
-
-    def __str__(self) -> str:
-        return self.reason  # Nothing to withhold, so leave out that advice.
-
-
 class TransportFault(Exception):
     """The transport broke its contract. Carries only the error's type name."""
 
 
-class InstallationTransport(Protocol):
-    """Give each call its own credential for one installation, then revoke it."""
+@dataclass(frozen=True)
+class Live:
+    """What GitHub shows now, after every rule passed."""
 
-    def inspect(self, repository: str) -> object:
-        """Return current, complete settings and operator evidence."""
+    repository: str
+    repository_id: int
+    default: str
+    tip: str
+    head: str | None  # Of the ref the caller asked about.
+
+
+@dataclass(frozen=True)
+class Base:
+    """The commit a worker starts from."""
+
+    ref: str  # The default branch or the task branch it belongs to.
+    commit: str
+    origin: str  # The first task's base, which the default branch must hold.
+
+
+class InstallationTransport(Protocol):
+    """Give each call its own credential for one installation, then revoke it.
+
+    Raise RepositoryPaused if a rule fails and OSError only for a temporary
+    failure.
+    """
+
+    def inspect(self, repository: str, ref: str | None) -> Live:
+        """Apply every rule for starting work and return the current state."""
         ...
 
-    def fetch(self, repository: str, branch: str) -> bytes:
-        """Return a self-contained v2 bundle of the named branch at its current tip.
+    def public(self, repository: str) -> None:
+        """Apply only rule A0, with as few requests as possible."""
+        ...
 
-        Raise OSError only for a temporary failure.
+    def fetch(self, repository: str, base: Base) -> bytes:
+        """Return a self-contained v2 bundle of the named ref at this commit.
+
+        Raise TaskDenied if the default branch no longer holds the origin.
         """
         ...
 
@@ -60,33 +110,28 @@ class GitHubApp:
         if type(self.installation_id) is not int or self.installation_id <= 0:
             raise InstallationStop("GATE-2: invalid installation ID")
 
-    def inspect(self, repository: str) -> object:
+    def _read[T](self, operation: Callable[[InstallationTransport], T]) -> T:
         try:
-            return self._transport.inspect(repository)
-        except OSError:
-            failure = InspectionUnavailable("Repository unavailable")
+            return operation(self._transport)
         except InspectionUnavailable:
             raise
-        except InstallationStop as error:
-            failure = InstallationStop(error.reason)
+        except OSError:
+            failure: Exception = InspectionUnavailable("Repository unavailable")
+        except RepositoryDenied as error:
+            failure = _clean(error)
         except Exception:
             # Leave the handler before raising to discard credential-bearing context.
-            failure = RepositoryDenied("Repository inspection failed")
+            failure = RepositoryPaused("Repository inspection failed")
         raise failure
 
-    def fetch(self, repository: str, branch: str) -> bytes:
-        try:
-            return self._transport.fetch(repository, branch)
-        except OSError:
-            failure = InspectionUnavailable("Repository transfer unavailable")
-        except InspectionUnavailable:
-            raise
-        except InstallationStop as error:
-            failure = InstallationStop(error.reason)
-        except Exception:
-            # Leave the handler before raising to discard credential-bearing context.
-            failure = InstallationStop("GATE-3: repository transfer failed")
-        raise failure
+    def inspect(self, repository: str, ref: str | None = None) -> Live:
+        return self._read(lambda transport: transport.inspect(repository, ref))
+
+    def public(self, repository: str) -> None:
+        self._read(lambda transport: transport.public(repository))
+
+    def fetch(self, repository: str, base: Base) -> bytes:
+        return self._read(lambda transport: transport.fetch(repository, base))
 
     def _writer(self) -> "PublicationTransport":
         if not isinstance(self._transport, PublicationTransport):
@@ -98,10 +143,8 @@ class GitHubApp:
             return operation(self._writer())
         except InspectionUnavailable:
             raise
-        except InstallationStop as error:
-            failure: Exception = InstallationStop(error.reason)
-        except RepositoryDenied:
-            failure = RepositoryDenied("Publication denied")
+        except RepositoryDenied as error:
+            failure: Exception = _clean(error)
         except OSError:
             failure = OSError("Publication unavailable")
         except Exception as error:
@@ -113,6 +156,13 @@ class GitHubApp:
 
     def apply(self, target: "Target", bundle: bytes | None) -> None:
         self._call(lambda writer: writer.apply(target, bundle))
+
+
+def _clean(error: RepositoryDenied) -> RepositoryDenied:
+    """Keep the outcome and its fixed text. Drop everything attached to it."""
+    if isinstance(error, InstallationStop | RepositoryPaused | TaskDenied):
+        return type(error)(error.reason)
+    return RepositoryDenied("Publication denied")
 
 
 @dataclass(frozen=True)
@@ -133,7 +183,7 @@ class Pull:
 class Target:
     repository: str
     default: str
-    base: str
+    base: str  # The first task's base, which the default branch must hold.
     ref: str
     head: str | None
     tip: str
@@ -142,24 +192,40 @@ class Target:
 
 @dataclass(frozen=True)
 class Snapshot:
-    evidence: object = field(repr=False)
+    live: Live
     pulls: tuple[Pull, ...]
 
 
 @runtime_checkable
 class PublicationTransport(Protocol):
     def snapshot(self, repository: str, ref: str) -> Snapshot:
-        """Return coherent repository evidence and all pulls for this source ref.
+        """Apply every rule. Return the state and all pulls for this source ref.
 
-        Raise OSError if the view is incomplete or changes during collection.
+        Raise OSError if the view changes during collection.
         """
         ...
 
     def apply(self, target: Target, bundle: bytes | None) -> None:
-        """Require unchanged protection, default, head and expected pulls.
+        """Apply every rule again right before the write, and those for the change.
 
         With bytes, fast-forward only the target ref. Otherwise create one
-        draft using fixed text. Raise OSError on races or ambiguous writes,
-        RepositoryDenied on definitive refusal. Never retry internally.
+        draft using fixed text. Raise OSError on races or ambiguous writes.
+        Never retry internally.
         """
+        ...
+
+
+class Rules(Protocol):
+    """The repository rules that the transport applies with its own tokens."""
+
+    def public(self, get: Callable[[str], object]) -> None: ...
+
+    def review(self, get: Callable[[str], object], ref: str | None) -> Live: ...
+
+    def history(self, folder: Path, origin: str, default: str) -> None:
+        """Raise TaskDenied unless the default branch still holds the origin."""
+        ...
+
+    def change(self, folder: Path, target: Target, default: str) -> None:
+        """Check the default tip, the target's tip and their merge result."""
         ...

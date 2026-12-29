@@ -10,7 +10,9 @@ from outpost.adapters.github import (
     InstallationStop,
     Pull,
     RepositoryDenied,
+    RepositoryPaused,
     Target,
+    TaskDenied,
     TransportFault,
 )
 from outpost.db.queue import Task
@@ -20,11 +22,13 @@ from outpost.features.index import continuation_artifact, saved_artifact
 from outpost.features.installation import Installation, InstallationHalted
 from outpost.features.repositories import RepositoryNotAllowed, RepositoryPolicy
 from outpost.features.tasks import TaskEngine, next_step
-from outpost.kernel.tasks import State, TaskConflict, TaskRefused
+from outpost.kernel.tasks import State, TaskConflict, TaskRefused, owner_reason
 
 # With the retry schedule this spans about 8.5 minutes, so a short outage that
 # surfaces as an unexpected type does not fail accepted work.
 _MAX_FAULTS = 10
+# Finished work waits this long for a paused repository.
+HOLD_SECONDS = 7 * 24 * 3600
 FOREIGN_REPOSITORY = "Repository is not the one this core serves"
 _log = logging.getLogger(__name__)
 
@@ -38,17 +42,20 @@ class Publisher:
     def continuation_base(self, number: int) -> tuple[str, str | None]:
         """Return the verified tip and draft. Explain a refusal to the owner.
 
-        TaskRefused is final for this branch. Any other TaskConflict may pass.
+        TaskRefused refuses this request: the branch cannot be used, or the
+        repository is paused. Any other TaskConflict may pass.
         """
         task = self.engine.get(number)
         work = self._finished_work(task)
         try:
             with self.installation.access() as app:
-                target, pulls = self._read(app, work, final=True)
+                target, pulls = self._read(app, work)
         except (InspectionUnavailable, TransportFault):
             raise OSError("Inspection unavailable") from None
         except RepositoryNotAllowed:
             raise TaskRefused(FOREIGN_REPOSITORY) from None
+        except (RepositoryPaused, TaskDenied) as error:
+            raise TaskRefused(owner_reason(str(error))) from None
         except RepositoryDenied as error:
             raise TaskConflict(str(error)) from None
         if target.head is None:
@@ -95,11 +102,11 @@ class Publisher:
             return self._attempt(work, final=True)
         except (RepositoryDenied, BundleError) as error:
             _report(number, error)
-            self.engine.retries.clear(number)
+            self.engine.refuse_publication(number, owner_reason(str(error)))
             return None
 
     def recover(self, work: Work) -> None:
-        """Only acknowledge the pinned checkpoint after observing its exact tip."""
+        """Return once the pinned checkpoint is delivered or refused for good."""
         number = work.assignment.number
         task = self.engine.get(number)
         if (
@@ -114,7 +121,9 @@ class Publisher:
             self._attempt(work, final=False)
         except (RepositoryDenied, BundleError) as error:
             _report(number, error)
-            raise OSError("Checkpoint delivery blocked") from None
+            if isinstance(error, InstallationStop):
+                raise OSError("GitHub access stopped") from None
+            self.engine.retries.clear(number)
 
     def _attempt(self, work: Work, *, final: bool) -> str | None:
         """Raise OSError to retry later. Every failure backs off."""
@@ -141,34 +150,34 @@ class Publisher:
             cause = type(error).__name__
             _log.warning("Delivery waiting for task %d: %s", number, cause)
             raise OSError("Installation or inspection unavailable") from None
+        except RepositoryPaused as error:
+            retries.failed(number)
+            if self.engine.held_seconds(number) >= HOLD_SECONDS:
+                raise TaskDenied(
+                    f"Not delivered within seven days. {error.reason}"
+                ) from None
+            _log.warning("Holding the work of task %d. %s", number, error)
+            raise OSError("Repository paused") from None
         except (OSError, RepositoryDenied, BundleError):
             retries.failed(number)
             raise
         retries.clear(number)
         return url
 
-    def _read(
-        self, app: GitHubApp, work: Work, *, final: bool
-    ) -> tuple[Target, tuple[Pull, ...]]:
+    def _read(self, app: GitHubApp, work: Work) -> tuple[Target, tuple[Pull, ...]]:
         job = work.assignment
-        base, head, pulls = self.policy.publication_head(
-            app,
-            job.repository,
-            job.ref,
-            final=final,
-            published=self.engine.published(job.repository),
+        live, pulls = self.policy.publication_head(app, job.repository, job.ref)
+        root = self.engine.assignment(job.root)
+        if root is None:
+            raise TaskDenied("The first task of this branch has no base")
+        target = Target(
+            job.repository, live.default, root.base, job.ref, live.head, work.tip
         )
-        target = Target(job.repository, base.branch, base.sha, job.ref, head, work.tip)
         return target, pulls
 
-    def _observe(
-        self, app: GitHubApp, work: Work, final: bool
-    ) -> tuple[Target, tuple[Pull, ...]]:
-        target, pulls = self._read(app, work, final=final)
+    def _observe(self, app: GitHubApp, work: Work) -> tuple[Target, tuple[Pull, ...]]:
+        target, pulls = self._read(app, work)
         job, head = work.assignment, target.head
-        # A continuation builds on the task branch, so only a root needs this.
-        if not job.continued and target.base != job.base:
-            raise RepositoryDenied("Default branch moved since the original task")
         if job.continued:
             if head not in (job.base, work.tip):
                 raise RepositoryDenied("Missing or changed continuation branch")
@@ -187,30 +196,30 @@ class Publisher:
         return target, pulls
 
     def _deliver(self, app: GitHubApp, work: Work, *, final: bool) -> str | None:
-        target, pulls = self._observe(app, work, final)
+        target, pulls = self._observe(app, work)
         verify(work, target.head)
         if target.head != work.tip:
             if pulls and not target.draft:
                 raise RepositoryDenied("Conflicting pull")
             app.apply(target, work.data)
-            target, pulls = self._confirm(app, target, work, final)
+            target, pulls = self._confirm(app, target, work)
         if not final:
             if pulls and not target.draft:
                 raise RepositoryDenied("Unexpected pull for checkpoint")
             return None
         if not pulls:
             app.apply(target, None)
-            target, pulls = self._confirm(app, target, work, final)
+            target, pulls = self._confirm(app, target, work)
             if not pulls:
                 raise OSError("Draft not yet visible")
         return _url(target, pulls)
 
     def _confirm(
-        self, app: GitHubApp, previous: Target, work: Work, final: bool
+        self, app: GitHubApp, previous: Target, work: Work
     ) -> tuple[Target, tuple[Pull, ...]]:
-        current, pulls = self._observe(app, work, final)
+        current, pulls = self._observe(app, work)
         if current.default != previous.default:
-            raise RepositoryDenied("Default branch changed")
+            raise RepositoryPaused("The default branch changed")
         if current.head != work.tip:
             raise OSError("Branch update unconfirmed")
         return current, pulls

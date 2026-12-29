@@ -30,6 +30,7 @@ from typer.testing import CliRunner
 
 from outpost.adapters.github_live import Rejected
 from outpost.features import repo_check
+from outpost.features.owner_check import FILE
 from outpost.features.repo_check import Revision, check_change, ruleset
 from outpost.surfaces.cli import app
 
@@ -74,14 +75,25 @@ def configure(root: Path, repository: str = REPO, **approvals: Any) -> None:
 
 
 def run(sample: Sample, root: Path, repository: str = REPO) -> tuple[int, str]:
-    """Run the command. No run may write or show a secret."""
-    before = {path: path.read_bytes() for path in root.iterdir()}
+    """Run the command. No run may show a secret or write anything but its result."""
+
+    def others() -> dict[Path, bytes]:
+        files = [path for path in root.iterdir() if path.stem != "repo-check"]
+        return {path: path.read_bytes() for path in files}
+
+    before = others()
     with sample.connected():
         done = CliRunner().invoke(
             app, ["repo", "check", repository, "--settings", str(root)]
         )
     assert SECRET not in done.output and "jwt" not in done.output
-    assert {path: path.read_bytes() for path in root.iterdir()} == before
+    assert others() == before
+    saved = root / FILE
+    if saved.exists() and repository == REPO:
+        assert SECRET.encode() not in saved.read_bytes()
+        outcome = json.loads(saved.read_bytes())["outcome"]
+        assert outcome == ("refused" if done.exit_code else "ready")
+        assert ("accepts this check until" in done.output) is (outcome == "ready")
     # Every other App call is a GET. The stand-in refuses any other owner call.
     writes = [call[1:] for call in sample.app_calls if call[1] != "GET"]
     assert writes in (
@@ -114,12 +126,31 @@ def test_ready_twice(folder: Path) -> None:
     first, second = Sample(), Sample()
     code, output = run(first, folder)
     assert code == 0, output
-    assert output == (
+    said, until = output.split("\nThe core accepts this check until ")
+    assert said == (
         f"READY {REPO} at main {BASE}\n\nFor you to judge:\n"
         "- People with access: tester\n"
     )
-    assert run(second, folder) == (code, output)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d UTC\.\n", until)
+    again = run(second, folder)
+    assert (again[0], again[1].split("\nThe core")[0]) == (code, said)
     assert first.app_calls[-1][1:] == ("DELETE", "/installation/token")
+
+
+# RCHECK-14
+def test_only_the_cores_repository_is_saved(folder: Path) -> None:
+    run(Sample(), folder)
+    before = (folder / FILE).read_bytes()
+    code, output = run(Sample(), folder, "tester/other")
+    assert code == 1 and "accepts" not in output
+    assert (folder / FILE).read_bytes() == before
+
+
+# RCHECK-14
+def test_unconfirmed_repository_drops_the_saved_pass(folder: Path) -> None:
+    run(Sample(), folder)
+    configure(folder, repository_id=None)
+    assert run(Sample(), folder)[0] == 1 and not (folder / FILE).exists()
 
 
 Change = Callable[[Sample], None]
@@ -696,7 +727,11 @@ def test_exempt_bot_is_allowed(folder: Path) -> None:
     sample = Sample()
     bot = {"actor_type": "Integration", "actor_id": 9, "bypass_mode": "exempt"}
     actors(1, bot)(sample)
-    assert run(sample, folder)[0] == 0
+    code, output = run(sample, folder)
+    assert code == 0
+    # Nothing else shows the owner who else may update the default branch.
+    link = f"https://github.com/{REPO}/rules/1"
+    assert f"- Apps exempt from ruleset outpost-branches: 1. See {link}\n" in output
 
 
 # RCHECK-5: neither view stands in for the other.
@@ -1083,7 +1118,8 @@ def test_lists_what_the_owner_must_judge(folder: Path) -> None:
     sample.commit(OTHER, {"ci.yml": WORKFLOW, "old.yml": WORKFLOW + b"# old\n"})
     code, output = run(sample, folder)
     assert code == 0
-    assert output.split("For you to judge:\n")[1].splitlines() == [
+    judged = output.split("For you to judge:\n")[1].split("\n\n")[0]
+    assert judged.splitlines() == [
         "- People with access: friend, tester",
         f"- Webhook (active): https://github.com/{REPO}/settings/hooks/5",
         "- Workflow on <redacted> that differs from main: .github/workflows/old.yml",
