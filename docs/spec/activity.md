@@ -52,7 +52,10 @@ Each stored entry also fits 16 KiB. Paths take 1–256 characters, diffs
 clipping. The worker's test passes only on successful exit with exact
 stdout `PASS`.
 
-The current worker produces one edited file and runs one clean verification.
+The worker for a small repository edits one file and runs one clean verification.
+The worker for a [real repository](real-repositories.md) reports its whole change
+as one entry. With several files, `path` is a count such as `3 files` and the
+diff names each file.
 The first entry of each kind wins. Return 200 for accepted reports, retries
 and quota drops. Set `limited` for conflicting updates, truncated fields or
 storage drops. Never retry to replace an entry. The global cap is 2048
