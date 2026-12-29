@@ -9,6 +9,7 @@ import pytest
 from test_opencode_contract import load_trace
 
 from outpost.adapters.compute.devcontainer import Worker
+from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import opencode
 from outpost.worker.opencode import Agent, require_success, server
 from outpost.worker.tools import instructions
@@ -176,6 +177,17 @@ def test_bad_model_request(request_text: str, monkeypatch: pytest.MonkeyPatch) -
 
     with running(container) as agent, pytest.raises(OSError):
         agent.exchange("repair", 1, reply)
+
+
+# REAL-4
+@pytest.mark.parametrize(
+    "request_text",
+    [post("Authorization: Bearer x\r\n"), post(path="/v1/responses"), post(body="")],
+)
+def test_unknown_http_request_has_a_reason(request_text: str) -> None:
+    container = Container("", http('{"data":{"id":"ses_1"}}'), request_text)
+    with running(container) as agent, pytest.raises(Stopped, match=Stop.REQUEST.value):
+        agent.exchange("repair", 1, lambda _: b"")
 
 
 # WORKER-5

@@ -23,14 +23,19 @@ from support_long import (
 )
 from support_worker import AUTHOR
 
-from outpost.adapters.compute.devcontainer import Snapshot, Worker
-from outpost.adapters.compute.docker import DockerError
-from outpost.adapters.git import BundleError, git
+from outpost.adapters.compute.devcontainer import (
+    MAX_BYTES,
+    MAX_FILES,
+    Snapshot,
+    Worker,
+)
+from outpost.adapters.compute.docker import DEVCONTAINER_SECONDS, DockerError
+from outpost.adapters.git import MAX_FILE_BYTES, BundleError, git
 from outpost.kernel.chat import parse_chat
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import main, opencode, real
-from outpost.worker.opencode import Agent
+from outpost.worker.opencode import COMMAND_SECONDS, Agent
 from outpost.worker.repository import checkout_real
 
 MODEL = "vendor/model"
@@ -76,6 +81,7 @@ def execute(
     deny: str = "",
     script: list[Any] | None = None,
     prompt: str = "Fix the price.",
+    files: bytes = b"[]",
 ) -> SimpleNamespace:
     """Run one session. `work` changes the container's files after the last turn."""
     base, bundle = commit(tmp_path / "source")
@@ -104,7 +110,7 @@ def execute(
             seen.logs.append(body.decode())
         if action in ("checkpoint", "result"):
             seen.uploads[action] = body
-        return b"[]" if action == "files" else bundle
+        return files if action == "files" else bundle
 
     @contextmanager
     def launch(snapshot: Snapshot) -> Generator[Worker]:
@@ -172,30 +178,28 @@ def test_prompt_lists_names_only(tmp_path: Path) -> None:
     assert all(f"\n{name}\n" in text for name in FILES)
     assert "A shop." not in text and "price = 1" not in text
     assert "npm run lint" in text and "40 model calls" in text
-    assert f"\n{LINK}\n" not in text
+    assert f"\n{LINK} (symbolic link, left out)\n" in text
+    assert "Your commands can read /inbox/NAME" in text
 
 
 # REAL-2
 def test_prompt_is_bounded() -> None:
     names = {f"{n:04}/{'a' * 40}.txt": b"" for n in range(2000)}
-    text = real.instructions("Do it.", Snapshot.of(names), ())
+    text = real.instructions("Do it.", Snapshot.of(names), frozenset(), ())
     listed = [line for line in text.splitlines() if line.endswith("a.txt")]
     assert sum(len(line) + 1 for line in listed) <= 16 << 10
     assert f"{2000 - len(listed)} more" in text
     with stopped(Stop.PROMPT):
-        real.instructions("x" * MOST, Snapshot.of({}), ())
+        real.instructions("x" * MOST, Snapshot.of({}), frozenset(), ())
 
 
 def tamper(kind: str) -> Work:
     def work(root: Path) -> None:
         page = root / PAGE
         match kind:
-            case "two":
+            case "README.md" | "new.txt":
                 edit(root)
-                (root / "README.md").write_text("x")
-            case "extra":
-                edit(root)
-                (root / "new.txt").write_text("x")
+                (root / kind).write_text("x")
             case "deleted":
                 page.unlink()
             case "linked":
@@ -203,6 +207,9 @@ def tamper(kind: str) -> Work:
                 page.symlink_to("/x")
             case "link":
                 (root / LINK).write_text("x")
+            case "folder":
+                (root / LINK).mkdir()
+                (root / LINK / "new.ts").write_text("x")
             case "name":
                 (root / "a b").write_text("x")
             case "binary":
@@ -220,11 +227,12 @@ def tamper(kind: str) -> Work:
     ("kind", "reason"),
     [
         ("none", Stop.UNCHANGED),
-        ("two", Stop.FILES),
-        ("extra", Stop.FILES),
+        ("README.md", Stop.FILES),
+        ("new.txt", Stop.FILES),
         ("deleted", Stop.DELETED),
         ("linked", Stop.UNREADABLE),
         ("link", Stop.LINK),
+        ("folder", Stop.LINK),
         ("name", Stop.NAME),
         ("binary", Stop.CONTENT),
         ("size", Stop.CONTENT),
@@ -528,5 +536,59 @@ def test_only_the_assigned_base(tmp_path: Path) -> None:
         checkout_real(tmp_path / "objects.git", bundle, "a" * 40)
 
 
+# REAL-4
+@pytest.mark.parametrize(
+    ("error", "elapsed", "reason"),
+    [
+        (OSError("OpenCode stopped"), 1799, Stop.FAILED),
+        (DockerError("private"), 1799, Stop.FAILED),
+        (OSError("OpenCode stopped"), 1800, Stop.TIME),
+        (DockerError("private"), 1800, Stop.TIME),
+        (PermissionError("heartbeat"), 1800, None),
+    ],
+)
+def test_any_other_failure_has_a_reason(
+    error: Exception, elapsed: int, reason: Stop | None
+) -> None:
+    logs: list[bytes] = []
+
+    def send(action: str, body: bytes) -> bytes:
+        assert action == "log"
+        logs.append(body)
+        return b""
+
+    with (
+        patch.object(main, "_run_real", side_effect=error),
+        patch.object(main, "monotonic", side_effect=[50, 50 + elapsed]),
+        pytest.raises(type(error)) as caught,
+    ):
+        main.run_real(
+            send,
+            "a" * 40,
+            "Fix it.",
+            launch=MagicMock(),
+            live_model=MODEL,
+            activity=lambda: None,
+        )
+    assert caught.value is error
+    assert logs == ([reason.value.encode()] if reason else [])
+
+
+# REAL-4
+def test_repeated_notices_leave_room_for_the_reason(tmp_path: Path) -> None:
+    """The core keeps only the first 32 log lines of a task."""
+    script: list[Any] = [("shell", {"command": "ls"})] * 40
+    seen = execute(tmp_path, lambda _: None, script=[*script, "Done."], files=b"x")
+    notice = "file transfer incomplete"
+    assert seen.logs == ["checkout", notice, "editing", Stop.UNCHANGED.value]
+
+
 def test_limits_match_the_core() -> None:
+    assert "2,000 files or 32 MiB" in Stop.INTAKE
+    assert (MAX_FILES, MAX_BYTES) == (2000, 32 << 20)
+    assert f"all {REAL_REPOSITORY.calls} " in Stop.CALLS
+    assert f"{REAL_REPOSITORY.request_bytes >> 10} KiB" in Stop.SIZE
+    assert f"{MAX_FILE_BYTES >> 10} KiB" in Stop.CONTENT
+    assert "five minutes" in Stop.COMMAND and COMMAND_SECONDS == 300
+    assert f"{DEVCONTAINER_SECONDS // 60} minutes" in Stop.TIME
     assert REAL_REPOSITORY.request_bytes == MOST and REAL_REPOSITORY.calls == 40

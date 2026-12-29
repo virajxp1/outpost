@@ -258,11 +258,23 @@ def run_real(
 
     Report a fixed reason before stopping. The core judges only the result.
     """
+    began = monotonic()
+
+    def explain(reason: str) -> None:
+        with suppress(OSError):  # The session may already be closed.
+            request("log", reason.encode())
+
     try:
         _run_real(request, base, prompt, launch, live_model, checks, started, activity)
     except Stopped as error:
-        with suppress(OSError):  # The session may already be closed.
-            request("log", str(error).encode())
+        explain(str(error))
+        raise
+    except PermissionError:
+        raise  # The core closed the session and knows why.
+    except Exception:
+        # Docker ends the container at its limit, which looks like any failure.
+        ended = monotonic() - began >= DEVCONTAINER_SECONDS
+        explain(Stop.TIME if ended else Stop.FAILED)
         raise
 
 
@@ -282,7 +294,14 @@ def _run_real(
     started: Callable[[Agent], None],
     activity: Callable[[], None],
 ) -> None:
-    progress = partial(_progress, request)
+    told: set[bytes] = set()
+
+    def progress(label: bytes) -> None:
+        """Repeat nothing. The core keeps few lines, and a reason comes last."""
+        if label not in told:
+            told.add(label)
+            _progress(request, label)
+
     chat = real.Conversation(live_model)
     finished = Event()
     with TemporaryDirectory() as directory:
@@ -291,7 +310,7 @@ def _run_real(
         progress(b"checkout")
         snapshot, links = checkout_real(repo, bundle_base, base)
         del bundle_base
-        text = real.instructions(prompt, snapshot, checks)
+        text = real.instructions(prompt, snapshot, links, checks)
         with launch(snapshot) as worker:
             exchange = Exchange(worker, request, progress)
             exchange.refresh()

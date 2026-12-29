@@ -288,13 +288,13 @@ class Agent:
             headers = parse_headers(pipe)
             length = int(headers["Content-Length"] or 0)
         except (HTTPException, ValueError):
-            raise OSError("Invalid model request") from None
+            raise Stopped(Stop.REQUEST) from None
         if (
             line != b"POST /v1/chat/completions HTTP/1.1\r\n"
             or "Authorization" in headers
             or length <= 0
         ):
-            raise OSError("Unexpected model request")
+            raise Stopped(Stop.REQUEST)
         if length > limit:
             raise Stopped(Stop.SIZE)
         body = pipe.read(length)

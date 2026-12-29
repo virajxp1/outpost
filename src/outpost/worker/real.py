@@ -18,7 +18,12 @@ from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import opencode
 from outpost.worker.opencode import COMMAND_SECONDS
-from outpost.worker.repository import FILE_INSTRUCTIONS, is_text, read_file, valid_path
+from outpost.worker.repository import (
+    file_instructions,
+    is_text,
+    read_file,
+    valid_path,
+)
 from outpost.worker.tools import function_tool, recorded_chat
 
 LISTING_BYTES = 16 << 10
@@ -86,19 +91,23 @@ def steady_zone(now: float, longest: float) -> str | None:
     return None if left > longest + _CLOCK_MARGIN else "Etc/GMT+12"
 
 
-def _names(snapshot: Snapshot) -> str:
+def _names(snapshot: Snapshot, links: frozenset[str]) -> str:
     lines: list[str] = []
     room = LISTING_BYTES
-    for name in sorted(name for name, _, _ in snapshot.files):
-        room -= len(name.encode()) + 1
+    names = {name: "\n" for name, _, _ in snapshot.files}
+    names |= dict.fromkeys(links, " (symbolic link, left out)\n")
+    for name, end in sorted(names.items()):
+        room -= len((name + end).encode())
         if room < 0:
             break
-        lines.append(name + "\n")
-    rest = len(snapshot.files) - len(lines)
+        lines.append(name + end)
+    rest = len(names) - len(lines)
     return "".join(lines) + (f"({rest} more, use ls)\n" if rest else "")
 
 
-def instructions(prompt: str, snapshot: Snapshot, checks: Sequence[str]) -> str:
+def instructions(
+    prompt: str, snapshot: Snapshot, links: frozenset[str], checks: Sequence[str]
+) -> str:
     """Name the files. The agent reads their contents with its shell."""
     limits = REAL_REPOSITORY
     rules = snapshot.get("AGENTS.md")
@@ -113,12 +122,12 @@ def instructions(prompt: str, snapshot: Snapshot, checks: Sequence[str]) -> str:
         f"what you need. A command may run for {COMMAND_SECONDS // 60} minutes and "
         f"shows at most {OUTPUT_BYTES >> 10} KiB. Leave exactly one file changed or "
         "added, as plain text of at most 256 KiB. There is no network.",
-        FILE_INSTRUCTIONS,
+        file_instructions("Your commands"),
         "Checks for this repository:\n" + "\n".join(checks) if checks else "",
         "The repository's AGENTS.md:\n" + rules.decode(errors="replace")
         if rules
         else "",
-        "Files:\n" + _names(snapshot),
+        "Files:\n" + _names(snapshot, links),
     ]
     text = "\n\n".join(part for part in parts if part)
     # Leave half of the conversation for the work itself.
@@ -222,7 +231,10 @@ def changed_file(
     except (DockerError, UnicodeDecodeError):
         raise Stopped(Stop.UNREADABLE) from None
     found = {path.removeprefix("./") for path in output.split("\0")[:-1]}
-    if found & links:
+    # A link's name may now be a file or a folder with files.
+    if any(
+        path == link or path.startswith(f"{link}/") for path in found for link in links
+    ):
         raise Stopped(Stop.LINK)
     if base.keys() - found:
         raise Stopped(Stop.DELETED)

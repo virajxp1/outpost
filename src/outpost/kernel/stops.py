@@ -20,6 +20,8 @@ class Stop(StrEnum):
     DELETED = "the agent deleted a file"
     LINK = "the agent replaced a symbolic link"
     UNREADABLE = "the changed file could not be read"
+    TIME = "the container reached its limit of 30 minutes"
+    FAILED = "the worker or its container failed"
     CONTENT = "the changed file is not plain text of at most 256 KiB"
 
 

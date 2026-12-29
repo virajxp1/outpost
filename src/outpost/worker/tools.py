@@ -6,11 +6,11 @@ from typing import Any, cast
 
 from outpost.kernel.chat import unique_fields
 from outpost.worker.repository import (
-    FILE_INSTRUCTIONS,
     MAX_REQUEST,
     MODEL,
     TEST,
     TEST_COMMAND,
+    file_instructions,
 )
 
 # SHA-256 of the tool definitions that the pinned OpenCode sends.
@@ -94,7 +94,8 @@ def instructions(prompt: str, files: dict[str, bytes]) -> str:
         f"{prompt}\n\nMake one edit call that completes the task in one existing "
         f"file. Then make one shell call with {TEST_COMMAND}. Send one tool call per "
         f"turn. Then finish with a one-line summary. Do not change {TEST}.\n\n"
-        f"{FILE_INSTRUCTIONS}\n\nThe repository contains only these files:\n{listing}"
+        f"{file_instructions('The test')}\n\n"
+        f"The repository contains only these files:\n{listing}"
     )
     if len(json.dumps(text, ensure_ascii=False).encode()) > MAX_REQUEST - (8 << 10):
         raise ValueError("Task prompt and repository are too large")
