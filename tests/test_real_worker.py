@@ -420,6 +420,7 @@ class Session:
         self.outcome = "succeeded"
         self.open = 0
         self.polls: list[str] = []
+        self.broken: range = range(0)  # Polls that get no answer.
         process = MagicMock()
         process.poll.return_value = None
         self.agent = Agent(MagicMock(), "42", process, "secret")
@@ -433,6 +434,8 @@ class Session:
         assert most > 64 << 20 >> 1  # Room for the largest file, with escapes.
         self.polls.append(path)
         self.clock.now += 1
+        if len(self.polls) in self.broken:
+            raise OSError("Invalid OpenCode reply")
         done = self.clock.now >= self.due and len(self.silences) == 1
         kind: dict[str, Any] = {"type": "assistant"}
         if done:
@@ -496,6 +499,24 @@ def test_stop_at_forty_calls(clock: SimpleNamespace) -> None:
     with stopped(Stop.CALLS):
         session.converse()
     assert len(session.sent) == 40
+
+
+# REAL-1
+def test_failed_polls_do_not_end_the_session(clock: SimpleNamespace) -> None:
+    """A command that uses every process leaves none for a poll."""
+    session = Session(clock, [0, 200, 0])
+    session.broken = range(3, 190)
+    session.converse()
+    assert len(session.sent) == 2
+
+
+# REAL-4
+def test_polls_that_never_recover(clock: SimpleNamespace) -> None:
+    session = Session(clock, [0, 10_000, 0])
+    session.broken = range(3, 10_000)
+    with pytest.raises(OSError, match="Invalid OpenCode reply") as caught:
+        session.converse()
+    assert not isinstance(caught.value, Stopped) and 300 <= clock.now < 310
 
 
 # REAL-4

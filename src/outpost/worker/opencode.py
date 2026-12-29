@@ -346,13 +346,20 @@ class Agent:
         while not select.select([connection.stdout], [], [], pause)[0]:
             if self.exited():
                 raise OSError("OpenCode stopped")
-            # Only the newest message, since a long history exceeds one reply.
-            rows = self.api(path + "/message?limit=1", most=_MAX_MESSAGE)["data"]
+            late = time.monotonic() > deadline
+            try:
+                # Only the newest message, since a long history exceeds one reply.
+                rows = self.api(path + "/message?limit=1", most=_MAX_MESSAGE)["data"]
+            except OSError:
+                # The agent's own command can use every process for a while.
+                if late:
+                    raise
+                rows = []
             if rows and rows[0]["type"] == "idle":
                 if rows[0]["outcome"] != "succeeded":
                     raise Stopped(Stop.AGENT)
                 return False
-            if time.monotonic() > deadline:
+            if late:
                 raise Stopped(Stop.COMMAND)
             pause = min(2 * pause, 1)
         return True
