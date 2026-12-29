@@ -201,7 +201,8 @@ class Conversation:
 # Include every process that a command left behind. The first one is the
 # container's own, which the kernel spares.
 STOP_ALL = ("sh", "-c", "kill -9 -1; true")
-_UNCHANGED = "sha256sum -c - 2>/dev/null | grep ': OK$'; true"
+# GNU's own check mode quotes a name with brackets, so compare the digests here.
+_DIGESTS = "xargs -0 sha256sum -- 2>/dev/null; true"
 _FOUND = ("find", ".", "!", "-type", "d", "-print0")
 
 
@@ -213,10 +214,10 @@ def changed_file(
     The container can lie about all of this. The core checks the commit.
     """
     base = {name: hashlib.sha256(data).hexdigest() for name, data, _ in snapshot.files}
-    manifest = "".join(f"{digest}  {name}\n" for name, digest in base.items())
     try:
-        rows = worker.run(("sh", "-c", _UNCHANGED), data=manifest.encode())
-        same = {row.removesuffix(": OK") for row in rows.decode().splitlines()}
+        rows = worker.run(("sh", "-c", _DIGESTS), data="\0".join(base).encode())
+        read = (row.partition("  ") for row in rows.decode().split("\n"))
+        same = {name for digest, _, name in read if base.get(name) == digest}
         output = worker.run(_FOUND).decode()
     except (DockerError, UnicodeDecodeError):
         raise Stopped(Stop.UNREADABLE) from None

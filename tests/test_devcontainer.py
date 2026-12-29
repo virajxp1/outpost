@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 
 import pytest
 
@@ -113,6 +114,29 @@ def test_opencode_mount(monkeypatch: pytest.MonkeyPatch):
     with pytest.raises(docker.DockerError), docker.Docker().devcontainer(opencode=True):
         pytest.fail("started without the pinned image")
     assert not any("run" in args for args in calls)
+
+
+# DEV-3
+def test_real_launch(monkeypatch: pytest.MonkeyPatch):
+    asked: list[dict[str, object]] = []
+    ran: list[tuple[str, ...]] = []
+
+    def start(_: object, **options: object):
+        asked.append(options)
+        return nullcontext(("unix:///fake", "a" * 64))
+
+    def run(_: object, command: tuple[str, ...], *, data: bytes = b"") -> bytes:
+        ran.append(command)
+        return b""
+
+    monkeypatch.setattr(docker.Docker, "devcontainer", start)
+    monkeypatch.setattr(dev.Worker, "run", run)
+    # The repository's own setup must neither run nor stop the task.
+    files = {".devcontainer.json": b'{"image": "other", "postCreateCommand": "x"}'}
+    with dev.launch(dev.Snapshot.of(files), real=True):
+        pass
+    assert asked == [{"opencode": True, "session_id": None, "scratch": True}]
+    assert ran == [("tar", "-xf", "-")]
 
 
 # DEV-3

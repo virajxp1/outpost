@@ -18,7 +18,7 @@ from support_live import (
     key_info,
     zero_retention,
 )
-from support_long import FakeOpenCode, steps, turn, used
+from support_long import FakeOpenCode, events, steps, turn, used
 from test_cli_flow import SECRET
 from test_repositories import POLICY, REPO, Fixture
 from test_runner import Fake
@@ -48,8 +48,7 @@ class Upstream:
         self.sent.append(json.loads(body))
         index = len(self.sent) - 1
         script = steps()
-        text = turn(index, script[index % 12], MODEL, used(index))
-        return [part + "\n\n" for part in text.split("\n\n")[:-1]]
+        return events(turn(index, script[index % 12], MODEL, used(index)))
 
 
 class Session:

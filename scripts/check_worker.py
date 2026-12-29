@@ -471,8 +471,9 @@ def check_real(root, backend):
     def upstream(encoded, abort):
         index = len(record.calls)
         record.calls.append(json.loads(encoded))
-        return support_long.turn(
-            index, script[index], LIVE_MODEL, support_long.used(index)
+        used = support_long.used(index)
+        return support_long.events(
+            support_long.turn(index, script[index], LIVE_MODEL, used)
         )
 
     source = root / "source"

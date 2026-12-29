@@ -84,6 +84,11 @@ def turn(index: int, step: Step, model: str = "synthetic", used: int = 100) -> s
     return f"data: {json.dumps(first)}\n\ndata: {json.dumps(last)}\n\ndata: [DONE]\n\n"
 
 
+def events(stream: str) -> list[str]:
+    """Split a reply as the provider's transport delivers it."""
+    return [part + "\n\n" for part in stream.split("\n\n")[:-1]]
+
+
 def used(index: int) -> int:
     """Report a nearly full context from the sixth call on."""
     return 190_000 if index >= 5 else 100
@@ -119,7 +124,9 @@ class FakeOpenCode:
         (call,) = delta["tool_calls"]
         arguments = json.loads(call["function"]["arguments"])
         self.ran.append(arguments)
-        call["function"]["arguments"] = json.dumps(arguments, separators=(",", ":"))
+        call["function"]["arguments"] = json.dumps(
+            arguments, ensure_ascii=False, separators=(",", ":")
+        )
         del call["index"]
         self.messages += [
             {"role": "assistant", "content": None, "tool_calls": [call]},
