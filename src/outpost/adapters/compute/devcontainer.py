@@ -7,16 +7,19 @@ import os
 import select
 import subprocess
 import tarfile
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Generator, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
+from threading import Event, Timer
 from time import monotonic
 from typing import cast
 
 from outpost.adapters.compute.docker import (
     ALPINE,
+    DISPOSABLE,
+    REAL,
     Docker,
     DockerError,
     TooMuchOutput,
@@ -230,9 +233,11 @@ def parse(snapshot: Snapshot) -> Devcontainer:
     return Devcontainer(tuple(commands))
 
 
-def _exec(command: list[str], data: bytes, most: int = MAX_OUTPUT) -> bytes:
+def _exec(
+    command: list[str], data: bytes, most: int = MAX_OUTPUT, seconds: float = 60
+) -> bytes:
     """Bound even a noisy or stalled repository command on the host."""
-    deadline = monotonic() + files.timeout(60)
+    deadline = monotonic() + files.timeout(seconds)
     try:
         with TemporaryFile() as upload, client_environment() as env:
             upload.write(data)
@@ -290,9 +295,43 @@ class Worker:
         ]
 
     def run(
-        self, command: tuple[str, ...], *, data: bytes = b"", most: int = MAX_OUTPUT
+        self,
+        command: tuple[str, ...],
+        *,
+        data: bytes = b"",
+        most: int = MAX_OUTPUT,
+        seconds: float = 60,
     ) -> bytes:
-        return _exec(self._command(command), data, most)
+        return _exec(self._command(command), data, most, seconds)
+
+    def feed(
+        self,
+        command: tuple[str, ...],
+        contents: Iterable[tuple[str, bytes]],
+        seconds: float,
+    ) -> None:
+        """Send files as one tar stream, with only one of them in memory."""
+        with self.stream(command) as process:
+            assert process.stdin is not None
+            late = Event()
+            timer = Timer(seconds, lambda: (late.set(), process.kill()))
+            timer.start()
+            try:
+                with tarfile.open(fileobj=process.stdin, mode="w|") as archive:
+                    for name, data in contents:
+                        info = tarfile.TarInfo(name)
+                        info.size = len(data)
+                        archive.addfile(info, io.BytesIO(data))
+                process.stdin.close()
+                failed = process.wait() != 0
+            except BrokenPipeError:
+                failed = True
+            finally:
+                timer.cancel()
+            if late.is_set():
+                raise TimeoutError("the files took too long")
+            if failed:
+                raise DockerError("the container did not take the files")
 
     def _admin(self, args: tuple[str, ...], data: bytes = b"") -> bytes:
         # Only fixed commands on root-owned tmpfs mounts, outside the checkout.
@@ -377,15 +416,19 @@ def launch(
     *,
     opencode: bool = False,
     session_id: str | None = None,
-    real: bool = False,
+    image: str | None = None,
 ) -> Generator[Worker]:
     """With a session ID, the core can remove the container by itself.
 
-    A real repository's own container settings are never used.
+    A real repository gets an image of the approved list and larger limits. Its own
+    container settings are never used.
     """
-    config = Devcontainer(()) if real else parse(snapshot)
+    config = Devcontainer(()) if image else parse(snapshot)
     with Docker().devcontainer(
-        opencode=opencode or real, session_id=session_id, scratch=real
+        opencode=opencode or image is not None,
+        session_id=session_id,
+        image=image,
+        limits=REAL if image else DISPOSABLE,
     ) as (host, cid):
         worker = Worker(host, cid)
         try:

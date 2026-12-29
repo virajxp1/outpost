@@ -15,7 +15,8 @@ Opt in on an arm64 host with local Docker 28 or later. The agent runs from
 the project's official **OpenCode 2.4.6** Alpine image, pinned by digest in
 the [Docker adapter](../../src/outpost/adapters/compute/docker.py). It holds
 the same executable as the `opencode-linux-arm64-musl` release archive and
-the C++ libraries missing from the devcontainer base. Pull it once. Nothing
+the C++ libraries missing from the devcontainer base. An image for a real
+repository brings its own. Pull it once. Nothing
 else downloads or updates OpenCode:
 
 ```sh

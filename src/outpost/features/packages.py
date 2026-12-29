@@ -7,7 +7,7 @@ the lock when a process ends, so a crash cannot keep files or space.
 
 import fcntl
 import os
-from collections.abc import Collection, Generator
+from collections.abc import Callable, Collection, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha512
@@ -65,16 +65,22 @@ class PackageCache:
 
     @contextmanager
     def hold(
-        self, packages: Collection[Package], registry: Registry
+        self,
+        packages: Collection[Package],
+        registry: Registry,
+        check: Callable[[], None] = lambda: None,
     ) -> Generator[TaskPackages]:
-        """Download what is missing, then keep every file until the block ends."""
+        """Download what is missing, then keep every file until the block ends.
+
+        `check` runs before each download and can raise to stop the rest.
+        """
         wanted = {package.digest: package for package in packages}
         if len(packages) > self._limits.packages:
             raise PackageRefused(
                 f"a task may use at most {self._limits.packages} packages"
             )
         with self._lease(wanted) as part:
-            self._fill(wanted, part, registry)
+            self._fill(wanted, part, registry, check)
             listed = set(wanted)
             try:
                 yield TaskPackages(tuple(packages), self, listed)
@@ -189,7 +195,13 @@ class PackageCache:
             return None
         return data if sha512(data).hexdigest() == digest else None
 
-    def _fill(self, wanted: dict[str, Package], part: Path, registry: Registry) -> None:
+    def _fill(
+        self,
+        wanted: dict[str, Package],
+        part: Path,
+        registry: Registry,
+        check: Callable[[], None],
+    ) -> None:
         left = self._limits.task_bytes
         missing: list[Package] = []
         for digest, package in wanted.items():
@@ -206,6 +218,7 @@ class PackageCache:
         with registry.connect(self._limits.seconds) as connection:
             waiting = {package.digest for package in missing}
             for package in missing:
+                check()
                 waiting.remove(package.digest)
                 limit = min(left, self._limits.file_bytes)
                 with os.fdopen(_open(part, os.O_CREAT | os.O_EXCL), "wb") as file:

@@ -67,13 +67,16 @@ jobs:
           check "Pull pinned images" uv run --no-sync python -c '
           import subprocess
           from outpost.adapters.compute.docker import ALPINE, CODE_IMAGE, OPENCODE_IMAGE
-          for image in (ALPINE, CODE_IMAGE, OPENCODE_IMAGE):
+          from outpost.kernel.images import IMAGES
+          node = [image.reference for image in IMAGES.values()]
+          for image in (ALPINE, CODE_IMAGE, OPENCODE_IMAGE, *node):
               subprocess.run(["docker", "pull", image], check=True)
           '
           check check_local.py uv run --locked --extra core python scripts/check_local.py
           check check_worker.py uv run --locked --extra core python scripts/check_worker.py
           check check_devcontainer.py uv run --locked --extra core python scripts/check_devcontainer.py
           check check_workspace.py uv run --locked --extra core python scripts/check_workspace.py
+          check check_install.py uv run --locked --extra core python scripts/check_install.py
 
   image:
     name: Cloud image rehearsal

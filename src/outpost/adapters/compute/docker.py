@@ -6,6 +6,7 @@ import re
 import subprocess
 from collections.abc import Generator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from tempfile import TemporaryDirectory
 from time import sleep
 from typing import cast
@@ -25,6 +26,8 @@ from outpost.kernel.compute import (
     require_installation_id,
     sort_machines,
 )
+from outpost.kernel.images import IMAGES
+from outpost.kernel.stops import missing_image
 from outpost.kernel.validation import HEX64
 
 HARDENED_FLAGS = (
@@ -87,6 +90,14 @@ class DockerError(ComputeError):
     """Docker could not start, verify or remove the local worker."""
 
 
+class ImageMissing(DockerError):
+    """The owner has not pulled this pinned image."""
+
+    def __init__(self, reference: str) -> None:
+        super().__init__(missing_image(reference))
+        self.reference = reference
+
+
 class TooMuchOutput(DockerError):
     """The command sent more than its caller accepts."""
 
@@ -138,12 +149,16 @@ def _session_label(session_id: str) -> str:
     return f"outpost.session={_session_id(session_id)}"
 
 
-def require_images() -> None:
-    """Fail before a task starts, since nothing here pulls an image."""
+def require_images(*names: str) -> None:
+    """Fail before a task starts, since nothing here pulls an image.
+
+    Name the images of the owner's environments to check those as well.
+    """
     host = local_host()
     if _call("--host", host, "version", "--format", "{{.Server.Arch}}") != "arm64":
         raise DockerError("The pinned OpenCode needs an arm64 computer")
-    for image in (ALPINE, CODE_IMAGE, OPENCODE_IMAGE):
+    extra = (IMAGES[name].reference for name in names)
+    for image in (ALPINE, CODE_IMAGE, OPENCODE_IMAGE, *extra):
         try:
             _call("--host", host, "image", "inspect", image)
         except DockerError:
@@ -151,6 +166,23 @@ def require_images() -> None:
 
 
 DEVCONTAINER_SECONDS = 1800
+
+
+@dataclass(frozen=True)
+class Limits:
+    """What one container may use. Memory also holds its files."""
+
+    memory_mb: int = 512
+    cpus: int = 1
+    processes: int = 128
+    workspace_mb: int = 128
+    scratch_mb: int = 0
+    seconds: int = DEVCONTAINER_SECONDS
+
+
+DISPOSABLE = Limits()
+# With the two transfer mounts, 2.5 GiB of files in memory.
+REAL = Limits(4096, 2, 512, 1792, 734, 3600)
 
 
 class Docker:
@@ -319,11 +351,19 @@ class Docker:
         if self._list(labels):
             raise DockerError("worker removal could not be confirmed")
 
-    def _opencode_mount(self) -> str:
-        """An image mount is always read-only and exposes no host path."""
-        image = self._run("image", "inspect", "--format={{.Id}}", OPENCODE_IMAGE)
+    def _image_id(self, reference: str) -> str:
+        try:
+            image = self._run("image", "inspect", "--format={{.Id}}", reference)
+        except DockerError:
+            self._run("version")  # Raise again if Docker itself does not answer.
+            raise ImageMissing(reference) from None
         if not re.fullmatch(f"sha256:{HEX64}", image):
             raise DockerError("invalid Docker image ID")
+        return image
+
+    def _opencode_mount(self) -> str:
+        """An image mount is always read-only and exposes no host path."""
+        image = self._image_id(OPENCODE_IMAGE)
         # Docker 29.0 and 29.1 fail with "file name too long" on a longer source.
         source = image.removeprefix("sha256:")[:32]
         return f"--mount=type=image,source={source},target={OPENCODE_ROOT}"
@@ -333,20 +373,26 @@ class Docker:
         *,
         opencode: bool = False,
         session_id: str | None = None,
-        scratch: bool = False,
+        image: str | None = None,
+        limits: Limits = DISPOSABLE,
     ) -> AbstractContextManager[tuple[str, str]]:
+        """Name an image of the approved list, or get plain Alpine."""
+        reference = ALPINE
+        if image is not None:
+            reference = IMAGES[image].reference
+            self._image_id(reference)
         labels = (
             f"outpost.devcontainer={uuid4().hex}",
             _session_label(session_id or uuid4().hex),
         )
         return self._disposable(
             labels,
-            "--pids-limit=128",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--cpus=1",
+            f"--pids-limit={limits.processes}",
+            f"--memory={limits.memory_mb}m",
+            f"--memory-swap={limits.memory_mb}m",
+            f"--cpus={limits.cpus}",
             "--env=HOME=/workspace",
-            "--tmpfs=/workspace:rw,exec,nosuid,nodev,size=128m,mode=1777",
+            f"--tmpfs=/workspace:rw,exec,nosuid,nodev,size={limits.workspace_mb}m,mode=1777",
             *(
                 (
                     self._opencode_mount(),
@@ -357,13 +403,15 @@ class Docker:
                 else ()
             ),
             *(
-                ("--tmpfs=/tmp:rw,exec,nosuid,nodev,size=64m,mode=1777",)
-                if scratch
+                (
+                    f"--tmpfs=/tmp:rw,exec,nosuid,nodev,size={limits.scratch_mb}m,mode=1777",
+                )
+                if limits.scratch_mb
                 else ()
             ),
             "--entrypoint=/bin/sleep",
-            ALPINE,
-            str(DEVCONTAINER_SECONDS),
+            reference,
+            str(limits.seconds),
         )
 
     def remove_devcontainer(self, session_id: str, *, uncertain: bool) -> None:

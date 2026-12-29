@@ -3,11 +3,15 @@
 from sqlalchemy import SQLColumnExpression
 from sqlmodel import Session, col, func, select
 
+from outpost.adapters.compute.docker import OPENCODE_IMAGE
 from outpost.adapters.git import RULES, refusal_text
 from outpost.db.queue import Event, Task
-from outpost.kernel.stops import Stop
+from outpost.kernel.images import IMAGES
+from outpost.kernel.stops import Stop, missing_image
 from outpost.kernel.tasks import State
 
+_IMAGES = (OPENCODE_IMAGE, *(image.reference for image in IMAGES.values()))
+_FIXED = (*Stop, *map(refusal_text, RULES), *map(missing_image, _IMAGES))
 _LABELS = {
     b"file transfer incomplete": "file transfer incomplete",
     b"checkout": "checkout",
@@ -15,7 +19,7 @@ _LABELS = {
     b"building": "building",
     b"editing": "editing",
     b"installing": "installing",
-} | {text.encode(): text for text in (*Stop, *map(refusal_text, RULES))}
+} | {text.encode(): text for text in _FIXED}
 
 
 def record(db: Session, task: Task, now: float, data: bytes) -> None:

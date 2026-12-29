@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from outpost.adapters.compute.devcontainer import launch
 from outpost.kernel.chat import unique_fields
+from outpost.kernel.images import Environment
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.worker import real
 from outpost.worker.main import real_environment
@@ -21,6 +22,7 @@ from support_long import commit, steps, turn, used  # noqa: E402
 TRACE = ROOT / "tests/fixtures/opencode/long.json"
 # Longer than the two minutes after which OpenCode moves a command away.
 SLOW = "sleep 130"
+NODE = Environment(image="node-22-alpine")
 
 
 def normalize(messages):
@@ -44,8 +46,10 @@ def record(worker, base):
         return chat.reply(responses[-1])
 
     settings, environment = real.config(), real_environment()
-    with server(worker, settings=settings, environment=environment) as agent:
-        prompt = real.instructions("Fix the price.", base, ())
+    with server(
+        worker, settings=settings, environment=environment, libraries=False
+    ) as agent:
+        prompt = real.instructions("Fix the price.", base, (), NODE)
         agent.converse(prompt, reply, REAL_REPOSITORY.calls)
     last = requests[-1]
     messages = last.pop("messages")
@@ -74,7 +78,7 @@ if __name__ == "__main__":
         root = Path(directory)
         base, bundle = commit(root / "source")
         found = checkout_real(root / "objects.git", bundle, base)
-        with launch(found.snapshot, real=True) as container:
+        with launch(found.snapshot, image=NODE.image) as container:
             recording = record(container, found)
     if TRACE.exists() and TRACE.read_text() != recording:
         raise SystemExit(

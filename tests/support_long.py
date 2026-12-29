@@ -42,6 +42,9 @@ def commit(root: Path) -> tuple[str, bytes]:
     return base, git(root, "bundle", "create", "--version=2", "-", "refs/heads/base")
 
 
+# The agent's commands must not load OpenCode's own C++ library.
+LIBRARY = 'echo "library path: ${LD_LIBRARY_PATH-unset}"'
+
 # Delete one file, add another and leave packages behind.
 TIDY = (
     "rm README.md && mkdir -p lib node_modules/.bin && echo x > lib/new.ts && "
@@ -59,7 +62,7 @@ def steps(slow: str = "sleep 1") -> list[Step]:
         ("shell", {"command": f"cat '{PAGE}'"}),
         ("shell", {"command": "echo partial; exit 3"}),
         ("shell", {"command": "printf 'жж %s\\n' \"$(cat AGENTS.md)\""}),
-        ("shell", {"command": f"test ! -e {LINK} && echo no link"}),
+        ("shell", {"command": f"test ! -e {LINK} && echo no link; {LIBRARY}"}),
         ("edit", {"path": PAGE, "oldString": "missing", "newString": "x"}),
         ("edit", {"path": PAGE, "oldString": "= 1", "newString": "= 3"}),
         ("write", {"path": PAGE, "content": NEW}),

@@ -48,14 +48,17 @@ REPLY_HEAD = b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
 LISTEN = "0A"
 ESTABLISHED = "01"
 
-_SETTINGS = f"""
+_SETTINGS = """
 IFS= read -r OPENCODE_SERVER_PASSWORD
 IFS= read -r OPENCODE_CONFIG_CONTENT
 export OPENCODE_SERVER_PASSWORD OPENCODE_CONFIG_CONTENT
-export SHELL=/bin/sh LD_LIBRARY_PATH={OPENCODE_ROOT}/usr/lib
+export SHELL=/bin/sh
 export OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1
 export OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_PROJECT_CONFIG=1
 """
+# Plain Alpine lacks the C++ library. The agent's commands inherit this setting, so
+# an image with its own library must not get it.
+_LIBRARIES = f"export LD_LIBRARY_PATH={OPENCODE_ROOT}/usr/lib\n"
 _SERVE = f"""
 echo $$
 exec {EXECUTABLE} serve --hostname {HOST} --port {API_PORT} </dev/null
@@ -400,10 +403,12 @@ def server(
     *,
     settings: dict[str, object] | None = None,
     environment: str = 'TMPDIR="$PWD"',
+    libraries: bool = True,
 ) -> Generator[Agent]:
     """Start the pinned executable. The launch must have mounted its image."""
     settings = settings or config(sources)
-    start = f"{_SETTINGS}export {environment}{_SERVE}"
+    own = _LIBRARIES if libraries else ""
+    start = f"{_SETTINGS}{own}export {environment}{_SERVE}"
     digest = worker.run(("sha256sum", EXECUTABLE)).decode()
     if digest.split()[:1] != [SHA256]:
         raise OSError(f"Expected the SHA-256 of OpenCode {VERSION} for Linux arm64")

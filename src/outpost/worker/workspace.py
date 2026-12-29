@@ -12,14 +12,13 @@ from tempfile import TemporaryDirectory
 from outpost.adapters.compute.devcontainer import Snapshot, Worker
 from outpost.adapters.compute.docker import DockerError, TooMuchOutput
 from outpost.adapters.git import MAX_CHANGE_BYTES, MAX_CHANGED_FILES, BundleError, git
+from outpost.kernel.images import PACKAGE_FOLDERS
 from outpost.kernel.stops import Stop, Stopped
 from outpost.worker.repository import Base, valid_path
 
 MAX_COPY = 64 << 20
 MAX_LISTING = 8 << 20
-# Installed packages. They are never part of a change.
-_PACKAGES = ("node_modules", ".venv", "venv")
-_NAMED = " -o ".join(f"-name {name}" for name in _PACKAGES)
+_NAMED = " -o ".join(f"-name {name}" for name in PACKAGE_FOLDERS)
 # Input lines name the package folders to look into as well.
 _LIST = f"""find . \\( {_NAMED} \\) -prune -o ! -type d -print0 || exit 1
 while IFS= read -r folder; do
@@ -82,7 +81,7 @@ def _package(name: str) -> str:
     """Return the outermost package folder that holds this file, or nothing."""
     parts = name.split("/")
     for index, part in enumerate(parts, 1):
-        if part in _PACKAGES:
+        if part in PACKAGE_FOLDERS:
             return "/".join(parts[:index])
     return ""
 

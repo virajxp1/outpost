@@ -12,6 +12,7 @@ from typing import Any
 from outpost.adapters.compute.devcontainer import Snapshot
 from outpost.adapters.git import MAX_CHANGE_BYTES, MAX_CHANGED_FILES, MAX_FILE_BYTES
 from outpost.kernel.chat import parse_chat, unique_fields
+from outpost.kernel.images import IMAGES, Environment
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import NAME_RULE, Stop, Stopped
 from outpost.worker import opencode
@@ -87,6 +88,19 @@ def steady_zone(now: float, longest: float) -> str | None:
     return None if left > longest + _CLOCK_MARGIN else "Etc/GMT+12"
 
 
+def _tools(environment: Environment) -> str:
+    text = f"{IMAGES[environment.image].tools} are available."
+    if not environment.folders:
+        return text
+    places = ", ".join(
+        "the root folder" if folder == "." else folder for folder in environment.folders
+    )
+    return (
+        f"{text} The packages of package-lock.json are already installed in: {places}. "
+        "Their install scripts did not run. You cannot install others."
+    )
+
+
 def _names(snapshot: Snapshot, links: frozenset[str]) -> str:
     lines: list[str] = []
     room = LISTING_BYTES
@@ -101,7 +115,9 @@ def _names(snapshot: Snapshot, links: frozenset[str]) -> str:
     return "".join(lines) + (f"({rest} more, use ls)\n" if rest else "")
 
 
-def instructions(prompt: str, base: Base, checks: Sequence[str]) -> str:
+def instructions(
+    prompt: str, base: Base, checks: Sequence[str], environment: Environment
+) -> str:
     """Name the files. The agent reads their contents with its shell."""
     limits = REAL_REPOSITORY
     parts = [
@@ -114,6 +130,7 @@ def instructions(prompt: str, base: Base, checks: Sequence[str]) -> str:
         f"{limits.request_bytes >> 10} KiB for the whole conversation, so read only "
         f"what you need. A command may run for {COMMAND_SECONDS // 60} minutes and "
         f"shows at most {OUTPUT_BYTES >> 10} KiB. There is no network.",
+        _tools(environment),
         f"Edit, add or delete at most {MAX_CHANGED_FILES} files. Each one you write "
         f"must be plain text of at most {MAX_FILE_BYTES >> 10} KiB, and all of them "
         f"together at most {MAX_CHANGE_BYTES >> 20} MiB. Before you finish, delete "

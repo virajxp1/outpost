@@ -11,9 +11,10 @@ from tempfile import TemporaryFile, gettempdir
 
 from pydantic import SecretStr
 
-from outpost.adapters.compute.docker import DEVCONTAINER_SECONDS, Docker, DockerError
+from outpost.adapters.compute.docker import DISPOSABLE, REAL, Docker, DockerError
 from outpost.features.handoff import Assignment
 from outpost.kernel.compute import no_confirmed_costs
+from outpost.kernel.images import Environment
 from outpost.kernel.tasks import TaskRequest
 from outpost.worker.main import Job
 
@@ -36,8 +37,6 @@ def _scratch(session_id: str) -> Path:
 class LocalCompute:
     """A restarted core can remove containers by session ID but cannot kill workers."""
 
-    deadline_seconds = DEVCONTAINER_SECONDS
-
     def __init__(
         self,
         endpoint: Callable[[], tuple[str, int]],
@@ -46,7 +45,13 @@ class LocalCompute:
         command: tuple[str, ...] = _COMMAND,
         live_model: str | None = None,
         real_repository: bool = False,
+        environment: Environment | None = None,
     ) -> None:
+        if real_repository and environment is None:
+            raise ValueError("A real repository needs the owner's environment")
+        limits = REAL if real_repository else DISPOSABLE
+        self.deadline_seconds = limits.seconds
+        self._environment = environment
         self._endpoint = endpoint
         self._pin = pin
         self._command = command
@@ -69,6 +74,7 @@ class LocalCompute:
             prompt=request.prompt,
             live_model=self._live_model,
             real_repository=self._real_repository,
+            environment=self._environment,
             continued=assignment.continued,
         )
         scratch = _scratch(assignment.session_id)

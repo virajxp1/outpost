@@ -14,6 +14,17 @@ class Stop(StrEnum):
         "the core could not supply the repository, for example because its history "
         "is over 16 MiB, 50,000 objects or 64 MiB unpacked"
     )
+    TRACKED = (
+        "Git tracks files in a node_modules folder where Outpost installs packages, so "
+        "remove them from the repository first"
+    )
+    DOWNLOAD = "the core could not supply the packages now, so try again later"
+    LOCKFILE = (
+        "package.json and package-lock.json do not match, so run npm install and "
+        "commit the lockfile"
+    )
+    SPACE = "the packages need more space than the container has"
+    INSTALL = "npm could not install the packages without a network"
     HISTORY = "the repository's history leaves no room for a change within 16 MiB"
     MODULE = "the repository has a submodule"
     NAME = f"a file name breaks the rule: {NAME_RULE}"
@@ -44,8 +55,13 @@ class Stop(StrEnum):
         "the agent changed a node_modules, .venv or venv folder that has files in Git"
     )
     UNREADABLE = "the agent's files could not be copied out of the container"
-    TIME = "the container reached its limit of 30 minutes"
+    TIME = "the container reached its limit of 60 minutes"
     FAILED = "the worker, its container or a check by the core failed"
+
+
+def missing_image(reference: str) -> str:
+    """The owner pulls each image once. Outpost never does."""
+    return f"a container image is missing. Run: docker pull {reference}"
 
 
 class Stopped(OSError):

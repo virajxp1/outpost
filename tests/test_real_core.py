@@ -230,3 +230,7 @@ def test_real_repository_needs_a_model() -> None:
     target = {"address": "127.0.0.1", "port": 1, "pin": "b" * 64}
     with pytest.raises(ValueError, match="live model"):
         WorkerTarget.model_validate(target | {"real_repository": True})
+    with pytest.raises(ValueError, match="environment"):
+        WorkerTarget.model_validate(
+            target | {"real_repository": True, "live_model": MODEL}
+        )

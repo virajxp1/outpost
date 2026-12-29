@@ -33,7 +33,7 @@ from outpost.adapters.compute.devcontainer import (
     Snapshot,
     Worker,
 )
-from outpost.adapters.compute.docker import DEVCONTAINER_SECONDS, DockerError
+from outpost.adapters.compute.docker import REAL, DockerError, ImageMissing
 from outpost.adapters.git import (
     MAX_CHANGE_BYTES,
     MAX_CHANGED_FILES,
@@ -42,15 +42,18 @@ from outpost.adapters.git import (
     ChangeRefused,
     git,
 )
+from outpost.features import events
 from outpost.kernel.chat import parse_chat
+from outpost.kernel.images import IMAGES, Environment
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import NAME_RULE, Stop, Stopped
-from outpost.worker import main, opencode, real, repository
+from outpost.worker import main, opencode, packages, real, repository
 from outpost.worker.opencode import COMMAND_SECONDS, Agent
 from outpost.worker.repository import Base, checkout_real, valid_path
 
 MODEL = "vendor/model"
 MOST = 192 << 10
+NODE = Environment(image="node-22-alpine")
 
 
 def stopped(reason: Stop) -> Any:
@@ -113,6 +116,7 @@ def execute(
     script: list[Any] | None = None,
     prompt: str = "Fix the price.",
     files: bytes = b"[]",
+    environment: Environment = NODE,
 ) -> SimpleNamespace:
     """Run one session. `work` changes the container's files after the last turn."""
     base, bundle = commit(tmp_path / "source")
@@ -167,12 +171,70 @@ def execute(
                 prompt,
                 launch=launch,
                 live_model=MODEL,
+                environment=environment,
                 checks=("npm run lint",),
                 activity=lambda: None,
             )
         except Exception as error:
             seen.failure = error
     return seen
+
+
+# INSTALL-6
+def test_packages_come_before_the_agent(tmp_path: Path) -> None:
+    folders = Environment(image="node-22-alpine", folders=(".", "web"))
+    order: list[str] = []
+    listed = {"/a/-/a-1.0.0.tgz": "0" * 128}
+
+    def note(name: str, result: object = None) -> Callable[..., object]:
+        return lambda *_: order.append(name) or result
+
+    projects = {"package.json": b"{}", "web/package.json": b"{}"}
+    with (
+        patch.dict(FILES, projects),
+        patch.object(packages, "listed", side_effect=note("listed", listed)),
+        patch.object(packages, "install", side_effect=note("install")) as install,
+    ):
+        seen = execute(tmp_path, edit, environment=folders)
+    assert seen.failure is None and order == ["listed", "install"]
+    assert install.call_args.args[2:] == (listed, (".", "web"))
+    assert seen.logs == ["checkout", "installing", "editing"]
+    assert "Node 22 and npm are available." in seen.text
+    assert "already installed in: the root folder, web." in seen.text
+
+
+# INSTALL-7
+def test_tracked_packages_stop_before_any_download(tmp_path: Path) -> None:
+    folders = Environment(image="node-22-alpine", folders=(".",))
+    names = {"node_modules/own/a.js": b"x", ".gitignore": b"dist\n"}
+    with (
+        patch.dict(FILES, names),
+        patch.object(packages, "listed") as listed,
+    ):
+        seen = execute(tmp_path, edit, environment=folders)
+    assert seen.logs[-1] == Stop.TRACKED.value and not listed.called
+
+
+# INSTALL-9
+def test_owner_reads_the_command_for_a_missing_image() -> None:
+    logs: list[bytes] = []
+    reference = IMAGES["node-22-alpine"].reference
+    with (
+        patch.object(main, "_run_real", side_effect=ImageMissing(reference)),
+        pytest.raises(ImageMissing),
+    ):
+        main.run_real(
+            lambda _, body: logs.append(body) or b"",
+            "a" * 40,
+            "Fix it.",
+            launch=MagicMock(),
+            environment=NODE,
+            live_model=MODEL,
+            activity=lambda: None,
+        )
+    (text,) = logs
+    assert text.decode().endswith(f"Run: docker pull {reference}")
+    assert text in events._LABELS  # pyright: ignore[reportPrivateUsage]
 
 
 def edit(folder: Path) -> None:
@@ -217,12 +279,12 @@ def test_prompt_lists_names_only(tmp_path: Path) -> None:
 # REAL-2
 def test_prompt_is_bounded() -> None:
     names = {f"{n:04}/{'a' * 40}.txt": b"" for n in range(2000)}
-    text = real.instructions("Do it.", Base(Snapshot.of(names)), ())
+    text = real.instructions("Do it.", Base(Snapshot.of(names)), (), NODE)
     listed = [line for line in text.splitlines() if line.endswith("a.txt")]
     assert sum(len(line) + 1 for line in listed) <= 16 << 10
     assert f"{2000 - len(listed)} more" in text
     with stopped(Stop.PROMPT):
-        real.instructions("x" * MOST, Base(Snapshot.of({})), ())
+        real.instructions("x" * MOST, Base(Snapshot.of({})), (), NODE)
 
 
 def replace(root: Path, name: str) -> None:
@@ -589,14 +651,14 @@ def test_settings() -> None:
 
 
 # REAL-7
-@pytest.mark.parametrize("left", [1, 1800, 2399, 2400, 2401, 86_400])
+@pytest.mark.parametrize("left", [1, 3600, 4199, 4200, 4201, 86_400])
 def test_no_midnight(left: int) -> None:
     now = 20_001 * 86_400 - left
-    zone = real.steady_zone(now, 1800)
-    assert zone == ("Etc/GMT+12" if left <= 2400 else None)
+    zone = real.steady_zone(now, REAL.seconds)
+    assert zone == ("Etc/GMT+12" if left <= 4200 else None)
     local = now - (12 * 3600 if zone else 0)
     # The same local day lasts for the container's whole life.
-    assert local // 86_400 == (local + 1800) // 86_400
+    assert local // 86_400 == (local + REAL.seconds) // 86_400
 
 
 # REAL-7
@@ -679,7 +741,7 @@ def linked(tmp_path: Path, links: dict[str, str]) -> tuple[Path, bytes, str]:
 )
 def test_linked_rules_reach_the_prompt(tmp_path: Path, links: dict[str, str]) -> None:
     found = checkout_real(*linked(tmp_path, links))
-    text = real.instructions("Do it.", found, ())
+    text = real.instructions("Do it.", found, (), NODE)
     assert "The repository's AGENTS.md:\nA shop.\n" in text
 
 
@@ -724,10 +786,10 @@ def test_only_the_assigned_base(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("error", "elapsed", "reason"),
     [
-        (OSError("OpenCode stopped"), 1799, Stop.FAILED),
-        (DockerError("private"), 1799, Stop.FAILED),
-        (OSError("OpenCode stopped"), 1800, Stop.TIME),
-        (DockerError("private"), 1800, Stop.TIME),
+        (OSError("OpenCode stopped"), 3599, Stop.FAILED),
+        (DockerError("private"), 3599, Stop.FAILED),
+        (OSError("OpenCode stopped"), 3600, Stop.TIME),
+        (DockerError("private"), 3600, Stop.TIME),
         (PermissionError("checkpoint"), 10, Stop.FAILED),
     ],
 )
@@ -741,9 +803,18 @@ def test_any_other_failure_has_a_reason(
         logs.append(body)
         return b""
 
+    clock = [50.0]
+
+    def fail(*args: Any) -> None:
+        """The time to download the packages comes before the container's own."""
+        clock[0] += 10_000
+        with args[3](MagicMock()):
+            clock[0] += elapsed
+            raise error
+
     with (
-        patch.object(main, "_run_real", side_effect=error),
-        patch.object(main, "monotonic", side_effect=[50, 50 + elapsed]),
+        patch.object(main, "_run_real", side_effect=fail),
+        patch.object(main, "monotonic", lambda: clock[0]),
         pytest.raises(type(error)) as caught,
     ):
         main.run_real(
@@ -751,6 +822,7 @@ def test_any_other_failure_has_a_reason(
             "a" * 40,
             "Fix it.",
             launch=MagicMock(),
+            environment=NODE,
             live_model=MODEL,
             activity=lambda: None,
         )
@@ -783,12 +855,14 @@ def test_name_rule_matches_the_check(tmp_path: Path) -> None:
     assert not valid_path("a/.git/b") and valid_path("a/.github/b")
     assert NAME_RULE in Stop.NAME
     found = checkout_real(*grown(tmp_path, {"x": b""}))
-    assert f"may have {NAME_RULE}." in real.instructions("Do it.", found, ())
+    assert f"may have {NAME_RULE}." in real.instructions("Do it.", found, (), NODE)
 
 
 # REAL-11
 def test_prompt_explains_package_folders(tmp_path: Path) -> None:
-    text = real.instructions("Do it.", checkout_real(*grown(tmp_path, {"x": b""})), ())
+    text = real.instructions(
+        "Do it.", checkout_real(*grown(tmp_path, {"x": b""})), (), NODE
+    )
     assert "New files that the repository ignores are left out of the change" in text
     assert "so are installed packages in node_modules, .venv and venv" in text
     assert "any other change to a package folder that has files in Git" in text
@@ -802,5 +876,5 @@ def test_limits_match_the_core() -> None:
     assert f"over {MAX_CHANGED_FILES} files" in Stop.FILES
     assert f"over {MAX_CHANGE_BYTES >> 20} MiB" in Stop.TOTAL
     assert "five minutes" in Stop.COMMAND and COMMAND_SECONDS == 300
-    assert f"{DEVCONTAINER_SECONDS // 60} minutes" in Stop.TIME
+    assert f"{REAL.seconds // 60} minutes" in Stop.TIME
     assert REAL_REPOSITORY.request_bytes == MOST and REAL_REPOSITORY.calls == 40
