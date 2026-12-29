@@ -18,6 +18,7 @@ from time import monotonic, time
 
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
 from outpost.adapters.compute.docker import DEVCONTAINER_SECONDS
+from outpost.adapters.git import ChangeRefused, refusal_text
 from outpost.features.bundles import MAX_BASE_BYTES
 from outpost.kernel.compute import WorkerBootstrap
 from outpost.kernel.files import MAX_BYTES, timeout, valid_name
@@ -26,14 +27,14 @@ from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import Stop, Stopped
 from outpost.listeners import pinned_request
 from outpost.worker import activity as reports
-from outpost.worker import real
+from outpost.worker import real, workspace
 from outpost.worker.exchange import Exchange
 from outpost.worker.opencode import Agent, approved_edit, repair, server
 from outpost.worker.repository import (
     TEST_COMMAND,
     checkout,
     checkout_real,
-    commit_file,
+    commit_files,
     editable,
     proposal,
     read_file,
@@ -228,7 +229,7 @@ def run(
                             for path, data, executable in snapshot.files
                         )
                     )
-                    reports.edit(request, name, repo)
+                    reports.edit(request, [name], repo)
                     progress(b"testing")
                     output = worker.run(("sh", "-c", _TEST), data=tested.tar())
                     stdout, passed = test_output(output)
@@ -254,7 +255,7 @@ def run_real(
     started: Callable[[Agent], None] = lambda _: None,
     activity: Callable[[], None],
 ) -> None:
-    """Let the agent work over many turns, then submit the one file it changed.
+    """Let the agent work over many turns, then submit the files it changed.
 
     Report a fixed reason before stopping. The core judges only the result.
     """
@@ -269,6 +270,8 @@ def run_real(
     except Stopped as error:
         explain(str(error))
         raise
+    except ChangeRefused:
+        raise  # The rule is in the log already.
     except Exception:
         # Docker ends the container at its limit, which looks like any failure.
         ended = monotonic() - began >= DEVCONTAINER_SECONDS
@@ -282,11 +285,33 @@ def real_environment() -> str:
     return "HOME=/tmp TMPDIR=/tmp" + (f" TZ={zone}" if zone else "")
 
 
+def _once(request: Request) -> Callable[[bytes], None]:
+    """Repeat no label. The core keeps few lines, and a reason comes last."""
+    told: set[bytes] = set()
+
+    def progress(label: bytes) -> None:
+        if label not in told:
+            told.add(label)
+            _progress(request, label)
+
+    return progress
+
+
 def _real_base(request: Request) -> bytes:
     try:
         return request("base", b"")
     except PermissionError:
         raise Stopped(Stop.BASE) from None
+
+
+def _allowed(request: Request, bundle: bytes, refusal: ChangeRefused | None) -> bytes:
+    if refusal is None:
+        return bundle
+    _progress(request, refusal_text(refusal.rule).encode())
+    # The core refuses the commit too, names the file and ends the task.
+    with suppress(OSError):
+        request("checkpoint", bundle)
+    raise refusal
 
 
 def _run_real(
@@ -299,24 +324,17 @@ def _run_real(
     started: Callable[[Agent], None],
     activity: Callable[[], None],
 ) -> None:
-    told: set[bytes] = set()
-
-    def progress(label: bytes) -> None:
-        """Repeat nothing. The core keeps few lines, and a reason comes last."""
-        if label not in told:
-            told.add(label)
-            _progress(request, label)
-
+    progress = _once(request)
     chat = real.Conversation(live_model)
     finished = Event()
     with TemporaryDirectory() as directory:
         repo = Path(directory) / "objects.git"
         bundle_base = _real_base(request)
         progress(b"checkout")
-        snapshot, links = checkout_real(repo, bundle_base, base)
+        found = checkout_real(repo, bundle_base, base)
         del bundle_base
-        text = real.instructions(prompt, snapshot, links, checks)
-        with launch(snapshot) as worker:
+        text = real.instructions(prompt, found, checks)
+        with launch(found.snapshot) as worker:
             exchange = Exchange(worker, request, progress)
             exchange.refresh()
 
@@ -348,9 +366,9 @@ def _run_real(
                     finished.set()
                     agent.kill()
                     worker.run(real.STOP_ALL)
-                    name, data, new = real.changed_file(worker, snapshot, links)
-                    bundle = commit_file(repo, base, data, name, new=new)
-                    reports.edit(request, name, repo)
+                    changed = workspace.changes(worker, found)
+                    bundle = _allowed(request, *commit_files(repo, base, changed))
+                    reports.edit(request, list(changed), repo)
                     check()
                     request("checkpoint", bundle)
                     check()

@@ -4,25 +4,21 @@ The agent reads files on demand over many turns. OpenCode's requests must match
 the calls that the model made, and only the files left behind become the result.
 """
 
-import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from outpost.adapters.compute.devcontainer import Snapshot, Worker
-from outpost.adapters.compute.docker import DockerError
-from outpost.adapters.git import MAX_FILE_BYTES
+from outpost.adapters.compute.devcontainer import Snapshot
+from outpost.adapters.git import MAX_CHANGE_BYTES, MAX_CHANGED_FILES, MAX_FILE_BYTES
 from outpost.kernel.chat import parse_chat, unique_fields
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import opencode
 from outpost.worker.opencode import COMMAND_SECONDS
 from outpost.worker.repository import (
+    Base,
     file_instructions,
-    is_text,
-    read_file,
-    valid_path,
 )
 from outpost.worker.tools import function_tool, recorded_chat
 
@@ -105,12 +101,9 @@ def _names(snapshot: Snapshot, links: frozenset[str]) -> str:
     return "".join(lines) + (f"({rest} more, use ls)\n" if rest else "")
 
 
-def instructions(
-    prompt: str, snapshot: Snapshot, links: frozenset[str], checks: Sequence[str]
-) -> str:
+def instructions(prompt: str, base: Base, checks: Sequence[str]) -> str:
     """Name the files. The agent reads their contents with its shell."""
     limits = REAL_REPOSITORY
-    rules = snapshot.get("AGENTS.md")
     parts = [
         prompt,
         "Work in the current directory. Read files with shell commands such as ls, "
@@ -120,18 +113,20 @@ def instructions(
         f"{limits.output_tokens} tokens per reply and "
         f"{limits.request_bytes >> 10} KiB for the whole conversation, so read only "
         f"what you need. A command may run for {COMMAND_SECONDS // 60} minutes and "
-        f"shows at most {OUTPUT_BYTES >> 10} KiB. Leave exactly one file changed or "
-        "added, as plain text of at most "
-        f"{MAX_FILE_BYTES >> 10} KiB. There is no network.",
+        f"shows at most {OUTPUT_BYTES >> 10} KiB. There is no network.",
+        f"Edit, add or delete at most {MAX_CHANGED_FILES} files. Each one you write "
+        f"must be plain text of at most {MAX_FILE_BYTES >> 10} KiB, and all of them "
+        f"together at most {MAX_CHANGE_BYTES >> 20} MiB. Before you finish, delete "
+        "build output and scratch files that the repository does not ignore.",
         "Outpost refuses a change to dependencies, lockfiles, AGENTS.md, dotfiles and "
         "the settings of CI, hosting, editors or agents. If the task needs one, say so "
         "and stop.",
         file_instructions("Your commands"),
         "Checks for this repository:\n" + "\n".join(checks) if checks else "",
-        "The repository's AGENTS.md:\n" + rules.decode(errors="replace")
-        if rules
+        "The repository's AGENTS.md:\n" + base.rules.decode(errors="replace")
+        if base.rules
         else "",
-        "Files:\n" + _names(snapshot, links),
+        "Files:\n" + _names(base.snapshot, base.links),
     ]
     text = "\n\n".join(part for part in parts if part)
     # Leave half of the conversation for the work itself.
@@ -214,54 +209,3 @@ class Conversation:
 # Include every process that a command left behind. The first one is the
 # container's own, which the kernel spares.
 STOP_ALL = ("sh", "-c", "kill -9 -1; true")
-# GNU's own check mode quotes a name with brackets, so compare the digests here.
-# Skip a link or a pipe, which counts as changed. Reading a pipe would not end.
-_DIGESTS = """xargs -0 sh -c 'for f; do
-[ -f "$f" ] && [ ! -L "$f" ] && printf "%s\\0" "$f"
-done' sh | xargs -0 sha256sum -- 2>/dev/null; true"""
-FOUND_BYTES = 1 << 20  # The most that one container command may return.
-
-
-def changed_file(
-    worker: Worker, snapshot: Snapshot, links: frozenset[str]
-) -> tuple[str, bytes, bool]:
-    """Return the one changed file, its contents and whether it is new.
-
-    The container can lie about all of this. The core checks the commit.
-    """
-    base = {name: hashlib.sha256(data).hexdigest() for name, data, _ in snapshot.files}
-    list_files = f"find . ! -type d -print0 | head -c {FOUND_BYTES}"
-    rows = worker.run(("sh", "-c", _DIGESTS), data="\0".join(base).encode())
-    output = worker.run(("sh", "-c", list_files))
-    if len(output) == FOUND_BYTES:
-        raise Stopped(Stop.FILES)
-    try:
-        read = (row.partition("  ") for row in rows.decode().split("\n"))
-        same = {name for digest, _, name in read if base.get(name) == digest}
-        paths = output.decode().split("\0")[:-1]
-    except UnicodeDecodeError:
-        raise Stopped(Stop.NAME) from None
-    found = {path.removeprefix("./") for path in paths}
-    # A link's name may now be a file or a folder with files.
-    if any(
-        path == link or path.startswith(f"{link}/") for path in found for link in links
-    ):
-        raise Stopped(Stop.LINK)
-    if base.keys() - found:
-        raise Stopped(Stop.DELETED)
-    changed = (base.keys() - same) | (found - base.keys())
-    if len(changed) != 1:
-        raise Stopped(Stop.FILES if changed else Stop.UNCHANGED)
-    (name,) = changed
-    if not valid_path(name):
-        raise Stopped(Stop.NAME)
-    try:
-        data = worker.run(("sh", "-c", read_file(name, MAX_FILE_BYTES)))
-    except DockerError:
-        worker.run(("true",))  # Raise again if the container itself is gone.
-        raise Stopped(Stop.UNREADABLE) from None
-    if len(data) > MAX_FILE_BYTES or not is_text(data):
-        raise Stopped(Stop.CONTENT)
-    if data == snapshot.get(name):
-        raise Stopped(Stop.UNCHANGED)
-    return name, data, name not in base

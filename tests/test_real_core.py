@@ -25,6 +25,7 @@ from test_runner import Fake
 
 from outpost import live
 from outpost.adapters import openrouter_live
+from outpost.adapters.git import RULES, refusal_text
 from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import REAL_KEY
 from outpost.app import Core
@@ -162,6 +163,21 @@ def test_owner_sees_the_reason(tmp_path: Path) -> None:
     text = owner.get("/tasks/1/events?after=0").text
     assert all(reason.value in text for reason in Stop)
     assert "used all 41" not in text and "[redacted]" in text
+
+
+# REAL-12 OWNER-2
+def test_owner_sees_a_rule_but_no_name_from_a_worker(tmp_path: Path) -> None:
+    session = Session(tmp_path)
+    rules = [refusal_text(rule) for rule in RULES]
+    # A name could carry anything, so only the core may add one.
+    for text in [*rules, refusal_text("ci", ".github/x")]:
+        assert session.post("log", text.encode()) == 200
+    owner = {"Authorization": "Bearer " + SECRET}
+    events = TestClient(session.core.owner, headers=owner)
+    logs = [
+        row["log"] for row in events.get("/tasks/1/events?after=0").json()["events"]
+    ]
+    assert logs[-len(rules) - 1 :] == [*rules, "[redacted]"]
 
 
 # REAL-9

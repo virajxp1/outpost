@@ -111,6 +111,8 @@ _DIRECTION = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _ODD_CHARACTER = re.compile(r"[^A-Za-z0-9 ._/@+()\[\]\\-]")
 _TREE, _FILE, _SCRIPT = "040000", "100644", "100755"
 _NO_BLOB = "0" * 40
+# Exit code 1 from these answers a question. From others it is a failure.
+_PREDICATES = ("check-ignore", "check-ref-format", "merge-base")
 
 
 class BundleError(Exception):
@@ -126,8 +128,7 @@ class ChangeRefused(BundleError):
 
     def __init__(self, rule: str, path: str | None = None) -> None:
         self.rule, self.path = rule, path
-        name = f'"{shown(path)}": ' if path is not None else ""
-        super().__init__(f"Change refused: {name}{RULES[rule]}")
+        super().__init__(refusal_text(rule, path))
 
     def encode(self) -> bytes:
         path = b"" if self.path is None else b"\0" + shown(self.path).encode()
@@ -139,6 +140,11 @@ class ChangeRefused(BundleError):
         if rule not in RULES:
             raise BundleError("Git validation failed")
         return cls(rule, path if found else None)
+
+
+def refusal_text(rule: str, path: str | None = None) -> str:
+    name = f'"{shown(path)}": ' if path is not None else ""
+    return f"Change refused: {name}{RULES[rule]}"
 
 
 def shown(path: str) -> str:
@@ -154,7 +160,7 @@ def shown(path: str) -> str:
     return text if len(text) <= 200 else text[:197] + "..."
 
 
-def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
+def git(directory: Path, *args: str, data: bytes = b"", literal: bool = True) -> bytes:
     try:
         return subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null", "-c", "pack.threads=1", *args],
@@ -167,7 +173,7 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
                 "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_NO_REPLACE_OBJECTS": "1",
                 # Real names hold brackets, which Git would read as a pattern.
-                "GIT_LITERAL_PATHSPECS": "1",
+                "GIT_LITERAL_PATHSPECS": str(int(literal)),
                 "GIT_ALLOW_PROTOCOL": "file",
                 "GIT_TERMINAL_PROMPT": "0",
             },
@@ -184,7 +190,7 @@ def git(directory: Path, *args: str, data: bytes = b"") -> bytes:
     except subprocess.CalledProcessError as error:
         # Only a negative predicate proves a publication conflict. A fatal
         # exit (for example ENOSPC during init) says nothing about ancestry.
-        if error.returncode == 1 and args[0] in ("check-ref-format", "merge-base"):
+        if error.returncode == 1 and args[0] in _PREDICATES:
             raise BundleError(f"Git {args[0]} failed") from None
         raise GitUnavailable(f"Git {args[0]} unavailable") from None
 

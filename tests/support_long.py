@@ -21,8 +21,10 @@ FILES: dict[str, bytes] = {
     PAGE: OLD.encode(),
     "logo.png": b"\x89PNG\0\xff",
     "large.txt": b"x" * 300_000,
+    "run.sh": b"echo old\n",
 }
 LINK = "current"
+SCRIPT = "run.sh"
 
 
 def commit(root: Path) -> tuple[str, bytes]:
@@ -33,17 +35,24 @@ def commit(root: Path) -> tuple[str, bytes]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
     (root / LINK).symlink_to("README.md")
+    (root / SCRIPT).chmod(0o755)
     git(root, "add", "-A")
     git(root, *AUTHOR, "commit", "-m", "base")
     base = git(root, "rev-parse", "HEAD").decode().strip()
     return base, git(root, "bundle", "create", "--version=2", "-", "refs/heads/base")
 
 
+# Delete one file, add another and leave packages behind.
+TIDY = (
+    "rm README.md && mkdir -p lib node_modules/.bin && echo x > lib/new.ts && "
+    "ln -s ../x node_modules/.bin/x"
+)
+
 type Step = tuple[str, dict[str, str]] | str
 
 
 def steps(slow: str = "sleep 1") -> list[Step]:
-    """Twelve tool calls and a closing message."""
+    """Fourteen tool calls and a closing message."""
     return [
         ("shell", {"command": "ls -a"}),
         ("shell", {"command": "grep -rn price app"}),
@@ -57,6 +66,8 @@ def steps(slow: str = "sleep 1") -> list[Step]:
         ("shell", {"command": "seq 1 20000"}),
         ("shell", {"command": f"{slow}; echo waited"}),
         ("shell", {"command": f"cat '{PAGE}'"}),
+        ("edit", {"path": SCRIPT, "oldString": "old", "newString": "new"}),
+        ("shell", {"command": TIDY}),
         "The price is 2.",
     ]
 

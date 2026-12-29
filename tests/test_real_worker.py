@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -24,6 +25,7 @@ from support_long import (
 )
 from support_worker import AUTHOR
 
+from outpost.adapters import git as git_adapter
 from outpost.adapters.compute.devcontainer import (
     MAX_BYTES,
     MAX_FILES,
@@ -31,13 +33,20 @@ from outpost.adapters.compute.devcontainer import (
     Worker,
 )
 from outpost.adapters.compute.docker import DEVCONTAINER_SECONDS, DockerError
-from outpost.adapters.git import MAX_FILE_BYTES, BundleError, git
+from outpost.adapters.git import (
+    MAX_CHANGE_BYTES,
+    MAX_CHANGED_FILES,
+    RULES,
+    BundleError,
+    ChangeRefused,
+    git,
+)
 from outpost.kernel.chat import parse_chat
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import main, opencode, real, repository
 from outpost.worker.opencode import COMMAND_SECONDS, Agent
-from outpost.worker.repository import checkout_real
+from outpost.worker.repository import Base, checkout_real
 
 MODEL = "vendor/model"
 MOST = 192 << 10
@@ -60,10 +69,17 @@ class Workspace:
             path.write_bytes(data)
             path.chmod(0o755 if executable else 0o644)
 
-    def run(self, command: tuple[str, ...], *, data: bytes = b"") -> bytes:
+    def run(
+        self, command: tuple[str, ...], *, data: bytes = b"", most: int = 1 << 20
+    ) -> bytes:
         if command == real.STOP_ALL:
             return b""
-        done = subprocess.run(command, cwd=self.root, input=data, capture_output=True)
+        # Keep macOS from adding its own files to an archive.
+        env = os.environ | {"COPYFILE_DISABLE": "1"}
+        done = subprocess.run(
+            command, cwd=self.root, input=data, capture_output=True, env=env
+        )
+        assert len(done.stdout) <= most
         if done.returncode:
             raise DockerError("command failed or exceeded limits")
         return done.stdout
@@ -73,6 +89,18 @@ class Workspace:
 
 
 type Work = Callable[[Path], object]
+
+
+def note(seen: SimpleNamespace, action: str, body: bytes) -> None:
+    match action:
+        case "log":
+            seen.logs.append(body.decode())
+        case "activity":
+            seen.reports.append(json.loads(body))
+        case "checkpoint" | "result":
+            seen.uploads[action] = body
+        case _:
+            pass
 
 
 def execute(
@@ -96,6 +124,7 @@ def execute(
         source=tmp_path / "source",
         chats=[],
         logs=[],
+        reports=[],
         uploads={},
         text="",
         failure=None,
@@ -106,14 +135,11 @@ def execute(
             raise PermissionError(action)
         if action == lost:
             raise OSError(action)
+        note(seen, action, body)
         if action == "model":
             seen.chats.append(json.loads(body))
             index = len(seen.chats) - 1
             return json.dumps({"text": turn(index, script[index], MODEL)}).encode()
-        if action == "log":
-            seen.logs.append(body.decode())
-        if action in ("checkpoint", "result"):
-            seen.uploads[action] = body
         return files if action == "files" else bundle
 
     @contextmanager
@@ -156,7 +182,7 @@ def edit(folder: Path) -> None:
 def test_long_session(tmp_path: Path) -> None:
     script = steps()
     seen = execute(tmp_path, edit, script=script)
-    assert seen.failure is None and len(seen.chats) == len(script) == 13
+    assert seen.failure is None and len(seen.chats) == len(script) == 15
     # The core sees exactly the calls that the model made.
     history = seen.chats[-1]["messages"]
     calls = [m["tool_calls"][0]["function"] for m in history if "tool_calls" in m]
@@ -190,101 +216,130 @@ def test_prompt_lists_names_only(tmp_path: Path) -> None:
 # REAL-2
 def test_prompt_is_bounded() -> None:
     names = {f"{n:04}/{'a' * 40}.txt": b"" for n in range(2000)}
-    text = real.instructions("Do it.", Snapshot.of(names), frozenset(), ())
+    text = real.instructions("Do it.", Base(Snapshot.of(names)), ())
     listed = [line for line in text.splitlines() if line.endswith("a.txt")]
     assert sum(len(line) + 1 for line in listed) <= 16 << 10
     assert f"{2000 - len(listed)} more" in text
     with stopped(Stop.PROMPT):
-        real.instructions("x" * MOST, Snapshot.of({}), frozenset(), ())
+        real.instructions("x" * MOST, Base(Snapshot.of({})), ())
 
 
-def tamper(kind: str) -> Work:
-    def work(root: Path) -> None:
-        page = root / PAGE
-        match kind:
-            case "README.md" | "new.txt":
-                edit(root)
-                (root / kind).write_text("x")
-            case "deleted":
-                page.unlink()
-            case "linked":
-                page.unlink()
-                page.symlink_to("/x")
-            case "link":
-                (root / LINK).write_text("x")
-            case "folder":
-                (root / LINK).mkdir()
-                (root / LINK / "new.ts").write_text("x")
-            case "name":
-                (root / "a b").write_text("x")
-            case "binary":
-                (root / "logo.png").write_bytes(b"\0x")
-            case "size":
-                (root / "large.txt").write_text("y" * 262_145)
-            case _:
-                pass
+def replace(root: Path, name: str) -> None:
+    (root / name).unlink()
+    (root / name).symlink_to("/x")
 
-    return work
+
+REFUSED: dict[str, tuple[Work, Stop]] = {
+    "none": (lambda _: None, Stop.UNCHANGED),
+    "only-ignored": (lambda r: put(r, "node_modules/x/a.js"), Stop.UNCHANGED),
+    "link-for-file": (lambda r: replace(r, PAGE), Stop.LINK),
+    "new-link": (lambda r: (r / "new").symlink_to(PAGE), Stop.LINK),
+    "file-for-link": (lambda r: put(r, LINK), Stop.LINK),
+    "folder-for-link": (lambda r: put(r, f"{LINK}/new.ts"), Stop.LINK),
+    "pipe": (lambda r: os.mkfifo(r / "pipe"), Stop.LINK),
+    "space": (lambda r: put(r, "a b"), Stop.NAME),
+    "git": (lambda r: put(r, "x/.GIT/config"), Stop.NAME),
+    "build": (lambda r: [put(r, f"dist/{n}.js") for n in range(21)], Stop.FILES),
+    "total": (
+        lambda r: [put(r, f"{n}.txt", "x" * 210_000) for n in range(5)],
+        Stop.TOTAL,
+    ),
+}
+
+
+def put(root: Path, name: str, text: str = "x\n") -> None:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
 
 
 # REAL-5
-@pytest.mark.parametrize(
-    ("kind", "reason"),
-    [
-        ("none", Stop.UNCHANGED),
-        ("README.md", Stop.FILES),
-        ("new.txt", Stop.FILES),
-        ("deleted", Stop.DELETED),
-        ("linked", Stop.UNREADABLE),
-        ("link", Stop.LINK),
-        ("folder", Stop.LINK),
-        ("name", Stop.NAME),
-        ("binary", Stop.CONTENT),
-        ("size", Stop.CONTENT),
-    ],
-)
-def test_result_refused(tmp_path: Path, kind: str, reason: Stop) -> None:
-    seen = execute(tmp_path, tamper(kind))
+@pytest.mark.parametrize("kind", REFUSED)
+def test_result_refused(tmp_path: Path, kind: str) -> None:
+    work, reason = REFUSED[kind]
+    seen = execute(tmp_path, work)
     assert isinstance(seen.failure, Stopped) and str(seen.failure) == reason.value
     assert seen.logs[-1] == reason.value and not seen.uploads
 
 
+# REAL-12
+@pytest.mark.parametrize(
+    ("name", "text", "rule"),
+    [
+        ("api/package-lock.json", "{}", "dependencies"),
+        (".github/workflows/check.yml", "x", "ci"),
+        ("AGENTS.md", "x", "instructions"),
+        ("api/.hidden", "x", "hidden"),
+        ("logo.png", "\0", "text"),
+        ("large.txt", "y" * 262_145, "size"),
+        ("package.json", '{"dependencies": {"x": "1"}}', "package"),
+        ("api/package.json", "{", "json"),
+        ("new.sh", "x", "executable"),
+    ],
+)
+def test_change_rules_apply_early(
+    tmp_path: Path, name: str, text: str, rule: str
+) -> None:
+    """Say why at once. The core then refuses the same commit and names the file."""
+
+    def work(root: Path) -> None:
+        put(root, name, text)
+        if rule == "executable":
+            (root / name).chmod(0o755)
+
+    seen = execute(tmp_path, work, deny="checkpoint")
+    assert isinstance(seen.failure, ChangeRefused) and seen.failure.rule == rule
+    assert seen.logs[-1] == f"Change refused: {RULES[rule]}"
+    assert f'"{name}"' not in str(seen.logs) and not seen.uploads
+    # Even a core that accepted the checkpoint would never get a result.
+    (tmp_path / "again").mkdir()
+    seen = execute(tmp_path / "again", work)
+    assert seen.uploads.keys() == {"checkpoint"}
+    with pytest.raises(ChangeRefused, match=re.escape(RULES[rule])):
+        _validate(tmp_path / "check", seen)
+
+
+def _validate(folder: Path, seen: SimpleNamespace) -> None:
+    folder.mkdir()
+    git(folder, "init", "--bare", "--template=", "--object-format=sha1")
+    validate = cast(Any, git_adapter)._validate
+    validate(folder, seen.uploads["checkpoint"], seen.base, 1)
+
+
 # REAL-5
-def test_too_many_files_to_list(tmp_path: Path) -> None:
-    with patch.object(real, "FOUND_BYTES", 200):
-        seen = execute(tmp_path, lambda f: (f / ("n" * 200)).write_text("x"))
-    assert seen.logs[-1] == Stop.FILES.value
+def test_edit_add_and_delete_together(tmp_path: Path) -> None:
+    def work(root: Path) -> None:
+        edit(root)
+        put(root, "app/new[1].ts")
+        put(root, "readme.md/now a folder".replace(" ", "-"))
+        (root / "large.txt").unlink()
+        put(root, "node_modules/left/pad.js")
+        put(root, ".venv/bin/python")
 
-
-# REAL-4 REAL-5
-@pytest.mark.parametrize("ends", ["sha256sum", "find", "[ -f"])
-def test_container_ends_before_the_result(ends: str) -> None:
-    """A lost container must not look like a bad file."""
-    worker = MagicMock()
-    base = Snapshot.of({"a.txt": b"a"})
-    alive = True
-
-    def run(command: tuple[str, ...], *, data: bytes = b"") -> bytes:
-        nonlocal alive
-        text = " ".join(command)
-        alive = alive and ends not in text
-        if not alive:
-            raise DockerError("command failed or exceeded limits")
-        return b"./a.txt\0" if "find" in text else b""
-
-    worker.run.side_effect = run
-    with pytest.raises(DockerError):
-        real.changed_file(worker, base, frozenset())
-
-
-# REAL-5
-def test_new_file(tmp_path: Path) -> None:
-    seen = execute(tmp_path, lambda f: (f / "app/new[1].ts").write_text("x\n"))
-    assert seen.failure is None
+    seen = execute(tmp_path, lambda r: ((r / "README.md").unlink(), work(r)))
+    assert seen.failure is None and seen.logs == ["checkout", "editing"]
+    _validate(tmp_path / "check", seen)
     git(seen.source, "bundle", "unbundle", "-", data=seen.uploads["result"])
     tip = seen.uploads["result"].splitlines()[1].split()[0].decode()
-    raw = git(seen.source, "diff", "--raw", seen.base, tip).decode()
-    assert raw.startswith(":000000 100644") and raw.endswith("app/new[1].ts\n")
+    raw = git(seen.source, "diff", "--raw", "--no-renames", seen.base, tip).decode()
+    rows = [(line.split()[1], line.split()[4:]) for line in raw.splitlines()]
+    assert rows == [
+        ("000000", ["D", "README.md"]),
+        ("100644", ["M", PAGE]),
+        ("100644", ["A", "app/new[1].ts"]),
+        ("000000", ["D", "large.txt"]),
+        ("100644", ["A", "readme.md/now-a-folder"]),
+    ]
+    (report,) = seen.reports
+    assert report["path"] == "5 files" and report["truncated"]
+    assert "+++ b/app/new[1].ts\n@@ -0,0 +1 @@\n+x\n--- a/large.txt\n" in report["diff"]
+
+
+# REAL-5
+def test_twenty_files_are_accepted(tmp_path: Path) -> None:
+    seen = execute(tmp_path, lambda r: [put(r, f"new/{n}.ts") for n in range(20)])
+    assert seen.failure is None and "result" in seen.uploads
+    _validate(tmp_path / "check", seen)
 
 
 # REAL-4
@@ -305,15 +360,6 @@ def test_core_refuses_a_transfer(tmp_path: Path, deny: str, reason: Stop) -> Non
     assert execute(tmp_path, edit, deny=deny).logs[-1] == reason.value
 
 
-# REAL-5
-def test_pipe_does_not_block(tmp_path: Path) -> None:
-    def work(root: Path) -> None:
-        (root / PAGE).unlink()
-        os.mkfifo(root / PAGE)
-
-    assert execute(tmp_path, work).logs[-1] == Stop.UNREADABLE.value
-
-
 # REAL-4
 def test_provider_failure(tmp_path: Path) -> None:
     seen = execute(tmp_path, edit, lost="model")
@@ -322,7 +368,7 @@ def test_provider_failure(tmp_path: Path) -> None:
 
 # REAL-8
 def test_history_leaves_no_room(tmp_path: Path) -> None:
-    with patch.object(repository, "MAX_BASE_BYTES", 1 << 20):
+    with patch.object(repository, "MAX_BASE_BYTES", 2 << 20):
         seen = execute(tmp_path, edit)
     assert seen.logs[-1] == Stop.HISTORY.value
     assert not seen.chats and not seen.uploads
@@ -420,6 +466,7 @@ class Session:
         self.outcome = "succeeded"
         self.open = 0
         self.polls: list[str] = []
+        self.broken: range = range(0)  # Polls that get no answer.
         process = MagicMock()
         process.poll.return_value = None
         self.agent = Agent(MagicMock(), "42", process, "secret")
@@ -433,6 +480,8 @@ class Session:
         assert most > 64 << 20 >> 1  # Room for the largest file, with escapes.
         self.polls.append(path)
         self.clock.now += 1
+        if len(self.polls) in self.broken:
+            raise OSError("Invalid OpenCode reply")
         done = self.clock.now >= self.due and len(self.silences) == 1
         kind: dict[str, Any] = {"type": "assistant"}
         if done:
@@ -498,6 +547,24 @@ def test_stop_at_forty_calls(clock: SimpleNamespace) -> None:
     assert len(session.sent) == 40
 
 
+# REAL-1
+def test_failed_polls_do_not_end_the_session(clock: SimpleNamespace) -> None:
+    """A command that uses every process leaves none for a poll."""
+    session = Session(clock, [0, 200, 0])
+    session.broken = range(3, 190)
+    session.converse()
+    assert len(session.sent) == 2
+
+
+# REAL-4
+def test_polls_that_never_recover(clock: SimpleNamespace) -> None:
+    session = Session(clock, [0, 10_000, 0])
+    session.broken = range(3, 10_000)
+    with pytest.raises(OSError, match="Invalid OpenCode reply") as caught:
+        session.converse()
+    assert not isinstance(caught.value, Stopped) and 300 <= clock.now < 310
+
+
 # REAL-4
 def test_agent_failure(clock: SimpleNamespace) -> None:
     session = Session(clock, [0, 0])
@@ -540,9 +607,9 @@ def test_zone_reaches_only_the_agent() -> None:
 # REAL-8
 def test_intake(tmp_path: Path) -> None:
     base, bundle = commit(tmp_path / "source")
-    snapshot, links = checkout_real(tmp_path / "objects.git", bundle, base)
-    assert {name: data for name, data, _ in snapshot.files} == FILES
-    assert links == {LINK}
+    found = checkout_real(tmp_path / "objects.git", bundle, base)
+    assert {name: data for name, data, _ in found.snapshot.files} == FILES
+    assert found.links == {LINK} and found.rules == FILES["AGENTS.md"]
 
 
 def grown(tmp_path: Path, files: dict[str, bytes]) -> tuple[Path, bytes, str]:
@@ -563,7 +630,7 @@ def grown(tmp_path: Path, files: dict[str, bytes]) -> tuple[Path, bytes, str]:
 def test_file_count(tmp_path: Path, count: int) -> None:
     args = grown(tmp_path, {f"many/{n}": b"" for n in range(count)})
     if count + len(FILES) <= 2000:
-        assert len(checkout_real(*args)[0].files) == 2000
+        assert len(checkout_real(*args).snapshot.files) == 2000
     else:
         with stopped(Stop.INTAKE):
             checkout_real(*args)
@@ -583,6 +650,54 @@ def test_file_count(tmp_path: Path, count: int) -> None:
 def test_intake_refused(tmp_path: Path, files: dict[str, bytes], reason: Stop) -> None:
     with stopped(reason):
         checkout_real(*grown(tmp_path, files))
+
+
+def linked(tmp_path: Path, links: dict[str, str]) -> tuple[Path, bytes, str]:
+    source = tmp_path / "source"
+    commit(source)
+    for name, target in links.items():
+        (source / name).unlink(missing_ok=True)
+        (source / name).parent.mkdir(exist_ok=True)
+        (source / name).symlink_to(target)
+    git(source, "add", "-A")
+    git(source, *AUTHOR, "commit", "-m", "links")
+    base = git(source, "rev-parse", "HEAD").decode().strip()
+    bundle = git(source, "bundle", "create", "--version=2", "-", "refs/heads/base")
+    return tmp_path / "objects.git", bundle, base
+
+
+# REAL-2
+@pytest.mark.parametrize(
+    "links",
+    [
+        {"AGENTS.md": "README.md"},
+        {"AGENTS.md": "docs/../README.md"},
+        {"AGENTS.md": "docs/rules", "docs/rules": "../README.md"},
+    ],
+    ids=["file", "dots", "chain"],
+)
+def test_linked_rules_reach_the_prompt(tmp_path: Path, links: dict[str, str]) -> None:
+    found = checkout_real(*linked(tmp_path, links))
+    text = real.instructions("Do it.", found, ())
+    assert "The repository's AGENTS.md:\nA shop.\n" in text
+
+
+# REAL-2
+@pytest.mark.parametrize(
+    "links",
+    [
+        {"AGENTS.md": "missing.md"},
+        {"AGENTS.md": "app"},
+        {"AGENTS.md": "../README.md"},
+        {"AGENTS.md": "/etc/hosts"},
+        {"AGENTS.md": "logo.png"},
+        {"AGENTS.md": "other", "other": "AGENTS.md"},
+    ],
+    ids=["missing", "folder", "outside", "absolute", "binary", "loop"],
+)
+def test_linked_rules_refused(tmp_path: Path, links: dict[str, str]) -> None:
+    with stopped(Stop.RULES):
+        checkout_real(*linked(tmp_path, links))
 
 
 # REAL-8
@@ -656,7 +771,8 @@ def test_limits_match_the_core() -> None:
     assert (MAX_FILES, MAX_BYTES) == (2000, 32 << 20)
     assert f"all {REAL_REPOSITORY.calls} " in Stop.CALLS
     assert f"{REAL_REPOSITORY.request_bytes >> 10} KiB" in Stop.SIZE
-    assert f"{MAX_FILE_BYTES >> 10} KiB" in Stop.CONTENT
+    assert f"over {MAX_CHANGED_FILES} files" in Stop.FILES
+    assert f"over {MAX_CHANGE_BYTES >> 20} MiB" in Stop.TOTAL
     assert "five minutes" in Stop.COMMAND and COMMAND_SECONDS == 300
     assert f"{DEVCONTAINER_SECONDS // 60} minutes" in Stop.TIME
     assert REAL_REPOSITORY.request_bytes == MOST and REAL_REPOSITORY.calls == 40

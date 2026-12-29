@@ -31,6 +31,7 @@ transports are fixtures. No service credentials are needed.
 uv run --locked --extra core python scripts/check_local.py
 uv run --locked --extra core python scripts/check_worker.py
 uv run --locked --extra core python scripts/check_devcontainer.py
+uv run --locked --extra core python scripts/check_workspace.py
 ```
 
 [GitHub Actions](../../.github/workflows/check.yml) splits

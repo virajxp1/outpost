@@ -1,9 +1,12 @@
-"""Admit the recorded fixture or a small repository. Commit one edited file."""
+"""Admit a repository from the core, and commit what the agent changed."""
 
 import re
 import shlex
 import unicodedata
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from posixpath import dirname, join, normpath
 
 from outpost.adapters.compute.devcontainer import (
     MAX_BYTES,
@@ -16,6 +19,8 @@ from outpost.adapters.git import (
     AUTHOR_FLAGS,
     MESSAGE,
     BundleError,
+    ChangeRefused,
+    check_changes,
     git,
     index_pack,
     require_commit,
@@ -37,7 +42,7 @@ def file_instructions(reader: str) -> str:
     )
 
 
-_ROOM = 1 << 20  # One changed file, its folders and a different packing.
+_ROOM = 2 << 20  # The largest change, its folders and a different packing.
 TEST_COMMAND = "sh test.sh"
 MODEL = "synthetic"
 FIXTURE = {
@@ -54,6 +59,8 @@ MAX_REQUEST = 64 << 10
 _PATH = re.compile(rf"(?:{PATH_SEGMENT_PATTERN}/)*{PATH_SEGMENT_PATTERN}")
 _MODES = ("100644", "100755")
 _LINK, _MODULE = "120000", "160000"
+_RESULT = "refs/heads/result"
+_MAX_LINKS = 5
 # Names that web frameworks and dotfiles use, on one line of the prompt.
 _REAL_SEGMENT = r"[A-Za-z0-9_.@+()\[\]][A-Za-z0-9_.@+()\[\]-]*"
 _REAL_PATH = re.compile(rf"(?:{_REAL_SEGMENT}/)*{_REAL_SEGMENT}")
@@ -89,13 +96,24 @@ def _import(repo: Path, data: bytes, base: str) -> None:
 
 
 def valid_path(path: str) -> bool:
-    return len(path) <= 1024 and _REAL_PATH.fullmatch(path) is not None
+    return (
+        len(path) <= 1024
+        and _REAL_PATH.fullmatch(path) is not None
+        and not {".", "..", ".git"} & set(path.lower().split("/"))
+    )
 
 
-def checkout_real(
-    repo: Path, data: bytes, base: str
-) -> tuple[Snapshot, frozenset[str]]:
-    """Import a real repository. Return its files and the links left out of them."""
+@dataclass(frozen=True)
+class Base:
+    """The assigned commit of a real repository."""
+
+    snapshot: Snapshot
+    links: frozenset[str] = frozenset()  # Left out of the container.
+    rules: bytes = b""  # The root AGENTS.md.
+
+
+def checkout_real(repo: Path, data: bytes, base: str) -> Base:
+    """Import a real repository. The container never receives its links."""
     # The result repeats this history, so refuse before a model call costs money.
     if len(data) > MAX_BASE_BYTES - _ROOM:
         raise Stopped(Stop.HISTORY)
@@ -113,12 +131,30 @@ def checkout_real(
     if len(files) > MAX_REAL_FILES or sum(int(row[2]) for row in files) > MAX_BYTES:
         raise Stopped(Stop.INTAKE)
     blobs = _blobs(repo, [oid for _, oid, _, _ in files])
-    return Snapshot(
+    snapshot = Snapshot(
         tuple(
             (path, blob, mode == "100755")
             for (mode, _, _, path), blob in zip(files, blobs, strict=True)
         )
-    ), links
+    )
+    return Base(snapshot, links, _rules(repo, base, snapshot, links))
+
+
+def _rules(repo: Path, base: str, snapshot: Snapshot, links: frozenset[str]) -> bytes:
+    """Follow a linked AGENTS.md, but only to a text file in the same commit."""
+    path = "AGENTS.md"
+    if path not in links:
+        return snapshot.get(path) or b""
+    for _ in range(_MAX_LINKS):
+        if path not in links:
+            data = snapshot.get(path)
+            if data is None or not is_text(data):
+                break
+            return data
+        target = git(repo, "cat-file", "blob", f"{base}:{path}")
+        # Joining an absolute target drops the folder, so no file has that name.
+        path = normpath(join(dirname(path), target.decode(errors="replace")))
+    raise Stopped(Stop.RULES)
 
 
 def _blobs(repo: Path, ids: list[str]) -> list[bytes]:
@@ -136,10 +172,10 @@ def _blobs(repo: Path, ids: list[str]) -> list[bytes]:
     return blobs
 
 
-def read_file(name: str, limit: int = MAX_ANSWER) -> str:
+def read_file(name: str) -> str:
     """Read one file past the size limit by one byte. Refuse a symbolic link."""
     quoted = shlex.quote(name)
-    return f"[ -f {quoted} ] && [ ! -L {quoted} ] && head -c {limit + 1} {quoted}"
+    return f"[ -f {quoted} ] && [ ! -L {quoted} ] && head -c {MAX_ANSWER + 1} {quoted}"
 
 
 def _small(repo: Path, base: str) -> Snapshot:
@@ -209,31 +245,45 @@ def proposal(repo: Path, base: str, answer: bytes, name: str = ANSWER) -> bytes:
     return commit_file(repo, base, answer, name)
 
 
-def commit_file(
-    repo: Path, base: str, answer: bytes, name: str, *, new: bool = False
+def commit_file(repo: Path, base: str, answer: bytes, name: str) -> bytes:
+    """Commit only this file, preserving its mode and the rest of the base tree."""
+    mode = git(repo, "ls-tree", "--format=%(objectmode)", base, "--", name)
+    return _commit(repo, base, {name: (answer, mode.strip() == b"100755")})
+
+
+def commit_files(
+    repo: Path, base: str, files: Mapping[str, tuple[bytes, bool] | None]
+) -> tuple[bytes, ChangeRefused | None]:
+    """Commit a whole change. Say already here if the core will refuse it."""
+    data = _commit(repo, base, files)
+    tip = git(repo, "rev-parse", _RESULT).decode().strip()
+    try:
+        check_changes(repo, [tip])
+    except ChangeRefused as refusal:
+        return data, refusal
+    return data, None
+
+
+def _commit(
+    repo: Path, base: str, files: Mapping[str, tuple[bytes, bool] | None]
 ) -> bytes:
-    """Commit only this file, preserving the rest of the base tree."""
-    mode = b"100644"
-    if not new:
-        mode = git(repo, "ls-tree", "--format=%(objectmode)", base, "--", name)
+    removed: list[str] = []
+    written: list[str] = []
+    for name, file in files.items():
+        if file is None:
+            removed.append(f"0 {'0' * 40}\t{name}\0")
+            continue
+        blob = git(repo, "hash-object", "-w", "--stdin", data=file[0]).decode().strip()
+        written.append(f"{_MODES[file[1]]} {blob}\t{name}\0")
     git(repo, "read-tree", base)
-    blob = git(repo, "hash-object", "-w", "--stdin", data=answer).decode().strip()
-    entry = f"{mode.decode().strip()},{blob},{name}"
-    git(repo, "update-index", *(("--add",) if new else ()), "--cacheinfo", entry)
+    # Remove first, since a folder can take the name of a deleted file.
+    entries = "".join(removed + written).encode()
+    git(repo, "update-index", "-z", "--index-info", data=entries)
     tree = git(repo, "write-tree").decode().strip()
-    tip = git(
-        repo,
-        *AUTHOR_FLAGS,
-        "commit-tree",
-        tree,
-        "-p",
-        base,
-        "-m",
-        MESSAGE.strip(),
-    )
-    ref = "refs/heads/result"
-    git(repo, "update-ref", ref, tip.decode().strip())
-    data = git(repo, "bundle", "create", "--version=2", "-", ref)
+    commit = ("commit-tree", tree, "-p", base, "-m", MESSAGE.strip())
+    tip = git(repo, *AUTHOR_FLAGS, *commit).decode().strip()
+    git(repo, "update-ref", _RESULT, tip)
+    data = git(repo, "bundle", "create", "--version=2", "-", _RESULT)
     if len(data) > MAX_BASE_BYTES:
         raise Stopped(Stop.HISTORY)
     return data

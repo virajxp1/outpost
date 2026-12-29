@@ -12,6 +12,7 @@ class Stop(StrEnum):
     HISTORY = "the repository's history leaves no room for a change within 16 MiB"
     MODULE = "the repository has a submodule"
     NAME = "a file name has characters that Outpost does not support"
+    RULES = "AGENTS.md is a link that does not lead to a text file in the repository"
     PROMPT = "the task and AGENTS.md are too long for one request"
     CALLS = "the agent used all 40 model calls"
     COMMAND = "a command ran for more than five minutes"
@@ -24,14 +25,19 @@ class Stop(StrEnum):
     PROVIDER = "the model provider or the core did not answer"
     REPLY = "the core returned a reply that Outpost does not know"
     AGENT = "the agent stopped before it finished"
-    UNCHANGED = "the agent finished without changing a file"
-    FILES = "the agent changed more than one file"
-    DELETED = "the agent deleted a file"
-    LINK = "the agent replaced a symbolic link"
-    UNREADABLE = "the changed file could not be read"
+    UNCHANGED = (
+        "the agent finished without a change, for example because the task needs a "
+        "protected file"
+    )
+    FILES = (
+        "the agent changed over 20 files, which can include build output that the "
+        "repository does not ignore"
+    )
+    TOTAL = "the changed files hold over 1 MiB"
+    LINK = "the agent added or replaced a link or a special file"
+    UNREADABLE = "the agent's files could not be read"
     TIME = "the container reached its limit of 30 minutes"
     FAILED = "the worker, its container or a check by the core failed"
-    CONTENT = "the changed file is not plain text of at most 256 KiB"
 
 
 class Stopped(OSError):

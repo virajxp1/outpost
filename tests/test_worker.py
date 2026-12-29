@@ -104,7 +104,8 @@ def test_session(failure: str) -> None:
         patch.object(main, "proposal", return_value=b"bundle") as proposal,
         patch(
             "outpost.worker.activity.git",
-            return_value=b"+++ b/answer.txt\n@@ -1 +1 @@\n-wrong\n+right\n",
+            return_value=b"diff --git a/answer.txt b/answer.txt\nindex 1..2 100644\n"
+            b"--- a/answer.txt\n+++ b/answer.txt\n@@ -1 +1 @@\n-wrong\n+right\n",
         ),
         patch.object(main, "INTERVAL", 0.02),
     ):
@@ -336,7 +337,7 @@ def test_exchange_mounts(tmp_path: Path) -> None:
     payload = bytes(range(256)) * 4096
     worker = devcontainer.Worker("host", "container")
 
-    def execute(command: list[str], data: bytes) -> bytes:
+    def execute(command: list[str], data: bytes, most: int = 1 << 20) -> bytes:
         args = command[command.index("container") + 1 :]
         if "--user=0:0" in command:
             assert command[command.index("-w") + 1] == "/"
@@ -363,7 +364,7 @@ def test_output_changed(tmp_path: Path) -> None:
     path = tmp_path / "output.ready"
     path.write_bytes(b"first")
 
-    def execute(command: list[str], data: bytes) -> bytes:
+    def execute(command: list[str], data: bytes, most: int = 1 << 20) -> bytes:
         args = command[command.index("container") + 1 :]
         args = [arg.replace("/outbox", str(tmp_path)) for arg in args]
         result = subprocess.run(args, input=data, check=True, capture_output=True)
@@ -414,7 +415,7 @@ def test_overlapping_stage(tmp_path: Path) -> None:
 
     worker = devcontainer.Worker("host", "container")
 
-    def execute(command: list[str], data: bytes) -> bytes:
+    def execute(command: list[str], data: bytes, most: int = 1 << 20) -> bytes:
         args = command[command.index("container") + 1 :]
         args = [arg.replace("/inbox", str(tmp_path)) for arg in args]
         if args[-2] == "first":

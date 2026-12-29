@@ -30,7 +30,7 @@ def normalize(messages):
     return json.loads(re.sub(r"sh_[0-9A-Za-z]{10,}", "sh_<id>", text))
 
 
-def record(worker, snapshot, links):
+def record(worker, base):
     """Keep the last request, since each earlier one must be its beginning."""
     script = steps(SLOW)
     chat = real.Conversation("synthetic")
@@ -45,7 +45,7 @@ def record(worker, snapshot, links):
 
     settings, environment = real.config(), real_environment()
     with server(worker, settings=settings, environment=environment) as agent:
-        prompt = real.instructions("Fix the price.", snapshot, links, ())
+        prompt = real.instructions("Fix the price.", base, ())
         agent.converse(prompt, reply, REAL_REPOSITORY.calls)
     last = requests[-1]
     messages = last.pop("messages")
@@ -73,9 +73,9 @@ if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         root = Path(directory)
         base, bundle = commit(root / "source")
-        snapshot, links = checkout_real(root / "objects.git", bundle, base)
-        with launch(snapshot, real=True) as container:
-            recording = record(container, snapshot, links)
+        found = checkout_real(root / "objects.git", bundle, base)
+        with launch(found.snapshot, real=True) as container:
+            recording = record(container, found)
     if TRACE.exists() and TRACE.read_text() != recording:
         raise SystemExit(
             "Recording differs from the pinned fixture. Refusing overwrite"

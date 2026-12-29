@@ -43,7 +43,7 @@ updates are disabled. No provider key is configured.
 
 ## Long sessions
 
-The [long recorder](../../scripts/record_long.py) captures 13 requests in a
+The [long recorder](../../scripts/record_long.py) captures 15 requests in a
 repository with difficult names, including a command of 130 seconds. Run it the
 same way, then compare `tests/fixtures/opencode/long.json`. It stores the last
 request and the length of each earlier one, because every request repeats the
@@ -61,7 +61,7 @@ The recording and the source of the pin show what the
 - **Summaries.** Near a full context OpenCode asks the model for a summary in a
   separate request. `compaction.auto: false` prevents it. The same session with
   a reported context of 190,000 tokens stopped at a summary request without that
-  setting, and finished in 13 requests with it.
+  setting, and finished normally with it.
 - **Midnight.** The system message shows the date in the container's time zone.
   When the date changes, OpenCode adds a user message.
 - **Slow replies.** OpenCode repeats a request that gets no HTTP response for five
