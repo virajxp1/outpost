@@ -1,6 +1,5 @@
 """The repository check through its command, on stand-ins for both views."""
 
-import asyncio
 import json
 import re
 import time
@@ -8,7 +7,6 @@ from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from subprocess import TimeoutExpired
-from time import monotonic
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -746,7 +744,14 @@ def test_views_stay_separate(folder: Path) -> None:
     assert len(faults) == 2 and all("The App can bypass it" in f for f in faults)
     assert all(token == "jwt" or token == SECRET for token, _, _ in sample.app_calls)
     app_paths = {path.split("?")[0] for _, _, path in sample.app_calls}
-    for settings in ("secrets", "environments", "runners", "hooks", "collaborators"):
+    for settings in (
+        "secrets",
+        "environments",
+        "runners",
+        "hooks",
+        "collaborators",
+        "keys",
+    ):
         assert not any(settings in path for path in app_paths)
 
 
@@ -1127,6 +1132,34 @@ def test_lists_what_the_owner_must_judge(folder: Path) -> None:
     ]
 
 
+# RCHECK-8
+def test_lists_write_keys_and_open_invitations(folder: Path) -> None:
+    sample = Sample()
+    sample.owner[f"{ROOT}/keys"] = [
+        {"id": 1, "key": f"ssh-ed25519 {SECRET}", "title": "ci", "read_only": False},
+        {"id": 2, "key": f"ssh-ed25519 {SECRET}", "title": "mirror", "read_only": True},
+        {"id": 3, "key": f"ssh-ed25519 {SECRET}", "title": "a\nb", "read_only": False},
+    ]
+    invited = {"id": 1, "invitee": account("friend", 8), "permissions": "write"}
+    sample.owner[f"{ROOT}/invitations"] = [
+        invited,
+        invited | {"id": 2, "invitee": account("late", 9), "expired": True},
+        invited | {"id": 3, "invitee": None, "permissions": "read", "expired": False},
+    ]
+    code, output = run(sample, folder)
+    assert code == 0
+    judged = output.split("For you to judge:\n")[1].split("\n\n")[0]
+    keys = f"https://github.com/{REPO}/settings/keys"
+    access = f"https://github.com/{REPO}/settings/access"
+    assert judged.splitlines() == [
+        "- People with access: tester",
+        f"- Open invitation (write) for friend: {access}",
+        f"- Open invitation (read) for an unnamed person: {access}",
+        f"- Deploy key with write access: ci. See {keys}",
+        f"- Deploy key with write access: 'a\\nb'. See {keys}",
+    ]
+
+
 # RCHECK-9
 @pytest.mark.parametrize(
     ("error", "text"),
@@ -1175,13 +1208,11 @@ def change(
 ) -> tuple[repo_check.Fault, ...]:
     made = [files and Revision(files) for files in (default, candidate, merged)]
     settings: dict[str, Any] = {"environments": frozenset[str](), "accepted": {}}
-    return asyncio.run(
-        check_change(
-            default=made[0],
-            candidate=made[1],
-            merged=made[2],
-            **settings | options,
-        )
+    return check_change(
+        default=made[0],
+        candidate=made[1],
+        merged=made[2],
+        **settings | options,
     )
 
 
@@ -1226,37 +1257,6 @@ def test_change_asks_again_for_a_changed_file() -> None:
     assert change(same, same, same, **options) == ()
     (fault,) = change(same, {path: PAGES + b"#"}, same, **options)
     assert "on candidate" in fault.what and "another version" in fault.what
-
-
-# RCHECK-11
-def test_slow_check_leaves_the_event_loop_free() -> None:
-    lines = b"".join(b"  j%d: {a: [1, 2, 3, 4, 5, 6, 7, 8]}\n" % n for n in range(500))
-    files = {
-        f"{FOLDER}/{n}.yml": b"on: push\npermissions: {}\njobs:\n" + lines
-        for n in range(8)
-    }
-
-    async def main() -> tuple[float, float]:
-        started = last = monotonic()
-        longest = 0.0
-        task = asyncio.create_task(
-            check_change(
-                default=Revision(files),
-                candidate=Revision(files),
-                merged=Revision(files),
-                environments=frozenset(),
-                accepted={},
-            )
-        )
-        while not task.done():
-            await asyncio.sleep(0.005)
-            now = monotonic()
-            longest, last = max(longest, now - last), now
-        assert task.result()
-        return last - started, longest
-
-    total, longest = asyncio.run(main())
-    assert longest < total / 2
 
 
 # RCHECK-12

@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from outpost.adapters.git import BundleError, GitUnavailable
 from outpost.adapters.github import (
     GitHubApp,
+    HistoryTooLarge,
     InspectionUnavailable,
     InstallationStop,
     Pull,
@@ -27,6 +28,8 @@ from outpost.kernel.tasks import State, TaskConflict, TaskRefused, owner_reason
 # With the retry schedule this spans about 8.5 minutes, so a short outage that
 # surfaces as an unexpected type does not fail accepted work.
 _MAX_FAULTS = 10
+# GitHub can be slow for a while, which looks like a history that is too large.
+_SLOW_SECONDS = 3600
 # Finished work waits this long for a paused repository.
 HOLD_SECONDS = 7 * 24 * 3600
 FOREIGN_REPOSITORY = "Repository is not the one this core serves"
@@ -135,7 +138,7 @@ class Publisher:
             with self.installation.access() as app:
                 url = self._deliver(app, work, final=final)
         except TransportFault as error:
-            faults = retries.failed(number, fault=True)
+            faults = retries.failed(number, "fault")
             _log.error(
                 "Unexpected %s from the transport for task %d (%d so far)",
                 error,
@@ -145,6 +148,13 @@ class Publisher:
             if final and faults >= _MAX_FAULTS:
                 raise RepositoryDenied("Repeated transport faults") from None
             raise OSError("Transport fault") from None
+        except HistoryTooLarge as error:
+            tries = retries.failed(number, "history")
+            _log.warning("Task %d: %s (%d so far)", number, error.reason, tries)
+            lasted = retries.lasted(number, "history")
+            if tries >= _MAX_FAULTS and lasted >= _SLOW_SECONDS:
+                raise TaskDenied(error.reason) from None
+            raise OSError("History not downloaded") from None
         except (InspectionUnavailable, InstallationHalted, GitUnavailable) as error:
             retries.failed(number)
             cause = type(error).__name__

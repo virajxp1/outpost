@@ -5,7 +5,6 @@ Rules A0 (public and owned), A1 (GitHub limits the App to outpost/*), A2
 incomplete counts as a failed rule.
 """
 
-import asyncio
 import json
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -531,7 +530,7 @@ def _revisions(
     return tuple(faults)
 
 
-async def check_change(
+def check_change(
     *,
     default: Revision | None,
     candidate: Revision | None,
@@ -543,10 +542,10 @@ async def check_change(
 
     A push runs the candidate's workflows and a pull request runs the merge
     result's, which can be unsafe when both sides are safe. Hostile files can
-    take 20 seconds each, so this never blocks the event loop.
+    take 20 seconds each, so never call this on an event loop.
     """
     revisions = {"default": default, "candidate": candidate, "merge result": merged}
-    return await asyncio.to_thread(_revisions, revisions, environments, accepted)
+    return _revisions(revisions, environments, accepted)
 
 
 def _workflow_entries(view: View, repository: str, commit: str) -> gh.Entries:
@@ -843,6 +842,18 @@ def _listed(owner: OwnerView, repository: str) -> Iterator[str]:
     people = _rows(owner, f"{root}/collaborators", gh.Account)
     names = sorted(_shown(item.login) for item in people)
     yield f"People with access: {', '.join(names)}"
+    settings = f"https://github.com/{repository}/settings"
+    for item in _rows(owner, f"{root}/invitations", gh.Invitation):
+        if not item.expired:
+            name = _shown(item.invitee.login) if item.invitee else "an unnamed person"
+            level = _shown(item.permissions)
+            yield f"Open invitation ({level}) for {name}: {settings}/access"
+    for key in _rows(owner, f"{root}/keys", gh.DeployKey):
+        if not key.read_only:
+            yield (
+                f"Deploy key with write access: {_shown(key.title)}. "
+                f"See {settings}/keys"
+            )
     for hook in sorted(_rows(owner, f"{root}/hooks", gh.Hook), key=lambda h: h.id):
         # Its address can hold a secret, so link to the settings page instead.
         state = "active" if hook.active else "inactive"

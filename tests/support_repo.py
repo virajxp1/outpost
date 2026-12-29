@@ -92,6 +92,8 @@ def owner_replies() -> dict[str, Any]:
         f"{ROOT}/deployments": [],
         f"{ROOT}/tags": [],
         f"{ROOT}/collaborators": [account()],
+        f"{ROOT}/keys": [],
+        f"{ROOT}/invitations": [],
         f"{ROOT}/hooks": [],
     }
 

@@ -34,6 +34,10 @@ class RepositoryPaused(RepositoryDenied):
         super().__init__(f"Repository paused. {reason}")
 
 
+class NotShown(RepositoryPaused):
+    """GitHub answered 403 or 404. A single one can be an error of its own."""
+
+
 class CheckNeeded(RepositoryPaused):
     """The owner's own check does not count. Its status always shows this live."""
 
@@ -56,6 +60,13 @@ class InspectionUnavailable(InstallationStop):
 
 class TransportFault(Exception):
     """The transport broke its contract. Carries only the error's type name."""
+
+
+class HistoryTooLarge(InspectionUnavailable):
+    """Much data came, but not all in time. A slow hour can also cause this."""
+
+    def __init__(self) -> None:
+        super().__init__("The default branch is too large to download in 30 seconds")
 
 
 @dataclass(frozen=True)

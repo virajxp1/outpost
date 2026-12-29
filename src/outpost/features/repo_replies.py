@@ -222,6 +222,19 @@ class Deployment(Status):
 class Deployments(RootModel[list[Deployment]]): ...
 
 
+class DeployKey(Reply):
+    id: int
+    title: str
+    read_only: bool
+
+
+class Invitation(Reply):
+    id: int
+    invitee: Account | None
+    permissions: str
+    expired: bool = False  # GitHub's schema does not require it.
+
+
 class Hook(Reply):
     id: int
     active: bool

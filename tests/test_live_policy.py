@@ -2,7 +2,8 @@
 
 from collections.abc import Callable, Generator
 from pathlib import Path
-from time import time
+from threading import Event
+from time import monotonic, time
 from typing import Any
 from unittest.mock import patch
 
@@ -23,12 +24,16 @@ from outpost.adapters.github import (
     GitHubApp,
     InspectionUnavailable,
     InstallationStop,
+    NotShown,
     RepositoryPaused,
     Target,
     TaskDenied,
+    TransportFault,
 )
+from outpost.features import live_policy
 from outpost.features.installation import Installation, stop_marker
 from outpost.features.owner_check import FILE, OWNER_CHECK_SECONDS
+from outpost.features.repo_check import Fault
 
 REF = "refs/heads/outpost/1"
 BRANCHES, TAGS = 1, 2  # Ruleset numbers.
@@ -57,6 +62,7 @@ class Site:
         git(self.source, "branch", "main", self.base)
         self.github.refs = {"main": self.base}
         self.app: GitHubApp
+        self.stop = Event()
 
     def commit(self, parent: str | None, files: dict[str, str]) -> str:
         """Create a commit that holds the parent's files and these."""
@@ -109,7 +115,7 @@ class Site:
 @pytest.fixture
 def site(tmp_path: Path) -> Generator[Site]:
     site = Site(tmp_path)
-    with installed(site.github, tmp_path) as site.app:
+    with installed(site.github, tmp_path, site.stop) as site.app:
         yield site
     assert not site.github.tokens
 
@@ -303,6 +309,31 @@ def test_public_applies_rule_a0(site: Site, name: str) -> None:
         site.app.public(REPO)
 
 
+# GATE-11
+@pytest.mark.parametrize("call", ["GET /repos/", "POST /app/"])
+@pytest.mark.parametrize(
+    ("answer", "kind"),
+    [
+        ("GitHub answered HTTP 403 to GET", NotShown),
+        ("GitHub answered HTTP 404 to GET", NotShown),
+        ("GitHub answered HTTP 301 to GET", RepositoryPaused),
+        ("GitHub sent a malformed reply", RepositoryPaused),
+    ],
+)
+def test_public_names_an_odd_refusal(
+    site: Site, call: str, answer: str, kind: type[RepositoryPaused]
+) -> None:
+    def odd(auth: Any, path: str, method: str = "GET", body: Any = None) -> Any:
+        if f"{method} {path}".startswith(call):
+            raise InstallationStop(answer)
+        return site.github(auth, path, method, body)
+
+    with patch.object(github_live, "request", odd):
+        with pytest.raises(RepositoryPaused) as paused:
+            site.app.public(REPO)
+    assert type(paused.value) is kind
+
+
 # --- When the default branch moves --------------------------------------------
 
 
@@ -472,6 +503,43 @@ def test_unsafe_candidate(site: Site) -> None:
     with pytest.raises(RepositoryPaused, match="on candidate"):
         site.push()
     assert site.written == (False, 0)
+
+
+# RULES-7
+@pytest.mark.parametrize("use", ["task", "push", "draft"])
+def test_stop_does_not_wait_for_a_slow_workflow_check(site: Site, use: str) -> None:
+    """The unfinished check counts as no answer, so nothing is written."""
+    due = site.look if use == "task" else site.ready(use)
+    before, release = site.written, Event()
+
+    def slow(**_: Any) -> tuple[Fault, ...]:
+        site.stop.set()
+        release.wait(20)
+        return ()
+
+    started = monotonic()
+    with patch.object(live_policy, "check_change", slow):
+        with pytest.raises((OSError, InspectionUnavailable)):
+            due()
+    assert monotonic() - started < 10 and site.written == before
+    release.set()
+
+
+# RULES-7
+def test_stop_keeps_a_finished_workflow_check(site: Site) -> None:
+    """The cleanup after a stop still checks what it reads."""
+    site.stop.set()
+    site.look()
+    site.add({CI: UNSAFE})
+    with pytest.raises(RepositoryPaused, match="A2"):
+        site.look()
+
+
+# RULES-7
+def test_error_in_the_workflow_check_is_not_lost(site: Site) -> None:
+    with patch.object(live_policy, "check_change", side_effect=ValueError):
+        with pytest.raises(TransportFault, match="ValueError"):
+            site.look()
 
 
 # RULES-3

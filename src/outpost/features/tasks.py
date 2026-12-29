@@ -583,7 +583,8 @@ class TaskEngine:
             if refused:
                 # Outages must not slow the confirmation.
                 self.retries.forgive(candidate.number)
-            refusals = self.retries.failed(candidate.number, fault=refused)
+            kind = "refusal" if refused else None
+            refusals = self.retries.failed(candidate.number, kind)
             if refused and refusals >= _MAX_REFUSALS:
                 self._refuse(candidate, str(error))
                 return None

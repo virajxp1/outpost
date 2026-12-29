@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from importlib.util import module_from_spec, spec_from_file_location
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import ModuleType
 from typing import Any
 from unittest.mock import patch
@@ -452,16 +453,21 @@ def owner_check(
     return until
 
 
-def live_rules(folder: Path, subject: Subject = SUBJECT) -> LiveRules:
-    return LiveRules(subject, OwnerCheck(folder, subject))
+def live_rules(
+    folder: Path, subject: Subject = SUBJECT, stop: Event | None = None
+) -> LiveRules:
+    return LiveRules(subject, OwnerCheck(folder, subject), stop or Event())
 
 
 @contextmanager
-def installed(remote: GitHub, folder: Path) -> Generator[GitHubApp]:
+def installed(
+    remote: GitHub, folder: Path, stop: Event | None = None
+) -> Generator[GitHubApp]:
     """The real transport and rules after a passing check by the owner."""
     owner_check(remote, folder)
     app = (17, 3, folder, REPO, NUMBER)
-    with offline(remote), github_live.installation(*app, live_rules(folder)) as github:
+    rules = live_rules(folder, stop=stop)
+    with offline(remote), github_live.installation(*app, rules) as github:
         yield github
 
 

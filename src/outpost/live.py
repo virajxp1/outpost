@@ -527,7 +527,7 @@ def _run_locked(
         raise SetupError("Stopped before starting")
     TaskEngine(path).set_daily_budget(config.daily_cents)
     app = (config.installation_id, config.app_id, root / APP_KEY, name, number)
-    rules = LiveRules(subject, owner_check)
+    rules = LiveRules(subject, owner_check, stop)
     started: Future[tuple[int, int]] = Future()
     # Order matters: stop the core, then its workers, then GitHub access.
     with TemporaryDirectory() as folder, installation(*app, rules) as github:
