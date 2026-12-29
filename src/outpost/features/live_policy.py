@@ -5,11 +5,13 @@ before each write. Every failed or unreadable rule pauses the repository. Only
 a base that the default branch no longer holds refuses a single task.
 """
 
-import asyncio
 import logging
 from base64 import b64encode
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future, wait
+from functools import partial
 from pathlib import Path
+from threading import Event, Thread
 from urllib.parse import quote
 
 from outpost.adapters.git import BundleError, git
@@ -28,6 +30,7 @@ from outpost.features.repo_check import (
 
 type Get = Callable[[str], object]
 _ABSENT = "HTTP 404"
+_STOP_SECONDS = 0.25  # How soon a slow check notices that the core stops.
 _log = logging.getLogger(__name__)
 
 
@@ -46,8 +49,10 @@ def _pause(faults: Iterable[Fault]) -> None:
 
 
 class LiveRules:
-    def __init__(self, subject: Subject, owner_check: OwnerCheck) -> None:
+    def __init__(self, subject: Subject, owner_check: OwnerCheck, stop: Event) -> None:
+        """Set `stop` to end a slow workflow check when the core stops."""
         self._subject = subject
+        self._stop = stop
         self._owner_check = owner_check
         # The default tip whose workflows passed, and the approvals it passed by.
         self._passed: tuple[str, tuple[str, ...]] | None = None
@@ -123,14 +128,37 @@ class LiveRules:
             raise Unreadable(f"Cannot read {path} (another ref)")
         return found.object.sha
 
+    def _checked(self, check: Callable[[], tuple[Fault, ...]]) -> tuple[Fault, ...]:
+        """Run the slow check so that a stop of the core can leave it behind.
+
+        Python cannot end a thread, but this one does not outlive the process.
+        """
+        done: Future[tuple[Fault, ...]] = Future()
+
+        def work() -> None:
+            try:
+                done.set_result(check())
+            except BaseException as error:
+                done.set_exception(error)
+
+        Thread(target=work, daemon=True).start()
+        while True:
+            wait([done], timeout=_STOP_SECONDS)
+            if done.done():
+                return done.result()
+            if self._stop.is_set():
+                # No answer, so nothing may be written and the work is kept.
+                raise OSError("The core is stopping")
+
     def _default_workflows(self, view: AppView, tip: str, record: Record) -> None:
         """Read the files once per commit, since a commit never changes."""
         key = tip, tuple(record.environments)
         if self._passed == key:
             return
         revision = read_revision(view, self._subject.repository, tip)
-        faults = asyncio.run(
-            check_change(
+        faults = self._checked(
+            partial(
+                check_change,
                 default=revision,
                 candidate=revision,
                 merged=revision,
@@ -164,8 +192,9 @@ class LiveRules:
         view = AppView(_local(folder))
         name = self._subject.repository
         try:
-            faults = asyncio.run(
-                check_change(
+            faults = self._checked(
+                partial(
+                    check_change,
                     default=read_revision(view, name, default),
                     candidate=read_revision(view, name, target.tip),
                     merged=read_revision(view, name, tree),

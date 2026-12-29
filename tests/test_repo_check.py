@@ -1,6 +1,5 @@
 """The repository check through its command, on stand-ins for both views."""
 
-import asyncio
 import json
 import re
 import time
@@ -8,7 +7,6 @@ from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from subprocess import TimeoutExpired
-from time import monotonic
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -1210,13 +1208,11 @@ def change(
 ) -> tuple[repo_check.Fault, ...]:
     made = [files and Revision(files) for files in (default, candidate, merged)]
     settings: dict[str, Any] = {"environments": frozenset[str](), "accepted": {}}
-    return asyncio.run(
-        check_change(
-            default=made[0],
-            candidate=made[1],
-            merged=made[2],
-            **settings | options,
-        )
+    return check_change(
+        default=made[0],
+        candidate=made[1],
+        merged=made[2],
+        **settings | options,
     )
 
 
@@ -1261,37 +1257,6 @@ def test_change_asks_again_for_a_changed_file() -> None:
     assert change(same, same, same, **options) == ()
     (fault,) = change(same, {path: PAGES + b"#"}, same, **options)
     assert "on candidate" in fault.what and "another version" in fault.what
-
-
-# RCHECK-11
-def test_slow_check_leaves_the_event_loop_free() -> None:
-    lines = b"".join(b"  j%d: {a: [1, 2, 3, 4, 5, 6, 7, 8]}\n" % n for n in range(500))
-    files = {
-        f"{FOLDER}/{n}.yml": b"on: push\npermissions: {}\njobs:\n" + lines
-        for n in range(8)
-    }
-
-    async def main() -> tuple[float, float]:
-        started = last = monotonic()
-        longest = 0.0
-        task = asyncio.create_task(
-            check_change(
-                default=Revision(files),
-                candidate=Revision(files),
-                merged=Revision(files),
-                environments=frozenset(),
-                accepted={},
-            )
-        )
-        while not task.done():
-            await asyncio.sleep(0.005)
-            now = monotonic()
-            longest, last = max(longest, now - last), now
-        assert task.result()
-        return last - started, longest
-
-    total, longest = asyncio.run(main())
-    assert longest < total / 2
 
 
 # RCHECK-12

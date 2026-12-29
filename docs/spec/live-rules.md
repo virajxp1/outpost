@@ -33,6 +33,7 @@ core exits instead of leaving a stop, and looks again at the next start.
 | RULES-4 | Repeat RULES-1, RULES-2 and the owner's check directly before each write, after the write token exists. List the task's pull requests again there too. A setting that changed since the first check stops the write. | [test_change_between_check_and_write](../../tests/test_live_policy.py), [test_change_after_the_write_token](../../tests/test_github_tokens.py) |
 | RULES-5 | For a model call apply RULES-1 alone, with three requests: create a token, read the repository, revoke the token. | [test_public_uses_three_requests, test_public_applies_rule_a0](../../tests/test_live_policy.py) |
 | RULES-6 | When GitHub or Git does not answer any one of the requests, write nothing further, keep the work and retry. This never counts as a pause or a stop. | [test_outage_at_every_request, test_wider_access_still_stops_everything](../../tests/test_live_policy.py) |
+| RULES-7 | The workflow check of hostile files can take over a minute. When the core stops, leave an unfinished check behind within a second, write nothing and keep the work, as after RULES-6. So a slow check never delays a stop. | [test_stop_does_not_wait_for_a_slow_workflow_check, test_stop_keeps_a_finished_workflow_check, test_error_in_the_workflow_check_is_not_lost](../../tests/test_live_policy.py), [test_stops_during_a_slow_workflow_check](../../tests/test_live_core.py) |
 
 ## When the default branch moves
 

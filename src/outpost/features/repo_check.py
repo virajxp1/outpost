@@ -5,7 +5,6 @@ Rules A0 (public and owned), A1 (GitHub limits the App to outpost/*), A2
 incomplete counts as a failed rule.
 """
 
-import asyncio
 import json
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -531,7 +530,7 @@ def _revisions(
     return tuple(faults)
 
 
-async def check_change(
+def check_change(
     *,
     default: Revision | None,
     candidate: Revision | None,
@@ -543,10 +542,10 @@ async def check_change(
 
     A push runs the candidate's workflows and a pull request runs the merge
     result's, which can be unsafe when both sides are safe. Hostile files can
-    take 20 seconds each, so this never blocks the event loop.
+    take 20 seconds each, so never call this on an event loop.
     """
     revisions = {"default": default, "candidate": candidate, "merge result": merged}
-    return await asyncio.to_thread(_revisions, revisions, environments, accepted)
+    return _revisions(revisions, environments, accepted)
 
 
 def _workflow_entries(view: View, repository: str, commit: str) -> gh.Entries:

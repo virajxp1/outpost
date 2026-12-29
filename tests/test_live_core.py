@@ -35,6 +35,7 @@ from outpost.adapters import github_live, openrouter_live
 from outpost.adapters.compute import docker
 from outpost.adapters.compute.docker import DockerError
 from outpost.db.lock import CoreRunning, core_lock
+from outpost.features import live_policy
 from outpost.features.handoff import Assignment
 from outpost.features.installation import stop_marker
 from outpost.features.owner_check import FILE, OwnerCheck
@@ -646,6 +647,27 @@ def test_stops_before_the_certificate_expires(folder: Path, remote: GitHub) -> N
     ):
         live.run(folder, Event(), urls.append)
     assert len(urls) == 1 and remote.calls[-1] == "DELETE /installation/token"
+
+
+# LIVE-3 RULES-7
+def test_stops_during_a_slow_workflow_check(folder: Path, remote: GitHub) -> None:
+    stop, release, ended = Event(), Event(), list[float]()
+
+    def slow(**_: Any) -> tuple[()]:
+        ended.append(time.monotonic())
+        stop.set()
+        release.wait(40)
+        return ()
+
+    TaskEngine(folder / live.QUEUE).submit(
+        TaskRequest(repository=REPO, prompt="x", budget_cents=5, time_limit_seconds=60)
+    )
+    with rehearsal(remote), patch.object(live_policy, "check_change", slow):
+        live.run(folder, stop, lambda _: None)
+    assert time.monotonic() - ended[0] < 15 and not remote.tokens
+    release.set()
+    engine = TaskEngine(folder / live.QUEUE, create=False)
+    assert engine.get(1).state == State.QUEUED
 
 
 @contextmanager
