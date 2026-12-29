@@ -13,7 +13,7 @@ from outpost.adapters.compute.devcontainer import Snapshot
 from outpost.adapters.git import MAX_CHANGE_BYTES, MAX_CHANGED_FILES, MAX_FILE_BYTES
 from outpost.kernel.chat import parse_chat, unique_fields
 from outpost.kernel.spending import REAL_REPOSITORY
-from outpost.kernel.stops import Stop, Stopped
+from outpost.kernel.stops import NAME_RULE, Stop, Stopped
 from outpost.worker import opencode
 from outpost.worker.opencode import COMMAND_SECONDS
 from outpost.worker.repository import (
@@ -117,7 +117,11 @@ def instructions(prompt: str, base: Base, checks: Sequence[str]) -> str:
         f"Edit, add or delete at most {MAX_CHANGED_FILES} files. Each one you write "
         f"must be plain text of at most {MAX_FILE_BYTES >> 10} KiB, and all of them "
         f"together at most {MAX_CHANGE_BYTES >> 20} MiB. Before you finish, delete "
-        "build output and scratch files that the repository does not ignore.",
+        "build output and scratch files that the repository does not ignore. A path "
+        f"may have {NAME_RULE}.",
+        "New files that the repository ignores are left out of the change, and so are "
+        "installed packages in node_modules, .venv and venv. Outpost refuses any other "
+        "change to a package folder that has files in Git.",
         "Outpost refuses a change to dependencies, lockfiles, AGENTS.md, dotfiles and "
         "the settings of CI, hosting, editors or agents. If the task needs one, say so "
         "and stop.",

@@ -1,5 +1,6 @@
 """Copy a workspace with a real node_modules out of a container. Needs npm."""
 
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +23,7 @@ FILES = {path.name: path.read_bytes() for path in FIXTURE.iterdir()} | {
     "app/(shop)/@modal/[id]/c++.js": b"old\n",
     LONG: b"same\n",
     "gone.js": b"old\n",
+    "tools/node_modules/own/a.js": b"own\n",
     "logo.bin": bytes(range(256)) * 4000,
 }
 
@@ -47,7 +49,7 @@ def check(packages):
 
     def refuse(worker, command, reason, undo):
         worker.run(("sh", "-ec", command))
-        with pytest.raises(Stopped, match=reason.value):
+        with pytest.raises(Stopped, match=re.escape(reason.value)):
             workspace.changes(worker, base)
         worker.run(("sh", "-ec", undo))
 
@@ -70,6 +72,9 @@ mkdir -p dist lib && echo built > dist/a.js && echo new > lib/new.js
             )
         )
         worker.run(STOP_ALL)
+        # An agent can use all of the space in /tmp.
+        fill = "cat /dev/zero > /tmp/full 2>/dev/null; ! echo x > /tmp/more"
+        worker.run(("sh", "-c", f"({fill}) 2>/dev/null"))
         started = monotonic()
         changed = workspace.changes(worker, base)
         seconds = monotonic() - started
@@ -79,6 +84,12 @@ mkdir -p dist lib && echo built > dist/a.js && echo new > lib/new.js
             f"app/{'n' * 200}.js": (b"new\n", False),
             "lib/new.js": (b"new\n", False),
         }
+        own = "tools/node_modules/own/a.js"
+        refuse(worker, f"echo x >> {own}", Stop.PACKAGES, f"echo own > {own}")
+        refuse(worker, f"mv {own} kept", Stop.PACKAGES, f"mv kept {own}")
+        more = "tools/node_modules/more.js"
+        refuse(worker, f"echo x > {more}", Stop.PACKAGES, f"rm {more}")
+        refuse(worker, "echo x > 'a b.js'", Stop.NAME, "rm 'a b.js'")
         refuse(worker, "mkfifo pipe", Stop.LINK, "rm pipe")
         refuse(worker, "ln -s /etc/passwd link", Stop.LINK, "rm link")
         refuse(worker, "ln lib/new.js hard", Stop.LINK, "rm hard")

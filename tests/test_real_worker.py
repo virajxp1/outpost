@@ -7,6 +7,7 @@ import subprocess
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
+from string import ascii_letters, digits
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -43,17 +44,17 @@ from outpost.adapters.git import (
 )
 from outpost.kernel.chat import parse_chat
 from outpost.kernel.spending import REAL_REPOSITORY
-from outpost.kernel.stops import Stop, Stopped
+from outpost.kernel.stops import NAME_RULE, Stop, Stopped
 from outpost.worker import main, opencode, real, repository
 from outpost.worker.opencode import COMMAND_SECONDS, Agent
-from outpost.worker.repository import Base, checkout_real
+from outpost.worker.repository import Base, checkout_real, valid_path
 
 MODEL = "vendor/model"
 MOST = 192 << 10
 
 
 def stopped(reason: Stop) -> Any:
-    return pytest.raises(Stopped, match=f"^{reason.value}$")
+    return pytest.raises(Stopped, match=f"^{re.escape(reason.value)}$")
 
 
 class Workspace:
@@ -560,9 +561,9 @@ def test_failed_polls_do_not_end_the_session(clock: SimpleNamespace) -> None:
 def test_polls_that_never_recover(clock: SimpleNamespace) -> None:
     session = Session(clock, [0, 10_000, 0])
     session.broken = range(3, 10_000)
-    with pytest.raises(OSError, match="Invalid OpenCode reply") as caught:
+    with stopped(Stop.COMMAND):
         session.converse()
-    assert not isinstance(caught.value, Stopped) and 300 <= clock.now < 310
+    assert 300 <= clock.now < 310
 
 
 # REAL-4
@@ -764,6 +765,33 @@ def test_repeated_notices_leave_room_for_the_reason(tmp_path: Path) -> None:
     seen = execute(tmp_path, lambda _: None, script=[*script, "Done."], files=b"x")
     notice = "file transfer incomplete"
     assert seen.logs == ["checkout", notice, "editing", Stop.UNCHANGED.value]
+
+
+# REAL-8
+def test_name_rule_matches_the_check(tmp_path: Path) -> None:
+    """The prompt and the reason both give the rule that the worker applies."""
+    listed = set("_ . @ + ( ) [ ] -".split())
+    assert NAME_RULE == (
+        "only A-Z, a-z, 0-9 and _ . @ + ( ) [ ] - in each part, "
+        "without a - at the start of a part and without a part named .git"
+    )
+    allowed = listed | set(ascii_letters + digits)
+    assert {chr(n) for n in range(0x250) if valid_path(f"a{chr(n)}b")} == allowed | {
+        "/"
+    }
+    assert not valid_path("-a") and not valid_path("a/-b")
+    assert not valid_path("a/.git/b") and valid_path("a/.github/b")
+    assert NAME_RULE in Stop.NAME
+    found = checkout_real(*grown(tmp_path, {"x": b""}))
+    assert f"may have {NAME_RULE}." in real.instructions("Do it.", found, ())
+
+
+# REAL-11
+def test_prompt_explains_package_folders(tmp_path: Path) -> None:
+    text = real.instructions("Do it.", checkout_real(*grown(tmp_path, {"x": b""})), ())
+    assert "New files that the repository ignores are left out of the change" in text
+    assert "so are installed packages in node_modules, .venv and venv" in text
+    assert "any other change to a package folder that has files in Git" in text
 
 
 def test_limits_match_the_core() -> None:
