@@ -73,7 +73,8 @@ _NAMES = {
         "fly.toml railway.json railway.toml procfile",
         "dependencies": "package-lock.json npm-shrinkwrap.json yarn.lock "
         "pnpm-lock.yaml .npmrc uv.lock poetry.lock pnpm-workspace.yaml bun.lock "
-        "bun.lockb package.yaml package.json5 pyproject.toml",
+        "bun.lockb package.yaml package.json5 pyproject.toml setup.py setup.cfg "
+        "pipfile",
         "settings": ".vscode .idea .claude .cursor .cursorrules .codex .gemini "
         ".opencode opencode.json opencode.jsonc .mcp.json .husky .envrc "
         ".devcontainer .devcontainer.json",
