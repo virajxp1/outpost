@@ -28,7 +28,8 @@ PROTECTED = {
     "dependency files": (
         "package-lock.json npm-shrinkwrap.json yarn.lock pnpm-lock.yaml .npmrc "
         "requirements.txt requirements-dev.txt requirements.in requirements-dev.in "
-        "uv.lock poetry.lock pnpm-workspace.yaml bun.lock bun.lockb"
+        "uv.lock poetry.lock pnpm-workspace.yaml bun.lock bun.lockb "
+        "package.yaml package.json5 pyproject.toml"
     ),
     "editor or agent settings": (
         ".vscode/tasks.json .idea/x.xml .claude/settings.json .cursor/rules "
