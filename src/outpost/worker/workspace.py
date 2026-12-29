@@ -17,11 +17,18 @@ from outpost.worker.repository import Base, valid_path
 
 MAX_COPY = 64 << 20
 MAX_LISTING = 8 << 20
-# Installed packages. They are never part of a change, even if Git tracks them.
+# Installed packages. They are never part of a change.
 _PACKAGES = ("node_modules", ".venv", "venv")
 _NAMED = " -o ".join(f"-name {name}" for name in _PACKAGES)
-_LIST = f"find . \\( {_NAMED} \\) -prune -o ! -type d -print0"
-_COPY = 'list=$(mktemp) && cat > "$list" && tar -cf - -T "$list"'
+# Input lines name the package folders to look into as well.
+_LIST = f"""find . \\( {_NAMED} \\) -prune -o ! -type d -print0 || exit 1
+while IFS= read -r folder; do
+    if [ -e "$folder" ] || [ -L "$folder" ]; then
+        find "$folder" ! -type d -print0 || exit 1
+    fi
+done"""
+# Use no temporary file. The agent may have filled every place that it can write.
+_COPY = "tar -cf - -T -"
 _PLAIN = (tarfile.REGTYPE, tarfile.AREGTYPE)
 
 type File = tuple[bytes, bool]  # The contents and the executable bit.
@@ -31,23 +38,27 @@ type Changes = dict[str, File | None]  # None deletes the file.
 def changes(worker: Worker, base: Base) -> Changes:
     """Return the edited, new and deleted files."""
     before = {
-        name: (data, executable)
-        for name, data, executable in base.snapshot.files
-        if not _package(name)
+        name: (data, executable) for name, data, executable in base.snapshot.files
     }
-    found = {name for name in _listing(worker) if not _package(name)}
+    # A package folder counts only if the base has files or links there.
+    tracked = {_package(name) for name in before.keys() | base.links} - {""}
+    found = {
+        name for name in _listing(worker, tracked) if _package(name) in tracked | {""}
+    }
     new = found - before.keys()
     new -= _ignored(base.snapshot, new)
+    if any(map(_package, new)):
+        raise Stopped(Stop.PACKAGES)
     if any(
         name == link or name.startswith(f"{link}/")
         for name in new
         for link in base.links
     ):
         raise Stopped(Stop.LINK)
-    if not all(map(valid_path, new)):
-        raise Stopped(Stop.NAME)
     if len(new) > MAX_CHANGED_FILES:
         raise Stopped(Stop.FILES)
+    if not all(map(valid_path, new)):
+        raise Stopped(Stop.NAME)
     after = _copy(worker, new | (found & before.keys()))
     changed: Changes = {
         name: after.get(name)
@@ -56,6 +67,8 @@ def changes(worker: Worker, base: Base) -> Changes:
     }
     if not changed:
         raise Stopped(Stop.UNCHANGED)
+    if any(map(_package, changed)):
+        raise Stopped(Stop.PACKAGES)
     if len(changed) > MAX_CHANGED_FILES:
         raise Stopped(Stop.FILES)
     if sum(len(file[0]) for file in changed.values() if file) > MAX_CHANGE_BYTES:
@@ -63,8 +76,13 @@ def changes(worker: Worker, base: Base) -> Changes:
     return changed
 
 
-def _package(name: str) -> bool:
-    return any(part in _PACKAGES for part in name.split("/"))
+def _package(name: str) -> str:
+    """Return the outermost package folder that holds this file, or nothing."""
+    parts = name.split("/")
+    for index, part in enumerate(parts, 1):
+        if part in _PACKAGES:
+            return "/".join(parts[:index])
+    return ""
 
 
 def _run(
@@ -79,9 +97,10 @@ def _run(
         raise Stopped(Stop.UNREADABLE) from None
 
 
-def _listing(worker: Worker) -> set[str]:
+def _listing(worker: Worker, folders: set[str]) -> set[str]:
     names: set[str] = set()
-    output = _run(worker, _LIST, MAX_LISTING, Stop.FILES)
+    data = "".join(f"./{name}\n" for name in sorted(folders)).encode()
+    output = _run(worker, _LIST, MAX_LISTING, Stop.FILES, data)
     for path in output.decode(errors="surrogateescape").split("\0")[:-1]:
         name = path.removeprefix("./")
         if name == path or {"", ".", ".."} & set(name.split("/")):
