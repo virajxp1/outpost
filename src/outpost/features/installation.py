@@ -1,12 +1,14 @@
 """One persistent stop for every use of a queue's installation credential."""
 
 import logging
+import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
 from outpost.adapters.github import (
+    CheckNeeded,
     GitHubApp,
     InspectionUnavailable,
     InstallationStop,
@@ -36,10 +38,15 @@ class Installation:
         self._lock = Lock()
         self._stopped = False
         self.paused: str | None = None  # Why the last use paused, for the owner.
+        self._paused_at = 0.0
 
     @property
     def stopped(self) -> bool:
         return self._stopped or self._marker.exists()
+
+    def pause_after(self, checked_at: float | None) -> str | None:
+        """Forget a pause that the owner has checked since. The next use decides."""
+        return None if checked_at and checked_at > self._paused_at else self.paused
 
     @contextmanager
     def access(self, *, whole: bool = True) -> Generator[GitHubApp]:
@@ -51,8 +58,12 @@ class Installation:
                 yield self._app
                 if whole:
                     self.paused = None
+            except CheckNeeded as error:
+                logging.getLogger(__name__).error("%s", error)
+                raise
             except RepositoryPaused as error:
                 self.paused = error.reason
+                self._paused_at = time.time()
                 logging.getLogger(__name__).error("%s", error)
                 raise  # A fresh check may pass, so leave no lasting stop.
             except InspectionUnavailable:

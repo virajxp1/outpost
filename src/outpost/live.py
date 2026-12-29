@@ -9,7 +9,7 @@ import secrets
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import closing, nullcontext, suppress
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -64,9 +64,9 @@ from outpost.kernel.spending import REAL_REPOSITORY, SpendingLimits
 from outpost.kernel.tasks import MAX_INT32, Repository
 from outpost.kernel.validation import slug_text
 from outpost.private import (
-    create_private_file,
     private_directory,
     private_regular,
+    replace_private_file,
 )
 from outpost.service import run_core
 from outpost.surfaces.cli.client import read_token
@@ -289,15 +289,7 @@ def _owner(root: Path) -> SecretStr:
             if path.is_dir():
                 raise
             path.unlink()
-    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}")
-    if not create_private_file(temporary, (secrets.token_hex(32) + "\n").encode()):
-        raise OSError("Owner token temporary path already exists")
-    try:
-        os.replace(temporary, path)
-    except BaseException:
-        with suppress(OSError):
-            temporary.unlink()
-        raise
+    replace_private_file(path, (secrets.token_hex(32) + "\n").encode())
     return _secret(path)
 
 

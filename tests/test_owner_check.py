@@ -80,7 +80,7 @@ def reader(
 def paused(check: OwnerCheck, reason: str) -> None:
     with pytest.raises(RepositoryPaused, match=reason) as caught:
         check.current()
-    assert "Run outpost repo check tester/" in str(caught.value)
+    assert "--settings with the folder of this core" in str(caught.value)
     status = check.status()
     assert (
         status.until is None and status.problem and status.problem in str(caught.value)

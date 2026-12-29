@@ -226,6 +226,8 @@ class GitHub:
         wanted: dict[str, str] = body["permissions"]
         ids: list[int] | None = body.get("repository_ids")
         installed = {self.number(name): name for name in self.repositories}
+        if self.suspended:
+            raise InstallationStop("GitHub answered HTTP 403 to POST")
         if (
             not all(
                 self.permissions.get(name) in (level, "write")

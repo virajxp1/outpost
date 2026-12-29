@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,12 @@ from test_repositories import BRANCH, POLICY, REPO, Fixture
 from test_runner import Fake
 
 from outpost.adapters.git import git
-from outpost.adapters.github import Base, InstallationStop
+from outpost.adapters.github import (
+    Base,
+    CheckNeeded,
+    InstallationStop,
+    RepositoryPaused,
+)
 from outpost.app import Core
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.gateway import Route
@@ -540,3 +546,34 @@ def test_repository_status(tmp_path: Path) -> None:
     remote.fault = STOP
     assert owner.post("/tasks", json=TASK).status_code == 403
     assert owner.get(path).json() == good | {"stopped": True}
+
+
+# API-7
+def test_a_fresh_check_ends_the_shown_pause(tmp_path: Path) -> None:
+    """Nobody should be told to run the check that just passed."""
+    remote, now = Remote(), Status(None, "The check is over 24 hours old")
+    core = Core(
+        tmp_path / "db",
+        SecretStr("s" * 32),
+        POLICY,
+        remote.app(),
+        Fake(),
+        {},
+        owner_check=lambda: now,
+    )
+    owner = TestClient(core.owner, headers={"Authorization": "Bearer " + "s" * 32})
+
+    def shown() -> object:
+        return owner.get("/repositories/status").json()["paused"]
+
+    remote.fault = CheckNeeded(now.problem or "")
+    assert owner.post("/tasks", json=TASK).status_code == 409
+    assert shown() == now.problem
+    now = Status(time.time() + 86400, None, time.time() - 60)
+    assert shown() is None
+
+    remote.fault = RepositoryPaused("Rule A1: a ruleset is missing")
+    assert owner.post("/tasks", json=TASK).status_code == 409
+    assert shown() == "Rule A1: a ruleset is missing"
+    now = Status(time.time() + 86400, None, time.time() + 1)
+    assert shown() is None

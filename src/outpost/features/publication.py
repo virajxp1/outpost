@@ -152,7 +152,9 @@ class Publisher:
         except RepositoryPaused as error:
             retries.failed(number)
             if self.engine.held_seconds(number) >= HOLD_SECONDS:
-                raise TaskDenied(f"Held for seven days. {error.reason}") from None
+                raise TaskDenied(
+                    f"Not delivered within seven days. {error.reason}"
+                ) from None
             _log.warning("Holding the work of task %d. %s", number, error)
             raise OSError("Repository paused") from None
         except (OSError, RepositoryDenied, BundleError):

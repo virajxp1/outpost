@@ -19,6 +19,7 @@ from outpost.adapters import github_live
 from outpost.adapters.git import git
 from outpost.adapters.github import (
     Base,
+    CheckNeeded,
     GitHubApp,
     InspectionUnavailable,
     InstallationStop,
@@ -235,7 +236,10 @@ def test_each_rule_alone_pauses(site: Site, name: str, tmp_path: Path) -> None:
     for use in uses:
         with pytest.raises(RepositoryPaused) as caught, installation.access() as app:
             use(app)
-        assert reason in str(caught.value) and reason in (installation.paused or "")
+        assert reason in str(caught.value)
+        # The status reads the owner's check itself, so no copy can go stale.
+        kept = isinstance(caught.value, CheckNeeded) or installation.paused
+        assert kept is True or reason in (kept or "")
     assert not stop_marker(tmp_path / "db").exists() and site.written == (False, 0)
 
 

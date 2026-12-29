@@ -9,7 +9,7 @@ import fcntl
 import json
 import os
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,7 +20,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from outpost.adapters.github import RepositoryPaused
+from outpost.adapters.github import CheckNeeded
 from outpost.features.repo_check import Approvals, Facts, Result
 from outpost.private import private_directory, private_read, replace_private_file
 
@@ -80,6 +80,7 @@ class Status:
 
     until: float | None
     problem: str | None
+    checked_at: float | None = None
 
 
 class CheckRunning(Exception):
@@ -207,7 +208,8 @@ class OwnerCheck:
         self._folder = folder
         self._subject = subject.digest
         self._command = (
-            f"Run outpost repo check {subject.repository} --settings {folder.name}"
+            f"Run outpost repo check {subject.repository} --settings with the "
+            "folder of this core"
         )
         self._clock = clock
         self._steady = steady
@@ -291,13 +293,10 @@ class OwnerCheck:
     def current(self) -> Record:
         record, _, problem = self._judge()
         if record is None:
-            raise RepositoryPaused(f"{problem}. {self._command}")
+            raise CheckNeeded(f"{problem}. {self._command}")
         return record
 
     def status(self) -> Status:
-        _, until, problem = self._judge()
-        return Status(until, problem and f"{problem}. {self._command}")
-
-
-def same_rulesets(record: Record, found: Mapping[str, str]) -> bool:
-    return record.rulesets == dict(found)
+        record, until, problem = self._judge()
+        checked = record.checked_at if record else None
+        return Status(until, problem and f"{problem}. {self._command}", checked)

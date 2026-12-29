@@ -64,7 +64,9 @@ request refuses a higher price.
    branch name. Turn on **Require a pull request before merging**, **Require
    approvals** with 1, **Dismiss stale pull request approvals when new commits
    are pushed** and **Do not allow bypassing the above settings**. Leave force
-   pushes and deletions off. Click **Create**. Then go through the
+   pushes and deletions off. Click **Create**. Only this smoke check needs the
+   rule. The core requires two [rulesets](#prepare-the-sandbox) instead. Then
+   go through the
    [checklist](test-repository.md#what-you-confirm-yourself).
 3. Create the App. Click your picture, then **Settings**, **Developer
    settings**, **GitHub Apps**, **New GitHub App**.
@@ -114,8 +116,8 @@ Run this only after both checks above pass. The core serves only
 
 1. Start Docker and pull the three images listed in the
    [README](../../README.md#return-a-draft-from-a-local-core).
-2. Save the settings as `~/outpost-live/live.json` with your own repository
-   and IDs. `repository_id` is GitHub's number for the repository:
+2. Save the settings as `~/outpost-live/live.json` with the repository and
+   your App's IDs. `repository_id` is GitHub's number for the repository:
    `gh api repos/OWNER/REPO --jq .id` prints it. Prices are US cents per million tokens. The daily limit is in cents:
 
    ```json

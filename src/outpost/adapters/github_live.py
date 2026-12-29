@@ -380,11 +380,16 @@ def _listing(
         installed_scope(installation_id, app_id, key, repository)
     except RepositoryPaused as error:
         missing = error  # A second repository still outranks missing access.
-    with _scoped(installation_id, app_id, key, _METADATA, None) as token:
-        number = check_repositories(token, repository, repository_id)
-        if missing is not None:
-            raise missing
-        yield token, number
+    try:
+        with _scoped(installation_id, app_id, key, _METADATA, None) as token:
+            number = check_repositories(token, repository, repository_id)
+            if missing is not None:
+                raise missing
+            yield token, number
+    except RepositoryPaused:
+        if missing is not None:  # It names the fix. A refused token does not.
+            raise missing from None
+        raise
 
 
 @contextmanager

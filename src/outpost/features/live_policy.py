@@ -16,7 +16,7 @@ from outpost.adapters.git import BundleError, git
 from outpost.adapters.github import Live, RepositoryPaused, Target, TaskDenied
 from outpost.adapters.github_reads import AppView, Unreadable
 from outpost.features import repo_replies as gh
-from outpost.features.owner_check import OwnerCheck, Record, Subject, same_rulesets
+from outpost.features.owner_check import OwnerCheck, Record, Subject
 from outpost.features.repo_check import (
     Fault,
     app_read,
@@ -98,7 +98,7 @@ class LiveRules:
             *app_rulesets(view, name, repo.id, seen, task),
         ]
         _pause(faults)
-        if not same_rulesets(record, seen):
+        if record.rulesets != seen:
             raise RepositoryPaused(
                 "A ruleset changed since the owner's check. Run outpost repo check"
             )

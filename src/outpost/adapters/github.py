@@ -34,6 +34,10 @@ class RepositoryPaused(RepositoryDenied):
         super().__init__(f"Repository paused. {reason}")
 
 
+class CheckNeeded(RepositoryPaused):
+    """The owner's own check does not count. Its status always shows this live."""
+
+
 class InstallationStop(RepositoryDenied):
     """The credential may reach more than agreed. The owner must act."""
 

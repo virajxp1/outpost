@@ -496,7 +496,7 @@ def _standing_route(
         """Say why the repository is paused and how long the owner's check counts."""
         _owner_only(request, key)
         status = owner_check() if owner_check else Status(None, None)
-        paused = status.problem or installation.paused
+        paused = status.problem or installation.pause_after(status.checked_at)
         return {
             "repository": repository,
             "stopped": installation.stopped,

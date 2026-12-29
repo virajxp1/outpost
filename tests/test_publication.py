@@ -225,7 +225,7 @@ def test_held_for_seven_days(job: Job, clock: Clock) -> None:
     runner.tick()
     view = runner.engine.view(1)
     assert view.state == State.FAILED and view.reason
-    assert view.reason.startswith("Held for seven days. Rule A1")
+    assert view.reason.startswith("Not delivered within seven days. Rule A1")
     remote.paused = ""
     clock.now += 300
     runner.tick()

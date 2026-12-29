@@ -526,7 +526,11 @@ def test_less_access_pauses(
     else:
         del github.permissions["pull_requests"]
     installation = Installation(tmp_path / "db", app)
-    with pytest.raises(RepositoryPaused), installation.access() as guarded:
+    fix = "Unsuspend it" if change == "suspended" else "less access than agreed"
+    with (
+        pytest.raises(RepositoryPaused, match=fix),
+        installation.access() as guarded,
+    ):
         operation(guarded, remote)
     assert not stop_marker(tmp_path / "db").exists() and installation.paused
     assert not github.tokens and len(github.pulls) == pulls
