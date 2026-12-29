@@ -269,8 +269,6 @@ def run_real(
     except Stopped as error:
         explain(str(error))
         raise
-    except PermissionError:
-        raise  # The core closed the session and knows why.
     except Exception:
         # Docker ends the container at its limit, which looks like any failure.
         ended = monotonic() - began >= DEVCONTAINER_SECONDS
@@ -282,6 +280,13 @@ def real_environment() -> str:
     """Keep OpenCode's own files out of the repository."""
     zone = real.steady_zone(time(), DEVCONTAINER_SECONDS)
     return "HOME=/tmp TMPDIR=/tmp" + (f" TZ={zone}" if zone else "")
+
+
+def _real_base(request: Request) -> bytes:
+    try:
+        return request("base", b"")
+    except PermissionError:
+        raise Stopped(Stop.BASE) from None
 
 
 def _run_real(
@@ -306,7 +311,7 @@ def _run_real(
     finished = Event()
     with TemporaryDirectory() as directory:
         repo = Path(directory) / "objects.git"
-        bundle_base = request("base", b"")
+        bundle_base = _real_base(request)
         progress(b"checkout")
         snapshot, links = checkout_real(repo, bundle_base, base)
         del bundle_base

@@ -1,6 +1,7 @@
 """The worker for real repositories: many turns, bigger limits, one result."""
 
 import json
+import os
 import subprocess
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -293,6 +294,24 @@ def test_core_refusal(tmp_path: Path) -> None:
     assert seen.logs[-1] == Stop.REFUSED.value
     # The core gives one answer for each reply that it withholds.
     assert f"{REAL_REPOSITORY.output_tokens:,} tokens" in Stop.REFUSED
+
+
+# REAL-4
+@pytest.mark.parametrize(
+    ("deny", "reason"),
+    [("base", Stop.BASE), ("checkpoint", Stop.FAILED), ("result", Stop.FAILED)],
+)
+def test_core_refuses_a_transfer(tmp_path: Path, deny: str, reason: Stop) -> None:
+    assert execute(tmp_path, edit, deny=deny).logs[-1] == reason.value
+
+
+# REAL-5
+def test_pipe_does_not_block(tmp_path: Path) -> None:
+    def work(root: Path) -> None:
+        (root / PAGE).unlink()
+        os.mkfifo(root / PAGE)
+
+    assert execute(tmp_path, work).logs[-1] == Stop.UNREADABLE.value
 
 
 # REAL-4
@@ -593,11 +612,11 @@ def test_only_the_assigned_base(tmp_path: Path) -> None:
         (DockerError("private"), 1799, Stop.FAILED),
         (OSError("OpenCode stopped"), 1800, Stop.TIME),
         (DockerError("private"), 1800, Stop.TIME),
-        (PermissionError("heartbeat"), 1800, None),
+        (PermissionError("checkpoint"), 10, Stop.FAILED),
     ],
 )
 def test_any_other_failure_has_a_reason(
-    error: Exception, elapsed: int, reason: Stop | None
+    error: Exception, elapsed: int, reason: Stop
 ) -> None:
     logs: list[bytes] = []
 
@@ -620,7 +639,7 @@ def test_any_other_failure_has_a_reason(
             activity=lambda: None,
         )
     assert caught.value is error
-    assert logs == ([reason.value.encode()] if reason else [])
+    assert logs == [reason.value.encode()]
 
 
 # REAL-4

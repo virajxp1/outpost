@@ -5,6 +5,10 @@ from enum import StrEnum
 
 class Stop(StrEnum):
     INTAKE = "the repository has over 2,000 files or 32 MiB"
+    BASE = (
+        "the core could not supply the repository, for example because its history "
+        "is over 16 MiB, 50,000 objects or 64 MiB unpacked"
+    )
     HISTORY = "the repository's history leaves no room for a change within 16 MiB"
     MODULE = "the repository has a submodule"
     NAME = "a file name has characters that Outpost does not support"
@@ -26,7 +30,7 @@ class Stop(StrEnum):
     LINK = "the agent replaced a symbolic link"
     UNREADABLE = "the changed file could not be read"
     TIME = "the container reached its limit of 30 minutes"
-    FAILED = "the worker or its container failed"
+    FAILED = "the worker, its container or a check by the core failed"
     CONTENT = "the changed file is not plain text of at most 256 KiB"
 
 

@@ -121,7 +121,8 @@ def instructions(
         f"{limits.request_bytes >> 10} KiB for the whole conversation, so read only "
         f"what you need. A command may run for {COMMAND_SECONDS // 60} minutes and "
         f"shows at most {OUTPUT_BYTES >> 10} KiB. Leave exactly one file changed or "
-        "added, as plain text of at most 256 KiB. There is no network.",
+        "added, as plain text of at most "
+        f"{MAX_FILE_BYTES >> 10} KiB. There is no network.",
         "Outpost refuses a change to dependencies, lockfiles, AGENTS.md, dotfiles and "
         "the settings of CI, hosting, editors or agents. If the task needs one, say so "
         "and stop.",
@@ -214,7 +215,10 @@ class Conversation:
 # container's own, which the kernel spares.
 STOP_ALL = ("sh", "-c", "kill -9 -1; true")
 # GNU's own check mode quotes a name with brackets, so compare the digests here.
-_DIGESTS = "xargs -0 sha256sum -- 2>/dev/null; true"
+# Skip a link or a pipe, which counts as changed. Reading a pipe would not end.
+_DIGESTS = """xargs -0 sh -c 'for f; do
+[ -f "$f" ] && [ ! -L "$f" ] && printf "%s\\0" "$f"
+done' sh | xargs -0 sha256sum -- 2>/dev/null; true"""
 FOUND_BYTES = 1 << 20  # The most that one container command may return.
 
 
