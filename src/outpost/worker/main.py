@@ -353,7 +353,7 @@ def _prepared(
 ) -> Generator[Worker]:
     """Install the packages before any code of the repository runs."""
     folders = environment.folders
-    packages.require_untracked(found, folders)
+    packages.require_installable(found, folders)
     files = packages.listed(request) if folders else {}
     with launch(found.snapshot) as worker:
         if folders:

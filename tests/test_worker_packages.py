@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -19,7 +20,7 @@ from outpost.adapters.compute.devcontainer import Snapshot, Worker
 from outpost.adapters.compute.docker import DockerError, ImageMissing
 from outpost.kernel.images import IMAGES, Environment
 from outpost.kernel.stops import Stop, Stopped
-from outpost.worker import packages
+from outpost.worker import main, packages
 from outpost.worker.repository import Base
 
 A, B = package("a", data=b"a" * 100), package("@x/b", data=b"b" * 100)
@@ -82,7 +83,7 @@ def test_install_feeds_checked_files() -> None:
     assert found == {A.digest: b"a" * 100, B.digest: b"b" * 100}
     ((command, options),) = worker.asked
     script = command[2]
-    assert command[3:] == ("install", ".", "web") and options["seconds"] == 600
+    assert command[3:] == ("install", ".", "web") and options["seconds"] == 420
     for flag in ("ci --ignore-scripts", "--replace-registry-host=always"):
         assert flag in script
 
@@ -160,12 +161,30 @@ def test_core_answers() -> None:
 def test_tracked_packages_refused(
     files: list[str], links: list[str], folders: tuple[str, ...], refused: bool
 ) -> None:
-    base = Base(Snapshot.of(dict.fromkeys(files, b"")), frozenset(links))
+    projects = ["package.json", "web/package.json"]
+    base = Base(Snapshot.of(dict.fromkeys(files + projects, b"")), frozenset(links))
     if refused:
         with stopped(Stop.TRACKED):
-            packages.require_untracked(base, folders)
+            packages.require_installable(base, folders)
     else:
-        packages.require_untracked(base, folders)
+        packages.require_installable(base, folders)
+
+
+# INSTALL-7
+def test_install_folder_needs_its_own_package_file() -> None:
+    base = Base(Snapshot.of({"package.json": b"{}"}), frozenset({"web/package.json"}))
+    packages.require_installable(base, (".",))
+    for folder in ("web", "other"):
+        with stopped(Stop.LOCKFILE):
+            packages.require_installable(base, (folder,))
+
+
+# INSTALL-6
+def test_every_part_fits_in_the_start_of_a_task() -> None:
+    seconds = main._SECONDS  # pyright: ignore[reportPrivateUsage]
+    total = seconds["base"] + seconds["packages"]
+    total += packages.TRANSFER_SECONDS + packages.INSTALL_SECONDS
+    assert total <= 1800 - 300  # Leave time to start the container and the agent.
 
 
 # INSTALL-8
@@ -192,7 +211,7 @@ def test_owner_settings(fields: dict[str, Any]) -> None:
 # INSTALL-8
 def test_images_are_pinned() -> None:
     for image in IMAGES.values():
-        assert docker.PINNED.fullmatch(image.reference)
+        assert re.fullmatch(r"[a-z0-9./-]+@sha256:[0-9a-f]{64}", image.reference)
 
 
 # INSTALL-9

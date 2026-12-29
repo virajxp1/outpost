@@ -15,7 +15,9 @@ from outpost.kernel.stops import Stop, Stopped
 from outpost.worker.repository import Base
 
 type Request = Callable[[str, bytes], bytes]
-INSTALL_SECONDS = 600
+# With the base and the download, these fit in the 30 minutes that a task may start.
+TRANSFER_SECONDS = 300
+INSTALL_SECONDS = 420
 _FOLDER = "/tmp/packages"
 _PORT = 4873
 _FEED = f"mkdir {_FOLDER} && tar -xf - -C {_FOLDER}"
@@ -30,9 +32,12 @@ createServer((request, response) => {{
   fs.createReadStream(name).pipe(response);
 }}).listen({_PORT}, '127.0.0.1', () => fs.writeFileSync('ready', ''));
 """
-# The repository's .npmrc still applies, but a flag overrides it.
+# The repository's .npmrc still applies, but a flag overrides it. Without the later
+# flags it could name a program to run as Git, make npm report success without an
+# install, or let npm install in a folder above this one.
 _NPM = f"""npm ci --ignore-scripts --registry=http://127.0.0.1:{_PORT}/ \\
     --replace-registry-host=always --include=dev --no-audit --no-fund \\
+    --git=/bin/false --dry-run=false --package-lock-only=false --prefix=. \\
     --no-update-notifier --fetch-retries=0 --loglevel=error --logs-max=0 \\
     --cache={_FOLDER}/cache --userconfig={_FOLDER}/user.npmrc \\
     --globalconfig={_FOLDER}/global.npmrc"""
@@ -65,13 +70,17 @@ _REASONS = {
 }
 
 
-def require_untracked(base: Base, folders: Sequence[str]) -> None:
-    """Refuse a base whose own files npm would replace or mix with packages."""
-    names = {name for name, _, _ in base.snapshot.files} | base.links
+def require_installable(base: Base, folders: Sequence[str]) -> None:
+    """Refuse a base that npm cannot install, or whose own files it would replace."""
+    files = {name for name, _, _ in base.snapshot.files}
+    names = files | base.links
     for folder in folders:
-        target = "node_modules" if folder == "." else f"{folder}/node_modules"
+        inside = "" if folder == "." else f"{folder}/"
+        target = f"{inside}node_modules"
         if any(name == target or name.startswith(f"{target}/") for name in names):
             raise Stopped(Stop.TRACKED)
+        if f"{inside}package.json" not in files:
+            raise Stopped(Stop.LOCKFILE)
 
 
 def listed(request: Request) -> dict[str, str]:
@@ -92,7 +101,7 @@ def install(
     """Call this before any code of the repository runs in the container."""
     reason = Stop.SPACE  # The likely fault while the files arrive.
     try:
-        worker.feed(("sh", "-c", _FEED), _contents(request, files), INSTALL_SECONDS)
+        worker.feed(("sh", "-c", _FEED), _contents(request, files), TRANSFER_SECONDS)
         reason = Stop.INSTALL
         command = ("sh", "-c", _INSTALL, "install", *folders)
         code = worker.run(command, seconds=INSTALL_SECONDS)

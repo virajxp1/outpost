@@ -189,7 +189,9 @@ def test_packages_come_before_the_agent(tmp_path: Path) -> None:
     def note(name: str, result: object = None) -> Callable[..., object]:
         return lambda *_: order.append(name) or result
 
+    projects = {"package.json": b"{}", "web/package.json": b"{}"}
     with (
+        patch.dict(FILES, projects),
         patch.object(packages, "listed", side_effect=note("listed", listed)),
         patch.object(packages, "install", side_effect=note("install")) as install,
     ):
@@ -649,14 +651,14 @@ def test_settings() -> None:
 
 
 # REAL-7
-@pytest.mark.parametrize("left", [1, 3600, 2399, 2400, 2401, 86_400])
+@pytest.mark.parametrize("left", [1, 3600, 4199, 4200, 4201, 86_400])
 def test_no_midnight(left: int) -> None:
     now = 20_001 * 86_400 - left
-    zone = real.steady_zone(now, 1800)
-    assert zone == ("Etc/GMT+12" if left <= 2400 else None)
+    zone = real.steady_zone(now, REAL.seconds)
+    assert zone == ("Etc/GMT+12" if left <= 4200 else None)
     local = now - (12 * 3600 if zone else 0)
     # The same local day lasts for the container's whole life.
-    assert local // 86_400 == (local + 1800) // 86_400
+    assert local // 86_400 == (local + REAL.seconds) // 86_400
 
 
 # REAL-7

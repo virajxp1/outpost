@@ -51,7 +51,6 @@ OPENCODE_IMAGE = (
     "d5863713d6f656a7901a7778ad3a955f206075e0c4a46494db8ba302d2571478"
 )
 OPENCODE_ROOT = "/opt/opencode"
-PINNED = re.compile(rf"[a-z0-9./-]+@sha256:{HEX64}")
 _REPAIR = """
 cd /tmp
 export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file

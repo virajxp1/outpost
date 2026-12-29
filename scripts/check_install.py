@@ -218,6 +218,7 @@ def check_attack():
                     packages.install(worker, request, listed, (".",))
             left = "ls -d /tmp/packages /tmp/ran /workspace/ran 2>/dev/null; true"
             assert worker.run(("sh", "-c", left)) == b""
+            assert b".install" not in worker.run(("ls", "-a"))
             tree = "ls node_modules 2>/dev/null; true"
             return worker.run(("sh", "-c", tree)).split()
 
@@ -231,6 +232,25 @@ def check_attack():
     assert attempt(files, {}, Stop.LOCKFILE) == []
     old = files | {"package.json": b'{"dependencies": {"other": "1.0.0"}}'}
     assert attempt(old, listed, Stop.LOCKFILE) == []
+    # npm would run this program to look up a Git dependency.
+    project = json.loads(files["package.json"])
+    project["optionalDependencies"] = {"b": "git+https://example.invalid/b.git"}
+    hostile = files | {
+        ".npmrc": b"git=./evil.sh\n",
+        "evil.sh": b"#!/bin/sh\ntouch /workspace/ran\n",
+        "package.json": json.dumps(project).encode(),
+    }
+    assert attempt(hostile, listed) == [b"evil"]  # npm skips the optional one.
+    # Settings that make npm report success without installing anything.
+    for line in (b"dry-run=true\n", b"package-lock-only=true\n"):
+        assert attempt(files | {".npmrc": line}, listed) == [b"evil"], line
+    # npm would install a workspace's packages in the folder above.
+    inner = {f"web/{name}": data for name, data in files.items()}
+    inner["package.json"] = b'{"name": "r", "version": "1.0.0", "workspaces": ["web"]}'
+    with launch(Snapshot.of(inner), image=IMAGE) as worker:
+        packages.install(worker, request, listed, ("web",))
+        assert worker.run(("ls",)).split() == [b"package.json", b"web"]
+        assert worker.run(("ls", "web/node_modules")).split() == [b"evil"]
     print("attack: no install script ran, and no wrong file was installed")
 
 
