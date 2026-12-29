@@ -220,7 +220,10 @@ class Connection:
         self._pause = pause
 
     def save(self, package: Package, target: BinaryIO, limit: int) -> int:
-        """Write one file and return its size, or raise. Ignore the target then."""
+        """Write one file and return its size, or raise. Ignore the target then.
+
+        A refusal ends this connection's use, because the reply was not read.
+        """
         for attempt in range(_TRIES):
             sleep(self._pause * attempt)
             target.seek(0)
@@ -235,9 +238,6 @@ class Connection:
                     ) from None
                 if attempt == _TRIES - 1:
                     raise
-            except BaseException:
-                self._client.close()  # The rest of the reply was not read.
-                raise
         raise AssertionError("unreachable")
 
     def _save(self, package: Package, target: BinaryIO, limit: int) -> int:

@@ -165,36 +165,35 @@ class PackageCache:
         limit = self._limits.task_bytes >> 20
         return PackageRefused(f"the packages exceed {limit} MiB in total")
 
-    def load(self, digest: str) -> bytes | None:
+    def load(self, digest: str, *, drop: bool = False) -> bytes | None:
         """Return bytes that match the hash, or None if the file cannot be used."""
+        data = self._load(digest)
+        if data is None:
+            # Another user may have replaced the file during the read. Nobody can
+            # while this holds the lock.
+            with self._locked():
+                data = self._load(digest)
+                if data is None and drop:
+                    (self._files / digest).unlink(missing_ok=True)
+        return data
+
+    def _load(self, digest: str) -> bytes | None:
         try:
             data = private_read(self._files / digest, self._limits.file_bytes)
-        except (FileNotFoundError, PermissionError):  # Includes OversizedFile.
+        except (FileNotFoundError, PermissionError):  # Also a file that is too large.
             return None
         return data if sha512(data).hexdigest() == digest else None
-
-    def _cached(self, digest: str) -> int | None:
-        """Return the size of a good file and mark it as used. Drop a bad one."""
-        data = self.load(digest)
-        if data is None:
-            # Another user may have repaired it since, so look again.
-            with self._locked():
-                data = self.load(digest)
-                if data is None:
-                    (self._files / digest).unlink(missing_ok=True)
-                    return None
-        os.utime(self._files / digest)
-        return len(data)
 
     def _fill(self, wanted: dict[str, Package], part: Path, registry: Registry) -> None:
         left = self._limits.task_bytes
         missing: list[Package] = []
         for digest, package in wanted.items():
-            size = self._cached(digest)
-            if size is None:
+            data = self.load(digest, drop=True)
+            if data is None:
                 missing.append(package)
             else:
-                left -= size
+                os.utime(self._files / digest)  # Mark it as used.
+                left -= len(data)
         if left < 0:
             raise self._too_much()
         if not missing:

@@ -29,7 +29,7 @@ or worker uses this yet. The tests use a local stand-in for the registry.
 | PKG-14 | After a failure keep only complete, checked files, so a retry continues from there. | [test_failed_download_leaves_nothing](../../tests/test_package_cache.py) |
 | PKG-15 | Accept at most 3,000 files, 64 MiB each and 1 GiB per task, counting files already in the cache. Allow ten minutes for all downloads. | [test_task_limits, test_cached_files_count_for_the_task, test_time_limit](../../tests/test_package_cache.py) |
 | PKG-16 | Hold at most 2 GiB. Reserve a full 1 GiB for each running task, then remove the files that were used longest ago until the rest fits. | [test_oldest_unused_files_go_first, test_total_size_never_passes_the_limit](../../tests/test_package_cache.py) |
-| PKG-17 | Never remove a file on a running task's list, also when another process holds it. If two tasks already hold the cache, tell a third to try later. | [test_files_in_use_stay, test_two_users_at_once, test_other_process_keeps_its_files_until_it_dies](../../tests/test_package_cache.py) |
+| PKG-17 | Never remove a file on a running task's list, also when another process holds it. If two tasks already hold the cache, tell a third to try later. | [test_files_in_use_stay, test_file_replaced_during_a_read, test_two_users_at_once, test_other_process_keeps_its_files_until_it_dies](../../tests/test_package_cache.py) |
 | PKG-18 | After a crash the next task removes what the dead one left and gets its space back. Leave files alone that the cache did not create. | [test_crash_leaves_a_usable_cache, test_unknown_files_are_left_alone](../../tests/test_package_cache.py) |
 
 ## Using it

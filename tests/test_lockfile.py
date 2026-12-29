@@ -283,6 +283,8 @@ def test_bundled_packages() -> None:
     # npm still downloads what the root project bundles.
     assert select_packages(lockfile({AT: entry(inBundle=True)})) == (package(),)
     parent = entry(bundleDependencies=["b"])
+    full = entry("b", data=b"b", inBundle=True)
+    assert select_packages(lockfile({AT: parent, inside: full})) == (package(),)
     bad = inner | {"resolved": "https://evil.example/b.tgz", "integrity": sri(b"b")}
     assert "address" in refused(lockfile({AT: parent, inside: bad}))
 

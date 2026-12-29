@@ -116,14 +116,14 @@ def test_wrong_bytes(standin: Standin) -> None:
 
 # PKG-8
 def test_too_large(standin: Standin) -> None:
-    data = b"x" * 5000
+    data = b"x" * 200_000
     item = package(data=data)
     standin.serve((item, data))
-    assert save(standin, item, limit=5000) == data
+    assert save(standin, item, limit=200_000) == data
     file = io.BytesIO()
     with standin.registry().connect(20) as connection:
         with pytest.raises(PackageRefused, match="large"):
-            connection.save(item, file, 4999)
+            connection.save(item, file, 199_999)
     assert file.getvalue() == b""  # Refused from the stated length alone.
 
     sent = 0
@@ -137,15 +137,15 @@ def test_too_large(standin: Standin) -> None:
 
     def chunked() -> Iterable[bytes]:
         yield b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
-        yield b"1388\r\n" + data + b"\r\n0\r\n\r\n"
+        yield b"30d40\r\n" + data + b"\r\n0\r\n\r\n"
 
     for reply in (endless, chunked):
         standin.replies[item.path] = reply
         file = io.BytesIO()
         with standin.registry().connect(20) as connection:
             with pytest.raises(PackageRefused, match="large"):
-                connection.save(item, file, 4999)
-        assert len(file.getvalue()) <= 4999
+                connection.save(item, file, 199_999)
+        assert len(file.getvalue()) <= 199_999
     assert sent < 100 << 20
 
 

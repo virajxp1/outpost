@@ -152,12 +152,22 @@ def test_task_limits(root: Path, standin: Standin) -> None:
 
 
 # PKG-15
-def test_cached_files_count_for_the_task(root: Path, standin: Standin) -> None:
+def test_cached_files_count_for_the_task(
+    root: Path, standin: Standin, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fill(PackageCache(root), standin, A, B, C)
     tight = Limits(packages=3, file_bytes=200, task_bytes=299, cache_bytes=600)
     with pytest.raises(PackageRefused, match="in total"):
         fill(PackageCache(root, tight), standin, A, B, C)
     assert clean(root)
+
+    # Another task can add a file just after this one has reserved its space.
+    def nothing(_cache: PackageCache, _wanted: object) -> None:
+        return
+
+    monkeypatch.setattr(PackageCache, "_make_room", nothing)
+    with pytest.raises(PackageRefused, match="in total"):
+        fill(PackageCache(root, tight), standin, A, B, C)
 
 
 # PKG-15
@@ -216,13 +226,39 @@ def test_files_in_use_stay(root: Path, standin: Standin) -> None:
 
 
 # PKG-17
+def test_file_replaced_during_a_read(
+    root: Path, standin: Standin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two users that miss the same file both download and store it."""
+    lstat = Path.lstat
+    path = root / "files" / A.digest
+    swaps = 0
+
+    def swapping(self: Path) -> os.stat_result:
+        nonlocal swaps
+        info = lstat(self)
+        if self == path and not swaps:
+            swaps += 1
+            copy = root / "copy"
+            copy.write_bytes(b"a" * 100)
+            copy.chmod(0o600)
+            copy.replace(path)
+        return info
+
+    with PackageCache(root).hold([A], standin.registry()) as held:
+        monkeypatch.setattr(Path, "lstat", swapping)
+        assert held.read(A.digest) == b"a" * 100
+    assert swaps == 1
+
+
+# PKG-17
 def test_two_users_at_once(root: Path, standin: Standin) -> None:
     limits = Limits(packages=3, file_bytes=200, task_bytes=300, cache_bytes=1200)
     barrier = Barrier(4)
 
     def use(items: list[Package]) -> None:
         cache = PackageCache(root, limits)
-        for _ in range(5):
+        for _ in range(20):
             barrier.wait(20)
             with cache.hold(items, standin.registry()) as held:
                 for item in items:
