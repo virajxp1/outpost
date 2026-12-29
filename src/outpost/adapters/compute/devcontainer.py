@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryFile
-from threading import Timer
+from threading import Event, Timer
 from time import monotonic
 from typing import cast
 
@@ -313,7 +313,8 @@ class Worker:
         """Send files as one tar stream, with only one of them in memory."""
         with self.stream(command) as process:
             assert process.stdin is not None
-            timer = Timer(seconds, process.kill)
+            late = Event()
+            timer = Timer(seconds, lambda: (late.set(), process.kill()))
             timer.start()
             try:
                 with tarfile.open(fileobj=process.stdin, mode="w|") as archive:
@@ -322,12 +323,15 @@ class Worker:
                         info.size = len(data)
                         archive.addfile(info, io.BytesIO(data))
                 process.stdin.close()
-                if process.wait() != 0:
-                    raise DockerError("the container did not take the files")
+                failed = process.wait() != 0
             except BrokenPipeError:
-                raise DockerError("the container did not take the files") from None
+                failed = True
             finally:
                 timer.cancel()
+            if late.is_set():
+                raise TimeoutError("the files took too long")
+            if failed:
+                raise DockerError("the container did not take the files")
 
     def _admin(self, args: tuple[str, ...], data: bytes = b"") -> bytes:
         # Only fixed commands on root-owned tmpfs mounts, outside the checkout.

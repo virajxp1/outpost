@@ -34,13 +34,13 @@ createServer((request, response) => {{
 """
 # The repository's .npmrc still applies, but a flag overrides it. Without the later
 # flags it could name a program to run as Git, make npm report success without an
-# install, or let npm install in a folder above this one.
+# install, hide the reason of a failure, or let npm install in a folder above this one.
 _NPM = f"""npm ci --ignore-scripts --registry=http://127.0.0.1:{_PORT}/ \\
     --replace-registry-host=always --include=dev --no-audit --no-fund \\
     --git=/bin/false --dry-run=false --package-lock-only=false --prefix=. \\
-    --no-update-notifier --fetch-retries=0 --loglevel=error --logs-max=0 \\
-    --cache={_FOLDER}/cache --userconfig={_FOLDER}/user.npmrc \\
-    --globalconfig={_FOLDER}/global.npmrc"""
+    --no-update-notifier --fetch-retries=0 --loglevel=warn --logs-max=0 \\
+    --color=false --heading=npm --cache={_FOLDER}/cache \\
+    --userconfig={_FOLDER}/user.npmrc --globalconfig={_FOLDER}/global.npmrc"""
 _INSTALL = f"""
 cd {_FOLDER} || exit 1
 node serve.js </dev/null >/dev/null 2>&1 &
@@ -57,6 +57,11 @@ for folder; do
         code=$(printf '%s\\n' "$log" | sed -n 's/^npm error code //p' | head -n 1)
         break
     fi
+    # npm only warns about a file that it could not write in full.
+    case $log in
+        *'TAR_ENTRY_ERROR ENOSPC'*) code=ENOSPC; break ;;
+        *TAR_ENTRY_ERROR*) code=TAR_ENTRY_ERROR; break ;;
+    esac
 done
 kill "$server"
 cd / && rm -rf {_FOLDER} || exit 1
@@ -105,6 +110,8 @@ def install(
         reason = Stop.INSTALL
         command = ("sh", "-c", _INSTALL, "install", *folders)
         code = worker.run(command, seconds=INSTALL_SECONDS)
+    except TimeoutError:
+        raise Stopped(Stop.DOWNLOAD) from None
     except DockerError:
         worker.run(("true",))  # Raise again if the container itself is gone.
         raise Stopped(reason) from None

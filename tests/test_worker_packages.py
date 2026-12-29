@@ -8,6 +8,8 @@ import sys
 import tarfile
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
+from time import sleep
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -84,7 +86,11 @@ def test_install_feeds_checked_files() -> None:
     ((command, options),) = worker.asked
     script = command[2]
     assert command[3:] == ("install", ".", "web") and options["seconds"] == 420
-    for flag in ("ci --ignore-scripts", "--replace-registry-host=always"):
+    for flag in (
+        "ci --ignore-scripts",
+        "--replace-registry-host=always",
+        "--heading=npm",
+    ):
         assert flag in script
 
 
@@ -111,6 +117,53 @@ def test_failed_install_has_a_fixed_reason(code: bytes, reason: Stop) -> None:
     worker.code = code
     with stopped(reason):
         packages.install(worker, core, LISTED, NODE.folders)
+
+
+# INSTALL-6
+@pytest.mark.parametrize(
+    ("log", "status", "code"),
+    [
+        ("npm warn deprecated a@1.0.0: old", 0, "OK"),
+        ("npm warn tar TAR_ENTRY_ERROR ENOSPC: no space left, write", 0, "ENOSPC"),
+        ("npm warn tar TAR_ENTRY_ERROR EACCES: no, open", 0, "TAR_ENTRY_ERROR"),
+        ("npm error code E404\nnpm error code EUSAGE", 1, "E404"),
+        ("lost", 1, ""),
+    ],
+)
+def test_script_reports_what_npm_only_warns_about(
+    tmp_path: Path, log: str, status: int, code: str
+) -> None:
+    folders = {"/workspace": tmp_path / "work", "/tmp/packages": tmp_path / "files"}
+    script = packages._INSTALL  # pyright: ignore[reportPrivateUsage]
+    for name, folder in folders.items():
+        folder.mkdir()
+        script = script.replace(name, str(folder))
+    programs = {
+        "node": "touch ready; exec sleep 30",
+        "npm": f"echo '{log}' >&2; exit {status}",
+    }
+    for name, text in programs.items():
+        (tmp_path / name).write_text(f"#!/bin/sh\n{text}\n")
+        (tmp_path / name).chmod(0o755)
+    done = subprocess.run(
+        ["sh", "-c", script, "install", "."],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        capture_output=True,
+        timeout=20,
+    )
+    assert done.stdout.decode() == code
+    assert not folders["/tmp/packages"].exists()
+
+
+# INSTALL-6
+def test_slow_transfer_does_not_blame_the_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    def slow(action: str, body: bytes) -> bytes:
+        sleep(0.5)
+        return core(action, body)
+
+    monkeypatch.setattr(packages, "TRANSFER_SECONDS", 0.1)
+    with stopped(Stop.DOWNLOAD):
+        packages.install(Fed(), slow, LISTED, NODE.folders)
 
 
 # INSTALL-6

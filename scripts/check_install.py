@@ -169,7 +169,7 @@ def tarball(files):
     return buffer.getvalue()
 
 
-def attack():
+def attack(extra=b""):
     """Every script that npm knows would leave a file behind."""
     hooks = ("preinstall", "install", "postinstall", "prepare", "prepublish")
     scripts = dict.fromkeys(hooks, "touch /workspace/ran /tmp/ran")
@@ -181,6 +181,7 @@ def attack():
             "package.json": json.dumps(manifest).encode(),
             "run.js": code,
             "binding.gyp": b"{}",
+            "extra": extra,
         }
     )
     digest = sha512(data)
@@ -232,6 +233,18 @@ def check_attack():
     assert attempt(files, {}, Stop.LOCKFILE) == []
     old = files | {"package.json": b'{"dependencies": {"other": "1.0.0"}}'}
     assert attempt(old, listed, Stop.LOCKFILE) == []
+    # The repository cannot hide npm's reason.
+    for line in (b"color=always\n", b"heading=x\n", b"loglevel=silent\n"):
+        assert attempt(old | {".npmrc": line}, listed, Stop.LOCKFILE) == [], line
+    # npm only warns when it writes half a file to a full disk.
+    with launch(Snapshot.of(files), image=IMAGE) as worker:
+        worker.run(("sh", "-c", "head -c 1878500000 /dev/zero > /workspace/full"))
+        large = attack(b"x" * (8 << 20))
+        contents.update(large[2])
+        lock = large[0]["package-lock.json"].decode()
+        worker.run(("sh", "-c", 'printf %s "$1" > package-lock.json', "x", lock))
+        with pytest.raises(Stopped, match=Stop.SPACE.value[:30]):
+            packages.install(worker, request, large[1], (".",))
     # npm would run this program to look up a Git dependency.
     project = json.loads(files["package.json"])
     project["optionalDependencies"] = {"b": "git+https://example.invalid/b.git"}

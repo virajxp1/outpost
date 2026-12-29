@@ -19,10 +19,7 @@ _LABELS = {
     b"building": "building",
     b"editing": "editing",
     b"installing": "installing",
-} | {
-    text.encode(): text
-    for text in (*Stop, *map(refusal_text, RULES), *map(missing_image, _IMAGES))
-}
+} | {text.encode(): text for text in _FIXED}
 
 
 def record(db: Session, task: Task, now: float, data: bytes) -> None:
