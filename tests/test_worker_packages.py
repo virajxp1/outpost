@@ -81,7 +81,7 @@ def test_install_feeds_checked_files() -> None:
             for member in archive
         }
     assert json.loads(found.pop("list.json")) == LISTED
-    assert b"127.0.0.1" in found.pop("serve.js")
+    assert b"127.0.0.1" in found.pop("serve.js") and found.pop("check.js")
     assert found == {A.digest: b"a" * 100, B.digest: b"b" * 100}
     ((command, options),) = worker.asked
     script = command[2]
@@ -127,6 +127,7 @@ def test_failed_install_has_a_fixed_reason(code: bytes, reason: Stop) -> None:
         ("npm warn tar TAR_ENTRY_ERROR ENOSPC: no space left, write", 0, "ENOSPC"),
         ("npm warn tar TAR_ENTRY_ERROR EACCES: no, open", 0, "TAR_ENTRY_ERROR"),
         ("npm error code E404\nnpm error code EUSAGE", 1, "E404"),
+        ("added 0 packages", 0, "INCOMPLETE"),
         ("lost", 1, ""),
     ],
 )
@@ -139,7 +140,8 @@ def test_script_reports_what_npm_only_warns_about(
         folder.mkdir()
         script = script.replace(name, str(folder))
     programs = {
-        "node": "touch ready; exec sleep 30",
+        "node": f"""[ "$1" = serve.js ] || exit {int(log == "added 0 packages")}
+            touch ready; exec sleep 30""",
         "npm": f"echo '{log}' >&2; exit {status}",
     }
     for name, text in programs.items():
@@ -153,6 +155,36 @@ def test_script_reports_what_npm_only_warns_about(
     )
     assert done.stdout.decode() == code
     assert not folders["/tmp/packages"].exists()
+
+
+# INSTALL-6
+@pytest.mark.parametrize(
+    ("entry", "complete"),
+    [
+        ({}, False),
+        ({"dev": True}, False),
+        ({"optional": True}, True),
+        ({"devOptional": True}, True),
+        ({"peer": True}, True),
+    ],
+)
+def test_success_needs_every_required_package(
+    tmp_path: Path, entry: dict[str, bool], complete: bool
+) -> None:
+    script = tmp_path / "check.js"
+    script.write_text(packages._CHECK)  # pyright: ignore[reportPrivateUsage]
+    found = {"": {}, "node_modules/a": {}, "node_modules/a/node_modules/b": entry}
+    lock = json.dumps({"packages": found})
+    (tmp_path / "package-lock.json").write_text(lock)
+    (tmp_path / "node_modules/a").mkdir(parents=True)
+
+    def passes() -> bool:
+        command = ("node", str(script))
+        return subprocess.run(command, cwd=tmp_path, check=False).returncode == 0
+
+    assert passes() == complete
+    (tmp_path / "node_modules/a/node_modules/b").mkdir(parents=True)
+    assert passes()
 
 
 # INSTALL-6

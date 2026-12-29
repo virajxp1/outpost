@@ -255,7 +255,7 @@ def check_attack():
     }
     assert attempt(hostile, listed) == [b"evil"]  # npm skips the optional one.
     # Settings that make npm report success without installing anything.
-    for line in (b"dry-run=true\n", b"package-lock-only=true\n"):
+    for line in (b"dry-run=true\n", b"package-lock-only=true\n", b"usage=true\n"):
         assert attempt(files | {".npmrc": line}, listed) == [b"evil"], line
     # npm would install a workspace's packages in the folder above.
     inner = {f"web/{name}": data for name, data in files.items()}

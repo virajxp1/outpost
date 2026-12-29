@@ -32,12 +32,22 @@ createServer((request, response) => {{
   fs.createReadStream(name).pipe(response);
 }}).listen({_PORT}, '127.0.0.1', () => fs.writeFileSync('ready', ''));
 """
+# npm can succeed without an install. Its lockfile says what must be there. npm may
+# leave out optional and peer packages.
+_CHECK = """
+const fs = require('node:fs');
+const { packages } = JSON.parse(fs.readFileSync('package-lock.json'));
+const missing = Object.entries(packages).some(([path, entry]) => path
+  && !entry.optional && !entry.devOptional && !entry.peer && !fs.existsSync(path));
+process.exit(missing ? 1 : 0);
+"""
 # The repository's .npmrc still applies, but a flag overrides it. Without the later
 # flags it could name a program to run as Git, make npm report success without an
 # install, hide the reason of a failure, or let npm install in a folder above this one.
 _NPM = f"""npm ci --ignore-scripts --registry=http://127.0.0.1:{_PORT}/ \\
     --replace-registry-host=always --include=dev --no-audit --no-fund \\
     --git=/bin/false --dry-run=false --package-lock-only=false --prefix=. \\
+    --usage=false --install-strategy=hoisted \\
     --no-update-notifier --fetch-retries=0 --loglevel=warn --logs-max=0 \\
     --color=false --heading=npm --cache={_FOLDER}/cache \\
     --userconfig={_FOLDER}/user.npmrc --globalconfig={_FOLDER}/global.npmrc"""
@@ -62,6 +72,10 @@ for folder; do
         *'TAR_ENTRY_ERROR ENOSPC'*) code=ENOSPC; break ;;
         *TAR_ENTRY_ERROR*) code=TAR_ENTRY_ERROR; break ;;
     esac
+    if ! (cd "/workspace/$folder" && node {_FOLDER}/check.js) >/dev/null 2>&1; then
+        code=INCOMPLETE
+        break
+    fi
 done
 kill "$server"
 cd / && rm -rf {_FOLDER} || exit 1
@@ -123,6 +137,7 @@ def _contents(
     request: Request, files: Mapping[str, str]
 ) -> Generator[tuple[str, bytes]]:
     yield "serve.js", _SERVER.encode()
+    yield "check.js", _CHECK.encode()
     yield "list.json", json.dumps(files).encode()
     for digest in dict.fromkeys(files.values()):
         try:
