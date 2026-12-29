@@ -18,6 +18,7 @@ from outpost.adapters.compute.docker import Docker, DockerError
 from outpost.features import local
 from outpost.features.handoff import Assignment
 from outpost.features.local import LocalCompute
+from outpost.kernel.images import Environment
 from outpost.kernel.tasks import TaskRequest
 from outpost.worker import main
 
@@ -99,6 +100,28 @@ def test_live_model_launch(tmp_path: Path) -> None:
     until((tmp_path / "job").exists)
     job, _, _ = json.loads((tmp_path / "job").read_text())
     assert job["live_model"] == "vendor/model"
+
+
+# INSTALL-8
+def test_real_launch_passes_the_environment(tmp_path: Path) -> None:
+    command = (sys.executable, "-c", _RECORD, str(tmp_path / "job"), "0", "0")
+    where = (lambda: ("127.0.0.1", 7), PIN)
+    with pytest.raises(ValueError, match="environment"):
+        LocalCompute(*where, live_model="vendor/model", real_repository=True)
+    compute = LocalCompute(
+        *where,
+        command=command,
+        live_model="vendor/model",
+        real_repository=True,
+        environment=Environment(image="node-22-alpine", folders=("web",)),
+    )
+    assert compute.deadline_seconds == 3600
+    assert LocalCompute(*where).deadline_seconds == 1800
+    compute.launch(JOB, REQUEST, SecretStr("session-token"))
+    until((tmp_path / "job").exists)
+    job, _, _ = json.loads((tmp_path / "job").read_text())
+    assert job["environment"] == {"image": "node-22-alpine", "folders": ["web"]}
+    assert main.Job.model_validate_json(json.dumps(job)).environment
 
 
 # WORKER-4

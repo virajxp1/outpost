@@ -17,21 +17,24 @@ from threading import Event, Thread
 from time import monotonic, time
 
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
-from outpost.adapters.compute.docker import DEVCONTAINER_SECONDS
+from outpost.adapters.compute.docker import REAL, ImageMissing
 from outpost.adapters.git import ChangeRefused, refusal_text
 from outpost.features.bundles import MAX_BASE_BYTES
+from outpost.features.packages import Limits as PackageLimits
 from outpost.kernel.compute import WorkerBootstrap
 from outpost.kernel.files import MAX_BYTES, timeout, valid_name
+from outpost.kernel.images import Environment
 from outpost.kernel.routes import task_path
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import Stop, Stopped
 from outpost.listeners import pinned_request
 from outpost.worker import activity as reports
-from outpost.worker import real, workspace
+from outpost.worker import packages, real, workspace
 from outpost.worker.exchange import Exchange
 from outpost.worker.opencode import Agent, approved_edit, repair, server
 from outpost.worker.repository import (
     TEST_COMMAND,
+    Base,
     checkout,
     checkout_real,
     commit_files,
@@ -52,7 +55,16 @@ _TEST = (
     f'( {TEST_COMMAND}; printf "\\n%s" "$?" )'
 )
 # The core validates uploads in a container and waits for the model provider.
-_SECONDS = {"activity": 2, "base": 120, "model": 600, "checkpoint": 120, "result": 120}
+# It allows ten minutes to download a task's packages.
+_SECONDS = {
+    "activity": 2,
+    "base": 120,
+    "packages": 660,
+    "model": 600,
+    "checkpoint": 120,
+    "result": 120,
+}
+_MAX_LIST = 4 << 20
 type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
 
 
@@ -68,8 +80,10 @@ class Job(WorkerBootstrap):
     """Worker-side request binding for the shared private launch input."""
 
     def request(self, action: str, body: bytes) -> bytes:
-        method = "GET" if action in ("base", "files") else "POST"
-        limit = 65536 if action == "files" else MAX_BASE_BYTES
+        method = "GET" if action in ("base", "files", "packages") else "POST"
+        limit = {"files": 65536, "packages": _MAX_LIST}.get(action, MAX_BASE_BYTES)
+        if action.startswith("packages/"):
+            method, limit = "GET", PackageLimits().file_bytes
         if action.startswith(("files/", "put/")):
             operation, _, name = action.partition("/")
             if not valid_name(name) or len(body) > MAX_BYTES:
@@ -251,6 +265,7 @@ def run_real(
     *,
     launch: Launch,
     live_model: str,
+    environment: Environment,
     checks: Sequence[str] = (),
     started: Callable[[Agent], None] = lambda _: None,
     activity: Callable[[], None],
@@ -259,29 +274,43 @@ def run_real(
 
     Report a fixed reason before stopping. The core judges only the result.
     """
-    began = monotonic()
+    ends: list[float] = []
+
+    @contextmanager
+    def timed(snapshot: Snapshot) -> Generator[Worker]:
+        ends.append(monotonic() + REAL.seconds)
+        with launch(snapshot) as worker:
+            yield worker
 
     def explain(reason: str) -> None:
         with suppress(OSError):  # The session may already be closed.
             request("log", reason.encode())
 
     try:
-        _run_real(request, base, prompt, launch, live_model, checks, started, activity)
+        text = partial(
+            real.instructions, prompt, checks=checks, environment=environment
+        )
+        _run_real(
+            request, base, text, timed, live_model, environment, started, activity
+        )
     except Stopped as error:
         explain(str(error))
         raise
     except ChangeRefused:
         raise  # The rule is in the log already.
+    except ImageMissing as error:
+        explain(str(error))
+        raise
     except Exception:
         # Docker ends the container at its limit, which looks like any failure.
-        ended = monotonic() - began >= DEVCONTAINER_SECONDS
+        ended = bool(ends) and monotonic() >= ends[0]
         explain(Stop.TIME if ended else Stop.FAILED)
         raise
 
 
 def real_environment() -> str:
     """Keep OpenCode's own files out of the repository."""
-    zone = real.steady_zone(time(), DEVCONTAINER_SECONDS)
+    zone = real.steady_zone(time(), REAL.seconds)
     return "HOME=/tmp TMPDIR=/tmp" + (f" TZ={zone}" if zone else "")
 
 
@@ -314,13 +343,32 @@ def _allowed(request: Request, bundle: bytes, refusal: ChangeRefused | None) -> 
     raise refusal
 
 
+@contextmanager
+def _prepared(
+    request: Request,
+    found: Base,
+    launch: Launch,
+    environment: Environment,
+    progress: Callable[[bytes], None],
+) -> Generator[Worker]:
+    """Install the packages before any code of the repository runs."""
+    folders = environment.folders
+    packages.require_untracked(found, folders)
+    files = packages.listed(request) if folders else {}
+    with launch(found.snapshot) as worker:
+        if folders:
+            progress(b"installing")
+            packages.install(worker, request, files, folders)
+        yield worker
+
+
 def _run_real(
     request: Request,
     base: str,
-    prompt: str,
+    instructions: Callable[[Base], str],
     launch: Launch,
     live_model: str,
-    checks: Sequence[str],
+    environment: Environment,
     started: Callable[[Agent], None],
     activity: Callable[[], None],
 ) -> None:
@@ -333,8 +381,8 @@ def _run_real(
         progress(b"checkout")
         found = checkout_real(repo, bundle_base, base)
         del bundle_base
-        text = real.instructions(prompt, found, checks)
-        with launch(found.snapshot) as worker:
+        text = instructions(found)
+        with _prepared(request, found, launch, environment, progress) as worker:
             exchange = Exchange(worker, request, progress)
             exchange.refresh()
 
@@ -354,7 +402,10 @@ def _run_real(
 
             with (
                 server(
-                    worker, settings=real.config(), environment=real_environment()
+                    worker,
+                    settings=real.config(),
+                    environment=real_environment(),
+                    libraries=False,
                 ) as agent,
             ):
                 request("ready", b"")
@@ -381,13 +432,16 @@ def main() -> None:
     try:
         job = Job.model_validate_json(sys.stdin.buffer.read())
         if job.real_repository:
-            assert job.live_model is not None  # The job's own rules require it.
+            # The job's own rules require both.
+            assert job.live_model is not None and job.environment is not None
+            image = job.environment.image
             run_real(
                 job.request,
                 job.base,
                 job.prompt,
-                launch=partial(launch, session_id=job.session_id, real=True),
+                launch=partial(launch, session_id=job.session_id, image=image),
                 live_model=job.live_model,
+                environment=job.environment,
                 checks=job.checks,
                 activity=lambda: None,
             )

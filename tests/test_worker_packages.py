@@ -1,0 +1,251 @@
+"""Install packages offline, with a container that is a local folder."""
+
+import io
+import json
+import subprocess
+import sys
+import tarfile
+from collections.abc import Generator
+from contextlib import contextmanager
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from pydantic import ValidationError
+from support_packages import package
+
+from outpost.adapters.compute import devcontainer, docker
+from outpost.adapters.compute.devcontainer import Snapshot, Worker
+from outpost.adapters.compute.docker import DockerError, ImageMissing
+from outpost.kernel.images import IMAGES, Environment
+from outpost.kernel.stops import Stop, Stopped
+from outpost.worker import packages
+from outpost.worker.repository import Base
+
+A, B = package("a", data=b"a" * 100), package("@x/b", data=b"b" * 100)
+NODE = Environment(image="node-22-alpine", folders=(".", "web"))
+
+
+class Fed(Worker):
+    """Record the tar stream that a container would read."""
+
+    code = b"OK"
+    failure = ""
+
+    def __init__(self) -> None:
+        super().__init__("unix:///fake", "a" * 64)
+        self.asked: list[tuple[Any, ...]] = []
+        self.received = b""
+
+    @contextmanager
+    def stream(self, command: tuple[str, ...]) -> Generator[subprocess.Popen[bytes]]:
+        end = "sys.exit(3)" if self.failure == "feed" else ""
+        code = f"import sys; print(sys.stdin.buffer.read().hex()); {end}"
+        with subprocess.Popen(
+            [sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+        ) as process:
+            yield process
+            assert process.stdout
+            self.received = bytes.fromhex(process.stdout.read().decode())
+
+    def run(self, command: tuple[str, ...], **options: Any) -> bytes:
+        self.asked.append((command, options))
+        if self.failure == "gone" or (self.failure == "run" and command != ("true",)):
+            raise DockerError("lost")
+        return self.code
+
+
+def core(action: str, body: bytes) -> bytes:
+    assert not body
+    replies = {f"packages/{A.digest}": b"a" * 100, f"packages/{B.digest}": b"b" * 100}
+    return replies[action]
+
+
+LISTED = {A.path: A.digest, B.path: B.digest}
+
+
+def stopped(reason: Stop) -> Any:
+    return pytest.raises(Stopped, match=f"^{reason.value[:40]}")
+
+
+# INSTALL-6
+def test_install_feeds_checked_files() -> None:
+    worker = Fed()
+    packages.install(worker, core, LISTED, NODE.folders)
+    with tarfile.open(fileobj=io.BytesIO(worker.received)) as archive:
+        found = {
+            member.name: archive.extractfile(member).read()  # pyright: ignore
+            for member in archive
+        }
+    assert json.loads(found.pop("list.json")) == LISTED
+    assert b"127.0.0.1" in found.pop("serve.js")
+    assert found == {A.digest: b"a" * 100, B.digest: b"b" * 100}
+    ((command, options),) = worker.asked
+    script = command[2]
+    assert command[3:] == ("install", ".", "web") and options["seconds"] == 600
+    for flag in ("ci --ignore-scripts", "--replace-registry-host=always"):
+        assert flag in script
+
+
+# INSTALL-3
+def test_worker_checks_the_hash_again() -> None:
+    with stopped(Stop.DOWNLOAD):
+        packages.install(Fed(), MagicMock(return_value=b"other"), LISTED, NODE.folders)
+
+
+# INSTALL-6
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (b"EUSAGE", Stop.LOCKFILE),
+        (b"ENOSPC", Stop.SPACE),
+        (b"EINTEGRITY", Stop.INSTALL),
+        (b"private text", Stop.INSTALL),
+        (b"", Stop.INSTALL),
+    ],
+)
+def test_failed_install_has_a_fixed_reason(code: bytes, reason: Stop) -> None:
+    worker = Fed()
+    worker.code = code
+    with stopped(reason):
+        packages.install(worker, core, LISTED, NODE.folders)
+
+
+# INSTALL-6
+def test_failed_transfer() -> None:
+    for failure, error in (("feed", Stop.SPACE), ("run", Stop.INSTALL)):
+        worker = Fed()
+        worker.failure = failure
+        with stopped(error):
+            packages.install(worker, core, LISTED, NODE.folders)
+    worker = Fed()
+    worker.failure = "gone"
+    with pytest.raises(DockerError):  # Not the packages' fault.
+        packages.install(worker, core, LISTED, NODE.folders)
+
+
+# INSTALL-4
+def test_core_answers() -> None:
+    def deny(error: Exception) -> Any:
+        return MagicMock(side_effect=["", error])
+
+    with pytest.raises(PermissionError):  # The core has already said why.
+        packages.listed(deny(PermissionError("packages")))
+    with stopped(Stop.DOWNLOAD):
+        packages.listed(deny(OSError("packages")))
+    request = MagicMock(side_effect=[b"", json.dumps(LISTED).encode()])
+    assert packages.listed(request) == LISTED
+    # Contact first, since a long download must not look like a dead worker.
+    assert [call.args[0] for call in request.call_args_list] == [
+        "heartbeat",
+        "packages",
+    ]
+
+
+# INSTALL-7
+@pytest.mark.parametrize(
+    ("files", "links", "folders", "refused"),
+    [
+        (["node_modules/own/a.js"], [], (".",), True),
+        (["web/node_modules/own/a.js"], [], (".", "web"), True),
+        (["node_modules"], [], (".",), True),
+        ([], ["node_modules/own"], (".",), True),
+        ([], ["web/node_modules"], ("web",), True),
+        (["web/node_modules/own/a.js"], [], (".",), False),
+        (["node_modules/own/a.js"], [], (), False),
+        (["my_node_modules/a.js", "a.js"], [], (".",), False),
+    ],
+)
+def test_tracked_packages_refused(
+    files: list[str], links: list[str], folders: tuple[str, ...], refused: bool
+) -> None:
+    base = Base(Snapshot.of(dict.fromkeys(files, b"")), frozenset(links))
+    if refused:
+        with stopped(Stop.TRACKED):
+            packages.require_untracked(base, folders)
+    else:
+        packages.require_untracked(base, folders)
+
+
+# INSTALL-8
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"image": "node:22"},
+        {"image": IMAGES["node-22-alpine"].reference},
+        {"folders": ("../x",)},
+        {"folders": ("/x",)},
+        {"folders": ("web", "web")},
+        {"folders": ("web/node_modules/x",)},
+        {"folders": ("a b",)},
+        {"folders": ("-x",)},
+        {"folders": tuple("abcdef")},
+        {"commands": ("x",)},
+    ],
+)
+def test_owner_settings(fields: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        Environment.model_validate({"image": "node-22-alpine"} | fields)
+
+
+# INSTALL-8
+def test_images_are_pinned() -> None:
+    for image in IMAGES.values():
+        assert docker.PINNED.fullmatch(image.reference)
+
+
+# INSTALL-9
+def test_missing_image_names_the_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def call(*args: str, **_: object) -> str:
+        calls.append(args)
+        if "image" in args:
+            raise DockerError("no such image")
+        return "29"
+
+    monkeypatch.setenv("DOCKER_HOST", "unix:///fake")
+    monkeypatch.setattr(docker, "_call", call)
+    with (
+        pytest.raises(ImageMissing) as missing,
+        devcontainer.launch(Snapshot.of({}), image="node-22-alpine"),
+    ):
+        pytest.fail("started without the image")
+    assert missing.value.reference == IMAGES["node-22-alpine"].reference
+    assert not any("run" in args or "pull" in args for args in calls)
+
+
+# INSTALL-10
+def test_container_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def call(*args: str, **_: object) -> str:
+        calls.append(args)
+        if "inspect" in args:
+            return "sha256:" + "0123456789abcdef" * 4
+        return "a" * 64 if "run" in args else ""
+
+    monkeypatch.setenv("DOCKER_HOST", "unix:///fake")
+    monkeypatch.setattr(docker, "_call", call)
+    monkeypatch.setattr(Worker, "run", MagicMock(return_value=b""))
+    with devcontainer.launch(Snapshot.of({}), image="node-22-alpine"):
+        pass
+    (started,) = [args for args in calls if "run" in args]
+    assert {
+        *docker.HARDENED_FLAGS,
+        "--pull=never",
+        "--memory=4096m",
+        "--memory-swap=4096m",
+        "--cpus=2",
+        "--pids-limit=512",
+    } <= set(started)
+    assert started[-2:] == (IMAGES["node-22-alpine"].reference, "3600")
+    sizes = [
+        int(part.removeprefix("size=").removesuffix("m"))
+        for arg in started
+        if arg.startswith("--tmpfs=")
+        for part in arg.split(",")
+        if part.startswith("size=")
+    ]
+    assert sum(sizes) == 2560
+    assert not any("docker.sock" in arg or "--volume" in arg for arg in started)

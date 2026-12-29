@@ -137,9 +137,16 @@ def test_real_launch(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(dev.Worker, "run", run)
     # The repository's own setup must neither run nor stop the task.
     files = {".devcontainer.json": b'{"image": "other", "postCreateCommand": "x"}'}
-    with dev.launch(dev.Snapshot.of(files), real=True):
+    with dev.launch(dev.Snapshot.of(files), image="node-22-alpine"):
         pass
-    assert asked == [{"opencode": True, "session_id": None, "scratch": True}]
+    assert asked == [
+        {
+            "opencode": True,
+            "session_id": None,
+            "image": "node-22-alpine",
+            "limits": docker.REAL,
+        }
+    ]
     assert ran == [("tar", "-xf", "-")]
 
 

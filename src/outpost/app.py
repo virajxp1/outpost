@@ -2,8 +2,10 @@
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from io import BytesIO, FileIO
 from pathlib import Path
 from secrets import compare_digest
@@ -23,6 +25,7 @@ from outpost.adapters.github import (
     RepositoryPaused,
     TaskDenied,
 )
+from outpost.adapters.npm import PackageRefused
 from outpost.adapters.openrouter import OpenRouter
 from outpost.features import activity
 from outpost.features.access import (
@@ -37,6 +40,7 @@ from outpost.features.bundles import (
     BundleError,
     export_base,
 )
+from outpost.features.dependencies import Dependencies
 from outpost.features.files import DEFAULT_LIMITS, FileLimits, Files
 from outpost.features.gateway import Gateway, ModelRefused, Route
 from outpost.features.handoff import Assignment, Work
@@ -123,6 +127,7 @@ def _surface(access: PrivateAccess | None = None) -> FastAPI:
     @app.exception_handler(AccessDenied)
     @app.exception_handler(RepositoryDenied)
     @app.exception_handler(ModelRefused)
+    @app.exception_handler(PackageRefused)
     async def refused(request: Request, exc: Exception) -> Response:
         return Response(status_code=403)
 
@@ -166,6 +171,7 @@ class _Backend:
 
     compute: Compute
     publisher: Publisher
+    dependencies: Dependencies | None = None
 
     @property
     def deadline_seconds(self) -> int | None:
@@ -183,6 +189,8 @@ class _Backend:
         return self.compute.stop_calls(session_id)
 
     def delete(self, session_id: str) -> None:
+        if self.dependencies is not None:
+            self.dependencies.release(session_id)
         self.compute.delete(session_id)
 
     def recover(self, work: Work) -> None:
@@ -221,6 +229,7 @@ class Core:
         access: PrivateAccess | None = None,
         stop: Event | None = None,
         owner_check: Callable[[], Status] | None = None,
+        dependencies: Dependencies | None = None,
     ) -> None:
         """Set `stop` to end calls that wait for GitHub when the core stops."""
         key = owner_key(owner_token)
@@ -248,7 +257,7 @@ class Core:
         reconciler = None
         if isinstance(compute, CloudSetup):
             compute, reconciler = compute.compose(engine)
-        backend = _Backend(compute, self.publisher)
+        backend = _Backend(compute, self.publisher, dependencies)
         files = Files(engine, file_limits)
 
         def sweep() -> None:
@@ -284,21 +293,28 @@ class Core:
 
         _activity_routes(self.owner, self.worker, files, key)
 
-        _base_route(self.worker, engine, policy, installation, path.parent)
+        _base_routes(
+            self.worker, engine, policy, installation, path.parent, dependencies
+        )
         _worker_posts(self.worker, engine, gateway, prefix, access)
 
 
-def _base_route(
+def _base_routes(
     app: FastAPI,
     engine: TaskEngine,
     policy: RepositoryPolicy,
     installation: Installation,
     folder: Path,
+    dependencies: Dependencies | None,
 ) -> None:
-    @app.get(TASK_PREFIX + "base")
-    def base(number: int, session: str, request: Request) -> Response:
-        token = _bearer(request)
-        engine.check_worker(number, session, token)
+    @contextmanager
+    def mirrored(
+        number: int, session: str, token: str
+    ) -> Generator[tuple[Path, str, str]]:
+        """Fetch the history of a checked worker's task, with its two commits.
+
+        The second one is the first task's commit on the default branch.
+        """
         assigned = engine.assignment(number)
         if assigned is None or assigned.repository != policy.repository:
             raise SessionDenied
@@ -323,13 +339,57 @@ def _base_route(
                 reason = owner_reason(str(error))
                 engine.refuse_active(number, session, token, reason)
                 raise
-            data = export_base(mirror.path, assigned.base, max_bytes=MAX_BASE_BYTES)
+            yield mirror.path, assigned.base, first.base
+
+    @app.get(TASK_PREFIX + "base")
+    def base(number: int, session: str, request: Request) -> Response:
+        token = _bearer(request)
         engine.check_worker(number, session, token)
-        return Response(
-            data,
-            media_type="application/octet-stream",
-            headers={"Cache-Control": "no-store"},
-        )
+        with mirrored(number, session, token) as (path, assigned, _):
+            data = export_base(path, assigned, max_bytes=MAX_BASE_BYTES)
+        engine.check_worker(number, session, token)
+        return _bytes(data)
+
+    if dependencies is not None:
+        _package_routes(app, engine, dependencies, mirrored)
+
+
+def _bytes(data: bytes) -> Response:
+    return Response(
+        data,
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _package_routes(
+    app: FastAPI,
+    engine: TaskEngine,
+    dependencies: Dependencies,
+    mirrored: Callable[[int, str, str], AbstractContextManager[tuple[Path, str, str]]],
+) -> None:
+    @app.get(TASK_PREFIX + "packages")
+    def packages(number: int, session: str, request: Request) -> dict[str, str]:
+        """Download what the lockfiles pin. This can take ten minutes."""
+        token = _bearer(request)
+        check = partial(engine.check_worker, number, session, token)
+        check()
+        try:
+            with mirrored(number, session, token) as commits:
+                chosen = dependencies.select(*commits)
+            return dependencies.hold(session, chosen, check)
+        except PackageRefused as error:
+            # A retry cannot help, so end the task now and say why.
+            engine.refuse_active(number, session, token, owner_reason(str(error)))
+            raise
+
+    @app.get(TASK_PREFIX + "packages/{digest}")
+    def package(number: int, session: str, digest: str, request: Request) -> Response:
+        token = _bearer(request)
+        engine.check_worker(number, session, token)
+        data = dependencies.read(session, digest)
+        engine.check_worker(number, session, token)
+        return _bytes(data)
 
 
 def _activity_routes(owner: FastAPI, listener: FastAPI, files: Files, key: str) -> None:

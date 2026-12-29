@@ -17,6 +17,7 @@ from pydantic import (
     model_validator,
 )
 
+from outpost.kernel.images import Environment
 from outpost.kernel.validation import (
     INSTALLATION,
     PIN_ANCHORED,
@@ -226,12 +227,15 @@ class WorkerTarget(BaseModel):
     live_model: str | None = Field(default=None, min_length=1)
     # Nothing selects this yet. The checks are only shown to the agent.
     real_repository: bool = False
+    environment: Environment | None = None
     checks: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def real_needs_model(self) -> Self:
         if self.real_repository and self.live_model is None:
             raise ValueError("a real repository needs a live model")
+        if self.real_repository and self.environment is None:
+            raise ValueError("a real repository needs an environment")
         return self
 
     @field_validator("address")
