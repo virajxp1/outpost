@@ -34,8 +34,8 @@ createServer((request, response) => {{
 _NPM = f"""npm ci --ignore-scripts --registry=http://127.0.0.1:{_PORT}/ \\
     --replace-registry-host=always --include=dev --no-audit --no-fund \\
     --no-update-notifier --fetch-retries=0 --loglevel=error --logs-max=0 \\
-    --cache={_FOLDER}/cache --userconfig={_FOLDER}/none \\
-    --globalconfig={_FOLDER}/none"""
+    --cache={_FOLDER}/cache --userconfig={_FOLDER}/user.npmrc \\
+    --globalconfig={_FOLDER}/global.npmrc"""
 _INSTALL = f"""
 cd {_FOLDER} || exit 1
 node serve.js </dev/null >/dev/null 2>&1 &

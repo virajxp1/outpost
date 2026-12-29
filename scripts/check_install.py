@@ -143,11 +143,11 @@ def check_limits():
             assert size <= most << 20
             worker.run(("rm", f"{folder}/full"))
         refused(worker, "sh", "-c", "echo x > /usr/x")
+        assert worker.run(("cat", "/sys/fs/cgroup/cpu.max")).split()[0] == b"200000"
+        assert worker.run(("cat", "/sys/fs/cgroup/pids.max")).strip() == b"512"
+        # Last, since the full table can also refuse later commands.
         with pytest.raises(docker.DockerError):
             worker.run(("sh", "-c", forks))
-        assert worker.run(("cat", "/sys/fs/cgroup/pids.max")).strip() == b"512"
-        worker.run(real.STOP_ALL)
-        assert worker.run(("cat", "/sys/fs/cgroup/cpu.max")).split()[0] == b"200000"
     short = replace(docker.REAL, seconds=3)
     options = {"opencode": True, "image": IMAGE, "limits": short}
     with docker.Docker().devcontainer(**options) as (host, cid):
