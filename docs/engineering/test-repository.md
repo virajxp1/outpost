@@ -125,13 +125,13 @@ Apps and Actions settings above. The starting state has only `main`, one
 classic rule named by that exact pattern, no rulesets and no open PRs.
 
 Sign in with the owner's GitHub CLI login including workflow access. Install
-`outpost-sandbox-67feee94` only on this repository. Give it the
-permissions of the [live setup](live-setup.md#github-check). A token with only Metadata read must return both rulesets. GitHub
-documents that as enough, and neither its `app-permissions` schema nor the
-App settings page has the Rulesets permission that its docs also name. No
-probe uses the read access to Checks, Commit statuses and Deployments.
-Keep the App ID and key in the two private files `~/outpost-live/app-id` and
-`~/outpost-live/app.pem`.
+`outpost-sandbox-67feee94` only on this repository. Give it the permissions
+of the [live setup](live-setup.md#github-check). A token with only Metadata
+read must return both rulesets. GitHub documents that as enough, and neither
+its `app-permissions` schema nor the App settings page has the Rulesets
+permission that its docs also name. No probe uses the read access to Checks,
+Commit statuses and Deployments. Keep the App ID and key in the two private
+files `~/outpost-live/app-id` and `~/outpost-live/app.pem`.
 
 From the checkout with a private, ignored `.context` directory run
 

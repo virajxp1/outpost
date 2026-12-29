@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -636,10 +636,15 @@ def test_serves_past_an_hour(folder: Path, remote: GitHub) -> None:
 
 
 # LIVE-7
-@pytest.mark.parametrize("fault", ["retained", "outage", "short", "cut", "split"])
+@pytest.mark.parametrize(
+    "fault", ["retained", "outage", "short", "cut", "split", "error"]
+)
 def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -> None:
     """Retry without an answer for a while. Stop if prompts may be kept."""
     stop, checks = Event(), list[float]()
+
+    broken = {"cut": b"{", "split": b'{"data": "\xc3', "error": b'{"error": {}}'}
+    watchdog = Timer(20, stop.set)  # A frozen clock must fail, not hang.
 
     def check(key: Any, model: str, provider: str, abort: Any = None) -> None:
         checks.append(clock.time.return_value)
@@ -647,11 +652,9 @@ def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -
             pass
         elif fault == "retained":
             raise ValueError("vendor is not listed as zero retention")
-        elif fault == "cut" and len(checks) == 2:
+        elif fault in broken and len(checks) == 2:
             clock.time.return_value += 300
-            json.loads("{")
-        elif fault == "split" and len(checks) == 2:
-            json.loads(b'{"data": "\xc3')
+            json.loads(broken[fault])["data"]
         elif fault == "outage" or len(checks) == 2:
             clock.time.return_value += 300
             raise ConnectionError("down")
@@ -660,18 +663,18 @@ def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -
 
     def ready(url: str) -> None:
         clock.time.return_value += 3600
+        watchdog.start()
 
     with rehearsal(remote), jumping(folder) as clock:
         with patch.object(live, "check_route", check):
-            if fault in ("short", "cut", "split"):
+            if fault not in ("retained", "outage"):
                 live.run(folder, stop, ready)
             else:
                 text = "zero retention" if fault == "retained" else "could not confirm"
                 with pytest.raises((live.SetupError, ValueError), match=text):
                     live.run(folder, stop, ready)
-    assert len(checks) == {"retained": 2, "short": 3, "cut": 3, "split": 3}.get(
-        fault, len(checks)
-    )
+    assert len(checks) == {"retained": 2, "outage": 4}.get(fault, 3)
+    watchdog.cancel()
     assert checks[-1] - checks[0] <= 3600 + 900
 
 

@@ -95,7 +95,8 @@ them, so keep secrets out of prompts.
   verify. Check GitHub before you send the work again.
 - **Stopped core.** Nothing is sent while the core is off, including after its
   23 hours. Stop it before you merge a draft, because a moved default branch
-  [stops GitHub access](live-setup.md#live-task). The next start with the same owner and channel sends waiting results.
+  [stops GitHub access](live-setup.md#live-task). The next start with the same
+  owner and channel sends waiting results.
 - **Duplicates.** The nonce covers a retry within minutes. After that the core
   looks for its reply in the channel before it posts. A second reply is still
   possible if you delete the first before the core records it, if you switch to

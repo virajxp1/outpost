@@ -73,6 +73,8 @@ _RUN_SECONDS = 23 * 3600
 _ROUTE_SECONDS = 3600
 _ROUTE_RETRY_SECONDS = 60
 _ROUTE_GRACE_SECONDS = 600
+# No reply, or one that is cut or malformed. A plain ValueError is a real refusal.
+_NO_ANSWER = (OSError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError)
 _MAX_OUTPUT_TOKENS = 1024
 Amount = Annotated[int, Field(gt=0, le=MAX_INT32)]
 
@@ -300,8 +302,7 @@ def _serve_until(stop: Event, checked: float, confirm: Callable[[], None]) -> No
             continue
         try:
             confirm()
-        # A cut reply is no answer either.
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        except _NO_ANSWER:
             failing = now if failing is None else failing
             if now - failing >= _ROUTE_GRACE_SECONDS:
                 raise SetupError(
