@@ -8,7 +8,6 @@ from typing import cast
 
 import pytest
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
 from support import Clock, accept, example_bundle
 from test_bundles import bundle, commit, git
 from test_core_api import TASK, wired
@@ -37,14 +36,14 @@ def request(n: int) -> TaskRequest:
 class Review(Remote):
     lag = False
 
-    def fetch(self, token: SecretStr, repository: str, branch: str) -> bytes:
-        self.authenticate(token, repository, "fetch")
+    def fetch(self, repository: str, branch: str) -> bytes:
+        self.authenticate(repository, "fetch")
         assert branch == "outpost/1"
         return example_bundle()[2].replace(b"refs/heads/result", REF.encode(), 1)
 
-    def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
+    def apply(self, target: Target, bundle: bytes | None) -> None:
         if not self.pulls:
-            return super().apply(token, target, bundle)
+            return super().apply(target, bundle)
         assert bundle and target.head == self.refs()[REF]["sha"]
         assert target.ref == REF and target.head == self.pulls[0].tip
         self.move(target.tip)
@@ -524,8 +523,8 @@ def test_move_during_transfer_is_no_stop(
     job, secret = backend.launches[-1]
     fetch = remote.fetch
 
-    def moved(token: SecretStr, repository: str, branch: str) -> bytes:
-        data = fetch(token, repository, branch)
+    def moved(repository: str, branch: str) -> bytes:
+        data = fetch(repository, branch)
         return data.replace(job.base.encode(), b"e" * 40, 1)
 
     monkeypatch.setattr(remote, "fetch", moved)

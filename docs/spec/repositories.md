@@ -7,9 +7,10 @@ verified tip of a [continued](tasks.md) branch, into a private bare mirror.
 [Publication](publication.md) rechecks the same gates
 with the assigned task ref verified separately.
 The [GitHub App adapter](../../src/outpost/adapters/github.py)
-holds the installation credential and calls a separate authenticated
+holds no credential and calls a separate authenticated
 transport. The [GitHub.com transport](../../src/outpost/adapters/github_live.py)
-uses an installation token. Nothing starts it yet. Tests use synthetic fixtures. Every
+creates [short tokens](#short-tokens) for each operation. The
+[live core](live.md#live-core) starts it. Tests use synthetic fixtures. Every
 refusal raises `RepositoryDenied` without retaining transport or evidence validation exceptions as context.
 
 | ID | Behavior | Verification |
@@ -20,7 +21,29 @@ refusal raises `RepositoryDenied` without retaining transport or evidence valida
 | REPO-4 | Keep the installation credential inside the adapter. It never appears in representations, logs, exceptions, the mirror or the base bundle sent to a worker. | [test_private_base](../../tests/test_repositories.py), [test_private_evidence](../../tests/test_repositories.py), [test_private_failure](../../tests/test_repositories.py) |
 | REPO-5 | Before installation, require all safeguards and the exact requested scope. Compare recorded settings, access and the complete branch and tag inventory immediately before installation and again at handoff. Reject any added, deleted or moved ref except those PUB-2 and [PUB-4](publication.md) allow, missing workflow review, settings or access drift, or installation mismatch. Before installation leave the App uninstalled. After installation withhold credentials and immediately suspend or uninstall the App. | [test_inventory_drift](../../tests/test_repositories.py), [test_preflight](../../tests/test_repositories.py), [test_settings_drift](../../tests/test_repositories.py), [test_private_failure](../../tests/test_repositories.py), [test_wrong_base](../../tests/test_repositories.py) |
 | REPO-6 | The owner's [check](../../scripts/check_gates.py) reads GATE-1 and GATE-3 to GATE-6 settings with their own GitHub login, using GET requests only. Save evidence only if REPO-2 accepts it and, with `--same-as`, if nothing changed. Stop on a private or forked repository, an organization, another branch, any tag, `.github` or `.gitmodules` file, invitation, deploy key, secret or environment, and on a setting it cannot read. Require `--disposable` and `--synthetic` as the owner's confirmations. | [test_records_evidence, test_unsafe_setting, test_slow_answer, test_needs_confirmation, test_needs_synthetic_confirmation, test_rows_paginates_exactly_full_page, test_failed_output_write_leaves_no_file](../../tests/test_check_gates.py) |
-| REPO-7 | The live transport accepts only one reviewed branch without workflows, no tags and exactly Contents write, Pull requests write and Metadata read. On each inspection reread the installation, its repositories, the default branch, its protection flag and every branch and tag. Refuse a malformed reply or a reply with more than one page. Retry later after a rate limit, a server error, an incomplete reply or a local Git outage. A failed safeguard stops the installation, also during publication, and names its gate. Revoke the token on exit. | [test_publish, test_drift, test_live_limits, test_request, test_bad_reply, test_stop_survives_publication, test_inspect_stop_latches, test_policy_stop_names_gate_once, test_malformed_inventory, test_malformed_installation_reply, test_malformed_token_reply, test_malformed_pull_reply, test_network_missing_git, test_git_unavailable_is_retryable](../../tests/test_github_live.py) |
+| REPO-7 | The live transport accepts only one reviewed branch without workflows, no tags and exactly the agreed App permissions: Contents write, Pull requests write and read access to Metadata, Checks, Commit statuses and Deployments. On each inspection reread the installation, its repositories, the default branch, its protection flag and every branch and tag. Refuse a malformed reply or a reply with more than one page. Retry later after a rate limit, a server error, an incomplete reply or a local Git outage. A failed safeguard stops the installation, also during publication, and names its gate. So does any other permission set, except one that REPO-9 describes. | [test_publish, test_drift, test_live_limits, test_request, test_bad_reply, test_stop_survives_publication, test_inspect_stop_latches, test_policy_stop_names_gate_once, test_malformed_inventory, test_malformed_installation_reply, test_malformed_token_reply, test_malformed_pull_reply, test_network_missing_git, test_git_unavailable_is_retryable](../../tests/test_github_live.py), [test_other_installation_stops, test_policy_accepts_the_shared_permissions](../../tests/test_github_tokens.py) |
+| REPO-8 | Create new tokens for each operation and revoke them when it ends, also after an error or an interruption. Hold none in between. Limit each to the configured repository and the access below, and stop the installation if GitHub issues any other. Create a write token before the last check, so that no token request separates the check from the write. GitHub can refuse a new token for a few seconds, so repeat a read that gets HTTP 401 up to three times and a failed base transfer once. Sign an App request again once if GitHub refuses the signature. After that retry the operation later with new tokens, also when they expired while the computer slept: a dead token says nothing about the safeguards. Ask for a revocation up to four times over six seconds. Count the token as gone if GitHub confirms it or still answers HTTP 401 at the end. Otherwise log it and retry the operation later. If the reply to a creation is lost, log it and retry later. When the core ends, let a running operation finish for up to a minute and start no other. Never write a token to a log, an error or a file. | [test_least_access, test_each_request_is_scoped, test_runs_past_an_hour, test_sleep_during_an_operation, test_token_not_known_yet, test_base_transfer_waits_for_git, test_sleep_before_an_app_request, test_early_refusal_is_no_revocation, test_lost_creation, test_lost_revocation, test_failed_revocation, test_interrupted_operation_revokes, test_crash_before_revoking, test_token_with_other_access, test_tokens_stay_private, test_write_token_before_the_last_check, test_end_waits_for_the_operation](../../tests/test_github_tokens.py) |
+| REPO-9 | If the App lacks only read access to Checks, Commit statuses or Deployments, and reaches no other repository, name the fix and create no token but the one that lists the repositories. At the start, exit. During a run, log it, keep queued and accepted work and retry under PUB-5. A worker that needs its base at that moment fails. Never leave the persistent stop, because less access is no danger. | [test_missing_read_waits, test_start_with_the_old_permissions](../../tests/test_github_tokens.py), [test_app_with_the_old_permissions, test_records_with_the_old_permissions](../../tests/test_live_core.py) |
+
+## Short tokens
+
+| Operation | Tokens |
+| --- | --- |
+| Read the settings or transfer the base | Contents read |
+| List the task's branch and pulls | Contents read and Pull requests read |
+| Push a task branch | The listing tokens, then Contents write |
+| Open a draft | The listing tokens, then Pull requests write and Contents read |
+
+Each also holds the mandatory Metadata read. Every operation first creates one
+more token with Metadata read alone and no repository limit. A token limited
+to one repository cannot show that the App reaches others, so only this one
+can prove that it does not. No token reads Checks, Commit statuses or
+Deployments yet.
+
+A killed core cannot revoke its tokens, and nobody can revoke a token whose
+reply was lost. GitHub ends each after at most one hour. The core stores no
+trace of them, so it cannot name them after a restart. Uninstall the App to
+end them sooner.
 
 ## Live evidence
 
@@ -57,6 +80,5 @@ Docker export needs it shared with the validator, as
 [BUNDLE-1](bundles.md) describes.
 
 The offline Git helper stays file-only. The authenticated transport is the
-only component that contacts GitHub, and it uses the same installation
-credential for inspection and transfer. Task admission, workers and
-publication never receive that credential.
+only component that contacts GitHub, and it alone sees the App's tokens.
+Task admission, workers and publication never receive one.

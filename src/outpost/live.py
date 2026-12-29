@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import closing, nullcontext, suppress
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
@@ -27,7 +28,7 @@ from pydantic import (
 
 from outpost.adapters.compute.docker import DockerError, require_images
 from outpost.adapters.github import RepositoryDenied
-from outpost.adapters.github_live import installation, refuse_outpost
+from outpost.adapters.github_live import installation, lacks_reads, refuse_outpost
 from outpost.adapters.github_reads import AppAccess, OwnerView, read_as_owner
 from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import LiveRouter, check_key, check_route
@@ -66,8 +67,14 @@ DISCORD_TOKEN = "discord-token"
 _LOCAL = "127.0.0.1"
 _EVIDENCE = ("recorded", "before_install", "handoff")
 _EVIDENCE_SECONDS = 3600
-# The one installation token lasts an hour. Stop while it can still be revoked.
-_RUN_SECONDS = 3000
+# The worker listener's certificate lasts one day. Stop before it expires.
+_RUN_SECONDS = 23 * 3600
+# How often to confirm zero retention, and how long to work without an answer.
+_ROUTE_SECONDS = 3600
+_ROUTE_RETRY_SECONDS = 60
+_ROUTE_GRACE_SECONDS = 600
+# No reply, or one that is cut or malformed. A plain ValueError is a real refusal.
+_NO_ANSWER = (OSError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError)
 _MAX_OUTPUT_TOKENS = 1024
 Amount = Annotated[int, Field(gt=0, le=MAX_INT32)]
 
@@ -173,9 +180,23 @@ def check(root: Path, repository: str) -> Result:
     )
 
 
+def _lists_old_permissions(record: Any) -> bool:
+    try:
+        return lacks_reads(record["requested"]["permissions"])
+    except (KeyError, TypeError):
+        return False  # The full check of the evidence reports this.
+
+
 def _evidence(root: Path, policy: RepositoryPolicy) -> dict[str, Any]:
     """Verify the owner's gate records before any credential is used."""
     found = {name: _json(root / f"{name}.json") for name in _EVIDENCE}
+    for name in _EVIDENCE:
+        if _lists_old_permissions(found[name]):
+            raise SetupError(
+                f"{name}.json lists the App's old permissions. Set the App's new "
+                "ones, then delete and record all three files again. See the setup "
+                "steps"
+            )
     policy.preflight(found["recorded"], found["before_install"])
     if found["handoff"] != found["recorded"]:
         raise SetupError("handoff.json differs from recorded.json")
@@ -267,6 +288,30 @@ def _route(
         lambda data: len(data.encode()),
         LiveRouter(key, *prices),
     )
+
+
+def _serve_until(stop: Event, checked: float, confirm: Callable[[], None]) -> None:
+    """Return at either end. Raise once the provider may retain prompts.
+
+    Pass the time of the first check of the route.
+    """
+    # Compare clock times, since a wait pauses while a laptop sleeps.
+    due, failing = checked + _ROUTE_SECONDS, None
+    while not stop.wait(1) and (now := time.time()) < checked + _RUN_SECONDS:
+        if now < due:
+            continue
+        try:
+            confirm()
+        except _NO_ANSWER:
+            failing = now if failing is None else failing
+            if now - failing >= _ROUTE_GRACE_SECONDS:
+                raise SetupError(
+                    "OpenRouter could not confirm zero retention. Check the key and "
+                    "the connection, then start again"
+                ) from None
+            due = now + _ROUTE_RETRY_SECONDS
+        else:
+            due, failing = now + _ROUTE_SECONDS, None
 
 
 def run(
@@ -380,14 +425,15 @@ def _run_locked(
     if stop.is_set():
         raise SetupError("Stopped before starting")
     owner = _owner(root)
+    checked = time.time()
     route = _route(root, config, accept_limits)
+    router_key = _secret(root / "router-key")
     if stop.is_set():
         raise SetupError("Stopped before starting")
     TaskEngine(path).set_daily_budget(config.daily_cents)
     app = (config.installation_id, config.app_id, root / APP_KEY)
     started: Future[tuple[int, int]] = Future()
-    expires = time.time() + _RUN_SECONDS
-    # Order matters: stop the core, then its workers, then revoke the token.
+    # Order matters: stop the core, then its workers, then GitHub access.
     with TemporaryDirectory() as folder, installation(*app, evidence) as github:
         if stop.is_set():
             raise SetupError("Stopped before starting")
@@ -417,12 +463,16 @@ def _run_locked(
                 except TimeoutError:
                     raise SetupError("The core did not start in time") from None
                 ready(f"http://{_LOCAL}:{port}")
-                # Compare clock times, since a wait pauses while a laptop sleeps.
-                while not stop.wait(1) and time.time() < expires:
-                    pass
+                _serve_until(
+                    stop,
+                    checked,
+                    partial(
+                        check_route, router_key, config.model, config.provider, stop
+                    ),
+                )
                 expired = not stop.is_set()
             finally:
                 stop.set()
                 _wait_core(core)
     if expired:
-        raise SetupError("Stopped before GitHub access expired. Start again")
+        raise SetupError("Stopped before the worker certificate expired. Start again")

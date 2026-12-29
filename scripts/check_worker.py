@@ -44,7 +44,7 @@ from test_worker_repository import fixture  # noqa: E402
 class Unpublished(Fixture):
     """Keep accepted work in SHIPPING. This check never publishes."""
 
-    def snapshot(self, token, repository, ref):
+    def snapshot(self, repository, ref):
         raise OSError
 
     apply = snapshot

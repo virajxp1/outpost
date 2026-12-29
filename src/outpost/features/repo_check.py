@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from outpost.adapters.github_live import GRANTS as AGREED
 from outpost.adapters.github_live import refuse_outpost
 from outpost.adapters.github_reads import AppView, OwnerView, Unreadable
 from outpost.features import repo_replies as gh
@@ -27,15 +28,6 @@ from outpost.kernel.validation import HEX64
 
 BRANCHES = "outpost-branches"
 TAGS = "outpost-tags"
-# Also what the App may hold once its tokens are split by operation.
-AGREED = {
-    "contents": "write",
-    "pull_requests": "write",
-    "metadata": "read",
-    "checks": "read",
-    "statuses": "read",
-    "deployments": "read",
-}
 _ADMIN_ROLE = 5
 _ACTIONS = "github-actions"
 _THREADS = 6
@@ -397,7 +389,7 @@ def _installation(source: AppSource, account: int) -> Iterator[Fault]:
             f"The App has other permissions than agreed ({'; '.join(detail)})",
             "In the App's settings allow Contents and Pull requests read and write, "
             "Metadata, Checks, Commit statuses and Deployments read-only and "
-            "nothing else. Then accept the change on the installation." + _SEPARATE,
+            "nothing else. Then accept the change on the installation.",
         )
 
 

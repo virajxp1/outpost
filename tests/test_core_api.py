@@ -445,7 +445,7 @@ def test_base_transfer_failure(
     worker.headers["Authorization"] = "Bearer " + token
     path = f"/tasks/2/{task.session_id}/base"
 
-    def fail(token: SecretStr, repository: str, branch: str) -> bytes:
+    def fail(repository: str, branch: str) -> bytes:
         raise ConnectionResetError if temporary else ValueError
 
     monkeypatch.setattr(remote, "fetch", fail)

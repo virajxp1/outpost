@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from pydantic import SecretStr
 from support import Clock, accept, core, example_bundle
 from test_bundles import bundle, commit, git
 from test_repositories import BRANCH, POLICY, REPO, Fixture
@@ -38,8 +37,8 @@ class Remote(Fixture):
         self.reviewed: object = None
         self.fault: Exception | None = None
 
-    def inspect(self, token: SecretStr, repository: str) -> object:
-        evidence = super().inspect(token, repository)
+    def inspect(self, repository: str) -> object:
+        evidence = super().inspect(repository)
         self.reviewed = deepcopy(evidence)
         return evidence
 
@@ -49,8 +48,8 @@ class Remote(Fixture):
     def move(self, sha: str, ref: str = REF) -> None:
         self.refs()[ref] = {"sha": sha, "workflows": []}
 
-    def snapshot(self, token: SecretStr, repository: str, ref: str) -> Snapshot:
-        self.authenticate(token, repository, "list")
+    def snapshot(self, repository: str, ref: str) -> Snapshot:
+        self.authenticate(repository, "list")
         if self.fault is not None:
             raise self.fault
         if self.race == "read":
@@ -62,10 +61,10 @@ class Remote(Fixture):
             )
         # Return a pull against any unrelated ref too, so the publisher must check.
         pulls = tuple(p for p in self.pulls if p.ref == ref or "/outpost/" not in p.ref)
-        return Snapshot(deepcopy(self.inspect(token, repository)), pulls)
+        return Snapshot(deepcopy(self.inspect(repository)), pulls)
 
-    def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
-        self.authenticate(token, target.repository, "write")
+    def apply(self, target: Target, bundle: bytes | None) -> None:
+        self.authenticate(target.repository, "write")
         ref, tip = target.ref, target.tip
         assert (target.default, target.base) == (BRANCH, self.base)
         if self.race == "protection":

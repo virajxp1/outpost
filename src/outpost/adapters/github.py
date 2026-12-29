@@ -4,8 +4,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
-from pydantic import SecretStr
-
 
 class RepositoryDenied(Exception):
     """No base may be issued. Never forward transport diagnostics."""
@@ -27,18 +25,25 @@ class InspectionUnavailable(InstallationStop):
     """Transient inspection or transfer failure. Never a persistent stop."""
 
 
+class AccessMissing(InspectionUnavailable):
+    """The App lacks agreed read access. Work waits until the owner grants it."""
+
+    def __str__(self) -> str:
+        return self.reason  # Nothing to withhold, so leave out that advice.
+
+
 class TransportFault(Exception):
     """The transport broke its contract. Carries only the error's type name."""
 
 
 class InstallationTransport(Protocol):
-    """Authenticate both operations with the same installation credential."""
+    """Give each call its own credential for one installation, then revoke it."""
 
-    def inspect(self, token: SecretStr, repository: str) -> object:
-        """Return current, complete settings and operator evidence for this token."""
+    def inspect(self, repository: str) -> object:
+        """Return current, complete settings and operator evidence."""
         ...
 
-    def fetch(self, token: SecretStr, repository: str, branch: str) -> bytes:
+    def fetch(self, repository: str, branch: str) -> bytes:
         """Return a self-contained v2 bundle of the named branch at its current tip.
 
         Raise OSError only for a temporary failure.
@@ -49,20 +54,15 @@ class InstallationTransport(Protocol):
 @dataclass(frozen=True)
 class GitHubApp:
     installation_id: int
-    _token: SecretStr = field(repr=False)
     _transport: InstallationTransport = field(repr=False)
 
     def __post_init__(self) -> None:
-        if (
-            type(self.installation_id) is not int
-            or self.installation_id <= 0
-            or not self._token.get_secret_value().strip()
-        ):
-            raise InstallationStop("GATE-2: invalid installation credential")
+        if type(self.installation_id) is not int or self.installation_id <= 0:
+            raise InstallationStop("GATE-2: invalid installation ID")
 
     def inspect(self, repository: str) -> object:
         try:
-            return self._transport.inspect(self._token, repository)
+            return self._transport.inspect(repository)
         except OSError:
             failure = InspectionUnavailable("Repository unavailable")
         except InspectionUnavailable:
@@ -76,9 +76,13 @@ class GitHubApp:
 
     def fetch(self, repository: str, branch: str) -> bytes:
         try:
-            return self._transport.fetch(self._token, repository, branch)
+            return self._transport.fetch(repository, branch)
         except OSError:
             failure = InspectionUnavailable("Repository transfer unavailable")
+        except InspectionUnavailable:
+            raise
+        except InstallationStop as error:
+            failure = InstallationStop(error.reason)
         except Exception:
             # Leave the handler before raising to discard credential-bearing context.
             failure = InstallationStop("GATE-3: repository transfer failed")
@@ -92,6 +96,8 @@ class GitHubApp:
     def _call[T](self, operation: Callable[["PublicationTransport"], T]) -> T:
         try:
             return operation(self._writer())
+        except InspectionUnavailable:
+            raise
         except InstallationStop as error:
             failure: Exception = InstallationStop(error.reason)
         except RepositoryDenied:
@@ -103,10 +109,10 @@ class GitHubApp:
         raise failure
 
     def snapshot(self, repository: str, ref: str) -> "Snapshot":
-        return self._call(lambda writer: writer.snapshot(self._token, repository, ref))
+        return self._call(lambda writer: writer.snapshot(repository, ref))
 
     def apply(self, target: "Target", bundle: bytes | None) -> None:
-        self._call(lambda writer: writer.apply(self._token, target, bundle))
+        self._call(lambda writer: writer.apply(target, bundle))
 
 
 @dataclass(frozen=True)
@@ -142,14 +148,14 @@ class Snapshot:
 
 @runtime_checkable
 class PublicationTransport(Protocol):
-    def snapshot(self, token: SecretStr, repository: str, ref: str) -> Snapshot:
+    def snapshot(self, repository: str, ref: str) -> Snapshot:
         """Return coherent repository evidence and all pulls for this source ref.
 
         Raise OSError if the view is incomplete or changes during collection.
         """
         ...
 
-    def apply(self, token: SecretStr, target: Target, bundle: bytes | None) -> None:
+    def apply(self, target: Target, bundle: bytes | None) -> None:
         """Require unchanged protection, default, head and expected pulls.
 
         With bytes, fast-forward only the target ref. Otherwise create one

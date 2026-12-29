@@ -5,8 +5,9 @@ import os
 import signal
 import time
 from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -17,7 +18,7 @@ from support import Clock, core_clock
 from support_chat import request
 from support_live import KEY, MODEL, GitHub, live_folder, rehearsal, script
 from support_worker import FIXED, replies
-from test_repositories import REPO
+from test_repositories import OLD_GRANTS, READS, REPO
 from test_runner import Fake
 from typer.testing import CliRunner
 
@@ -29,7 +30,7 @@ from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.handoff import Assignment
 from outpost.features.installation import stop_marker
 from outpost.features.tasks import TaskEngine
-from outpost.kernel.tasks import State, TaskRequest
+from outpost.kernel.tasks import FINAL, State, TaskRequest
 from outpost.surfaces.cli import app
 from outpost.worker import main as worker
 
@@ -149,8 +150,11 @@ def test_one_draft_then_nothing(
     assert f"PASS live task: {url}" in printed and "3 model calls" in printed
     assert remote.refs == base and [p["state"] for p in remote.pulls] == ["closed"]
     assert remote.calls[-1] == "DELETE /installation/token"
-    minted = [call for call in remote.calls if call.endswith("/access_tokens")]
-    assert len(minted) == remote.calls.count("DELETE /installation/token") == 2
+    # Each operation used its own tokens and left none.
+    assert len(remote.minted) == remote.calls.count("DELETE /installation/token") > 9
+    assert not remote.tokens
+    for path in folder.rglob("*"):
+        assert not path.is_file() or b"ghs_synthetic" not in path.read_bytes()
     for _, _, body, _ in model.requests[2:]:
         assert body["model"] == MODEL and body["provider"]["zdr"] is True
     engine = TaskEngine(folder / live.QUEUE, create=False)
@@ -557,7 +561,7 @@ def test_check_holds_queue_lock(folder: Path, remote: GitHub) -> None:
 
 
 # LIVE-3
-def test_stops_before_access_expires(folder: Path, remote: GitHub) -> None:
+def test_stops_before_the_certificate_expires(folder: Path, remote: GitHub) -> None:
     urls: list[str] = []
     with (
         rehearsal(remote),
@@ -568,20 +572,138 @@ def test_stops_before_access_expires(folder: Path, remote: GitHub) -> None:
     assert len(urls) == 1 and remote.calls[-1] == "DELETE /installation/token"
 
 
+@contextmanager
+def jumping(folder: Path) -> Generator[MagicMock]:
+    """The live core's clock, moved by hand."""
+    with patch.object(live, "time") as clock:
+        clock.time.return_value = (folder / "handoff.json").stat().st_mtime
+        yield clock
+
+
 # LIVE-3
 def test_sleep_counts_towards_the_limit(folder: Path, remote: GitHub) -> None:
-    now = (folder / "handoff.json").stat().st_mtime
+    with (
+        rehearsal(remote),
+        jumping(folder) as clock,
+        pytest.raises(live.SetupError, match="Start again"),
+    ):
 
-    def sleep_an_hour(url: str) -> None:
-        clock.time.return_value = now + 3600
+        def sleep_a_day(url: str) -> None:
+            clock.time.return_value += 24 * 3600
+
+        live.run(folder, Event(), sleep_a_day)
+
+
+# LIVE-3
+def test_serves_past_an_hour(folder: Path, remote: GitHub) -> None:
+    """An idle core holds no token, and a later task gets its draft."""
+    stop, waited, checks = Event(), list[float](), list[str]()
+    original = live.check_route
+
+    def check(key: Any, model: str, provider: str, abort: Any = None) -> None:
+        checks.append(model)
+        if len(checks) == 1:  # The model has no other replies than its turns.
+            original(key, model, provider)
+
+    def ready(url: str) -> None:
+        assert not remote.tokens  # Nothing is held while the core waits.
+        clock.time.return_value += 3 * 3600
+        remote.now += 3 * 3600
+        TaskEngine(folder / live.QUEUE, create=False).submit(
+            TaskRequest(
+                repository=REPO, prompt="x", budget_cents=10, time_limit_seconds=600
+            )
+        )
+        Thread(target=finish).start()
+
+    def finish() -> None:
+        engine = TaskEngine(folder / live.QUEUE, create=False)
+        deadline = time.monotonic() + 30
+        while engine.get(1).state not in FINAL and time.monotonic() < deadline:
+            time.sleep(0.05)
+        waited.append(time.monotonic())
+        stop.set()
 
     with (
         rehearsal(remote),
-        patch.object(live, "time") as clock,
-        pytest.raises(live.SetupError, match="Start again"),
+        patch.object(live, "check_route", check),
+        jumping(folder) as clock,
     ):
-        clock.time.return_value = now
-        live.run(folder, Event(), sleep_an_hour)
+        live.run(folder, stop, ready)
+    task = TaskEngine(folder / live.QUEUE, create=False).get(1)
+    assert waited and task.state == State.SUCCEEDED
+    assert not remote.tokens and len(remote.pulls) == 1 and len(checks) == 2
+
+
+# LIVE-7
+@pytest.mark.parametrize(
+    "fault", ["retained", "outage", "short", "cut", "split", "error"]
+)
+def test_route_is_checked_every_hour(folder: Path, remote: GitHub, fault: str) -> None:
+    """Retry without an answer for a while. Stop if prompts may be kept."""
+    stop, checks = Event(), list[float]()
+
+    broken = {"cut": b"{", "split": b'{"data": "\xc3', "error": b'{"error": {}}'}
+    watchdog = Timer(20, stop.set)  # A frozen clock must fail, not hang.
+
+    def check(key: Any, model: str, provider: str, abort: Any = None) -> None:
+        checks.append(clock.time.return_value)
+        if len(checks) == 1:
+            pass
+        elif fault == "retained":
+            raise ValueError("vendor is not listed as zero retention")
+        elif fault in broken and len(checks) == 2:
+            clock.time.return_value += 300
+            json.loads(broken[fault])["data"]
+        elif fault == "outage" or len(checks) == 2:
+            clock.time.return_value += 300
+            raise ConnectionError("down")
+        else:
+            stop.set()
+
+    def ready(url: str) -> None:
+        clock.time.return_value += 3600
+        watchdog.start()
+
+    with rehearsal(remote), jumping(folder) as clock:
+        with patch.object(live, "check_route", check):
+            if fault not in ("retained", "outage"):
+                live.run(folder, stop, ready)
+            else:
+                text = "zero retention" if fault == "retained" else "could not confirm"
+                with pytest.raises((live.SetupError, ValueError), match=text):
+                    live.run(folder, stop, ready)
+    assert len(checks) == {"retained": 2, "outage": 4}.get(fault, 3)
+    watchdog.cancel()
+    assert checks[-1] - checks[0] <= 3600 + 900
+
+
+# LIVE-2, REPO-9
+def test_app_with_the_old_permissions(folder: Path, remote: GitHub) -> None:
+    """Say what to change. The same folder works once the owner has done it."""
+    remote.permissions = dict(OLD_GRANTS)
+    options = ["serve", str(folder), "--live"]
+    with rehearsal(remote), patch("signal.signal"):
+        result = CliRunner().invoke(app, options)
+    assert result.exit_code == 1
+    assert "Checks, Commit statuses and Deployments" in result.stderr
+    assert "uninstall" not in result.stderr and len(remote.minted) == 1
+    assert not stop_marker(folder / live.QUEUE).exists()
+    remote.permissions |= READS
+    with rehearsal(remote):
+        CHECK.main([str(folder), "--live"])
+
+
+# LIVE-2, REPO-9
+@pytest.mark.parametrize("name", ["recorded", "before_install", "handoff"])
+def test_records_with_the_old_permissions(
+    folder: Path, remote: GitHub, name: str
+) -> None:
+    path = folder / f"{name}.json"
+    record = json.loads(path.read_text())
+    record["requested"]["permissions"] = OLD_GRANTS
+    path.write_text(json.dumps(record))
+    refuse(folder, remote, f"{name}.json lists the App's old permissions")
 
 
 # LIVE-2

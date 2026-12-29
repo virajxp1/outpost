@@ -81,7 +81,9 @@ def _readable(what: str) -> Generator[None]:
         raise Unreadable(
             "The App is not installed on this repository (HTTP 422)",
             "Add it under Only select repositories at "
-            "https://github.com/settings/installations.",
+            "https://github.com/settings/installations. If outpost serve uses this "
+            "App for another repository, make a separate App and folder instead, "
+            "because serve would stop.",
         ) from None
     except InstallationStop as error:
         reason = error.reason  # Without its advice to uninstall the App.

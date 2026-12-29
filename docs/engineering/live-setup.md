@@ -67,7 +67,9 @@ request refuses a higher price.
    - Enter any name and your repository's address as the homepage.
    - Under Webhook, clear **Active**.
    - Under Repository permissions set **Contents** and **Pull requests** to
-     **Read & write**. Metadata becomes read-only by itself. Set no others.
+     **Read & write**. Set **Checks**, **Commit statuses** and
+     **Deployments** to **Read-only**. Metadata becomes read-only by itself.
+     Set no others.
    - Choose **Only on this account**, then **Create GitHub App**.
 4. Note the **App ID** on the App's page. Then open **Credentials**, **Key
    pairs** and click
@@ -89,6 +91,20 @@ request refuses a higher price.
      --repo OWNER/REPO --app-id APP_ID --installation-id INSTALLATION_ID \
      --private-key-file ~/outpost-live/app.pem
    ```
+
+### Update an App with the old permissions
+
+An App made before the three read-only permissions were needed gets a message
+that names them, and the core does not start. Stop an older version of the core
+first, because it leaves a lasting stop when it sees the new permissions.
+
+1. On the App's page open **Permissions & events**. Set **Checks**, **Commit
+   statuses** and **Deployments** to **Read-only**. Save.
+2. Open [your installations](https://github.com/settings/installations), then
+   the App, and accept the new permissions.
+3. Delete `recorded.json`, `before_install.json` and `handoff.json` and
+   [record them again](test-repository.md#check-the-settings-with-a-script),
+   because they list the App's permissions too.
 
 ## Live task
 
@@ -117,10 +133,10 @@ Run this only after both checks above pass.
    `"files": {"retention_days": 7, "total_bytes": 67108864}`. These are the
    defaults.
 
-   The [repository check](../spec/repo-check.md) reads a file of the same form
-   and adds the optional `repo_check` setting. It expects the App to hold three
-   more read permissions, which the live core refuses for now. Use a separate
-   App and a separate folder such as `~/outpost-check` for it.
+   The [repository check](../spec/repo-check.md) uses the same App and folder
+   for this repository and adds the optional `repo_check` setting. To check
+   another repository, make a separate App and a separate folder such as
+   `~/outpost-check`, because the live core stops if its App reaches two.
 
    To start tasks from your phone, complete the
    [Discord setup](discord.md) and add the `discord` setting it prints.
@@ -144,7 +160,11 @@ printf '%s\n' 'Fix lib/add.sh' | uv run --locked outpost submit OWNER/REPO \
   --seconds 600 --budget-cents 10 --wait --core URL --token-file FILE
 ```
 
-The core stops after 50 minutes. To run it again:
+Stop the core with Ctrl-C before you merge a draft, change the repository's
+settings or push to it. A change that the gate files do not list stops GitHub
+access until you repeat the setup. Create the OpenRouter key shortly before
+the start, because tasks fail once it has expired. The core stops after 23
+hours. To run it again:
 
 1. Close or merge the draft and delete its `outpost/` branch. The gate script
    accepts only the default branch.
