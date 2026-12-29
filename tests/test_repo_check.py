@@ -746,7 +746,7 @@ def test_views_stay_separate(folder: Path) -> None:
     assert len(faults) == 2 and all("The App can bypass it" in f for f in faults)
     assert all(token == "jwt" or token == SECRET for token, _, _ in sample.app_calls)
     app_paths = {path.split("?")[0] for _, _, path in sample.app_calls}
-    for settings in ("secrets", "environments", "runners", "hooks", "collaborators"):
+    for settings in ("secrets", "environments", "runners", "hooks", "collaborators", "keys"):
         assert not any(settings in path for path in app_paths)
 
 
@@ -1124,6 +1124,34 @@ def test_lists_what_the_owner_must_judge(folder: Path) -> None:
         f"- Webhook (active): https://github.com/{REPO}/settings/hooks/5",
         "- Workflow on <redacted> that differs from main: .github/workflows/old.yml",
         "- Workflow on 'old\\u202e' that differs from main: .github/workflows/old.yml",
+    ]
+
+
+# RCHECK-8
+def test_lists_write_keys_and_open_invitations(folder: Path) -> None:
+    sample = Sample()
+    sample.owner[f"{ROOT}/keys"] = [
+        {"id": 1, "key": f"ssh-ed25519 {SECRET}", "title": "ci", "read_only": False},
+        {"id": 2, "key": f"ssh-ed25519 {SECRET}", "title": "mirror", "read_only": True},
+        {"id": 3, "key": f"ssh-ed25519 {SECRET}", "title": "a\nb", "read_only": False},
+    ]
+    invited = {"id": 1, "invitee": account("friend", 8), "permissions": "write"}
+    sample.owner[f"{ROOT}/invitations"] = [
+        invited,
+        invited | {"id": 2, "invitee": account("late", 9), "expired": True},
+        invited | {"id": 3, "invitee": None, "permissions": "read", "expired": False},
+    ]
+    code, output = run(sample, folder)
+    assert code == 0
+    judged = output.split("For you to judge:\n")[1].split("\n\n")[0]
+    keys = f"https://github.com/{REPO}/settings/keys"
+    access = f"https://github.com/{REPO}/settings/access"
+    assert judged.splitlines() == [
+        "- People with access: tester",
+        f"- Open invitation (write) for friend: {access}",
+        f"- Open invitation (read) for an unnamed person: {access}",
+        f"- Deploy key with write access: ci. See {keys}",
+        f"- Deploy key with write access: 'a\\nb'. See {keys}",
     ]
 
 

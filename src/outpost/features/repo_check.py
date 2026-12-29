@@ -843,6 +843,18 @@ def _listed(owner: OwnerView, repository: str) -> Iterator[str]:
     people = _rows(owner, f"{root}/collaborators", gh.Account)
     names = sorted(_shown(item.login) for item in people)
     yield f"People with access: {', '.join(names)}"
+    settings = f"https://github.com/{repository}/settings"
+    for item in _rows(owner, f"{root}/invitations", gh.Invitation):
+        if not item.expired:
+            name = _shown(item.invitee.login) if item.invitee else "an unnamed person"
+            level = _shown(item.permissions)
+            yield f"Open invitation ({level}) for {name}: {settings}/access"
+    for key in _rows(owner, f"{root}/keys", gh.DeployKey):
+        if not key.read_only:
+            yield (
+                f"Deploy key with write access: {_shown(key.title)}. "
+                f"See {settings}/keys"
+            )
     for hook in sorted(_rows(owner, f"{root}/hooks", gh.Hook), key=lambda h: h.id):
         # Its address can hold a secret, so link to the settings page instead.
         state = "active" if hook.active else "inactive"

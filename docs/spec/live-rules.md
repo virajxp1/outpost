@@ -52,9 +52,10 @@ after someone loosens them. So a draft that has it on is refused.
 ## The owner's check
 
 The App cannot see self-hosted runners, webhooks, secrets, environments,
-collaborators or who else the rulesets exempt. The owner's login can. The check
+collaborators, invitations, deploy keys or who else the rulesets exempt. The owner's login can. The check
 refuses runners, unsafe secrets and environments and wrong exemptions. It only
-lists people with access and webhooks, so the owner judges those each time.
+lists people with access, open invitations, deploy keys with write access and
+webhooks, so the owner judges those each time.
 `outpost repo check` [saves](../../src/outpost/features/owner_check.py) its
 result as `repo-check.json` in the core's private folder.
 
