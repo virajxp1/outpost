@@ -7,6 +7,7 @@ from pathlib import Path
 from threading import Lock
 
 from outpost.adapters.github import (
+    AccessMissing,
     GitHubApp,
     InspectionUnavailable,
     InstallationStop,
@@ -42,6 +43,9 @@ class Installation:
                 raise InstallationHalted("Installation stopped")
             try:
                 yield self._app
+            except AccessMissing as error:
+                logging.getLogger(__name__).error("Access is waiting: %s", error)
+                raise  # Less access than agreed is no danger.
             except InspectionUnavailable:
                 raise  # An outage says nothing about the safeguards.
             except InstallationStop:

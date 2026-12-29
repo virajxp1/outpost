@@ -350,6 +350,7 @@ class Sample:
             patch.object(github_live, "request", self.request),
             patch.object(github_reads, "request", self.request),
             patch.object(github_live, "_jwt", return_value=jwt),
+            patch.object(github_live.time, "sleep"),
         ):
             yield
 

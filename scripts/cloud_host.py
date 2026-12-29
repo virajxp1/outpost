@@ -460,8 +460,8 @@ class StoredRemote(Remote):
         pending.write_bytes(pickle.dumps(self))
         pending.replace(self.path)
 
-    def apply(self, token, target, bundle):
-        super().apply(token, target, bundle)
+    def apply(self, target, bundle):
+        super().apply(target, bundle)
         self.save()
 
 
