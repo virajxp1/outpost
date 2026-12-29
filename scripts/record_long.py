@@ -27,7 +27,7 @@ def normalize(messages):
     """Remove the date and OpenCode's random file names."""
     text = json.dumps(messages, ensure_ascii=False)
     text = re.sub(r"Today's date: [^\\\"]+", "Today's date: <date>", text)
-    return json.loads(re.sub(r"tool_[0-9A-Za-z]{10,}", "tool_<id>", text))
+    return json.loads(re.sub(r"sh_[0-9A-Za-z]{10,}", "sh_<id>", text))
 
 
 def record(worker, snapshot):
