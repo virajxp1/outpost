@@ -276,6 +276,25 @@ def test_tracked_link_in_a_package_folder() -> None:
 
 
 # REAL-11
+@pytest.mark.parametrize(
+    ("link", "name", "reason"),
+    [
+        ("node_modules/own", "node_modules/own", Stop.PACKAGES),
+        ("node_modules/own", "node_modules/own/a.js", Stop.PACKAGES),
+        ("dist", "dist/a.js", Stop.LINK),
+    ],
+)
+def test_ignore_rules_do_not_hide_a_tracked_link(
+    link: str, name: str, reason: Stop
+) -> None:
+    files = {".gitignore": b"node_modules\ndist\n"}
+    worker = MagicMock()
+    worker.run.side_effect = [listed(*files, name), tar(entry("./.gitignore", b"x"))]
+    with pytest.raises(Stopped, match=re.escape(reason.value)):
+        workspace.changes(worker, Base(Snapshot.of(files), frozenset({link})))
+
+
+# REAL-11
 def test_listing_command(tmp_path: Path) -> None:
     """Look inside a package folder only when the base tracks files there."""
     paths = [

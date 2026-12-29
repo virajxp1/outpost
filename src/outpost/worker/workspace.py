@@ -46,14 +46,16 @@ def changes(worker: Worker, base: Base) -> Changes:
         name for name in _listing(worker, tracked) if _package(name) in tracked | {""}
     }
     new = found - before.keys()
-    new -= _ignored(base.snapshot, new)
+    # Git tracks a link even if an ignore rule covers it.
+    replaced = {
+        name
+        for name in new
+        if any(name == link or name.startswith(f"{link}/") for link in base.links)
+    }
+    new -= _ignored(base.snapshot, new - replaced)
     if any(map(_package, new)):
         raise Stopped(Stop.PACKAGES)
-    if any(
-        name == link or name.startswith(f"{link}/")
-        for name in new
-        for link in base.links
-    ):
+    if replaced:
         raise Stopped(Stop.LINK)
     if len(new) > MAX_CHANGED_FILES:
         raise Stopped(Stop.FILES)
