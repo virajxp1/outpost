@@ -10,7 +10,7 @@ import json
 import os
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -27,6 +27,8 @@ from outpost.private import private_directory, private_read, replace_private_fil
 # How long the owner's check counts for every setting that the App cannot see.
 OWNER_CHECK_SECONDS = 24 * 3600
 FILE = "repo-check.json"
+AGE = "repo-check.age"
+_AGE_STEP = 60  # Save the age this often, in seconds.
 _LOCK = "repo-check.lock"
 _MAX_BYTES = 256 << 10
 _LOCK_TRIES = 20
@@ -61,6 +63,15 @@ class Record(BaseModel):
     branch: str | None = None
     environments: list[str] = []
     rulesets: dict[str, str] = {}
+
+
+class _Age(BaseModel):
+    """The most that a core has seen of one result, so no restart forgets it."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    checked_at: float
+    age: float
 
 
 @dataclass(frozen=True)
@@ -149,6 +160,7 @@ class Recorder:
                 }
             )
         )
+        (self._folder / AGE).unlink(missing_ok=True)  # It is about an older result.
         return self._started + OWNER_CHECK_SECONDS
 
     def _record(self, outcome: Literal["ready", "refused"]) -> Record:
@@ -191,9 +203,7 @@ class OwnerCheck:
         *,
         clock: Callable[[], float] = time.time,
         steady: Callable[[], float] = time.monotonic,
-        last_seen: float | None = None,
     ) -> None:
-        """Pass the last time that an earlier core saw, to notice a clock set back."""
         self._folder = folder
         self._subject = subject.digest
         self._command = (
@@ -203,20 +213,40 @@ class OwnerCheck:
         self._steady = steady
         self._guard = Lock()
         self._checked: float | None = None
-        self._first = self._age = 0.0
+        self._first = self._age = self._saved = 0.0
         if (record := _read(folder)) is not None:
-            self._observe(record, last_seen or 0.0)
+            with suppress(OSError):  # Every use looks again and pauses.
+                self._observe(record)
 
-    def _observe(self, record: Record, now: float = 0.0) -> float:
-        """Return the age. It never falls for one result, whatever the clock does."""
+    def _observe(self, record: Record) -> float:
+        """Return the age. It never falls for one result, whatever the clock does.
+
+        Raise OSError if the folder cannot keep it.
+        """
         with self._guard:
-            age = max(now, self._clock()) - record.checked_at
+            age = self._clock() - record.checked_at
             steady = self._steady()
             if record.checked_at != self._checked:
-                self._checked, self._age = record.checked_at, age
-                self._first = steady - age
+                self._saved = self._earlier(record)
+                self._age = max(self._saved, age)
+                self._first = steady - self._age
+                self._checked = record.checked_at
             self._age = max(self._age, age, steady - self._first)
+            if self._age - self._saved >= _AGE_STEP:
+                seen = _Age(checked_at=record.checked_at, age=self._age)
+                data = seen.model_dump_json().encode()
+                replace_private_file(self._folder / AGE, data)
+                self._saved = self._age
             return self._age
+
+    def _earlier(self, record: Record) -> float:
+        try:
+            seen = _Age.model_validate_json(private_read(self._folder / AGE, 1024))
+        except FileNotFoundError:
+            return 0.0
+        except ValidationError:
+            raise OSError("Damaged age") from None
+        return seen.age if seen.checked_at == record.checked_at else 0.0
 
     def _settled(self) -> Record | None:
         """Drop a result if a later check ended without one."""
@@ -238,7 +268,10 @@ class OwnerCheck:
             return None, None, "The owner's repository check is missing or unreadable"
         if self._clock() < record.checked_at:
             return None, None, "The owner's repository check is dated in the future"
-        age = self._observe(record)
+        try:
+            age = self._observe(record)
+        except OSError:
+            return None, None, "The repository check's saved age is unreadable"
         if record.checking and record.outcome == "refused":
             return None, None, "The owner's last repository check did not finish"
         if record.outcome != "ready" or record.branch is None:

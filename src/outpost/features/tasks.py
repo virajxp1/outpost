@@ -1010,12 +1010,6 @@ class TaskEngine:
         with self._queue.write() as db:
             self._advance_with_rollback(db, self._clock())
 
-    def last_alive(self) -> float | None:
-        """When a core last served this queue."""
-        with Session(self._queue.engine) as db:
-            status = db.get(CoreLiveness, 1)
-            return None if status is None else status.alive_at
-
     def blocking_active(self) -> bool:
         with self._block_lock:
             return bool(self._block_depth)

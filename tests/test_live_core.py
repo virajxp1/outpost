@@ -15,7 +15,16 @@ import pytest
 from pydantic import ValidationError
 from support import Clock, core_clock
 from support_chat import request
-from support_live import KEY, MODEL, GitHub, live_folder, owner_check, rehearsal, script
+from support_live import (
+    KEY,
+    MODEL,
+    SUBJECT,
+    GitHub,
+    live_folder,
+    owner_check,
+    rehearsal,
+    script,
+)
 from support_worker import FIXED, replies
 from test_repositories import NUMBER, OLD_GRANTS, READS, REPO
 from test_runner import Fake
@@ -28,7 +37,7 @@ from outpost.adapters.compute.docker import DockerError
 from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.handoff import Assignment
 from outpost.features.installation import stop_marker
-from outpost.features.owner_check import FILE
+from outpost.features.owner_check import FILE, OwnerCheck
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import FINAL, State, TaskRequest
 from outpost.surfaces.cli import app
@@ -485,9 +494,8 @@ def test_repository_id_is_required(folder: Path, remote: GitHub) -> None:
 
 # LIVE-8
 def test_clock_set_back_between_runs(folder: Path, remote: GitHub) -> None:
-    """The queue remembers that an earlier core already saw a later time."""
-    engine = TaskEngine(folder / live.QUEUE, clock=lambda: time.time() + 25 * 3600)
-    engine.heartbeat()
+    """The folder remembers that an earlier core already saw a later time."""
+    OwnerCheck(folder, SUBJECT, clock=lambda: time.time() + 25 * 3600).status()
     refuse(folder, remote, "over 24 hours old")
 
 

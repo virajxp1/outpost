@@ -29,7 +29,7 @@ next check that passes ends it.
 | RULES-1 | A0: require the same name and numeric ID, public, not archived, disabled or a fork, and owned by the owner's personal account. Any other state pauses. Apply this and RULES-2 and RULES-3 before each task, base transfer, push and draft. | [test_each_rule_alone_pauses, test_released_after_a_fresh_check](../../tests/test_live_policy.py) |
 | RULES-2 | A1: require both rulesets in the form of RCHECK-4, with the App's own bypass state `never`, and no rule over the task's branch. Require the App's view of both to be the one that the owner's check saw. Otherwise pause. | [test_each_rule_alone_pauses](../../tests/test_live_policy.py) |
 | RULES-3 | A2: before each task apply the [workflow policy](workflows.md) to the default branch's tip. Before each push and draft also apply it to the tested commit and to the merge of both, because two safe versions can merge into an unsafe one. Read the files of the exact commits from Git. A fault pauses. | [test_each_rule_alone_pauses, test_unsafe_candidate, test_unsafe_merge_result](../../tests/test_live_policy.py) |
-| RULES-4 | Repeat RULES-1, RULES-2 and the owner's check directly before each write, after the write token exists. A setting that changed since the first check stops the write. | [test_change_between_check_and_write](../../tests/test_live_policy.py), [test_change_after_the_write_token](../../tests/test_github_tokens.py) |
+| RULES-4 | Repeat RULES-1, RULES-2 and the owner's check directly before each write, after the write token exists. List the task's pull requests again there too. A setting that changed since the first check stops the write. | [test_change_between_check_and_write](../../tests/test_live_policy.py), [test_change_after_the_write_token](../../tests/test_github_tokens.py) |
 | RULES-5 | For a model call apply RULES-1 alone, with three requests: create a token, read the repository, revoke the token. | [test_public_uses_three_requests, test_public_applies_rule_a0](../../tests/test_live_policy.py) |
 | RULES-6 | When GitHub or Git does not answer any one of the requests, write nothing further, keep the work and retry. This never counts as a pause or a stop. | [test_outage_at_every_request, test_wider_access_still_stops_everything](../../tests/test_live_policy.py) |
 
@@ -51,7 +51,9 @@ after someone loosens them. So a draft that has it on is refused.
 ## The owner's check
 
 The App cannot see self-hosted runners, webhooks, secrets, environments,
-collaborators or who else the rulesets exempt. The owner's login can.
+collaborators or who else the rulesets exempt. The owner's login can. The check
+refuses runners, unsafe secrets and environments and wrong exemptions. It only
+lists people with access and webhooks, so the owner judges those each time.
 `outpost repo check` [saves](../../src/outpost/features/owner_check.py) its
 result as `repo-check.json` in the core's private folder.
 
@@ -62,7 +64,7 @@ result as `repo-check.json` in the core's private folder.
 | OCHECK-3 | A missing or damaged file counts as no check, so it pauses. | [test_missing, test_damaged](../../tests/test_owner_check.py) |
 | OCHECK-4 | Trust the file only if it and its folder belong to the owner's account and nobody else has access. The agent's container has no folder of this computer. | [test_others_may_not_reach_it](../../tests/test_owner_check.py), [test_opencode_mount](../../tests/test_devcontainer.py) |
 | OCHECK-5 | Replace the file atomically. A check that finds a fault saves `refused` at once, before it reads on. A check that ends without a result, for example after a crash, a kill or Ctrl-C, voids any earlier pass too. While a check runs without a fault, the earlier pass still counts. Only one check runs at a time. | [test_refused_result_replaces_a_pass, test_pass_without_its_facts_does_not_count, test_crash_during_a_check, test_killed_check, test_dead_check_then_a_running_one, test_one_check_at_a_time](../../tests/test_owner_check.py) |
-| OCHECK-6 | Refuse a date in the future. The age of one result never falls: take the larger of the wall clock and the steady clock while the core runs, and at a start use the latest time in the queue if the clock is behind it. | [test_future_date, test_clock_set_back_while_the_core_runs, test_wall_clock_counts_sleep, test_clock_set_back_between_runs](../../tests/test_owner_check.py) |
+| OCHECK-6 | Refuse a date in the future. The age of one result never falls: take the larger of the wall clock and the steady clock, and save it as `repo-check.age` at least once a minute, so a restart does not forget it. An unreadable age pauses until the next check. | [test_future_date, test_clock_set_back_while_the_core_runs, test_wall_clock_counts_sleep, test_clock_set_back_between_runs, test_unreadable_age](../../tests/test_owner_check.py) |
 
 **Who can write the file.** Any process that runs under the owner's account can,
 so it is no protection against malware there. That includes the core, the

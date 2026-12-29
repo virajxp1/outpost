@@ -452,6 +452,8 @@ def widen(github: GitHub, change: str) -> None:
             github.permissions["actions"] = "read"
         case "write":
             github.permissions["checks"] = "write"
+        case "malformed":
+            github.permissions["checks"] = cast(Any, ["read"])
         case "extra-old":
             github.permissions = OLD_GRANTS | {"administration": "read"}
         case "write-old":
@@ -471,6 +473,7 @@ def widen(github: GitHub, change: str) -> None:
         "repository",
         "extra",
         "write",
+        "malformed",
         "extra-old",
         "write-old",
         "repository-old",
@@ -677,11 +680,21 @@ def renamed_default(github: GitHub) -> None:
     github.default = "other"
 
 
+def foreign_pull(github: GitHub) -> None:
+    head = {"ref": "outpost/1", "sha": "e" * 40, "repo": {"full_name": REPO}}
+    base = {"ref": github.default, "repo": {"full_name": REPO}}
+    github.pulls.append(
+        dict(
+            number=1, head=head, base=base, draft=False, state="closed", auto_merge=None
+        )
+    )
+
+
 # REPO-8 RULES-4
 @pytest.mark.parametrize("operation", [push, draft])
 @pytest.mark.parametrize(
     "change",
-    [wider_access, suspended, unprotected, renamed_default],
+    [wider_access, suspended, unprotected, renamed_default, foreign_pull],
 )
 def test_change_after_the_write_token(
     app: GitHubApp,
@@ -707,4 +720,6 @@ def test_change_after_the_write_token(
         pytest.raises((OSError, InstallationStop, RepositoryPaused)),
     ):
         operation(app, remote)
-    assert github.transfers == transfers and not github.pulls and not github.tokens
+    pulls = 1 if change is foreign_pull else 0
+    assert github.transfers == transfers and len(github.pulls) == pulls
+    assert not github.tokens

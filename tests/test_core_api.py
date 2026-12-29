@@ -528,7 +528,11 @@ def test_repository_status(tmp_path: Path) -> None:
         {"detail": f"Repository paused. {remote.paused}"},
     )
     assert owner.get(path).json() == good | {"paused": remote.paused}
-    remote.paused = ""
+    # A model call proves less, so it does not end the pause.
+    remote.paused, reason = "", remote.paused
+    with core.publisher.installation.access(whole=False) as app:
+        app.public(REPO)
+    assert owner.get(path).json() == good | {"paused": reason}
     core.runner.engine.set_daily_budget(100)
     assert owner.post("/tasks", json=TASK).status_code == 201
     assert owner.get(path).json() == good

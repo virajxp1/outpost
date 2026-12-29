@@ -42,13 +42,15 @@ class Installation:
         return self._stopped or self._marker.exists()
 
     @contextmanager
-    def access(self) -> Generator[GitHubApp]:
+    def access(self, *, whole: bool = True) -> Generator[GitHubApp]:
+        """Only a use that applies the whole set of rules can end a pause."""
         with self._lock:
             if self.stopped:
                 raise InstallationHalted("Installation stopped")
             try:
                 yield self._app
-                self.paused = None
+                if whole:
+                    self.paused = None
             except RepositoryPaused as error:
                 self.paused = error.reason
                 logging.getLogger(__name__).error("%s", error)

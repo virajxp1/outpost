@@ -13,6 +13,7 @@ import pytest
 
 from outpost.adapters.github import RepositoryPaused
 from outpost.features.owner_check import (
+    AGE,
     FILE,
     OWNER_CHECK_SECONDS,
     CheckRunning,
@@ -67,14 +68,12 @@ def reader(
     folder: Path,
     times: Times,
     subject: Subject = SUBJECT,
-    last_seen: float | None = None,
 ) -> OwnerCheck:
     return OwnerCheck(
         folder,
         subject,
         clock=lambda: times.wall,
         steady=lambda: times.steady,
-        last_seen=last_seen,
     )
 
 
@@ -299,8 +298,39 @@ def test_wall_clock_counts_sleep(folder: Path, times: Times) -> None:
 
 # OCHECK-6
 def test_clock_set_back_between_runs(folder: Path, times: Times) -> None:
+    """A restart must not give an old check its hours back."""
     save(folder, times)
-    seen = NOW + DAY + 5  # The queue's last sign of life in the earlier run.
-    times.wall = NOW + 60
+    check = reader(folder, times)
+    times.sleep(20 * 3600)
+    assert check.current()
+    times.wall -= 19 * 3600
+    times.sleep(3600)
+    assert check.current()
+    restarted = reader(folder, times)
+    until = restarted.status().until
+    assert until and until - times.wall < 3 * 3600 + 60
+    times.sleep(3 * 3600)
+    paused(restarted, "over 24 hours old")
+    paused(reader(folder, times), "over 24 hours old")
+    save(folder, times)
     assert reader(folder, times).current()
-    paused(reader(folder, times, last_seen=seen), "over 24 hours old")
+
+
+# OCHECK-6
+@pytest.mark.parametrize("damage", ["text", "open", "folder"])
+def test_unreadable_age(folder: Path, times: Times, damage: str) -> None:
+    save(folder, times)
+    times.sleep(3600)
+    assert reader(folder, times).current()
+    path = folder / AGE
+    if damage == "text":
+        path.write_text("{}")
+    elif damage == "open":
+        path.chmod(0o644)
+    else:
+        path.unlink()
+        path.mkdir()
+    paused(reader(folder, times), "age is unreadable")
+    if damage != "folder":
+        save(folder, times)
+        assert reader(folder, times).current()

@@ -522,9 +522,7 @@ def _run_locked(
 ) -> None:
     if stop.is_set():
         raise SetupError("Stopped before starting")
-    # Read this before the core serves, which would hide a clock set back.
-    seen = TaskEngine(path, create=False).last_alive() if path.exists() else None
-    owner_check = OwnerCheck(root, subject, clock=lambda: time.time(), last_seen=seen)
+    owner_check = OwnerCheck(root, subject, clock=lambda: time.time())
     if (problem := owner_check.status().problem) is not None:
         raise SetupError(problem)
     name, number = subject.repository, subject.repository_id

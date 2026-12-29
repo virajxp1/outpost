@@ -36,7 +36,7 @@ class PublicGate:
         waits = 0
         while True:
             try:
-                with self.installation.access() as app:
+                with self.installation.access(whole=False) as app:
                     app.public(self.repository)
                 return
             except InspectionUnavailable:

@@ -118,17 +118,17 @@ def _as_app(
     A signature lasts minutes and can expire if the computer sleeps before the
     request leaves. GitHub then did nothing, so sign again once.
     """
-    signed = _jwt(app_id, key)
-    try:
-        return request(signed, path, method, body)
-    except InstallationStop as error:
-        if not _refused(error):
-            raise _no_answer(error) from None
-    signed = _jwt(app_id, key)
-    try:
-        return request(signed, path, method, body)
-    except InstallationStop as error:
-        raise _no_answer(error) from None
+    for last in (False, True):
+        signed = _jwt(app_id, key)
+        try:
+            return request(signed, path, method, body)
+        except InstallationStop as error:
+            if error.reason in (MANY_PAGES, OVERSIZED):
+                # The App's access is unknown, as after any malformed reply.
+                raise InstallationStop(f"GATE-2: {error.reason}") from None
+            if last or not _refused(error):
+                raise _no_answer(error) from None
+    raise AssertionError("unreachable")
 
 
 def _no_answer(error: InstallationStop) -> RepositoryPaused:
@@ -277,6 +277,10 @@ def installed_scope(
         or not isinstance(login, str)
         or not isinstance(selection, str)
         or not isinstance(permissions, dict)
+        or not all(
+            isinstance(level, str)
+            for level in cast(dict[str, Any], permissions).values()
+        )
     ):
         raise InstallationStop("GATE-2: malformed installation reply")
     grants = cast(dict[str, Any], permissions)
@@ -791,10 +795,10 @@ class _Transport:
             # review below refuses to go on if a branch has left them.
             _download(path, reader.token, target.repository, *sorted(wanted))
             self.rules.change(path, target, previous.live.tip)
-            self._same_pulls(reader, target, previous)
             # Create the write token before the last review, which must sit next
             # to the write.
             with _scoped(*app, writes, self.repository_id) as token:
+                self._same_pulls(reader, target, previous)
                 if previous.live != self._review(reader, target.repository, target.ref):
                     raise OSError("Publication changed")
                 if bundle is None:
