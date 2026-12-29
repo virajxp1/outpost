@@ -42,7 +42,8 @@ class Publisher:
     def continuation_base(self, number: int) -> tuple[str, str | None]:
         """Return the verified tip and draft. Explain a refusal to the owner.
 
-        TaskRefused is final for this branch. Any other TaskConflict may pass.
+        TaskRefused refuses this request: the branch cannot be used, or the
+        repository is paused. Any other TaskConflict may pass.
         """
         task = self.engine.get(number)
         work = self._finished_work(task)

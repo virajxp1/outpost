@@ -514,6 +514,7 @@ def test_outage_at_every_request(site: Site, use: str, tmp_path: Path) -> None:
     with patch.object(github_live, "request", down):
         with patch.object(github_live, "_network", cut):
             while True:
+                assert point < 100, "The outage never ended"
                 count = 0
                 try:
                     due()

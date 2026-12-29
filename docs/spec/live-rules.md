@@ -15,7 +15,7 @@ Every refusal has exactly one of four outcomes:
 | Outcome | When | Effect |
 | --- | --- | --- |
 | Refuse the task | The task's branch or draft changed, its history is gone, or its repository is too large | The task ends with a plain reason. Other tasks go on. |
-| Pause the repository | A rule failed, or GitHub's answer does not show that it holds | Refuse new, continued and queued tasks with the reason. End a running task at its next model call or base transfer. Hold finished work and pinned checkpoints until a fresh check passes. |
+| Pause the repository | A rule failed, or GitHub's answer does not show that it holds | Refuse new, continued and queued tasks with the reason. End a running task at its next base transfer. A model call checks only RULES-1, so it ends the task only if that rule fails, and then unfinished work is not delivered. Hold finished work and pinned checkpoints until a fresh check passes. |
 | Stop everything | The App or its token has more access than agreed, or a reply about that access is malformed | Leave a persistent stop. Nothing uses the App until the owner acts. |
 | Retry | GitHub or Git gave no answer | Keep the work and ask again later (PUB-5). |
 
