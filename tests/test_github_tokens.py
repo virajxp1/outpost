@@ -634,3 +634,52 @@ def test_policy_accepts_the_shared_permissions(
 
     assert remote[0].permissions == AGREED == github_live.GRANTS == GRANTS
     assert POLICY.prepare(app, OWNER, REPO, tmp_path).base.branch == "main"
+
+
+def wider_access(github: GitHub) -> None:
+    github.permissions["actions"] = "write"
+
+
+def suspended(github: GitHub) -> None:
+    github.suspended = "2026-01-01T00:00:00Z"
+
+
+def unprotected(github: GitHub) -> None:
+    github.protected = False
+
+
+def renamed_default(github: GitHub) -> None:
+    github.refs["other"] = github.refs[github.default]
+    github.default = "other"
+
+
+# REPO-8
+@pytest.mark.parametrize("operation", [push, draft])
+@pytest.mark.parametrize(
+    "change",
+    [wider_access, suspended, unprotected, renamed_default],
+)
+def test_change_after_the_write_token(
+    app: GitHubApp,
+    remote: Remote,
+    operation: Operation,
+    change: Callable[[GitHub], None],
+) -> None:
+    """Only the last read can still see this. Without it the write goes out."""
+    github = remote[0]
+    ready(app, remote, operation)
+    mint = github.mint
+
+    def then_change(body: Any) -> dict[str, Any]:
+        reply = mint(body)
+        if "write" in body["permissions"].values():
+            change(github)
+        return reply
+
+    transfers = github.transfers
+    with (
+        patch.object(github, "mint", then_change),
+        pytest.raises((OSError, InstallationStop)),
+    ):
+        operation(app, remote)
+    assert github.transfers == transfers and not github.pulls and not github.tokens
