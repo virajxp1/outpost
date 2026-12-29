@@ -2,7 +2,8 @@
 
 How the [worker](../../src/outpost/worker/real.py) lets the agent read files
 on demand over many turns, instead of putting every file in one prompt.
-Nothing selects this path yet. The disposable repository keeps the rules in
+Nothing selects this path yet, because the core serves one [fixed entry](live.md#live-core) with
+the disposable rules (LIVE-9). The disposable repository keeps the rules in
 [the worker spec](worker.md).
 
 Everything in the container is untrusted, including what the agent says it did.
