@@ -135,7 +135,9 @@ def test_no_retry_when_the_call_may_have_run(
 
 
 # GATE-12
-@pytest.mark.parametrize("error", [TimeoutError(), RemoteDisconnected("gone"), OSError()])
+@pytest.mark.parametrize(
+    "error", [TimeoutError(), RemoteDisconnected("gone"), OSError()]
+)
 def test_no_retry_after_a_lost_connection(
     engine: TaskEngine, time: Time, error: Exception
 ) -> None:
