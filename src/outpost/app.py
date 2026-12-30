@@ -4,13 +4,13 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO, FileIO
 from pathlib import Path
 from secrets import compare_digest
 from tempfile import TemporaryDirectory, TemporaryFile
-from threading import Event
+from threading import Event, Lock
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import Field, SecretStr, ValidationError
@@ -70,6 +70,9 @@ from outpost.surfaces.files import INERT_HEADERS, file_routes
 from outpost.surfaces.mobile import mobile_routes
 
 RECEIVE_SECONDS = 30
+# A worker sends four of these calls, each once. The rest is room to send each three
+# times after lost replies, as it already does with its short reports.
+_COSTLY_CALLS = 12
 
 
 def _bearer(request: Request) -> str:
@@ -148,6 +151,39 @@ def _surface(access: PrivateAccess | None = None) -> FastAPI:
     return app
 
 
+class _CostlyCalls:
+    """Limit the calls that make the core download, or start a container.
+
+    The count is in memory, so a restarted core starts again from zero.
+    """
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._used: dict[str, int] = {}
+        self._running: set[str] = set()
+
+    @contextmanager
+    def one(self, session: str) -> Generator[None]:
+        """Call this only for a checked worker. Being told to wait is not counted."""
+        with self._lock:
+            if session in self._running:
+                raise HTTPException(503)  # Trying again later can work.
+            used = self._used.get(session, 0)
+            if used >= _COSTLY_CALLS:
+                raise HTTPException(429)  # Trying again cannot.
+            self._used[session] = used + 1
+            self._running.add(session)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._running.discard(session)
+
+    def forget(self, session: str) -> None:
+        with self._lock:
+            self._used.pop(session, None)
+
+
 def _admission(
     approve: Callable[[TaskRequest], str], before_task: Callable[[], None]
 ) -> Callable[[TaskRequest], str | None]:
@@ -175,6 +211,7 @@ class _Backend:
     compute: Compute
     publisher: Publisher
     dependencies: Dependencies | None = None
+    costly: _CostlyCalls = field(default_factory=_CostlyCalls)
 
     @property
     def deadline_seconds(self) -> int | None:
@@ -198,6 +235,7 @@ class _Backend:
     def delete(self, session_id: str) -> None:
         if self.dependencies is not None:
             self.dependencies.release(session_id)
+        self.costly.forget(session_id)
         self.compute.delete(session_id)
 
     def recover(self, work: Work) -> None:
@@ -311,10 +349,11 @@ class Core:
 
         _activity_routes(self.owner, self.worker, files, key)
 
+        costly = backend.costly
         _base_routes(
-            self.worker, engine, policy, installation, path.parent, dependencies
+            self.worker, engine, policy, installation, path.parent, dependencies, costly
         )
-        _worker_posts(self.worker, engine, gateway, prefix, access)
+        _worker_posts(self.worker, engine, gateway, prefix, costly, access)
 
 
 def _base_routes(
@@ -324,6 +363,7 @@ def _base_routes(
     installation: Installation,
     folder: Path,
     dependencies: Dependencies | None,
+    costly: _CostlyCalls,
 ) -> None:
     @contextmanager
     def mirrored(
@@ -363,13 +403,16 @@ def _base_routes(
     def base(number: int, session: str, request: Request) -> Response:
         token = _bearer(request)
         engine.check_worker(number, session, token)
-        with mirrored(number, session, token) as (path, assigned, _):
+        with (
+            costly.one(session),
+            mirrored(number, session, token) as (path, assigned, _),
+        ):
             data = export_base(path, assigned, max_bytes=MAX_BASE_BYTES)
         engine.check_worker(number, session, token)
         return _bytes(data)
 
     if dependencies is not None:
-        _package_routes(app, engine, dependencies, mirrored)
+        _package_routes(app, engine, dependencies, mirrored, costly)
 
 
 def _bytes(data: bytes) -> Response:
@@ -410,6 +453,7 @@ def _package_routes(
     engine: TaskEngine,
     dependencies: Dependencies,
     mirrored: Callable[[int, str, str], AbstractContextManager[tuple[Path, str, str]]],
+    costly: _CostlyCalls,
 ) -> None:
     @app.get(TASK_PREFIX + "packages")
     def packages(number: int, session: str, request: Request) -> dict[str, str]:
@@ -420,9 +464,10 @@ def _package_routes(
         if (known := dependencies.listing(session)) is not None:
             return known
         try:
-            with mirrored(number, session, token) as commits:
-                chosen = dependencies.select(*commits)
-            return dependencies.hold(session, chosen, check)
+            with costly.one(session):
+                with mirrored(number, session, token) as commits:
+                    chosen = dependencies.select(*commits)
+                return dependencies.hold(session, chosen, check)
         except PackageRefused as error:
             # A retry cannot help, so end the task now and say why.
             engine.refuse_active(number, session, token, owner_reason(str(error)))
@@ -745,6 +790,7 @@ def _worker_posts(
     engine: TaskEngine,
     gateway: Gateway,
     prefix: str,
+    costly: _CostlyCalls,
     access: PrivateAccess | None = None,
 ) -> None:
     async def reap() -> None:
@@ -777,7 +823,7 @@ def _worker_posts(
                     if action == "checkpoint"
                     else engine.accept_work
                 )
-                with TemporaryFile(buffering=0) as stream:
+                with costly.one(session), TemporaryFile(buffering=0) as stream:
                     await _receive(request, stream, limits[action])
                     stream.seek(0)
                     task = await run_in_threadpool(

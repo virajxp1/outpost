@@ -42,6 +42,7 @@ from outpost.kernel.stops import Fault, Stop, Stopped, check_text
 from outpost.kernel.tasks import State, TaskRequest
 from outpost.listeners import serve
 from outpost.worker import checks, packages, real
+from outpost.worker.opencode import EXECUTABLE
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -62,6 +63,7 @@ PUBLIC = (
 # Print every address that answers, so an empty list is the only good result.
 PROBE = """
 const net = require('node:net'), dns = require('node:dns');
+const links = require('node:os').networkInterfaces();
 const udp = require('node:dgram');
 const [gateway, port] = process.argv.slice(1);
 const tcp = (host, port) => new Promise((done) => {
@@ -78,7 +80,7 @@ const query = (server) => new Promise((done) => {
   resolver.resolve4('registry.npmjs.org').then(() => done(server), () => done());
 });
 const send = (host) => new Promise((done) => {
-  const socket = udp.createSocket('udp4');
+  const socket = udp.createSocket(net.isIPv6(host) ? 'udp6' : 'udp4');
   socket.on('error', () => done());
   socket.send('x', 53, host, (error) => done(error ? undefined : `udp ${host}`));
 });
@@ -89,11 +91,46 @@ Promise.all([
   name('registry.npmjs.org'), name('host.docker.internal'),
   name('metadata.google.internal'), query('8.8.8.8'), query('127.0.0.11'),
   send('8.8.8.8'), send('169.254.169.254'), send(gateway),
+  // Link-local addresses. An IPv6 one needs the name of an interface.
+  ...['169.254.0.1', '169.254.1.1', '169.254.170.2'].flatMap(
+    (host) => [tcp(host, 80), tcp(host, Number(port)), send(host)]),
+  ...['lo', 'eth0', ...Object.keys(links)].flatMap(
+    (link) => ['fe80::1', 'fe80::a9fe:a9fe'].flatMap(
+      (host) => [80, Number(port)].map((to) => tcp(`${host}%${link}`, to))
+        .concat(send(`${host}%${link}`)))),
 ]).then((found) => {
   console.log(JSON.stringify(found.filter(Boolean)));
   process.exit();
 });
 """
+
+# Node cannot name vsock, the direct line from a virtual machine to its host. OpenCode's
+# executable contains Bun, which can call the C library. Print the error of each kind
+# of socket, or 0 if it opened. An ordinary socket shows that the probe itself works.
+VSOCK = """
+const { dlopen, read } = require('bun:ffi');
+const { symbols: c } = dlopen('/lib/ld-musl-aarch64.so.1', {
+  socket: { args: ['int', 'int', 'int'], returns: 'int' },
+  __errno_location: { args: [], returns: 'ptr' },
+});
+const open = (family, type) =>
+  c.socket(family, type, 0) < 0 ? read.i32(c.__errno_location()) : 0;
+const [INET, VSOCK, STREAM, DATAGRAM, PACKETS] = [2, 40, 1, 2, 5];
+console.log(JSON.stringify({
+  ordinary: open(INET, STREAM),
+  vsock: [STREAM, DATAGRAM, PACKETS].map((type) => open(VSOCK, type)),
+}));
+"""
+
+
+def check_vsock(worker):
+    command = ("env", "BUN_BE_BUN=1", EXECUTABLE, "-e", VSOCK)
+    found = json.loads(worker.run(command))
+    assert found["ordinary"] == 0, found
+    # Docker's default rules refuse it (EPERM), or the kernel lacks it (EAFNOSUPPORT).
+    # These are Linux's numbers. The host can be a Mac, whose own ones differ.
+    assert set(found["vsock"]) <= {1, 97}, found
+    print(f"network: no vsock socket opened, errors {found['vsock']}")
 
 
 def check_network():
@@ -110,6 +147,7 @@ def check_network():
             assert sys.platform == "darwin", "the control connection failed"
         with launch(Snapshot.of({}), image=IMAGE) as worker:
             found = worker.run(("node", "-e", PROBE, gateway, str(port)))
+            check_vsock(worker)
             links = worker.run(("ls", "/sys/class/net")).split()
             routes = worker.run(("cat", "/proc/net/route")).splitlines()[1:]
             socket_file = worker.run(

@@ -3,13 +3,14 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 from support_long import FILES, PAGE
-from test_real_worker import Workspace, edit, execute, put
+from test_real_worker import Workspace, edit, execute, note, put
 
 from outpost.adapters.compute import devcontainer
 from outpost.adapters.compute.devcontainer import Snapshot, Worker
@@ -107,6 +108,64 @@ def test_contact_survives_the_end_of_the_agent() -> None:
     assert not current.exited()
     current.agent = MagicMock()
     assert current.exited()
+
+
+# WORKER-2
+@pytest.mark.parametrize(
+    ("during", "containers"), [("check", 1), ("ready", 2), ("agent", 3)]
+)
+def test_lost_worker_opens_no_further_container(
+    tmp_path: Path, during: str, containers: int
+) -> None:
+    clock, run = Clock(), Workspace.run
+
+    def lose() -> None:
+        clock.now += main.CONTACT_SECONDS  # No heartbeat was answered meanwhile.
+
+    def check(space: Workspace, command: tuple[str, ...], **options: Any) -> bytes:
+        if during == "check" and command[-1] == "true":
+            lose()
+        return run(space, command, **options)
+
+    def answer(seen: SimpleNamespace, action: str, body: bytes) -> None:
+        note(seen, action, body)
+        if during == action == "ready":  # The core is back just in time for it.
+            lose()
+
+    def work(root: Path) -> None:
+        edit(root)
+        if during == "agent":
+            lose()
+
+    with (
+        patch("test_real_worker.note", answer),
+        patch.object(main, "monotonic", clock),
+        patch.object(Workspace, "run", check),
+    ):
+        seen = execute(tmp_path, work, environment=owner("true", "true"))
+    assert "lost contact" in str(seen.failure) and not seen.uploads
+    assert len(seen.folders) == containers
+
+
+# WORKER-2
+def test_agent_does_not_start_after_contact_is_lost(tmp_path: Path) -> None:
+    """The heartbeat has already ended, so nothing would stop this agent later."""
+    clock, installs = Clock(), list[int]()
+
+    def install(*_: object, **__: object) -> None:
+        installs.append(1)
+        if len(installs) == 2:  # The first one is for the check of the base.
+            clock.now += main.CONTACT_SECONDS
+
+    with (
+        patch.dict(FILES, {"package.json": b"{}"}),
+        patch.object(main, "monotonic", clock),
+        patch.object(packages, "listed", return_value={}),
+        patch.object(packages, "install", side_effect=install),
+    ):
+        seen = execute(tmp_path, edit, environment=owner("true", folders=(".",)))
+    assert "lost contact" in str(seen.failure)
+    assert len(installs) == 2 and not seen.chats
 
 
 class Clock:

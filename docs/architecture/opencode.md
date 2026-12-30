@@ -63,6 +63,11 @@ The recording and the source of the pin show what the
   separate request. `compaction.auto: false` prevents it. The same session with
   a reported context of 190,000 tokens stopped at a summary request without that
   setting, and finished normally with it.
+- **Status replies.** Each message holds one model turn, so one tool call. A
+  finished `edit` stores its input and a patch of the old and new lines. `write`
+  stores only its input, and `shell` at most 16 KiB of output. The session's end
+  is a message of its own, without files. A patch of a very large file can exceed
+  the worker's 4 MiB, but only until the agent's next request.
 - **Midnight.** The system message shows the date in the container's time zone.
   When the date changes, OpenCode adds a user message.
 - **Slow replies.** OpenCode repeats a request that gets no HTTP response for five

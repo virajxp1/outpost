@@ -31,7 +31,8 @@ question that needs a container.
 
 | Question | Evidence |
 | --- | --- |
-| Can the container reach any address, including the host, DNS and cloud metadata? | `check_network` |
+| Can the container reach any address, including the host, DNS, cloud metadata and link-local ones? | `check_network` |
+| Can it open a vsock socket, the direct line from a virtual machine to its host? | `check_vsock` |
 | Can a lockfile make the core contact another address? | [test_only_the_exact_registry_address](../../tests/test_lockfile.py), [test_refused_lockfile_ends_the_task](../../tests/test_dependencies.py) |
 | Can a wrong or swapped file be used? | [test_changed_cache_file_is_not_served](../../tests/test_dependencies.py), `check_attack` |
 | Can one task affect another? | [test_worker_learns_nothing_about_other_files](../../tests/test_dependencies.py) |

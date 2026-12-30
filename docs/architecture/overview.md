@@ -124,8 +124,8 @@ the post-restart RUNNING silence window, never to actual task expiry or normal
 running silence.
 [LocalCompute](../../src/outpost/features/local.py) runs each worker as a
 host process that owns one devcontainer. Stopping the core leaves it running,
-but only heartbeats survive lost contact. A model call or upload during a
-restart ends it, and the task becomes LOST. The core
+but only heartbeats survive lost contact, for up to three minutes. A model
+call or upload during a restart ends it, and the task becomes LOST. The core
 sends publication and checkpoint delivery to its
 [publisher](../spec/publication.md). It checks
 the branch against the gated ref inventory and the committed bundle.

@@ -190,6 +190,82 @@ def test_contact_stops_with_agent() -> None:
     agent.kill.assert_not_called()
 
 
+# WORKER-2
+def test_contact_survives_a_short_outage_only() -> None:
+    """The cloud canary keeps a session through a core outage of two minutes."""
+    now, core = [1000.0], [True]
+    beat = Event()
+    agent = MagicMock()
+    agent.exited.return_value = False
+
+    def request(action: str, body: bytes) -> bytes:
+        beat.set()
+        if not core[0]:
+            raise ConnectionRefusedError
+        return b""
+
+    def beats(count: int = 2) -> None:
+        for _ in range(count):  # The second one starts after the change.
+            beat.clear()
+            assert beat.wait(2)
+
+    with (
+        patch.object(main, "INTERVAL", 0.02),
+        patch.object(main, "monotonic", lambda: now[0]),
+        main.contact(request, agent) as check,
+    ):
+        for _ in range(2):  # Each contact starts the time again.
+            core[0] = False
+            now[0] += 150
+            beats()
+            check()
+            core[0] = True
+            beats()
+        agent.kill.assert_not_called()
+        core[0] = False
+        beats()
+        now[0] += 180
+        with pytest.raises(OSError, match="lost contact"):
+            check()
+        for _ in range(100):
+            if agent.kill.called:
+                break
+            sleep(0.02)
+        agent.kill.assert_called_once()
+        core[0] = True  # A late answer does not bring the session back.
+        sleep(0.1)
+        with pytest.raises(OSError, match="lost contact"):
+            check()
+
+
+# WORKER-2
+def test_lost_contact_is_noticed_during_a_blocked_heartbeat() -> None:
+    now = [1000.0]
+    asked, finish = Event(), Event()
+
+    def request(action: str, body: bytes) -> bytes:
+        asked.set()
+        assert finish.wait(5)
+        raise TimeoutError
+
+    agent = MagicMock()
+    agent.exited.return_value = False
+    with (
+        patch.object(main, "INTERVAL", 0.02),
+        patch.object(main, "monotonic", lambda: now[0]),
+        main.contact(request, agent) as check,
+    ):
+        try:
+            assert asked.wait(2)
+            now[0] += 179
+            check()
+            now[0] += 1
+            with pytest.raises(OSError, match="lost contact"):
+                check()
+        finally:
+            finish.set()
+
+
 # WORKER-4
 def test_requires_failing_test() -> None:
     calls: list[str] = []
