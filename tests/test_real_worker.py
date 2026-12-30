@@ -54,7 +54,13 @@ from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import NAME_RULE, Stop, Stopped
 from outpost.worker import main, opencode, packages, real, repository
 from outpost.worker.opencode import COMMAND_SECONDS, Agent
-from outpost.worker.repository import Base, checkout_real, valid_path
+from outpost.worker.repository import (
+    Base,
+    checkout_real,
+    commit_files,
+    committed,
+    valid_path,
+)
 
 MODEL = "vendor/model"
 MOST = 192 << 10
@@ -782,6 +788,17 @@ def test_linked_rules_reach_the_prompt(tmp_path: Path, links: dict[str, str]) ->
 def test_linked_rules_refused(tmp_path: Path, links: dict[str, str]) -> None:
     with stopped(Stop.RULES):
         checkout_real(*linked(tmp_path, links))
+
+
+# CHECK-3
+def test_change_may_remove_what_a_linked_agents_file_names(tmp_path: Path) -> None:
+    """The final files need no rules for an agent, so finished work must not stop."""
+    repo, bundle, base = linked(tmp_path, {"AGENTS.md": "README.md"})
+    checkout_real(repo, bundle, base)
+    _, refusal = commit_files(repo, base, {"README.md": None})
+    assert refusal is None
+    final = committed(repo)
+    assert final.snapshot.get("README.md") is None and "AGENTS.md" in final.links
 
 
 # REAL-8

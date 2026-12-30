@@ -4,7 +4,7 @@ import re
 import shlex
 import unicodedata
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from posixpath import dirname, join, normpath
 
@@ -118,7 +118,8 @@ def checkout_real(repo: Path, data: bytes, base: str) -> Base:
     if len(data) > MAX_BASE_BYTES - _ROOM:
         raise Stopped(Stop.HISTORY)
     _import(repo, data, base)
-    return _read(repo, base)
+    found = _read(repo, base)
+    return replace(found, rules=_rules(repo, base, found.snapshot, found.links))
 
 
 def committed(repo: Path) -> Base:
@@ -146,7 +147,7 @@ def _read(repo: Path, commit: str) -> Base:
             for (mode, _, _, path), blob in zip(files, blobs, strict=True)
         )
     )
-    return Base(snapshot, links, _rules(repo, commit, snapshot, links))
+    return Base(snapshot, links)
 
 
 def _rules(repo: Path, base: str, snapshot: Snapshot, links: frozenset[str]) -> bytes:

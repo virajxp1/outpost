@@ -47,8 +47,8 @@ class LocalCompute:
         real_repository: bool = False,
         environment: Environment | None = None,
     ) -> None:
-        if real_repository and environment is None:
-            raise ValueError("A real repository needs the owner's environment")
+        if real_repository != (environment is not None):
+            raise ValueError("Only a real repository has the owner's environment")
         limits = REAL if real_repository else DISPOSABLE
         self.deadline_seconds = limits.seconds
         self._environment = environment

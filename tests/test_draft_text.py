@@ -13,6 +13,7 @@ def test_text_names_the_commands_and_the_commit() -> None:
     text = section(CHECKS, TIP, {"src/a.ts": 1})
     assert text.startswith(START) and text.endswith(END) and TIP in text
     assert "\n    npm run lint\n    npx --no-install tsc --noEmit\n" in text
+    assert "Outpost replaces this section" in text
     assert "does not prove" in text and WARNING not in text
     warned = section(CHECKS, TIP, {"src/a.ts": 1, "a.test.ts": 1})
     assert WARNING in warned and "a.test.ts" not in warned
@@ -29,7 +30,8 @@ def test_text_names_the_commands_and_the_commit() -> None:
     Makefile turbo.json src/a.test.ts src/a.spec.tsx a_test.go test_a.py test.sh
     tests/helper.ts __tests__/a.ts src/__mocks__/fs.ts e2e/login.ts
     cypress/support.js src/__snapshots__/a.snap a.cy.ts test/fixtures/a.json
-    src/testUtils.ts test-helpers.js cspell.json dprint.json knip.json""".split(),
+    src/testUtils.ts test-helpers.js cspell.json dprint.json knip.json
+    gulpfile.js Gruntfile.js justfile script/run.js""".split(),
 )
 def test_change_that_can_weaken_a_check(path: str) -> None:
     assert weakens([path]) and weakens(["src/a.ts", path])
@@ -52,9 +54,12 @@ def test_other_change_has_no_warning(path: str) -> None:
     [
         ("sh run.sh", "run.sh", True),
         ("cd web && node './ci/Verify.mjs' --all", "web/ci/verify.mjs", True),
+        ("node ci/verify", "ci/verify.js", True),
+        ("npm run lint", "src/run.ts", False),
         ("sh run.sh", "src/run.ts", False),
         ("npx prettier --check src", "src/a.ts", False),
         ("sh ./", "src/a.ts", False),
+        ("sh ./", "LICENSE", False),
     ],
 )
 def test_change_to_a_file_that_a_check_names(

@@ -107,14 +107,18 @@ def test_real_launch_passes_the_environment(tmp_path: Path) -> None:
     where = (lambda: ("127.0.0.1", 7), PIN)
     with pytest.raises(ValueError, match="environment"):
         LocalCompute(*where, live_model="vendor/model", real_repository=True)
+    environment = Environment(
+        image="node-22-alpine", folders=("web",), checks=("npm test",)
+    )
+    # The draft would name checks that never ran.
+    with pytest.raises(ValueError, match="environment"):
+        LocalCompute(*where, live_model="vendor/model", environment=environment)
     compute = LocalCompute(
         *where,
         command=command,
         live_model="vendor/model",
         real_repository=True,
-        environment=Environment(
-            image="node-22-alpine", folders=("web",), checks=("npm test",)
-        ),
+        environment=environment,
     )
     assert compute.checks == ("npm test",) and LocalCompute(*where).checks == ()
     assert compute.deadline_seconds == 3600

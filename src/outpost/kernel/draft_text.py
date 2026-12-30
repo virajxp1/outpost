@@ -13,9 +13,9 @@ WARNING = (
 # The panel shows plain text.
 PANEL_WARNING = WARNING.replace("**", "").replace("`", "")
 UNPLACED = (
-    "the draft's text still describes an earlier change, because Outpost's "
-    "marked section was edited or removed, or the text would be too long. The checks "
-    "passed on the new change"
+    "the draft's text still describes an earlier change, because the "
+    "markers around Outpost's section were edited or removed, or the text would be too "
+    "long. The checks passed on the new change"
 )
 
 _TESTS = (
@@ -27,14 +27,14 @@ _TOOL = (
 )
 _MATTERS = re.compile(
     rf"""
-    (?:^|/)(?:{_TESTS}|scripts|tools)/             # A folder of tests or tools.
+    (?:^|/)(?:{_TESTS}|scripts?|tools)/            # A folder of tests or tools.
     | (?:^|/)[^/]*(?:{_TOOL})[^/]*(?:/|$)          # Named after a tool.
     | (?:^|[/._-])(?:tests?|specs?|cy|e2e|lint|setup)[._-][^/]*$  # a.test.ts, test_a.py
     | (?:^|/)(?:setuptests?|test[_-]?(?:utils?|helpers?|setup))\.[^/]*$
     | \.(?:config|conf|workspace)\.[^/]+$           # next.config.js
     | \.d\.[cm]?ts$ | \.snap$                       # Types and expected results.
     | (?:^|/)(?:package|turbo|nx|lerna|deno)\.jsonc?$
-    | (?:^|/)(?:gnu)?makefile$
+    | (?:^|/)(?:(?:gnu)?makefile|justfile|(?:gulp|grunt)file\.[^/]+)$
     | (?:^|/)\.(?!env\.example$)[^/]+$              # The dotfiles an agent may edit.
     """,
     re.VERBOSE,
@@ -46,14 +46,16 @@ def weakens(paths: Iterable[str], checks: Sequence[str] = ()) -> bool:
 
     This goes by name, so it can miss a file and can warn without need.
     """
-    named = {
-        word.rpartition("/")[2]
-        for line in checks
-        for word in re.split(r"[^\w./@+-]+", line.casefold())
-    }
-    return any(
-        _MATTERS.search(path) or path.rpartition("/")[2] in named
-        for path in map(str.casefold, paths)
+    words = re.split(r"[^\w./@+-]+", "\n".join(checks).casefold())
+    named = {word.rpartition("/")[2] for word in words}
+    # Node also finds ci/verify.js as ci/verify.
+    short = {word.rpartition("/")[2] for word in words if "/" in word} - {""}
+    names = [path.casefold() for path in paths]
+    files = {name.rpartition("/")[2] for name in names}
+    return (
+        any(_MATTERS.search(name) for name in names)
+        or not named.isdisjoint(files)
+        or not short.isdisjoint(file.rpartition(".")[0] for file in files)
     )
 
 
@@ -101,7 +103,8 @@ def section(checks: Sequence[str], tip: str, changed: Mapping[str, int]) -> str:
         f"Outpost ran these commands on commit {tip}, each in a fresh container "
         "without a network. Every one exited with 0:",
         "\n".join(f"    {line}" for line in checks),
-        "This does not prove that the change is right.",
+        "This does not prove that the change is right. Outpost replaces this section "
+        "after each change, so write your notes outside it.",
         _size(changed),
         *([WARNING] if weakens(changed, checks) else []),
         END,
