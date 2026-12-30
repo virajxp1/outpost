@@ -47,6 +47,11 @@ from outpost.worker import main as worker
 CHECK = script("check_live_cli")
 
 
+def _plain(compute: Any) -> Any:
+    """Leave the compute backend unwrapped so this fixture starts no process."""
+    return compute
+
+
 class Threaded(Fake):
     """Run the real worker code in a thread, with its container replaced."""
 
@@ -133,6 +138,7 @@ def folder(
             live, "time", SimpleNamespace(time=lambda: now + (time.monotonic() - start))
         ),
         patch.object(live, "LocalCompute", Threaded),
+        patch.object(live, "KeepAwake", _plain),
         patch.object(live, "require_images"),
         patch.object(worker, "server") as server,
         patch.object(CHECK.signal, "signal"),

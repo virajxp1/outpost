@@ -43,6 +43,7 @@ from outpost.db.lock import CoreRunning, core_lock
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.identity import IdentityDenied, create_gateway_identity
 from outpost.features.installation import stop_marker
+from outpost.features.keep_awake import KeepAwake
 from outpost.features.live_policy import LiveRules
 from outpost.features.local import LocalCompute
 from outpost.features.owner_check import (
@@ -56,6 +57,7 @@ from outpost.features.owner_check import (
 )
 from outpost.features.repo_check import Approvals, Result, check_repository
 from outpost.features.repositories import RepositoryPolicy
+from outpost.features.runner import Compute
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import unique_fields
 from outpost.kernel.layout import DATABASE
@@ -447,7 +449,7 @@ def _start_core(
     owner: SecretStr,
     policy: RepositoryPolicy,
     github: Any,
-    backend: LocalCompute,
+    backend: Compute,
     route: OpenRouter,
     cert: Path,
     key: Path,
@@ -534,11 +536,13 @@ def _run_locked(
         if stop.is_set():
             raise SetupError("Stopped before starting")
         cert, key, pin = _certificate(Path(folder))
-        backend = LocalCompute(
-            lambda: (_LOCAL, started.result()[1]),
-            pin,
-            live_model=config.model,
-            real_repository=profile.real_repository,
+        backend = KeepAwake(
+            LocalCompute(
+                lambda: (_LOCAL, started.result()[1]),
+                pin,
+                live_model=config.model,
+                real_repository=profile.real_repository,
+            )
         )
         with closing(backend):
             core = _start_core(
