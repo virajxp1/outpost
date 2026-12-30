@@ -230,6 +230,8 @@ def _field(item: ErrorDetails) -> str:
     name = ".".join(map(str, item["loc"]))
     if item["type"] == "value_error" and item["loc"][:1] == ("environment",):
         return f"{name} ({item['msg'].removeprefix('Value error, ')})"
+    if item["type"] == "literal_error":  # Lists only the values that we accept.
+        return f"{name} ({item['msg']})"
     return name
 
 

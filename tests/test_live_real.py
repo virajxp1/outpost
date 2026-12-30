@@ -194,7 +194,7 @@ def test_failed_check_ends_a_real_task_with_its_reason(
     ("fields", "message"),
     [
         ({"worker": None}, 'Set worker in live.json to "disposable" or "real"'),
-        ({"worker": "Real"}, "Check live.json: worker"),
+        ({"worker": "Real"}, "worker (Input should be 'disposable' or 'real')"),
         ({"worker": "disposable"}, "worker is disposable, so remove environment"),
         ({"environment": None}, "worker is real, so add environment"),
         ({"worker": None, "environment": None}, "Set worker in live.json"),
