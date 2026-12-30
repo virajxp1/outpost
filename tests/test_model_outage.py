@@ -168,7 +168,7 @@ def test_a_short_outage_does_not_end_the_task(engine: TaskEngine, time: Time) ->
 
 # GATE-12
 @pytest.mark.parametrize(
-    ("asked", "waited"), [("1", 5), ("30", 30), ("120", 120), ("121", 0)]
+    ("asked", "waited"), [("1", 5), ("30", 30), ("90", 90), ("91", 0)]
 )
 def test_retry_after(engine: TaskEngine, time: Time, asked: str, waited: int) -> None:
     """Never ask sooner than told. Give up at once if that is too long."""
@@ -186,8 +186,8 @@ def test_retry_after(engine: TaskEngine, time: Time, asked: str, waited: int) ->
 
 # GATE-12
 def test_waits_share_one_limit(site: Site, time: Time) -> None:
-    site.refusals = [Busy(429, 60), Busy(429, 60), Busy(429, 0)]
-    assert site.call() == 403 and len(site.sent) == 3 and time.now == 120
+    site.refusals = [Busy(429, 45), Busy(429, 45), Busy(429, 0)]
+    assert site.call() == 403 and len(site.sent) == 3 and time.now == 90
     assert site.engine.view(1).reason == UNAVAILABLE
 
 

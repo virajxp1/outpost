@@ -21,8 +21,8 @@ _MILLION = 1_000_000
 # OpenRouter limits some calls per minute, so these add up to just over one.
 _DELAYS = (5, 15, 45)
 # From the start of the call. The worker gives up after ten minutes, and the last
-# attempt can take six.
-_RETRY_SECONDS = 120
+# attempt can take eight if every step of the connection is slow.
+_RETRY_SECONDS = 90
 _POLL_SECONDS = 0.25
 _log = logging.getLogger(__name__)
 UNAVAILABLE = "The model service was unavailable. Try again later"

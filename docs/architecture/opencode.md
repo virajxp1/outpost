@@ -67,7 +67,7 @@ The recording and the source of the pin show what the
   When the date changes, OpenCode adds a user message.
 - **Slow replies.** OpenCode repeats a request that gets no HTTP response for five
   minutes, so the worker sends the response head at once in every session. The core
-  can wait for two minutes before its last attempt of a [model call](../spec/gateway.md).
+  can wait for 90 seconds before its last attempt of a [model call](../spec/gateway.md).
 
 ## How to read the trace
 
