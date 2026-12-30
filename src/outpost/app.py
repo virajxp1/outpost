@@ -152,7 +152,7 @@ def _surface(access: PrivateAccess | None = None) -> FastAPI:
 
 
 class _CostlyCalls:
-    """Limit the calls that make the core contact GitHub or start a container.
+    """Limit the calls that make the core download, or start a container.
 
     The count is in memory, so a restarted core starts again from zero.
     """
