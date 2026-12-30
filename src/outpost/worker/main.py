@@ -131,7 +131,8 @@ class _Current:
 
     def exited(self) -> bool:
         agent = self.agent
-        return agent is not None and agent.exited()
+        # The heartbeat asks from its own thread, and a planned end is no exit.
+        return agent is not None and agent.exited() and self.agent is agent
 
     def kill(self) -> None:
         if agent := self.agent:

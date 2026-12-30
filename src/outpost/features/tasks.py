@@ -1425,7 +1425,7 @@ class TaskEngine:
     def refuse_active(
         self, number: int, session_id: str, token: str, reason: str
     ) -> None:
-        """End a running task whose repository may no longer be used."""
+        """End a running task whose repository or model service cannot be used."""
         with self._queue.write() as db:
             task = _worker_session(db, number, session_id, token)
             now = max(self._clock(), _report_floor(task, include_contact=True))

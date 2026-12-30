@@ -1,6 +1,7 @@
 """Exercise real queue restarts against an offline installation."""
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -28,7 +29,7 @@ from outpost.features.installation import Installation, stop_marker
 from outpost.features.publication import HOLD_SECONDS, Publisher
 from outpost.features.runner import Runner
 from outpost.features.tasks import TaskEngine
-from outpost.kernel.draft_text import WARNING
+from outpost.kernel.draft_text import PANEL_WARNING, WARNING
 from outpost.kernel.tasks import Signal, State, TaskRequest
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
@@ -166,7 +167,9 @@ def test_restart(job: Job, tmp_path: Path, clock: Clock, effect: str) -> None:
     assert remote.live(None).tip == example_bundle()[0]
 
 
-def checked(path: Path, clock: Clock, *checks: str) -> tuple[Runner, Remote]:
+def checked(
+    path: Path, clock: Clock, *checks: str, save: Callable[..., object] = accept
+) -> tuple[Runner, Remote]:
     engine = core(path / "db", 1, clock=clock)
     engine.submit(
         TaskRequest(repository=REPO, prompt="x", budget_cents=5, time_limit_seconds=120)
@@ -176,7 +179,7 @@ def checked(path: Path, clock: Clock, *checks: str) -> tuple[Runner, Remote]:
     backend.checks = checks
     runner = Runner(engine, backend)
     runner.tick()
-    accept(engine, 1, *backend.ready(engine))
+    save(engine, 1, *backend.ready(engine))
     return runner, remote
 
 
@@ -208,6 +211,21 @@ def test_owner_sees_the_warning_in_the_draft(tmp_path: Path, clock: Clock) -> No
     assert remote.texts[0] and WARNING in remote.texts[0]
     # The whole branch counts, since that is what the owner merges.
     assert changed.call_args.args[1] == remote.base
+
+
+# CHECK-7
+@pytest.mark.parametrize(
+    ("path", "logs"), [("package.json", [PANEL_WARNING]), ("src/a.ts", [])]
+)
+def test_recovered_branch_without_a_draft_warns_in_the_panel(
+    tmp_path: Path, clock: Clock, path: str, logs: list[str]
+) -> None:
+    with patch.object(ancestry, "changed", return_value={path: 3}):
+        runner, remote = checked(tmp_path, clock, "npm test", save=save_checkpoint)
+        clock.now = 60
+        runner.tick()
+    assert runner.engine.get(1).recovered and remote.writes == ["push"]
+    assert [e.log for e in runner.engine.updates(1, 0)[0] if e.log] == logs
 
 
 # PUB-2

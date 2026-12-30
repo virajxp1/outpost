@@ -22,7 +22,7 @@ from outpost.adapters.compute.docker import (
 from outpost.features import events
 from outpost.kernel.images import RUN_SECONDS, Environment
 from outpost.kernel.stops import CHECK_TEXTS, Fault, Stop, Stopped, check_text
-from outpost.worker import checks, packages
+from outpost.worker import checks, main, packages
 
 PRICE = f"grep -q 'price = 1' '{PAGE}'"
 
@@ -89,6 +89,22 @@ def test_failure_on_the_base_refuses_the_task(tmp_path: Path) -> None:
 def test_no_checkpoint_before_the_checks_pass(tmp_path: Path) -> None:
     seen = execute(tmp_path, edit, environment=owner(PRICE))
     assert not seen.uploads and seen.logs[-1].startswith("check 1 failed")
+
+
+# CHECK-3
+def test_contact_survives_the_end_of_the_agent() -> None:
+    """The agent can be stopped while the heartbeat asks whether it has exited."""
+    current = main._Current()  # pyright: ignore[reportPrivateUsage]
+    agent = current.agent = MagicMock()
+
+    def stopped() -> bool:
+        current.agent = None
+        return True
+
+    agent.exited.side_effect = stopped
+    assert not current.exited()
+    current.agent = MagicMock()
+    assert current.exited()
 
 
 class Clock:

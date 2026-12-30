@@ -217,6 +217,7 @@ class Publisher:
         if not final:
             if pulls and not target.draft:
                 raise RepositoryDenied("Unexpected pull for checkpoint")
+            self._describe(app, target, work)
             return None
         if not pulls:
             app.apply(replace(target, text=self._text(work, target)), None)
@@ -235,11 +236,17 @@ class Publisher:
         return section(checks, work.tip, ancestry.changed(work, target.base))
 
     def _describe(self, app: GitHubApp, target: Target, work: Work) -> None:
-        """Bring the text of an earlier draft up to date with its new commit."""
+        """Bring the text of an earlier draft up to date with its new commit.
+
+        A recovered first task has no draft, so only the panel can warn.
+        """
         text = self._text(work, target)
-        if text is None or app.describe(replace(target, text=text)):
+        if text is None:
             return
-        self.engine.note(work.assignment.number, UNPLACED)
+        if target.draft:
+            if app.describe(replace(target, text=text)):
+                return
+            self.engine.note(work.assignment.number, UNPLACED)
         if WARNING in text:
             self.engine.note(work.assignment.number, PANEL_WARNING)
 

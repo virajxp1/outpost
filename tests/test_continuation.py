@@ -135,8 +135,10 @@ def send(engine: TaskEngine, remote: Review, path: Path, n: int) -> str | None:
     return Backend(engine, remote, path).publisher.publish(work)
 
 
-def continued(path: Path, clock: Clock, remote: Review) -> TaskEngine:
-    """Ship a first task, then accept its continuation. Both have checks."""
+def continued(
+    path: Path, clock: Clock, remote: Review, *, lost: bool = False
+) -> TaskEngine:
+    """Ship a first task, then save its continuation. Both have checks."""
     engine = opened(path, clock, remote)
     engine.submit(request(1))
     repo = path / "repo"
@@ -152,6 +154,14 @@ def continued(path: Path, clock: Clock, remote: Review) -> TaskEngine:
         task = engine.claim(managed=True, checks=(f"check {n}",))
         assert task and task.session_id
         engine.signal(n, task.session_id, Signal.READY)
+        if n == 2 and lost:
+            token = engine.issue_token(n, task.session_id).get_secret_value()
+            engine.save_checkpoint(
+                *(n, task.session_id, token, BytesIO(data)),
+                max_bytes=65536,
+                max_commits=1,
+            )
+            continue
         accept(engine, n, task.session_id, data=data)
         if n == 1:
             engine.finish_publication(1, send(engine, remote, path, 1))
@@ -190,6 +200,31 @@ def test_damaged_text_is_left_alone_and_the_panel_warns(
         assert send(engine, remote, tmp_path, 2)
     logs = [e.log for e in engine.updates(2, 0)[0] if e.log]
     assert logs == [UNPLACED, PANEL_WARNING] and len(remote.texts) == 1
+
+
+# CHECK-7 CHECK-8
+@pytest.mark.parametrize("placed", [True, False])
+def test_recovered_continuation_updates_the_text(
+    tmp_path: Path, clock: Clock, placed: bool
+) -> None:
+    """The worker was lost after its checks passed, so its work is still pushed."""
+    remote = Review()
+    engine = continued(tmp_path, clock, remote, lost=True)
+    remote.placed = placed
+    clock.now += 3600
+    engine.sweep()
+    assert engine.get(2).state in (State.LOST, State.EXPIRED)
+    assert engine.select_recovery(2)
+    work = engine.checkpoint(2)
+    assert work
+    Backend(engine, remote, tmp_path).publisher.recover(work)
+    assert remote.writes == ["push", "draft", "push"]
+    logs = [e.log for e in engine.updates(2, 0)[0] if e.log]
+    if placed:
+        text = remote.texts[-1]
+        assert text and work.tip in text and WARNING in text and not logs
+    else:
+        assert logs == [UNPLACED, PANEL_WARNING] and len(remote.texts) == 1
 
 
 def check_refusals(engine: TaskEngine, remote: Remote) -> None:

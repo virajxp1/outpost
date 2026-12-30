@@ -31,7 +31,8 @@ def test_text_names_the_commands_and_the_commit() -> None:
     tests/helper.ts __tests__/a.ts src/__mocks__/fs.ts e2e/login.ts
     cypress/support.js src/__snapshots__/a.snap a.cy.ts test/fixtures/a.json
     src/testUtils.ts test-helpers.js cspell.json dprint.json knip.json
-    gulpfile.js Gruntfile.js justfile script/run.js""".split(),
+    gulpfile.js Gruntfile.js justfile script/run.js
+    ci/index.js bin/check.mjs""".split(),
 )
 def test_change_that_can_weaken_a_check(path: str) -> None:
     assert weakens([path]) and weakens(["src/a.ts", path])

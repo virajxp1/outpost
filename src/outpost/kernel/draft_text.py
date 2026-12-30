@@ -14,8 +14,8 @@ WARNING = (
 PANEL_WARNING = WARNING.replace("**", "").replace("`", "")
 UNPLACED = (
     "the draft's text still describes an earlier change, because the "
-    "markers around Outpost's section were edited or removed, or the text would be too "
-    "long. The checks passed on the new change"
+    "markers around Outpost's section are missing or were edited, or the text would "
+    "be too long. The checks passed on the new change"
 )
 
 _TESTS = (
@@ -27,7 +27,7 @@ _TOOL = (
 )
 _MATTERS = re.compile(
     rf"""
-    (?:^|/)(?:{_TESTS}|scripts?|tools)/            # A folder of tests or tools.
+    (?:^|/)(?:{_TESTS}|scripts?|tools|ci|bin)/     # A folder of tests or tools.
     | (?:^|/)[^/]*(?:{_TOOL})[^/]*(?:/|$)          # Named after a tool.
     | (?:^|[/._-])(?:tests?|specs?|cy|e2e|lint|setup)[._-][^/]*$  # a.test.ts, test_a.py
     | (?:^|/)(?:setuptests?|test[_-]?(?:utils?|helpers?|setup))\.[^/]*$
