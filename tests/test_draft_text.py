@@ -28,7 +28,8 @@ def test_text_names_the_commands_and_the_commit() -> None:
     biome.json tslint.json config/eslint/base.js tools/lint.mjs scripts/check.sh
     Makefile turbo.json src/a.test.ts src/a.spec.tsx a_test.go test_a.py test.sh
     tests/helper.ts __tests__/a.ts src/__mocks__/fs.ts e2e/login.ts
-    cypress/support.js src/__snapshots__/a.snap a.cy.ts test/fixtures/a.json""".split(),
+    cypress/support.js src/__snapshots__/a.snap a.cy.ts test/fixtures/a.json
+    src/testUtils.ts test-helpers.js cspell.json dprint.json knip.json""".split(),
 )
 def test_change_that_can_weaken_a_check(path: str) -> None:
     assert weakens([path]) and weakens(["src/a.ts", path])
@@ -45,12 +46,30 @@ def test_other_change_has_no_warning(path: str) -> None:
     assert not weakens([path])
 
 
+# CHECK-7
+@pytest.mark.parametrize(
+    ("line", "path", "expected"),
+    [
+        ("sh run.sh", "run.sh", True),
+        ("cd web && node './ci/Verify.mjs' --all", "web/ci/verify.mjs", True),
+        ("sh run.sh", "src/run.ts", False),
+        ("npx prettier --check src", "src/a.ts", False),
+        ("sh ./", "src/a.ts", False),
+    ],
+)
+def test_change_to_a_file_that_a_check_names(
+    line: str, path: str, expected: bool
+) -> None:
+    assert (WARNING in section((line,), TIP, {path: 1})) == expected
+
+
 # CHECK-9
 @pytest.mark.parametrize(
     ("expected", "paths"),
     {
         "code": "src/a.ts app/(shop)/page.tsx unknown strange.xyz src/latest.ts",
-        "tests": "src/a.test.ts tests/data.json test_a.py a.cy.ts e2e/login.ts",
+        "tests": "src/a.test.ts tests/data.json test_a.py a.cy.ts e2e/login.ts "
+        "src/mocks/a.ts testing/a.ts",
         "generated files": "package-lock.json web/uv.lock a.min.js dist/a.js "
         "src/__snapshots__/a.snap",
         "docs": "README.md docs/a.png guide.mdx LICENSE",

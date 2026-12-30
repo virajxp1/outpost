@@ -807,7 +807,7 @@ class _Transport:
         bundle: bytes | None,
         previous: Snapshot,
     ) -> bool:
-        """Return False if a person has changed the marked section of the draft."""
+        """Return False if the text of the draft cannot take the new section."""
         app = (self.number, self.app_id, self.key)
         if bundle is not None:
             _unpack(path, target, bundle)
@@ -906,6 +906,9 @@ def _open_draft(token: SecretStr, target: Target) -> None:
     raise OSError("GitHub did not confirm the draft")
 
 
+_MAX_TEXT = 65_536  # GitHub refuses a longer text of a pull request.
+
+
 def _update_text(token: SecretStr, target: Target) -> bool:
     """Send only the text. GitHub cannot make this depend on the text just read."""
     assert target.draft is not None and target.text is not None
@@ -915,7 +918,7 @@ def _update_text(token: SecretStr, target: Target) -> bool:
         raise OSError("Publication changed")
     old = cast(dict[str, Any], pull).get("body")
     new = place(old if isinstance(old, str) else None, target.text)
-    if new is None:
+    if new is None or len(new) > _MAX_TEXT:
         return False
     if new != old:
         _use(token, path, "PATCH", {"body": new})

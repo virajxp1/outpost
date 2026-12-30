@@ -556,6 +556,23 @@ def test_damaged_section_is_never_written(
 
 
 # CHECK-8
+def test_text_over_the_limit_of_github_is_left_alone(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp
+) -> None:
+    """GitHub would refuse it, and finished work must not wait for that."""
+    github = remote[0]
+    old = section(("old",), "a" * 40, {})
+    goal = drafted(remote, app, old)
+    assert goal.text and len(goal.text) > len(old)
+    for spare, sent in ((0, False), (len(goal.text) - len(old), True)):
+        body = old + "x" * (65_536 - len(old) - spare)
+        github.pulls[0]["body"] = body
+        app.snapshot(REPO, REF)
+        assert app.describe(goal) == sent
+        assert (github.pulls[0]["body"] != body) == sent
+
+
+# CHECK-8
 @pytest.mark.parametrize(
     "change", ["ruleset", "head", "closed", "ready", "other", "text"]
 )

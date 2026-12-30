@@ -6,30 +6,30 @@ from collections.abc import Iterable, Mapping, Sequence
 START = "<!-- outpost checks: start -->"
 END = "<!-- outpost checks: end -->"
 WARNING = (
-    "**Warning:** this change edits tests, `package.json` or settings that the checks "
-    "may depend on. It can weaken its own check, so review those files first."
+    "**Warning:** this change edits tests, `package.json`, scripts or settings that "
+    "the checks may depend on. It can weaken its own check, so review those files first."
 )
 # The panel shows plain text.
 PANEL_WARNING = WARNING.replace("**", "").replace("`", "")
 UNPLACED = (
-    "the draft's text still describes an earlier change, because someone edited or "
-    "removed Outpost's marked section. The checks passed on the new change"
+    "the draft's text still describes an earlier change, because Outpost's "
+    "marked section was edited or removed, or the text would be too long. The checks "
+    "passed on the new change"
 )
 
-_FOLDER = (
-    r"tests?|__\w+__|specs?|e2e|cypress|playwright|fixtures|mocks|snapshots|testing|"
-    r"scripts|tools"
+_TESTS = (
+    r"tests?|__\w+__|specs?|e2e|cypress|playwright|fixtures|mocks|snapshots|testing"
 )
 _TOOL = (
     r"eslint|prettier|stylelint|biome|oxlint|tslint|jest|vitest|mocha|karma|"
-    r"playwright|cypress|babel|tsconfig|jsconfig"
+    r"playwright|cypress|babel|tsconfig|jsconfig|cspell|dprint|knip"
 )
 _MATTERS = re.compile(
     rf"""
-    (?:^|/)(?:{_FOLDER})/                          # A folder of tests or tools.
+    (?:^|/)(?:{_TESTS}|scripts|tools)/             # A folder of tests or tools.
     | (?:^|/)[^/]*(?:{_TOOL})[^/]*(?:/|$)          # Named after a tool.
     | (?:^|[/._-])(?:tests?|specs?|cy|e2e|lint|setup)[._-][^/]*$  # a.test.ts, test_a.py
-    | (?:^|/)setuptests?\.[^/]*$
+    | (?:^|/)(?:setuptests?|test[_-]?(?:utils?|helpers?|setup))\.[^/]*$
     | \.(?:config|conf|workspace)\.[^/]+$           # next.config.js
     | \.d\.[cm]?ts$ | \.snap$                       # Types and expected results.
     | (?:^|/)(?:package|turbo|nx|lerna|deno)\.jsonc?$
@@ -40,12 +40,20 @@ _MATTERS = re.compile(
 )
 
 
-def weakens(paths: Iterable[str]) -> bool:
+def weakens(paths: Iterable[str], checks: Sequence[str] = ()) -> bool:
     """Say whether a change touches files that a check may depend on.
 
     This goes by name, so it can miss a file and can warn without need.
     """
-    return any(_MATTERS.search(path.casefold()) for path in paths)
+    named = {
+        word.rpartition("/")[2]
+        for line in checks
+        for word in re.split(r"[^\w./@+-]+", line.casefold())
+    }
+    return any(
+        _MATTERS.search(path) or path.rpartition("/")[2] in named
+        for path in map(str.casefold, paths)
+    )
 
 
 # The first kind that matches a name counts. Any other file is code.
@@ -55,8 +63,8 @@ _KINDS = {
         | \.(?:lock|snap|map)$ | [.-](?:min|generated)\.[^/]+$
         | (?:^|/)(?:dist|build|vendor|generated|__generated__|__snapshots__)/
     """,
-    "tests": r"""
-        (?:^|/)(?:tests?|__tests__|__mocks__|specs?|e2e|cypress|playwright|fixtures)/
+    "tests": rf"""
+        (?:^|/)(?:{_TESTS})/
         | [._-](?:test|spec|cy)\.[^/]+$ | (?:^|/)test[._-][^/]*$
     """,
     "docs": r"\.(?:mdx?|rst|adoc|txt)$ | (?:^|/)docs?/ | (?:^|/)licen[cs]e$",
@@ -94,7 +102,7 @@ def section(checks: Sequence[str], tip: str, changed: Mapping[str, int]) -> str:
         "\n".join(f"    {line}" for line in checks),
         "This does not prove that the change is right.",
         _size(changed),
-        *([WARNING] if weakens(changed) else []),
+        *([WARNING] if weakens(changed, checks) else []),
         END,
     ]
     return "\n\n".join(parts)
