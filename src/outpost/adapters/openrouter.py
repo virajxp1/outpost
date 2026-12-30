@@ -22,7 +22,7 @@ class Busy(ConnectionError):
     the least number of seconds that OpenRouter asked for.
     """
 
-    def __init__(self, status: int, wait: int) -> None:
+    def __init__(self, status: int, wait: float) -> None:
         super().__init__(f"OpenRouter answered HTTP {status}")
         self.wait = wait
 

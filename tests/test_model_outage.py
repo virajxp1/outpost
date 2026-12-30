@@ -96,10 +96,11 @@ def serve(*replies: Any) -> Any:
         # A date is legal HTTP. The fixed delays apply.
         (Reply(b"secret", 429, Retry_After="Wed, 21 Oct 2026 07:28:00 GMT"), 0),
         (Reply(b"secret", 429, Retry_After="-1"), 0),
-        (Reply(b"secret", 429, Retry_After="\u0663"), 0),
+        (Reply(b"secret", 429, Retry_After="nan"), 0),
+        (Reply(b"secret", 429, Retry_After="7.5"), 7.5),
     ],
 )
-def test_clear_refusals(reply: Reply, wait: int) -> None:
+def test_clear_refusals(reply: Reply, wait: float) -> None:
     server, patched = serve(reply)
     with patched, pytest.raises(Busy) as error:
         list(ROUTER(BODY, Event()))
@@ -134,7 +135,7 @@ def test_no_retry_when_the_call_may_have_run(
 
 
 # GATE-12
-@pytest.mark.parametrize("error", [TimeoutError(), RemoteDisconnected(), OSError()])
+@pytest.mark.parametrize("error", [TimeoutError(), RemoteDisconnected("gone"), OSError()])
 def test_no_retry_after_a_lost_connection(
     engine: TaskEngine, time: Time, error: Exception
 ) -> None:

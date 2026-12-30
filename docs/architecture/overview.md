@@ -285,7 +285,8 @@ Reserve estimated input and maximum output cost before forwarding a model
 request. Charge against both the task and the UTC day. The proposed examples
 are USD 5 and USD 25 respectively. Require approved models and zero-retention
 routing. Refuse a reservation that does not fit, then expire the task. Settle
-to reported cost or keep the reservation for an interrupted stream. The
+to reported cost or keep the reservation for an interrupted stream or a
+[refused call](../spec/gateway.md). The
 estimate cannot guarantee the final invoice. Use a provider credit limit as
 a backstop. Infrastructure costs are separate.
 

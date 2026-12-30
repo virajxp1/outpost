@@ -1,14 +1,16 @@
 """Offline worker model requests. The core supplies routes and pricing."""
 
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from math import inf
 from threading import Event
 from time import monotonic
 from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from outpost.adapters.openrouter import OpenRouter, Withheld
+from outpost.adapters.openrouter import Busy, OpenRouter, Withheld
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import parse_chat
 from outpost.kernel.routes import JSON_LIMIT
@@ -16,6 +18,13 @@ from outpost.kernel.spending import SpendingLimits
 from outpost.kernel.tasks import MAX_INT32, within
 
 _MILLION = 1_000_000
+# OpenRouter limits some calls per minute, so these add up to just over one.
+_DELAYS = (5, 15, 45)
+# From the start of the call. The worker gives up after ten minutes, and the last
+# attempt can take six.
+_RETRY_SECONDS = 120
+_POLL_SECONDS = 0.25
+_log = logging.getLogger(__name__)
 UNAVAILABLE = "The model service was unavailable. Try again later"
 type Gate = Callable[[int, str, str, Callable[[], Exception]], None]
 
@@ -153,27 +162,49 @@ class Gateway:
     def complete(
         self, number: int, session_id: str, token: str, payload: object
     ) -> str:
-        self._engine.check_worker(number, session_id, token)
-        route, request = self._prepare(
-            payload, lambda: self._engine.check_worker(number, session_id, token)
-        )
-        cents = route.estimate(request)
-        if self._gate is not None:
-            self._gate(number, session_id, token, ModelRefused)
-        reservation = self._engine.reserve_for_worker(
-            number, session_id, token, cents, route.limits
-        )
-        if reservation is None:
-            raise ModelRefused
+        def check() -> None:
+            self._engine.check_worker(number, session_id, token)
 
-        # No writer lock during delivery. Interrupted or invalid results leave
-        # the original reservation outstanding for reconciliation.
-        reply = route.send(request)
+        started, delays = monotonic(), iter(_DELAYS)
+        check()
+        route, request = self._prepare(payload, check)
+        cents = route.estimate(request)
+        while True:
+            if self._gate is not None:
+                self._gate(number, session_id, token, ModelRefused)
+            reservation = self._engine.reserve_for_worker(
+                number, session_id, token, cents, route.limits
+            )
+            if reservation is None:
+                raise ModelRefused
+            # No writer lock during delivery. Interrupted or invalid results leave
+            # the original reservation outstanding for reconciliation.
+            try:
+                reply = route.send(request)
+                break
+            except Busy as error:
+                # Keep this reservation too. OpenRouter reports that some refused
+                # calls did cost money.
+                wait = max(next(delays, inf), error.wait)
+                if monotonic() - started + wait > _RETRY_SECONDS:
+                    self._engine.refuse_active(number, session_id, token, UNAVAILABLE)
+                    raise ModelRefused from None
+                _log.warning("Task %d waits %d seconds. %s", number, wait, error)
+            self._pause(wait, check)
+
         if isinstance(reply, Withheld):
             self._engine.settle(reservation, reply.cost_cents)
             raise ModelRefused
         result = _Completion.model_validate(reply)
         self._engine.settle(reservation, result.cost_cents)
         # Settle even if the task ended in flight, but withhold the result.
-        self._engine.check_worker(number, session_id, token)
+        check()
         return result.text
+
+    def _pause(self, seconds: float, check: Callable[[], None]) -> None:
+        """Wait, but end at once if the core stops or the session loses access."""
+        end = monotonic() + seconds
+        while (left := end - monotonic()) > 0:
+            if self._stop.wait(min(left, _POLL_SECONDS)):
+                raise OSError("The core is stopping")
+            check()

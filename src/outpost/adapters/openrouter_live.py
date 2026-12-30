@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import SecretStr
 
-from outpost.adapters.openrouter import max_price
+from outpost.adapters.openrouter import Busy, max_price
 
 _REPLY_BYTES = 1 << 20
 _LIST_BYTES = 16 << 20
@@ -36,6 +36,24 @@ class KeyRule:
 
 
 REAL_KEY = KeyRule(usd=2, reset="daily", days=90)
+
+
+def _raise_if_busy(reply: HTTPResponse) -> None:
+    """Raise Busy for a refusal that passes and came before the model could run.
+
+    OpenRouter answers 200 as soon as a provider accepts a call. A 502 can also
+    follow an unusable reply from a provider, so it does not count. A 402 with a
+    time means that other calls hold the credit, and without one that it is spent.
+    https://openrouter.ai/docs/api_reference/errors-and-debugging
+    """
+    try:
+        wait = float(reply.getheader("Retry-After") or 0)
+    except ValueError:
+        wait = 0
+    wait = wait if wait > 0 else 0
+    passing = reply.status in (429, 503) or (reply.status == 402 and wait)
+    if passing and reply.getheader("X-Should-Retry") != "false":
+        raise Busy(reply.status, wait)
 
 
 @contextmanager
@@ -68,6 +86,7 @@ def _reply(
             client.request(method, "/api/v1/" + path, body, headers)
             reply = client.getresponse()
             if reply.status != 200:
+                _raise_if_busy(reply)
                 raise ConnectionError(f"OpenRouter answered HTTP {reply.status}")
             yield reply
         finally:
