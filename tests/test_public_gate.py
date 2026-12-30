@@ -42,11 +42,14 @@ class Site:
     def __init__(self, path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         self.remote, self.backend, self.stop = Remote(), Fake(), Waits()
         self.sent: list[str] = []
+        self.refusals: list[Exception] = []
         self.marker = stop_marker(path / "db")
 
         def send(request: ModelRequest) -> object:
             assert self.remote.calls[-1] == "public"
             self.sent.append(request.prompt)
+            if self.refusals:
+                raise self.refusals.pop(0)
             return {"text": "reply", "cost_cents": 1}
 
         route = Route(True, 10, 1, 1, len, send)

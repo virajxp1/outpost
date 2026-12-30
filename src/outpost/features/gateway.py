@@ -2,6 +2,8 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from threading import Event
+from time import monotonic
 from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -14,6 +16,7 @@ from outpost.kernel.spending import SpendingLimits
 from outpost.kernel.tasks import MAX_INT32, within
 
 _MILLION = 1_000_000
+UNAVAILABLE = "The model service was unavailable. Try again later"
 type Gate = Callable[[int, str, str, Callable[[], Exception]], None]
 
 
@@ -96,8 +99,13 @@ class Gateway:
         *,
         chat_routes: Mapping[str, OpenRouter] | None = None,
         gate: Gate | None = None,
+        stop: Event | None = None,
     ) -> None:
-        """Ask the gate before each call reserves money. It raises to refuse."""
+        """Ask the gate before each call reserves money. It raises to refuse.
+
+        Set `stop` to end calls that wait for OpenRouter when the core stops.
+        """
+        self._stop = stop or Event()
         self._gate = gate
         self._engine = engine
         self._routes = dict(routes)

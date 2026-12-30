@@ -160,6 +160,25 @@ def test_model_request(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # WORKER-5
+def test_the_response_starts_before_the_reply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OpenCode repeats a request that gets no response head for five minutes."""
+    sent: list[bytes] = []
+    monkeypatch.setattr(opencode, "_send", lambda _, data: sent.append(data))
+    rows = {"data": {"id": "ses_1"}}, {"data": [{"type": "idle"}]}
+    monkeypatch.setattr(
+        Agent, "api", lambda _, path, data=None: rows[path.endswith("/message")]
+    )
+
+    def reply(body: bytes) -> bytes:
+        assert sent == [opencode.REPLY_HEAD]
+        return b"stream"
+
+    with running(Container("", model=post())) as agent:
+        agent.exchange("repair", 1, reply)
+    assert sent == [opencode.REPLY_HEAD, b"stream"]
+
+
+# WORKER-5
 @pytest.mark.parametrize(
     "request_text",
     [
