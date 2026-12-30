@@ -19,7 +19,6 @@ from outpost.adapters.git import (
     AUTHOR_FLAGS,
     MESSAGE,
     BundleError,
-    ChangeRefused,
     check_changes,
     git,
     index_pack,
@@ -263,15 +262,16 @@ def commit_file(repo: Path, base: str, answer: bytes, name: str) -> bytes:
 
 def commit_files(
     repo: Path, base: str, files: Mapping[str, tuple[bytes, bool] | None]
-) -> tuple[bytes, ChangeRefused | None]:
-    """Commit a whole change. Say already here if the core will refuse it."""
+) -> bytes:
+    """Commit a whole change. Raise ChangeRefused if it breaks a rule of the core."""
     data = _commit(repo, base, files)
-    tip = git(repo, "rev-parse", _RESULT).decode().strip()
-    try:
-        check_changes(repo, [tip])
-    except ChangeRefused as refusal:
-        return data, refusal
-    return data, None
+    check_changes(repo, [result_tip(repo)])
+    return data
+
+
+def result_tip(repo: Path) -> str:
+    """The commit that `commit_files` made."""
+    return git(repo, "rev-parse", _RESULT).decode().strip()
 
 
 def _commit(

@@ -10,7 +10,7 @@ from pathlib import Path
 from string import ascii_letters, digits
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from support_long import (
@@ -52,6 +52,7 @@ from outpost.kernel.chat import parse_chat
 from outpost.kernel.images import IMAGES, Environment
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import NAME_RULE, Stop, Stopped
+from outpost.kernel.tasks import owner_reason
 from outpost.worker import main, opencode, packages, real, repository
 from outpost.worker.opencode import COMMAND_SECONDS, Agent
 from outpost.worker.repository import (
@@ -118,9 +119,12 @@ def note(seen: SimpleNamespace, action: str, body: bytes) -> None:
     match action:
         case "log":
             seen.logs.append(body.decode())
+        case "stop":
+            seen.logs.append(body.decode())
+            seen.stops.append(body.decode())
         case "activity":
             seen.reports.append(json.loads(body))
-        case "checkpoint" | "result":
+        case "checkpoint" | "result" | "checked":
             seen.uploads[action] = body
         case "ready":
             seen.ready = True
@@ -149,6 +153,7 @@ def execute(
         source=tmp_path / "source",
         chats=[],
         logs=[],
+        stops=[],
         reports=[],
         uploads={},
         text="",
@@ -259,9 +264,41 @@ def test_owner_reads_the_command_for_a_missing_image() -> None:
             live_model=MODEL,
             activity=lambda: None,
         )
-    (text,) = logs
-    assert text.decode().endswith(f"Run: docker pull {reference}")
-    assert text in events._LABELS  # pyright: ignore[reportPrivateUsage]
+    (reason,) = logs
+    text = events.stop_reason(reason)
+    assert text and text.endswith(f"Run: docker pull {reference}")
+    assert owner_reason(text) == text  # Not cut.
+
+
+# TASK-21
+@pytest.mark.parametrize(
+    ("answers", "sent"),
+    [
+        ([None], 1),
+        ([OSError(), None], 2),
+        ([PermissionError()], 1),  # The session is closed.
+        ([OSError()] * 3, 3),
+    ],
+)
+def test_lost_answer_does_not_lose_the_reason(
+    answers: list[Exception | None], sent: int
+) -> None:
+    request = MagicMock(side_effect=answers)
+    with (
+        patch.object(main, "_run_real", side_effect=Stopped(Stop.CALLS)),
+        patch.object(main, "sleep"),
+        pytest.raises(Stopped),
+    ):
+        main.run_real(
+            request,
+            "a" * 40,
+            "Fix it.",
+            launch=MagicMock(),
+            environment=NODE,
+            live_model=MODEL,
+            activity=lambda: None,
+        )
+    assert request.call_args_list == [call("stop", Stop.CALLS.value.encode())] * sent
 
 
 def edit(folder: Path) -> None:
@@ -281,6 +318,8 @@ def test_long_session(tmp_path: Path) -> None:
         assert parse_chat(chat, real.TOOLS)[0] == MODEL
     source, tip = seen.source, seen.uploads["result"].splitlines()[1].split()[0]
     assert seen.uploads["checkpoint"] == seen.uploads["result"]
+    assert list(seen.uploads) == ["checked", "checkpoint", "result"]
+    assert seen.uploads["checked"] == tip
     git(source, "bundle", "unbundle", "-", data=seen.uploads["result"])
     tip = tip.decode()
     assert git(source, "rev-parse", f"{tip}^").decode().strip() == seen.base
@@ -350,6 +389,7 @@ def test_result_refused(tmp_path: Path, kind: str) -> None:
     seen = execute(tmp_path, work)
     assert isinstance(seen.failure, Stopped) and str(seen.failure) == reason.value
     assert seen.logs[-1] == reason.value and not seen.uploads
+    assert seen.stops == [reason.value]  # The core ends the task at once.
 
 
 # REAL-12
@@ -370,21 +410,24 @@ def test_result_refused(tmp_path: Path, kind: str) -> None:
 def test_change_rules_apply_early(
     tmp_path: Path, name: str, text: str, rule: str
 ) -> None:
-    """Say why at once. The core then refuses the same commit and names the file."""
+    """Say why at once, and never send work whose checks did not run."""
 
     def work(root: Path) -> None:
         put(root, name, text)
         if rule == "executable":
             (root / name).chmod(0o755)
 
-    seen = execute(tmp_path, work, deny="checkpoint")
+    seen = execute(tmp_path, work)
     assert isinstance(seen.failure, ChangeRefused) and seen.failure.rule == rule
-    assert seen.logs[-1] == f"Change refused: {RULES[rule]}"
-    assert f'"{name}"' not in str(seen.logs) and not seen.uploads
-    # Even a core that accepted the checkpoint would never get a result.
+    assert seen.stops == [f"Change refused: {RULES[rule]}"]
+    assert f'"{name}"' not in str(seen.logs)
+    # The core could accept what the worker refused, and would then publish it.
+    assert not seen.uploads
+    # A worker without these rules changes nothing: the core has the same ones.
     (tmp_path / "again").mkdir()
-    seen = execute(tmp_path / "again", work)
-    assert seen.uploads.keys() == {"checkpoint"}
+    with patch.object(repository, "check_changes"):
+        seen = execute(tmp_path / "again", work)
+    assert "checkpoint" in seen.uploads
     with pytest.raises(ChangeRefused, match=re.escape(RULES[rule])):
         _validate(tmp_path / "check", seen)
 
@@ -795,8 +838,7 @@ def test_change_may_remove_what_a_linked_agents_file_names(tmp_path: Path) -> No
     """The final files need no rules for an agent, so finished work must not stop."""
     repo, bundle, base = linked(tmp_path, {"AGENTS.md": "README.md"})
     checkout_real(repo, bundle, base)
-    _, refusal = commit_files(repo, base, {"README.md": None})
-    assert refusal is None
+    commit_files(repo, base, {"README.md": None})
     final = committed(repo)
     assert final.snapshot.get("README.md") is None and "AGENTS.md" in final.links
 
@@ -837,7 +879,7 @@ def test_any_other_failure_has_a_reason(
     logs: list[bytes] = []
 
     def send(action: str, body: bytes) -> bytes:
-        assert action == "log"
+        assert action == "stop"
         logs.append(body)
         return b""
 

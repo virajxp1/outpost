@@ -121,7 +121,7 @@ class TaskView(BaseModel):
     state: State
     repository: Repository
     draft_url: str | None
-    # Why the core refused to start it. Printable, as it reaches a terminal.
+    # Why it failed, in the core's own text. Printable, as it reaches a terminal.
     reason: str | None = Field(default=None, pattern=rf"^[ -~]{{1,{_REASON}}}$")
 
     @model_validator(mode="after")

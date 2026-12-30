@@ -14,7 +14,7 @@ from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic, time
+from time import monotonic, sleep, time
 from typing import Protocol
 
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
@@ -43,6 +43,7 @@ from outpost.worker.repository import (
     editable,
     proposal,
     read_file,
+    result_tip,
 )
 from outpost.worker.tools import instructions, live_chat
 
@@ -56,10 +57,14 @@ _TEST = (
     'cd "$(mktemp -d -p "$PWD")" && tar -xf - && '
     f'( {TEST_COMMAND}; printf "\\n%s" "$?" )'
 )
+_REPORT_WAITS = (1, 3)  # The core may be starting again.
 # The core validates uploads in a container and waits for the model provider.
 # It allows ten minutes to download a task's packages.
 _SECONDS = {
     "activity": 2,
+    "log": 5,
+    "stop": 5,
+    "checked": 5,
     "base": 120,
     "packages": 660,
     "model": 600,
@@ -101,7 +106,7 @@ class Job(WorkerBootstrap):
                 task_path(self.number, self.session_id, action),
                 self.token.get_secret_value(),
                 body,
-                timeout=timeout(_SECONDS.get(action, 5 if action == "log" else 30)),
+                timeout=timeout(_SECONDS.get(action, 30)),
                 limit=limit,
             )
         except HTTPException:
@@ -278,6 +283,26 @@ def run(
                     request("result", bundle)
 
 
+def _insist(request: Request, action: str, body: bytes) -> None:
+    """Send a short report again while the core gives no answer. Repeats are safe."""
+    for wait in _REPORT_WAITS:
+        try:
+            request(action, body)
+        except PermissionError:
+            raise  # The core has answered.
+        except OSError:
+            sleep(wait)
+        else:
+            return
+    request(action, body)
+
+
+def _give_up(request: Request, reason: str) -> None:
+    """End the task with a fixed reason."""
+    with suppress(OSError):  # The session may already be closed.
+        _insist(request, "stop", reason.encode())
+
+
 def run_real(
     request: Request,
     base: str,
@@ -291,7 +316,8 @@ def run_real(
 ) -> None:
     """Let the agent work over many turns, then submit the files it changed.
 
-    Report a fixed reason before stopping. The core judges only the result.
+    Before stopping, end the task with a fixed reason. The core judges only the
+    result.
     """
     ends: list[float] = []
 
@@ -301,27 +327,26 @@ def run_real(
         with launch(snapshot) as worker:
             yield worker
 
-    def explain(reason: str) -> None:
-        with suppress(OSError):  # The session may already be closed.
-            request("log", reason.encode())
-
+    give_up = partial(_give_up, request)
     try:
         text = partial(real.instructions, prompt, environment=environment)
         _run_real(
             request, base, text, timed, live_model, environment, started, activity
         )
     except Stopped as error:
-        explain(str(error))
+        give_up(str(error))
         raise
-    except ChangeRefused:
-        raise  # The rule is in the log already.
+    except ChangeRefused as error:
+        # Name the rule only. A file name is the agent's own text.
+        give_up(refusal_text(error.rule))
+        raise
     except ImageMissing as error:
-        explain(str(error))
+        give_up(str(error))
         raise
     except Exception:
         # Docker ends the container at its limit, which looks like any failure.
         ended = bool(ends) and monotonic() >= ends[-1]
-        explain(Stop.TIME if ended else Stop.FAILED)
+        give_up(Stop.TIME if ended else Stop.FAILED)
         raise
 
 
@@ -348,16 +373,6 @@ def _real_base(request: Request) -> bytes:
         return request("base", b"")
     except PermissionError:
         raise Stopped(Stop.BASE) from None
-
-
-def _allowed(request: Request, bundle: bytes, refusal: ChangeRefused | None) -> bytes:
-    if refusal is None:
-        return bundle
-    _progress(request, refusal_text(refusal.rule).encode())
-    # The core refuses the commit too, names the file and ends the task.
-    with suppress(OSError):
-        request("checkpoint", bundle)
-    raise refusal
 
 
 class _RealModel:
@@ -439,7 +454,7 @@ def _run_real(
                     agent.kill()
                     worker.run(real.STOP_ALL)
                     changed = workspace.changes(worker, found)
-                    bundle = _allowed(request, *commit_files(repo, base, changed))
+                    bundle = commit_files(repo, base, changed)
                     reports.edit(request, list(changed), repo)
                     check()
                     exchange.collect()
@@ -448,7 +463,9 @@ def _run_real(
             final = committed(repo)
             packages.require_installable(final, folders)
             judge(final.snapshot, base=False)
-            # Send nothing earlier, so that no unchecked work can be published.
+            # Send nothing earlier, so that no unchecked work can be published. The
+            # core keeps work only for the commit that is named here.
+            _insist(request, "checked", result_tip(repo).encode())
             request("checkpoint", bundle)
             check()
             request("result", bundle)

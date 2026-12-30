@@ -15,7 +15,7 @@ PANEL_WARNING = WARNING.replace("**", "").replace("`", "")
 UNPLACED = (
     "the draft's text still describes an earlier change, because the "
     "markers around Outpost's section are missing or were edited, or the text would "
-    "be too long. The checks passed on the new change"
+    "be too long. The worker reported that the checks passed on the new change"
 )
 
 _TESTS = (
@@ -100,8 +100,9 @@ def section(checks: Sequence[str], tip: str, changed: Mapping[str, int]) -> str:
     """
     parts = [
         START,
-        f"Outpost ran these commands on commit {tip}, each in a fresh container "
-        "without a network. Every one exited with 0:",
+        f"Outpost's worker reported that it ran these commands on commit {tip}, each "
+        "in a fresh container without a network, and that every one exited with 0. "
+        "Outpost's core did not check that itself:",
         "\n".join(f"    {line}" for line in checks),
         "This does not prove that the change is right. Outpost replaces this section "
         "after each change, so write your notes outside it.",

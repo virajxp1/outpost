@@ -74,6 +74,13 @@ def proposal(repo: Path) -> tuple[str, str, bytes]:
     )
 
 
+def report(engine: TaskEngine, number: int, session: str, token: str, data: bytes):
+    """Report passed checks for this bundle, as the worker of a real task does."""
+    if engine.get(number).checks:
+        tip = data.splitlines()[1].split()[0]
+        engine.record_checked(number, session, token, tip)
+
+
 def accept(
     engine: TaskEngine,
     number: int,
@@ -83,11 +90,13 @@ def accept(
 ) -> Task:
     if token is None:
         token = engine.issue_token(number, session).get_secret_value()
+    data = data or example_bundle()[2]
+    report(engine, number, session, token, data)
     return engine.accept_work(
         number,
         session,
         token,
-        BytesIO(data or example_bundle()[2]),
+        BytesIO(data),
         max_bytes=65536,
         max_commits=1,
     )

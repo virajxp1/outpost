@@ -54,6 +54,7 @@ from outpost.kernel.tasks import (
     can_transition,
     check_transition,
     is_draft_url,
+    owner_reason,
     timeout,
     within,
 )
@@ -498,7 +499,7 @@ class TaskEngine:
             return _get(db, number)
 
     def view(self, number: int) -> TaskView:
-        """The owner's view, with the reason if the core refused to start it."""
+        """The owner's view, with the reason if the task failed for a known one."""
         with Session(self._queue.engine) as db:
             if not _valid_rowid(number):
                 raise TaskNotFound
@@ -1277,18 +1278,9 @@ class TaskEngine:
             or assigned.session_id != session_id
         ):
             raise SessionDenied
-        try:
-            record = handoff.stage(
-                self._queue.work,
-                assigned,
-                stream,
-                final=final,
-                max_bytes=max_bytes,
-                max_commits=max_commits,
-            )
-        except ChangeRefused as error:
-            self._refuse_change(assigned, token, redact(str(error)))
-            raise
+        record = self._stage(
+            task, assigned, token, stream, (max_bytes, max_commits), final=final
+        )
         with self._queue.write() as db:
             task = _worker_session(db, number, session_id, token)
             if task.state != State.RUNNING or handoff.assignment(task) != assigned:
@@ -1318,6 +1310,36 @@ class TaskEngine:
             handoff.discard(self._queue.work, previous)
         return task
 
+    def _stage(
+        self,
+        task: Task,
+        assigned: handoff.Assignment,
+        token: str,
+        stream: BytesIO | FileIO,
+        limits: tuple[int, int],
+        *,
+        final: bool,
+    ) -> Artifact:
+        """Validate and store an upload. Take only the commit that passed its checks."""
+        if task.checks and task.checked_tip is None:
+            raise TaskConflict("no report of passed checks")
+        try:
+            record = handoff.stage(
+                self._queue.work,
+                assigned,
+                stream,
+                final=final,
+                max_bytes=limits[0],
+                max_commits=limits[1],
+            )
+        except ChangeRefused as error:
+            self._refuse_change(assigned, token, redact(str(error)))
+            raise
+        if not task.publishable(record.tip):
+            handoff.discard(self._queue.work, record.key)
+            raise TaskConflict("the checks passed on another commit")
+        return record
+
     def _refuse_change(
         self, assigned: handoff.Assignment, token: str, reason: str
     ) -> None:
@@ -1326,11 +1348,14 @@ class TaskEngine:
             task = _worker_session(db, assigned.number, assigned.session_id, token)
             if task.state != State.RUNNING:
                 raise SessionDenied
-            now = max(self._clock(), _report_floor(task, include_contact=True))
-            if _expire_due(db, task, now):
-                return
+            self._fail(db, task, reason)
+
+    def _fail(self, db: Session, task: Task, reason: str) -> None:
+        """End an active task with this reason, unless its time is over already."""
+        now = max(self._clock(), _report_floor(task, include_contact=True))
+        if not _expire_due(db, task, now):
             _transition(db, task, State.FAILED, now, reason=reason)
-        _log.error("Task %d: %s", assigned.number, reason)
+            _log.error("Task %d ended: %s", task.number, reason)
 
     def _work(self, db: Session, task: Task, *, final: bool) -> handoff.Work | None:
         saved = _saved(db, task, final=final)
@@ -1427,11 +1452,49 @@ class TaskEngine:
     ) -> None:
         """End a running task whose repository or model service cannot be used."""
         with self._queue.write() as db:
+            self._fail(db, _worker_session(db, number, session_id, token), reason)
+
+    def worker_stopped(
+        self, number: int, session_id: str, token: str, data: bytes
+    ) -> State:
+        """End the task of a worker that gave up, with one of the fixed reasons.
+
+        Once the checks have passed, only log it. The silence rule then delivers the
+        checkpoint, which may still be on its way into the store.
+        """
+        reason = events.stop_reason(data)
+        if reason is None:
+            raise ValueError("unknown reason")
+        with self._queue.write() as db:
+            task = _worker_session(db, number, session_id, token)
+            if task.checked_tip or db.get(Artifact, (number, False)) is not None:
+                events.record(db, task, self._clock(), data)
+                _log.error("Task %d: its worker gave up: %s", number, reason)
+            else:
+                self._fail(db, task, owner_reason(reason))
+            return task.state
+
+    def record_checked(
+        self, number: int, session_id: str, token: str, data: bytes
+    ) -> State:
+        """Store which commit passed the owner's checks, as the worker reports it.
+
+        It is a claim, not a proof. It holds for one commit and never changes.
+        """
+        tip = data.decode("ascii", "replace")
+        if not SHA1_ID.fullmatch(tip):
+            raise ValueError("invalid commit")
+        with self._queue.write() as db:
             task = _worker_session(db, number, session_id, token)
             now = max(self._clock(), _report_floor(task, include_contact=True))
             if not _expire_due(db, task, now):
-                _transition(db, task, State.FAILED, now, reason=reason)
-        _log.error("Task %d refused: %s", number, reason)
+                if task.state != State.RUNNING or not task.checks:
+                    raise TaskConflict("no checks to report")
+                if task.checked_tip not in (None, tip):
+                    raise TaskConflict("the checks passed on another commit")
+                task.checked_tip = tip
+                return task.state
+        raise SessionDenied
 
     def held_seconds(self, number: int) -> float:
         """How long finished or partial work has waited for its delivery."""
@@ -1497,6 +1560,9 @@ class TaskEngine:
             if work is None and db.get(Artifact, (number, False)) is not None:
                 raise OSError("checkpoint unavailable")
             if work is None or not self._collection_open(at):
+                return None
+            if not task.publishable(work.tip):
+                _log.error("Task %d: checkpoint without passed checks", number)
                 return None
             task.recovery_digest = work.digest
             return work.digest

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
-from support import Clock, accept, example_bundle
+from support import Clock, accept, example_bundle, report
 from test_bundles import bundle, commit, git
 from test_core_api import TASK, wired
 from test_publication import FAILED_RULE, REF, REPO, Backend, Remote
@@ -156,6 +156,7 @@ def continued(
         engine.signal(n, task.session_id, Signal.READY)
         if n == 2 and lost:
             token = engine.issue_token(n, task.session_id).get_secret_value()
+            report(engine, n, task.session_id, token, data)
             engine.save_checkpoint(
                 *(n, task.session_id, token, BytesIO(data)),
                 max_bytes=65536,

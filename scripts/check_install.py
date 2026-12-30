@@ -484,6 +484,7 @@ def check_session(root):
         script[:] = ATTACK
         session = start(2, failed, checks=(TYPES,), ends=True)
         assert "faked: 0" in calls[2]["messages"][-1]["content"], calls[2]["messages"]
+        assert engine.get(2).state == State.FAILED
         assert logs(2)[-1] == check_text(1, Fault.FAILED, base=False), logs(2)
         assert engine.checkpoint(2) is None and engine.accepted_work(2) is None
         core.runner.tick()
