@@ -7,14 +7,14 @@ inside the devcontainer and reach it only through exec streams.
 import json
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic, time
+from time import monotonic, sleep, time
 from typing import Protocol
 
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
@@ -57,6 +57,7 @@ _TEST = (
     'cd "$(mktemp -d -p "$PWD")" && tar -xf - && '
     f'( {TEST_COMMAND}; printf "\\n%s" "$?" )'
 )
+_STOP_WAITS = (1, 3)  # The core may be starting again.
 # The core validates uploads in a container and waits for the model provider.
 # It allows ten minutes to download a task's packages.
 _SECONDS = {
@@ -281,6 +282,20 @@ def run(
                     request("result", bundle)
 
 
+def _give_up(request: Request, reason: str) -> None:
+    """End the task with a fixed reason. Retry only while the core gives no answer."""
+    for wait in (*_STOP_WAITS, None):
+        try:
+            request("stop", reason.encode())
+        except PermissionError:
+            return  # The session is already closed.
+        except OSError:
+            if wait is not None:
+                sleep(wait)
+        else:
+            return
+
+
 def run_real(
     request: Request,
     base: str,
@@ -305,10 +320,7 @@ def run_real(
         with launch(snapshot) as worker:
             yield worker
 
-    def give_up(reason: str) -> None:
-        with suppress(OSError):  # The session may already be closed.
-            request("stop", reason.encode())
-
+    give_up = partial(_give_up, request)
     try:
         text = partial(real.instructions, prompt, environment=environment)
         _run_real(
@@ -322,8 +334,7 @@ def run_real(
         give_up(refusal_text(error.rule))
         raise
     except ImageMissing as error:
-        _progress(request, str(error).encode())
-        give_up(Stop.FAILED)
+        give_up(str(error))
         raise
     except Exception:
         # Docker ends the container at its limit, which looks like any failure.

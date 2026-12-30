@@ -510,6 +510,7 @@ def check_real(root, backend):
         {},
         chat_routes={LIVE_MODEL: route},
     )
+    backend.checks = NODE.checks  # As LocalCompute has them from the same settings.
     engine = core.runner.engine
     engine.set_daily_budget(500)
     task = TaskRequest(

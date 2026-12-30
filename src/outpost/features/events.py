@@ -17,6 +17,7 @@ _FIXED = (
     *map(refusal_text, RULES),
     *map(missing_image, _IMAGES),
 )
+_STOPS = {text.encode(): str(text) for text in _FIXED}
 _LABELS = {
     b"file transfer incomplete": "file transfer incomplete",
     b"checkout": "checkout",
@@ -26,12 +27,7 @@ _LABELS = {
     b"installing": "installing",
     b"checking the base": "checking the base",
     b"checking the change": "checking the change",
-} | {text.encode(): text for text in _FIXED}
-
-_STOPS = {
-    text.encode(): str(text)
-    for text in (*Stop, *CHECK_TEXTS, *map(refusal_text, RULES))
-}
+} | _STOPS
 
 
 def record(db: Session, task: Task, now: float, data: bytes) -> None:

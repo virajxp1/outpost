@@ -10,7 +10,7 @@ from pathlib import Path
 from string import ascii_letters, digits
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from support_long import (
@@ -52,6 +52,7 @@ from outpost.kernel.chat import parse_chat
 from outpost.kernel.images import IMAGES, Environment
 from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import NAME_RULE, Stop, Stopped
+from outpost.kernel.tasks import owner_reason
 from outpost.worker import main, opencode, packages, real, repository
 from outpost.worker.opencode import COMMAND_SECONDS, Agent
 from outpost.worker.repository import (
@@ -263,11 +264,41 @@ def test_owner_reads_the_command_for_a_missing_image() -> None:
             live_model=MODEL,
             activity=lambda: None,
         )
-    text, reason = logs
-    # The core ends the task with a text of its own list. The log has the command.
-    assert reason == Stop.FAILED.value.encode()
-    assert text.decode().endswith(f"Run: docker pull {reference}")
-    assert text in events._LABELS  # pyright: ignore[reportPrivateUsage]
+    (reason,) = logs
+    text = events.stop_reason(reason)
+    assert text and text.endswith(f"Run: docker pull {reference}")
+    assert owner_reason(text) == text  # Not cut.
+
+
+# TASK-21
+@pytest.mark.parametrize(
+    ("answers", "sent"),
+    [
+        ([None], 1),
+        ([OSError(), None], 2),
+        ([PermissionError()], 1),  # The session is closed.
+        ([OSError()] * 3, 3),
+    ],
+)
+def test_lost_answer_does_not_lose_the_reason(
+    answers: list[Exception | None], sent: int
+) -> None:
+    request = MagicMock(side_effect=answers)
+    with (
+        patch.object(main, "_run_real", side_effect=Stopped(Stop.CALLS)),
+        patch.object(main, "sleep"),
+        pytest.raises(Stopped),
+    ):
+        main.run_real(
+            request,
+            "a" * 40,
+            "Fix it.",
+            launch=MagicMock(),
+            environment=NODE,
+            live_model=MODEL,
+            activity=lambda: None,
+        )
+    assert request.call_args_list == [call("stop", Stop.CALLS.value.encode())] * sent
 
 
 def edit(folder: Path) -> None:

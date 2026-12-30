@@ -30,6 +30,7 @@ from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import REAL_KEY
 from outpost.app import Core
 from outpost.kernel.compute import WorkerTarget
+from outpost.kernel.images import IMAGES
 from outpost.kernel.routes import task_path
 from outpost.kernel.spending import REAL_REPOSITORY, SpendingLimits
 from outpost.kernel.stops import CHECK_TEXTS, Stop, missing_image
@@ -169,7 +170,15 @@ def test_owner_sees_the_reason(tmp_path: Path) -> None:
 
 # TASK-21
 @pytest.mark.parametrize("ready", [True, False])
-@pytest.mark.parametrize("text", [*Stop, *CHECK_TEXTS])
+@pytest.mark.parametrize(
+    "text",
+    [
+        *Stop,
+        *CHECK_TEXTS,
+        *map(refusal_text, RULES),
+        missing_image(IMAGES["node-22-alpine"].reference),
+    ],
+)
 def test_worker_that_gives_up_ends_the_task_with_its_reason(
     tmp_path: Path, text: str, ready: bool
 ) -> None:

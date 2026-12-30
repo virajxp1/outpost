@@ -499,7 +499,7 @@ class TaskEngine:
             return _get(db, number)
 
     def view(self, number: int) -> TaskView:
-        """The owner's view, with the reason if the core refused to start it."""
+        """The owner's view, with the reason if the task failed for a known one."""
         with Session(self._queue.engine) as db:
             if not _valid_rowid(number):
                 raise TaskNotFound
@@ -1348,11 +1348,14 @@ class TaskEngine:
             task = _worker_session(db, assigned.number, assigned.session_id, token)
             if task.state != State.RUNNING:
                 raise SessionDenied
-            now = max(self._clock(), _report_floor(task, include_contact=True))
-            if _expire_due(db, task, now):
-                return
+            self._fail(db, task, reason)
+
+    def _fail(self, db: Session, task: Task, reason: str) -> None:
+        """End an active task with this reason, unless its time is over already."""
+        now = max(self._clock(), _report_floor(task, include_contact=True))
+        if not _expire_due(db, task, now):
             _transition(db, task, State.FAILED, now, reason=reason)
-        _log.error("Task %d: %s", assigned.number, reason)
+            _log.error("Task %d ended: %s", task.number, reason)
 
     def _work(self, db: Session, task: Task, *, final: bool) -> handoff.Work | None:
         saved = _saved(db, task, final=final)
@@ -1449,32 +1452,26 @@ class TaskEngine:
     ) -> None:
         """End a running task whose repository or model service cannot be used."""
         with self._queue.write() as db:
-            task = _worker_session(db, number, session_id, token)
-            now = max(self._clock(), _report_floor(task, include_contact=True))
-            if not _expire_due(db, task, now):
-                _transition(db, task, State.FAILED, now, reason=reason)
-        _log.error("Task %d refused: %s", number, reason)
+            self._fail(db, _worker_session(db, number, session_id, token), reason)
 
     def worker_stopped(
         self, number: int, session_id: str, token: str, data: bytes
     ) -> State:
         """End the task of a worker that gave up, with one of the fixed reasons.
 
-        Leave a session with a checkpoint to the silence rule, which delivers it.
+        Once the checks have passed, only log it. The silence rule then delivers the
+        checkpoint, which may still be on its way into the store.
         """
         reason = events.stop_reason(data)
         if reason is None:
             raise ValueError("unknown reason")
         with self._queue.write() as db:
             task = _worker_session(db, number, session_id, token)
-            now = max(self._clock(), _report_floor(task, include_contact=True))
-            if not _expire_due(db, task, now):
-                if db.get(Artifact, (number, False)) is not None:
-                    events.record(db, task, now, data)
-                else:
-                    _transition(
-                        db, task, State.FAILED, now, reason=owner_reason(reason)
-                    )
+            if task.checked_tip or db.get(Artifact, (number, False)) is not None:
+                events.record(db, task, self._clock(), data)
+                _log.error("Task %d: its worker gave up: %s", number, reason)
+            else:
+                self._fail(db, task, owner_reason(reason))
             return task.state
 
     def record_checked(

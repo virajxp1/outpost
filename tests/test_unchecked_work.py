@@ -24,6 +24,7 @@ from test_repositories import BRANCH
 from outpost.adapters.compute.devcontainer import Snapshot, Worker
 from outpost.adapters.git import ChangeRefused, refusal_text
 from outpost.adapters.github import Base, Target
+from outpost.features import handoff
 from outpost.kernel.images import Environment
 from outpost.kernel.stops import Stop
 from outpost.kernel.tasks import State, TaskConflict, TaskView
@@ -305,6 +306,28 @@ def test_giving_up_opens_no_way_to_publish(site: Site) -> None:
     site.end()
     assert site.view(number).state == State.FAILED
     nothing_sent()
+
+
+# TASK-21
+def test_giving_up_during_the_upload_keeps_the_work(site: Site) -> None:
+    """The connection broke, but the core is still validating the checkpoint."""
+    number = site.session[0]
+    site.request("ready", b"")
+    data = stored(site, {"b.ts": (b"x\n", False)})
+    site.request("checked", tip(data))
+    stage = handoff.stage
+
+    def interrupted(*args: Any, **options: Any) -> Any:
+        site.request("stop", Stop.FAILED.value.encode())
+        return stage(*args, **options)
+
+    with patch.object(handoff, "stage", interrupted):
+        site.request("checkpoint", data)
+    site.end()
+    assert site.view(number).state == State.LOST
+    assert site.remote.refs()[REF]["sha"] == tip(data).decode()
+    logs = [event.log for event in site.engine.updates(number, 0)[0]]
+    assert Stop.FAILED.value in logs
 
 
 def test_task_without_checks_has_no_record(tmp_path: Path) -> None:
