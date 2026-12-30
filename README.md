@@ -131,6 +131,9 @@ needs `--live`. Prepare the accounts with the [live setup](docs/engineering/live
 uv run --locked --extra core outpost serve ~/outpost-live --live
 ```
 
+While a task runs, the core keeps a Mac from going to sleep when idle. A closed
+lid or an empty battery still stops the work.
+
 Rehearse it first with the images above. This makes no external call:
 
 ```sh

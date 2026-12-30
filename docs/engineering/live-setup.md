@@ -168,6 +168,9 @@ Create the OpenRouter key shortly before the start, because tasks fail once it
 has expired. The core stops after 23 hours. Start it again with the same
 command.
 
+While a task runs, the core keeps a Mac from going to sleep when idle. A closed
+lid or an empty battery still stops the work.
+
 To see whether the core may work on the repository, and until when, run
 
 ```sh

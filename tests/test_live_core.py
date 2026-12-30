@@ -5,6 +5,7 @@ import signal
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from threading import Event, Thread, Timer
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ from outpost.db.lock import CoreRunning, core_lock
 from outpost.features import live_policy
 from outpost.features.handoff import Assignment
 from outpost.features.installation import stop_marker
+from outpost.features.keep_awake import KeepAwake
 from outpost.features.owner_check import FILE, OwnerCheck
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.tasks import FINAL, State, TaskRequest
@@ -133,6 +135,8 @@ def folder(
             live, "time", SimpleNamespace(time=lambda: now + (time.monotonic() - start))
         ),
         patch.object(live, "LocalCompute", Threaded),
+        # Never start the real caffeinate.
+        patch.object(live, "KeepAwake", partial(KeepAwake, platform="linux")),
         patch.object(live, "require_images"),
         patch.object(worker, "server") as server,
         patch.object(CHECK.signal, "signal"),
@@ -176,6 +180,32 @@ def test_one_draft_then_nothing(
         assert body["model"] == MODEL and body["provider"]["zdr"] is True
     engine = TaskEngine(folder / live.QUEUE, create=False)
     assert engine.get(1).state == State.SUCCEEDED and engine.daily_budget() == 20
+
+
+# LIVE-10
+def test_core_keeps_the_mac_awake(folder: Path, remote: GitHub) -> None:
+    starter = MagicMock()
+    starter.return_value.poll.return_value = None
+    keeper = partial(KeepAwake, starter=starter, platform="darwin")
+    with rehearsal(remote), patch.object(live, "KeepAwake", keeper):
+        CHECK.main([str(folder), "--live"])
+    starter.assert_called_once_with()
+    starter.return_value.kill.assert_called_once_with()
+
+
+# LIVE-10
+def test_core_checks_the_process_regularly(folder: Path, remote: GitHub) -> None:
+    stop = Event()
+
+    def check(_: KeepAwake) -> None:
+        stop.set()
+
+    with (
+        rehearsal(remote),
+        patch.object(live, "_RUN_SECONDS", 20),
+        patch.object(KeepAwake, "check", check),
+    ):
+        live.run(folder, stop, lambda _: None)
 
 
 # LIVE-5
