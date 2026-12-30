@@ -4,82 +4,68 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable
-from pathlib import Path
+from math import inf
 from threading import Lock
 from typing import Protocol
 
 from pydantic import SecretStr
 
 from outpost.features.handoff import Assignment
+from outpost.features.runner import Compute
 from outpost.kernel.tasks import TaskRequest
 
 CAFFEINATE = "/usr/bin/caffeinate"
+_RETRY_SECONDS = 60
 _log = logging.getLogger(__name__)
 
 
 class Process(Protocol):
     def poll(self) -> int | None: ...
-    def terminate(self) -> None: ...
-    def wait(self, timeout: float) -> int: ...
     def kill(self) -> None: ...
+    def wait(self, timeout: float) -> int: ...
 
 
-class Compute(Protocol):
-    @property
-    def deadline_seconds(self) -> int | None: ...
-
-    def launch(
-        self, assignment: Assignment, request: TaskRequest, token: SecretStr
-    ) -> None: ...
-    def exited(self, session_id: str) -> bool: ...
-    def stop_calls(self, session_id: str) -> dict[int, int]: ...
-    def delete(self, session_id: str) -> None: ...
-
-
-class _ClosableCompute(Compute, Protocol):
+class ClosableCompute(Compute, Protocol):
     def close(self) -> None: ...
 
 
 def _spawn() -> Process:
+    # -i stops idle sleep. -w ends the process with the core, even after a crash.
     return subprocess.Popen(
         [CAFFEINATE, "-i", "-w", str(os.getpid())],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         env={},
-        close_fds=True,
-        shell=False,
+        start_new_session=True,  # Ctrl-C must not end it before the workers.
     )
 
 
-def _available() -> bool:
-    return Path(CAFFEINATE).is_file()
-
-
 class KeepAwake:
-    """Run one caffeinate child while at least one launched task is active.
+    """Wrap the compute backend, which sees every task start and end.
 
-    Delegates the compute operations so the live core only needs to wrap its
-    backend. A failure to start or stop caffeinate is logged and ignored.
+    A caffeinate problem is logged once and never reaches the task.
     """
 
     def __init__(
         self,
-        compute: _ClosableCompute,
+        compute: ClosableCompute,
         *,
-        starter: Callable[[], Process] | None = None,
+        starter: Callable[[], Process] = _spawn,
         platform: str = sys.platform,
-        available: Callable[[], bool] = _available,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._compute = compute
         self._starter = starter
-        self._platform = platform
-        self._available = available
-        self._lock = Lock()
-        self._tasks: set[str] = set()
+        self._mac = platform == "darwin"
+        self._clock = clock
+        self._lock = Lock()  # The runner and the main thread both call in.
+        self._sessions: set[str] = set()
         self._process: Process | None = None
-        self._unavailable = False
+        self._retry_at = -inf
+        self._warned = False
         self._closed = False
 
     @property
@@ -90,7 +76,10 @@ class KeepAwake:
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
     ) -> None:
         self._compute.launch(assignment, request, token)
-        self._hold(assignment.session_id)
+        with self._lock:
+            if not self._closed:
+                self._sessions.add(assignment.session_id)
+                self._ensure()
 
     def exited(self, session_id: str) -> bool:
         return self._compute.exited(session_id)
@@ -99,8 +88,17 @@ class KeepAwake:
         return self._compute.stop_calls(session_id)
 
     def delete(self, session_id: str) -> None:
-        self._release(session_id)
+        # The task has ended. A failing cleanup must not keep the Mac awake.
+        with self._lock:
+            self._sessions.discard(session_id)
+            if not self._sessions:
+                self._stop()
         self._compute.delete(session_id)
+
+    def check(self) -> None:
+        """Replace a process that ended early. Call this regularly."""
+        with self._lock:
+            self._ensure()
 
     def close(self) -> None:
         try:
@@ -108,54 +106,37 @@ class KeepAwake:
         finally:
             with self._lock:
                 self._closed = True
-                self._tasks.clear()
-                self._stop()
-
-    def _hold(self, session_id: str) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._tasks.add(session_id)
-            self._ensure()
-
-    def _release(self, session_id: str) -> None:
-        with self._lock:
-            self._tasks.discard(session_id)
-            if not self._tasks:
+                self._sessions.clear()
                 self._stop()
 
     def _ensure(self) -> None:
-        if self._process is not None and self._process.poll() is not None:
-            self._process = None
-        if self._process is not None or self._unavailable:
+        if not self._mac or not self._sessions:
             return
-        if self._platform != "darwin":
-            self._unavailable = True
-            return
-        try:
-            if not self._available():
-                self._fail("caffeinate is missing")
+        if self._process is not None:
+            if self._process.poll() is None:
                 return
-            starter = _spawn if self._starter is None else self._starter
-            self._process = starter()
-        except Exception:
-            self._fail("caffeinate failed to start")
-
-    def _fail(self, reason: str) -> None:
-        self._unavailable = True
-        _log.warning("%s; sleep prevention is off", reason)
+            self._process = None
+            self._warn("it ended early")
+        if self._clock() < self._retry_at:
+            return
+        self._retry_at = self._clock() + _RETRY_SECONDS
+        try:
+            self._process = self._starter()
+        except Exception as error:
+            self._warn(type(error).__name__)
 
     def _stop(self) -> None:
         process, self._process = self._process, None
+        self._retry_at = -inf
         if process is None:
             return
         try:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-        except Exception:
-            _log.warning("Could not stop caffeinate")
+            process.kill()  # It has nothing to clean up, so do not wait for it.
+            process.wait(timeout=1)
+        except Exception as error:
+            self._warn(type(error).__name__)
+
+    def _warn(self, reason: str) -> None:
+        if not self._warned:
+            self._warned = True
+            _log.warning("caffeinate failed, so the Mac may sleep: %s", reason)

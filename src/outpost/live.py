@@ -544,6 +544,12 @@ def _run_locked(
                 real_repository=profile.real_repository,
             )
         )
+        notices = _Notices(owner_check, notify)
+
+        def tick() -> None:
+            backend.check()
+            notices()
+
         with closing(backend):
             core = _start_core(
                 path,
@@ -573,7 +579,7 @@ def _run_locked(
                     partial(
                         check_route, router_key, config.model, config.provider, stop
                     ),
-                    _Notices(owner_check, notify),
+                    tick,
                 )
                 expired = not stop.is_set()
             finally:

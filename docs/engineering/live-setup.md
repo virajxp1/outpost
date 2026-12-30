@@ -166,9 +166,10 @@ printf '%s\n' 'Fix lib/add.sh' | uv run --locked outpost submit OWNER/REPO \
 You can merge drafts, push and work on other branches while the core runs.
 Create the OpenRouter key shortly before the start, because tasks fail once it
 has expired. The core stops after 23 hours. Start it again with the same
-command. While a task runs, the core keeps `caffeinate -i -w` alive on macOS
-to stop idle sleep only. A closed lid or an empty battery still stops the
-work.
+command.
+
+While a task runs, the core keeps a Mac from going to sleep when idle. It cannot
+prevent the sleep of a closed lid or an empty battery, which still stops the work.
 
 To see whether the core may work on the repository, and until when, run
 

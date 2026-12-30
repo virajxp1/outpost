@@ -2,6 +2,7 @@
 
 import logging
 import subprocess
+from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
@@ -15,17 +16,11 @@ from outpost.kernel.tasks import TaskRequest
 class FakeProcess:
     def __init__(self) -> None:
         self.returncode: int | None = None
-        self.terminated = 0
         self.killed = 0
-        self.ignore_terminate = False
+        self.stuck = False
 
     def poll(self) -> int | None:
         return self.returncode
-
-    def terminate(self) -> None:
-        self.terminated += 1
-        if not self.ignore_terminate:
-            self.returncode = -15
 
     def wait(self, timeout: float) -> int:
         if self.returncode is None:
@@ -34,22 +29,27 @@ class FakeProcess:
 
     def kill(self) -> None:
         self.killed += 1
-        self.returncode = -9
+        if not self.stuck:
+            self.returncode = -9
 
 
 class Starter:
     def __init__(self) -> None:
-        self.started = 0
+        self.attempts = 0
         self.processes: list[FakeProcess] = []
         self.failure: Exception | None = None
 
     def __call__(self) -> FakeProcess:
+        self.attempts += 1
         if self.failure is not None:
             raise self.failure
-        self.started += 1
         process = FakeProcess()
         self.processes.append(process)
         return process
+
+    @property
+    def started(self) -> int:
+        return len(self.processes)
 
     @property
     def process(self) -> FakeProcess:
@@ -102,19 +102,28 @@ def request() -> TaskRequest:
     )
 
 
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 def guard(
     compute: FakeCompute,
     starter: Starter,
     *,
     platform: str = "darwin",
-    available: bool = True,
+    clock: Clock | None = None,
 ) -> KeepAwake:
     return KeepAwake(
-        compute,
-        starter=starter,
-        platform=platform,
-        available=lambda: available,
+        compute, starter=starter, platform=platform, clock=clock or Clock()
     )
+
+
+def warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 def start(keeper: KeepAwake, session_id: str = "one") -> None:
@@ -130,12 +139,12 @@ def test_starts_once_and_stops_after_last_task() -> None:
     assert compute.launches == ["one", "two"]
     assert starter.started == 1
     process = starter.process
-    assert process.terminated == 0
+    assert process.killed == 0
     keeper.delete("one")
     assert compute.deleted == ["one"]
-    assert process.terminated == 0
+    assert process.killed == 0
     keeper.delete("two")
-    assert process.terminated == 1
+    assert process.killed == 1
     assert process.poll() is not None
 
 
@@ -148,7 +157,7 @@ def test_stops_when_cleanup_raises() -> None:
     compute.delete_failure = OSError("cleanup failed")
     with pytest.raises(OSError):
         keeper.delete("one")
-    assert process.terminated == 1
+    assert process.killed == 1
 
 
 # LIVE-10
@@ -161,67 +170,112 @@ def test_stops_on_core_shutdown_even_when_close_raises() -> None:
     with pytest.raises(OSError):
         keeper.close()
     assert compute.closed == 1
-    assert process.terminated == 1
+    assert process.killed == 1
 
 
 # LIVE-10
 def test_start_failure_does_not_affect_task(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    compute, starter = FakeCompute(), Starter()
-    starter.failure = OSError("no caffeinate")
-    keeper = guard(compute, starter)
-    with caplog.at_level(logging.WARNING):
-        start(keeper)
-        start(keeper, "two")
+    compute, starter, clock = FakeCompute(), Starter(), Clock()
+    starter.failure = OSError("no process left")
+    keeper = guard(compute, starter, clock=clock)
+    start(keeper, "one")
+    start(keeper, "two")
+    keeper.check()
     assert compute.launches == ["one", "two"]
-    assert starter.started == 0
-    warnings = [
-        record for record in caplog.records if record.levelno >= logging.WARNING
-    ]
-    assert len(warnings) == 1
-    keeper.delete("one")
-    keeper.delete("two")
+    assert starter.attempts == 1
+    # A passing fault must not switch this off for the rest of the run.
+    clock.now = 60
+    keeper.check()
+    assert starter.attempts == 2
+    starter.failure, clock.now = None, 120
+    keeper.check()
+    assert starter.started == 1
+    assert len(warnings(caplog)) == 1
+    keeper.close()
+    assert starter.process.killed == 1
 
 
 # LIVE-10
-def test_missing_caffeinate_warns_once_on_mac(
+def test_missing_caffeinate_warns_once(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(keep_awake, "CAFFEINATE", str(tmp_path / "missing"))
+    compute = FakeCompute()
+    keeper = KeepAwake(compute, platform="darwin")
+    start(keeper, "one")
+    keeper.delete("one")
+    start(keeper, "two")
+    keeper.delete("two")
+    assert compute.launches == compute.deleted == ["one", "two"]
+    (warning,) = warnings(caplog)
+    assert "FileNotFoundError" in warning
+
+
+# LIVE-10
+def test_replaces_a_process_that_ended_early(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    compute, starter = FakeCompute(), Starter()
-    keeper = guard(compute, starter, available=False)
-    with caplog.at_level(logging.WARNING):
-        start(keeper)
-        start(keeper, "two")
-    assert compute.launches == ["one", "two"]
+    compute, starter, clock = FakeCompute(), Starter(), Clock()
+    keeper = guard(compute, starter, clock=clock)
+    keeper.check()
     assert starter.started == 0
-    assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+    start(keeper)
+    keeper.check()
+    assert starter.started == 1
+    # Do not start one every second if it always ends at once.
+    starter.processes[0].returncode = 1
+    keeper.check()
+    assert starter.started == 1
+    clock.now = 60
+    keeper.check()
+    assert starter.started == 2
+    starter.processes[1].returncode, clock.now = 1, 120
+    keeper.check()
+    assert starter.started == 3
+    assert len(warnings(caplog)) == 1
+    keeper.delete("one")
+    assert starter.processes[2].killed == 1
+    keeper.check()
+    assert starter.started == 3
+
+
+# LIVE-10
+def test_next_task_starts_a_new_process_at_once() -> None:
+    compute, starter = FakeCompute(), Starter()
+    keeper = guard(compute, starter)
+    start(keeper, "one")
+    keeper.delete("one")
+    start(keeper, "two")
+    first, second = starter.processes
+    assert first.killed == 1 and second.poll() is None
 
 
 # LIVE-10
 def test_linux_is_a_silent_noop(caplog: pytest.LogCaptureFixture) -> None:
     compute, starter = FakeCompute(), Starter()
-    keeper = guard(compute, starter, platform="linux", available=True)
-    with caplog.at_level(logging.WARNING):
-        start(keeper)
-        keeper.delete("one")
-        keeper.close()
+    keeper = guard(compute, starter, platform="linux")
+    start(keeper)
+    keeper.check()
+    keeper.delete("one")
+    keeper.close()
     assert compute.launches == ["one"] and compute.deleted == ["one"]
-    assert starter.started == 0
+    assert starter.attempts == 0
     assert not caplog.records
 
 
 # LIVE-10
-def test_stops_with_kill_when_terminate_times_out() -> None:
+def test_stop_failure_does_not_affect_cleanup(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     compute, starter = FakeCompute(), Starter()
     keeper = guard(compute, starter)
     start(keeper)
-    process = starter.process
-    process.ignore_terminate = True
+    starter.process.stuck = True
     keeper.delete("one")
-    assert process.terminated == 1
-    assert process.killed == 1
-    assert process.poll() == -9
+    assert compute.deleted == ["one"] and starter.process.killed == 1
+    assert len(warnings(caplog)) == 1
 
 
 # LIVE-10
@@ -232,17 +286,15 @@ def test_command_is_fixed_without_secrets() -> None:
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(keep_awake.subprocess, "Popen", popen)
         monkeypatch.setattr(keep_awake.os, "getpid", lambda: 4321)
-        keeper = KeepAwake(compute, platform="darwin", available=lambda: True)
+        keeper = KeepAwake(compute, platform="darwin")
         start(keeper, "secret-task-name")
     assert CAFFEINATE == "/usr/bin/caffeinate"
     (call,) = popen.calls
     assert call["args"] == ["/usr/bin/caffeinate", "-i", "-w", "4321"]
     assert call["env"] == {}
-    assert call["stdin"] == subprocess.DEVNULL
-    assert call["stdout"] == subprocess.DEVNULL
-    assert call["stderr"] == subprocess.DEVNULL
-    assert call["close_fds"] is True
-    assert call["shell"] is False
+    assert not call.get("shell")
+    # Ctrl-C reaches the core's group. The core itself must end this process.
+    assert call["start_new_session"] is True
     assert "secret-task-name" not in repr(call)
     keeper.delete("secret-task-name")
 
