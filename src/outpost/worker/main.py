@@ -456,6 +456,7 @@ def _run_real(
             judge(found.snapshot, base=True)
             # The task may only take 30 minutes until here.
             request("ready", b"")
+            check()
             if folders:
                 progress(b"installing")
             # Close the agent's container before the next one opens. Two would need

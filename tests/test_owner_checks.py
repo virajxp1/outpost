@@ -3,13 +3,14 @@
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 from support_long import FILES, PAGE
-from test_real_worker import Workspace, edit, execute, put
+from test_real_worker import Workspace, edit, execute, note, put
 
 from outpost.adapters.compute import devcontainer
 from outpost.adapters.compute.devcontainer import Snapshot, Worker
@@ -110,7 +111,9 @@ def test_contact_survives_the_end_of_the_agent() -> None:
 
 
 # WORKER-2
-@pytest.mark.parametrize(("during", "containers"), [("check", 1), ("agent", 3)])
+@pytest.mark.parametrize(
+    ("during", "containers"), [("check", 1), ("ready", 2), ("agent", 3)]
+)
 def test_lost_worker_opens_no_further_container(
     tmp_path: Path, during: str, containers: int
 ) -> None:
@@ -124,12 +127,18 @@ def test_lost_worker_opens_no_further_container(
             lose()
         return run(space, command, **options)
 
+    def answer(seen: SimpleNamespace, action: str, body: bytes) -> None:
+        note(seen, action, body)
+        if during == action == "ready":  # The core is back just in time for it.
+            lose()
+
     def work(root: Path) -> None:
         edit(root)
         if during == "agent":
             lose()
 
     with (
+        patch("test_real_worker.note", answer),
         patch.object(main, "monotonic", clock),
         patch.object(Workspace, "run", check),
     ):

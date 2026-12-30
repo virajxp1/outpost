@@ -70,8 +70,8 @@ from outpost.surfaces.files import INERT_HEADERS, file_routes
 from outpost.surfaces.mobile import mobile_routes
 
 RECEIVE_SECONDS = 30
-# A worker makes four of these calls. Each may be sent three times, as often as the
-# worker sends a short report that gets no answer.
+# A worker sends four of these calls, each once. The rest is room to send each three
+# times after lost replies, as it already does with its short reports.
 _COSTLY_CALLS = 12
 
 
@@ -167,10 +167,10 @@ class _CostlyCalls:
         """Call this only for a checked worker. Being told to wait is not counted."""
         with self._lock:
             if session in self._running:
-                raise HTTPException(503)  # A worker may try again.
+                raise HTTPException(503)  # Trying again later can work.
             used = self._used.get(session, 0)
             if used >= _COSTLY_CALLS:
-                raise HTTPException(429)  # A worker gives up.
+                raise HTTPException(429)  # Trying again cannot.
             self._used[session] = used + 1
             self._running.add(session)
         try:
