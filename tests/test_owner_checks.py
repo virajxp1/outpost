@@ -109,6 +109,35 @@ def test_contact_survives_the_end_of_the_agent() -> None:
     assert current.exited()
 
 
+# WORKER-2
+@pytest.mark.parametrize(("during", "containers"), [("check", 1), ("agent", 3)])
+def test_lost_worker_opens_no_further_container(
+    tmp_path: Path, during: str, containers: int
+) -> None:
+    clock, run = Clock(), Workspace.run
+
+    def lose() -> None:
+        clock.now += main.CONTACT_SECONDS  # No heartbeat was answered meanwhile.
+
+    def check(space: Workspace, command: tuple[str, ...], **options: Any) -> bytes:
+        if during == "check" and command[-1] == "true":
+            lose()
+        return run(space, command, **options)
+
+    def work(root: Path) -> None:
+        edit(root)
+        if during == "agent":
+            lose()
+
+    with (
+        patch.object(main, "monotonic", clock),
+        patch.object(Workspace, "run", check),
+    ):
+        seen = execute(tmp_path, work, environment=owner("true", "true"))
+    assert "lost contact" in str(seen.failure) and not seen.uploads
+    assert len(seen.folders) == containers
+
+
 class Clock:
     now = 0.0
 
