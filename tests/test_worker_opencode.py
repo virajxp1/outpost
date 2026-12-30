@@ -5,7 +5,6 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from io import BufferedReader
 from typing import Any, cast
-from unittest.mock import patch
 
 import pytest
 from test_opencode_contract import load_trace
@@ -231,16 +230,14 @@ def test_a_large_edit_fits_one_reply(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # REAL-1
-def test_largest_edit_fits_and_a_larger_reply_is_not_parsed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The largest message: a whole file replaced, with old and new text and a diff."""
-    line = '\t"é\\' * 16 + "\n"  # Most characters need an escape.
-    old = line * (MAX_FILE_BYTES // len(line.encode()))
-    diff = "".join(f"-{row}\n+{row}\n" for row in old.splitlines())
-    state = {"input": {"content": old}, "metadata": {"diff": diff, "before": old}}
-    rows = [{"type": "assistant", "content": [{"name": "write", "state": state}]}]
-    message = json.dumps({"data": rows}, ensure_ascii=False).encode()
+def test_largest_edit_fits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """OpenCode 2.4.6 stores one tool call with its input and a patch of the file."""
+    old = "\x01" * MAX_FILE_BYTES  # One line, and each character needs six.
+    patch = f"--- a\n+++ a\n@@ -1,1 +1,1 @@\n-{old}\n+{old}\n"
+    texts = {"oldString": "\x01" * (32 << 10), "newString": "\x01" * (32 << 10)}
+    state = {"input": texts, "metadata": {"files": [{"patch": patch}]}}
+    rows = [{"type": "assistant", "content": [{"name": "edit", "state": state}]}]
+    message = json.dumps({"data": rows}).encode()
     limits: list[int] = []
 
     def api(path: str, data: object = None, *, most: int = 0) -> dict[str, Any]:
@@ -251,17 +248,51 @@ def test_largest_edit_fits_and_a_larger_reply_is_not_parsed(
         monkeypatch.setattr(agent, "api", api)
         assert agent._next(client, "session/s") is False  # pyright: ignore[reportPrivateUsage]
     (most,) = limits
-    assert 2 * len(message) < most <= 4 << 20
+    assert 3 << 20 < len(message) < most <= 4 << 20
 
-    # A larger one is an unanswered poll (test_failed_polls_do_not_end_the_session).
-    monkeypatch.setattr(opencode, "MAX_REPLY", 64)
+
+# REAL-1
+def test_a_larger_message_does_not_end_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An edit of a larger file is the newest message until the next request."""
+    monkeypatch.setattr(opencode, "_MAX_MESSAGE", 64)
+    sizes: list[str] = []
+    real_api = Agent.api
+
+    def api(agent: Agent, *args: Any, **options: Any) -> object:
+        try:
+            return real_api(agent, *args, **options)
+        except OSError as error:
+            sizes.append(str(error))
+            raise
+
+    monkeypatch.setattr(Agent, "api", api)
+    wait = (
+        "import sys, time\ntime.sleep(1)\nprint('POST', flush=True)\nsys.stdin.read()"
+    )
     with (
-        running(Container("", http("[" * 65))) as agent,
-        patch.object(opencode.json, "loads") as parse,
-        pytest.raises(OSError, match="Oversized"),
+        running(Container("", http('{"data":[' + "[" * 60))) as agent,
+        subprocess.Popen(
+            [sys.executable, "-c", wait],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            bufsize=0,
+        ) as request,
     ):
-        agent.api("session")
-    parse.assert_not_called()
+        try:
+            assert agent._next(request, "session/s") is True  # pyright: ignore[reportPrivateUsage]
+        finally:
+            request.kill()
+    # It was not parsed, which would report an invalid reply.
+    assert sizes and set(sizes) == {"Oversized OpenCode reply"}
+    # The message that ends the session is short, so the end is always seen.
+    idle = http('{"data":[{"type":"idle","outcome":"succeeded"}]}')
+    with (
+        running(Container("", idle)) as agent,
+        agent.worker.stream(("nc", "-l")) as client,
+    ):
+        assert agent._next(client, "session/s") is False  # pyright: ignore[reportPrivateUsage]
 
 
 # REAL-4
