@@ -48,6 +48,9 @@ from outpost.worker.repository import (
 from outpost.worker.tools import instructions, live_chat
 
 INTERVAL = 5.0
+# A core may be away for two minutes and start again. The worker then needs time to
+# notice, because one heartbeat can wait for 30 seconds.
+CONTACT_SECONDS = 180
 type Request = Callable[[str, bytes], bytes]
 FAILS = f'{TEST_COMMAND} >/dev/null; if [ "$?" = 1 ]; then printf RED; fi'
 # A continued base may already pass, but its test must still run.
@@ -144,14 +147,43 @@ class _Current:
             agent.kill()
 
 
+class _Line:
+    """Whether the core still answers. Once it is lost or refuses, that is final."""
+
+    def __init__(self) -> None:
+        self._refused, self._lost = Event(), Event()
+        self._heard = monotonic()
+
+    def beat(self, request: Request) -> bool:
+        """Send one heartbeat. Return False once the session is over."""
+        asked = monotonic()
+        try:
+            request("heartbeat", b"")
+            self._heard = asked
+        except PermissionError:
+            self._refused.set()
+            return False
+        except OSError:
+            pass  # The core may be starting again.
+        return not self._silent()
+
+    def _silent(self) -> bool:
+        if monotonic() - self._heard >= CONTACT_SECONDS:
+            self._lost.set()
+        return self._lost.is_set()
+
+    def check(self) -> None:
+        if self._refused.is_set():
+            raise PermissionError("worker contact refused")
+        if self._silent():  # Also while a heartbeat still waits for its answer.
+            raise OSError("lost contact with the core")
+
+
 @contextmanager
 def contact(request: Request, agent: Watched) -> Generator[Callable[[], None]]:
+    """Yield a check that raises once the core has refused or lost this worker."""
     stop = Event()
-    refused = Event()
-
-    def check() -> None:
-        if refused.is_set():
-            raise PermissionError("worker contact refused")
+    line = _Line()
 
     def heartbeat() -> None:
         due = monotonic() + INTERVAL
@@ -159,14 +191,9 @@ def contact(request: Request, agent: Watched) -> Generator[Callable[[], None]]:
             # Contact must not outlive the agent, even during a model call.
             if agent.exited():
                 return
-            try:
-                request("heartbeat", b"")
-            except PermissionError:
-                refused.set()
+            if not line.beat(request):
                 agent.kill()
                 return
-            except OSError:
-                pass  # The core decides how much silence ends the session.
             due += INTERVAL
             if due < monotonic():
                 due = monotonic() + INTERVAL
@@ -174,7 +201,7 @@ def contact(request: Request, agent: Watched) -> Generator[Callable[[], None]]:
     thread = Thread(target=heartbeat)
     thread.start()
     try:
-        yield check
+        yield line.check
     finally:
         stop.set()
         thread.join()

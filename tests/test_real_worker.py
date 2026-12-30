@@ -610,7 +610,9 @@ class Session:
         if path.endswith("/prompt"):
             self.due = self.silences[0]
             return {}
-        assert most > 64 << 20 >> 1  # Room for the largest file, with escapes.
+        assert (
+            most == 4 << 20
+        )  # See test_largest_edit_fits_and_a_larger_reply_is_not_parsed.
         self.polls.append(path)
         self.clock.now += 1
         if len(self.polls) in self.broken:

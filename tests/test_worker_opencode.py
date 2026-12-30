@@ -240,7 +240,7 @@ def test_largest_edit_fits_and_a_larger_reply_is_not_parsed(
     diff = "".join(f"-{row}\n+{row}\n" for row in old.splitlines())
     state = {"input": {"content": old}, "metadata": {"diff": diff, "before": old}}
     rows = [{"type": "assistant", "content": [{"name": "write", "state": state}]}]
-    message = json.dumps({"data": rows}).encode()
+    message = json.dumps({"data": rows}, ensure_ascii=False).encode()
     limits: list[int] = []
 
     def api(path: str, data: object = None, *, most: int = 0) -> dict[str, Any]:

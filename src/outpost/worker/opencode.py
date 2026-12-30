@@ -40,8 +40,11 @@ TIMEOUT = 15
 # How long a real repository's command may keep the worker waiting.
 COMMAND_SECONDS = 300
 MAX_REPLY = 1 << 20
-# The newest message can hold the diff of the largest file, escaped as JSON.
-_MAX_MESSAGE = 80 << 20
+# The newest message can hold an edit of the largest file a change may have (256 KiB),
+# with the old text, the new text and a diff, escaped as JSON: under 2 MiB. Parsing
+# can take 25 times as much memory as the reply. A larger one counts as no answer,
+# which does no harm, because the message that ends a session is short.
+_MAX_MESSAGE = 4 << 20
 # OpenCode's own request also holds its longer tool definitions.
 MAX_BODY = 256 << 10
 REPLY_HEAD = b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
