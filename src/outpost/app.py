@@ -59,6 +59,7 @@ from outpost.kernel.tasks import (
     ACTIVE_STATES,
     Extension,
     Signal,
+    State,
     TaskConflict,
     TaskRefused,
     TaskRequest,
@@ -713,6 +714,15 @@ def _model_payload(data: bytes) -> object:
         raise HTTPException(422) from None
 
 
+def _stop(
+    engine: TaskEngine, number: int, session: str, token: str, data: bytes
+) -> State:
+    try:
+        return engine.worker_stopped(number, session, token, data)
+    except ValueError:  # Not one of the fixed reasons, so change nothing.
+        raise HTTPException(422) from None
+
+
 def _worker_posts(
     app: FastAPI,
     engine: TaskEngine,
@@ -768,10 +778,7 @@ def _worker_posts(
                     "state": await run_in_threadpool(engine.worker_log, *args, data)
                 }
             if action == "stop":
-                try:
-                    state = await run_in_threadpool(engine.worker_stopped, *args, data)
-                except ValueError:
-                    raise HTTPException(422) from None
+                state = await run_in_threadpool(_stop, engine, *args, data)
                 await reap()
                 return {"state": state}
             if action == "model":

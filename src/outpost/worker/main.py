@@ -60,6 +60,8 @@ _TEST = (
 # It allows ten minutes to download a task's packages.
 _SECONDS = {
     "activity": 2,
+    "log": 5,
+    "stop": 5,
     "base": 120,
     "packages": 660,
     "model": 600,
@@ -101,7 +103,7 @@ class Job(WorkerBootstrap):
                 task_path(self.number, self.session_id, action),
                 self.token.get_secret_value(),
                 body,
-                timeout=timeout(_SECONDS.get(action, 5 if action in ("log", "stop") else 30)),
+                timeout=timeout(_SECONDS.get(action, 30)),
                 limit=limit,
             )
         except HTTPException:
