@@ -1,4 +1,5 @@
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -325,6 +326,7 @@ def wired(
     *,
     clock: Clock | None = None,
     file_limits: FileLimits = DEFAULT_LIMITS,
+    before_task: Callable[[], None] = lambda: None,
 ) -> tuple[Core, Fake, TestClient]:
     backend = Fake()
     with core_clock(clock or Clock(10 * 86400)):
@@ -336,6 +338,7 @@ def wired(
             backend,
             {},
             file_limits=file_limits,
+            before_task=before_task,
         )
     core.runner.engine.set_daily_budget(100)
     owner = TestClient(core.owner)

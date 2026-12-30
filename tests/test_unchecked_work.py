@@ -310,7 +310,7 @@ def test_giving_up_opens_no_way_to_publish(site: Site) -> None:
 
 @pytest.mark.parametrize("stored", [True, False])
 def test_lost_answer_to_the_report_keeps_the_work(site: Site, stored: bool) -> None:
-    """The report is the last step before an hour of work is safe."""
+    """Without the report the core takes no checkpoint, so an hour of work is lost."""
     number, send, lost = site.session[0], site.request, [1, 1]
 
     def flaky(action: str, body: bytes) -> bytes:

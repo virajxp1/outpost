@@ -1,4 +1,4 @@
-"""One core for real work on the disposable test repository.
+"""One core for real work on the sandbox repository, with one of two workers.
 
 This process holds both service credentials. Workers never receive them.
 """
@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
@@ -15,7 +15,8 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from typing import Annotated, Any, Self
+from time import monotonic
+from typing import Annotated, Any, Literal, Self, cast
 
 from pydantic import (
     BaseModel,
@@ -26,7 +27,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import ErrorDetails
 
+from outpost.adapters.compute.docker import REAL as CONTAINER
 from outpost.adapters.compute.docker import DockerError, require_images
 from outpost.adapters.github import RepositoryDenied
 from outpost.adapters.github_live import installation, refuse_outpost
@@ -34,12 +37,14 @@ from outpost.adapters.github_reads import AppAccess, OwnerView, read_as_owner
 from outpost.adapters.openrouter import OpenRouter
 from outpost.adapters.openrouter_live import (
     REAL_KEY,
+    KeyRejected,
     KeyRule,
     LiveRouter,
     check_key,
     check_route,
 )
 from outpost.db.lock import CoreRunning, core_lock
+from outpost.features.dependencies import Dependencies
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.identity import IdentityDenied, create_gateway_identity
 from outpost.features.installation import stop_marker
@@ -55,15 +60,17 @@ from outpost.features.owner_check import (
     record_check,
     when,
 )
+from outpost.features.packages import PackageCache
 from outpost.features.repo_check import Approvals, Result, check_repository
 from outpost.features.repositories import RepositoryPolicy
 from outpost.features.runner import Compute
 from outpost.features.tasks import TaskEngine
 from outpost.kernel.chat import unique_fields
+from outpost.kernel.images import Environment
 from outpost.kernel.layout import DATABASE
 from outpost.kernel.redaction import redact as _redact
 from outpost.kernel.spending import REAL_REPOSITORY, SpendingLimits
-from outpost.kernel.tasks import MAX_INT32, Repository
+from outpost.kernel.tasks import MAX_INT32, Repository, TaskRefused, owner_reason
 from outpost.kernel.validation import slug_text
 from outpost.private import (
     private_directory,
@@ -85,6 +92,7 @@ QUEUE = DATABASE
 OWNER_TOKEN = "owner-token"
 APP_KEY = "app.pem"
 DISCORD_TOKEN = "discord-token"
+PACKAGES = "packages"
 _LOCAL = "127.0.0.1"
 _WARN_SECONDS = 2 * 3600
 # The worker listener's certificate lasts one day. Stop before it expires.
@@ -93,6 +101,8 @@ _RUN_SECONDS = 23 * 3600
 _ROUTE_SECONDS = 3600
 _ROUTE_RETRY_SECONDS = 60
 _ROUTE_GRACE_SECONDS = 600
+# How long one check of the key may hold up the queue.
+_KEY_SECONDS = 20
 # No reply, or one that is cut or malformed. A plain ValueError is a real refusal.
 _NO_ANSWER = (OSError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError)
 Amount = Annotated[int, Field(gt=0, le=MAX_INT32)]
@@ -111,6 +121,14 @@ class Profile:
     real_repository: bool = False
     limits: SpendingLimits | None = None
     key: KeyRule | None = None
+    # The model and its base price in cents, on which the limits rest.
+    model: str | None = None
+    prices: tuple[int, int] | None = None
+    # For a Discord task, unless the owner sets others.
+    task_seconds: int = DEFAULT_SECONDS
+    task_cents: int = DEFAULT_CENTS
+    # The container ends then, so a longer task could never use its time.
+    most_seconds: int | None = None
 
     def __post_init__(self) -> None:
         if self.real_repository and (self.limits is None or self.key is None):
@@ -118,13 +136,22 @@ class Profile:
 
 
 DISPOSABLE = Profile(TOOLS, 1024)
-# Nothing selects this yet.
 REAL = Profile(
-    REAL_TOOLS, REAL_REPOSITORY.output_tokens, True, REAL_REPOSITORY, REAL_KEY
+    REAL_TOOLS,
+    REAL_REPOSITORY.output_tokens,
+    True,
+    REAL_REPOSITORY,
+    REAL_KEY,
+    "anthropic/claude-haiku-5.5",
+    (10, 50),
+    45 * 60,
+    REAL_REPOSITORY.task_cents,
+    CONTAINER.seconds,
 )
-# Every repository that a core may work on, by name and by GitHub's own ID. Each
-# names its rules, so nothing falls back to others. Real repositories stay off.
-SERVED = {("virajxp1/outpost-sandbox", 1507786477): DISPOSABLE}
+WORKERS: dict[str, Profile] = {"disposable": DISPOSABLE, "real": REAL}
+# Every repository that a core may work on, by name and by GitHub's own ID, with the
+# workers that the owner may choose for it. Another one needs the owner's approval.
+SERVED = {("virajxp1/outpost-sandbox", 1507786477): WORKERS}
 
 
 class DiscordSettings(BaseModel):
@@ -134,8 +161,8 @@ class DiscordSettings(BaseModel):
 
     owner: ID
     channel: ID
-    time_limit_seconds: Amount = DEFAULT_SECONDS
-    budget_cents: Amount = DEFAULT_CENTS
+    time_limit_seconds: Amount | None = None  # The worker's profile has defaults.
+    budget_cents: Amount | None = None
 
 
 class Settings(BaseModel):
@@ -154,6 +181,21 @@ class Settings(BaseModel):
     files: FileLimits = DEFAULT_LIMITS
     discord: DiscordSettings | None = None
     repo_check: Approvals | None = None
+    # Required to serve, but not to check a repository. Never guess it.
+    worker: Literal["disposable", "real"] | None = None
+    environment: Environment | None = None  # Only for the real worker.
+
+    @field_validator("environment", mode="before")
+    @classmethod
+    def lists(cls, value: object) -> object:
+        """JSON has no tuples, and strict fields accept no list for one."""
+        if not isinstance(value, dict):
+            return value
+        fields = cast(dict[str, object], value)
+        return {
+            name: tuple(cast(list[object], item)) if isinstance(item, list) else item
+            for name, item in fields.items()
+        }
 
     @field_validator("model")
     @classmethod
@@ -186,6 +228,16 @@ class Settings(BaseModel):
         )
 
 
+def _field(item: ErrorDetails) -> str:
+    """Name a wrong setting. The environment's own rules never quote a value."""
+    name = ".".join(map(str, item["loc"]))
+    if item["type"] == "value_error" and item["loc"][:1] == ("environment",):
+        return f"{name} ({item['msg'].removeprefix('Value error, ')})"
+    if item["type"] == "literal_error":  # Lists only the values that we accept.
+        return f"{name} ({item['msg']})"
+    return name
+
+
 def explain(error: BaseException) -> str:
     """Name the cause with fixed text and field names, never values."""
     match error:
@@ -198,7 +250,7 @@ def explain(error: BaseException) -> str:
         ):
             return _redact(str(error))
         case ValidationError():
-            fields = {".".join(map(str, item["loc"])) for item in error.errors()}
+            fields = {_field(item) for item in error.errors()}
             return f"Check live.json: {', '.join(sorted(fields)) or 'repository'}"
         case FileNotFoundError() if error.filename:
             return f"Missing {Path(os.fsdecode(error.filename)).name}"
@@ -259,13 +311,29 @@ def _secret(path: Path) -> SecretStr:
         ) from None
 
 
-def _discord(root: Path, config: Settings) -> DiscordConfig | None:
-    if config.discord is None:
+def _discord(root: Path, config: Settings, profile: Profile) -> DiscordConfig | None:
+    wanted = config.discord
+    if wanted is None:
         return None
-    if config.discord.budget_cents > config.daily_cents:
+    cents = wanted.budget_cents or profile.task_cents
+    if profile.limits is not None and cents > (most := profile.limits.task_cents):
+        raise SetupError(
+            f"Check live.json: discord.budget_cents must be at most {most}"
+        )
+    if cents > config.daily_cents:
         raise SetupError("Check live.json: discord.budget_cents exceeds daily_cents")
+    seconds = wanted.time_limit_seconds or profile.task_seconds
+    if profile.most_seconds is not None and seconds > profile.most_seconds:
+        raise SetupError(
+            "Check live.json: discord.time_limit_seconds must be at most "
+            f"{profile.most_seconds}"
+        )
     return DiscordConfig(
-        **config.discord.model_dump(), token=_secret(root / DISCORD_TOKEN)
+        wanted.owner,
+        wanted.channel,
+        _secret(root / DISCORD_TOKEN),
+        seconds,
+        cents,
     )
 
 
@@ -295,6 +363,15 @@ def _owner(root: Path) -> SecretStr:
     return _secret(path)
 
 
+def _packages(root: Path) -> PackageCache:
+    try:
+        return PackageCache(root / PACKAGES)
+    except PermissionError:
+        raise SetupError(
+            f"Only you may have access to {PACKAGES} and its folders (chmod 700)"
+        ) from None
+
+
 def _certificate(folder: Path) -> tuple[Path, Path, str]:
     """Create the worker listener's identity for this run and return its pin."""
     try:
@@ -305,14 +382,13 @@ def _certificate(folder: Path) -> tuple[Path, Path, str]:
 
 
 def _route(
-    root: Path,
+    key: SecretStr,
     config: Settings,
     accept_limits: Callable[[str], None] | None,
     profile: Profile,
 ) -> OpenRouter:
     if profile.real_repository and accept_limits is not None:
         raise SetupError("A real repository cannot use a key with other limits")
-    key = _secret(root / "router-key")
     check_key(key, accept_limits, rule=profile.key)
     check_route(key, config.model, config.provider)
     prices = (config.input_price, config.output_price)
@@ -329,6 +405,53 @@ def _route(
     )
 
 
+def _bounded(ask: Callable[[Event], None], stop: Event) -> None:
+    """Ask on another thread, because nothing can interrupt a connect.
+
+    A stalled call stays behind and ends as soon as it has connected.
+    """
+    answer, abort = Future[None](), Event()
+
+    def run() -> None:
+        try:
+            answer.set_result(ask(abort))
+        except Exception as error:
+            answer.set_exception(error)
+
+    Thread(target=run, daemon=True).start()
+    deadline = monotonic() + _KEY_SECONDS
+    try:
+        while not answer.done():
+            if stop.wait(0.05) or monotonic() > deadline:
+                raise TimeoutError
+        answer.result()
+    finally:
+        abort.set()
+
+
+def _key_check(
+    key: SecretStr, rule: KeyRule | None, *, accepted: bool, stop: Event
+) -> Callable[[], None]:
+    """Repeat the start's check of the key, because its owner can change it."""
+
+    def accept(_: str) -> None: ...
+
+    def ask(abort: Event) -> None:
+        check_key(key, accept if accepted else None, rule=rule, abort=abort)
+
+    def check() -> None:
+        try:
+            _bounded(ask, stop)
+        except KeyRejected as error:
+            raise TaskRefused(str(error)) from None
+        except _NO_ANSWER:
+            raise OSError("OpenRouter could not confirm the key's limits") from None
+        except ValueError as error:
+            raise TaskRefused(owner_reason(str(error))) from None
+
+    return check
+
+
 def _served(config: Settings) -> tuple[Subject, Profile]:
     """Refuse any other repository. GitHub's reply must show the same ID."""
     if config.repo_check is None:
@@ -336,14 +459,42 @@ def _served(config: Settings) -> tuple[Subject, Profile]:
             "Set repo_check.repository_id in live.json. See the setup steps"
         )
     subject = config.subject(config.repo_check)
-    profile = SERVED.get((subject.repository, subject.repository_id))
-    if profile is None:
+    workers = SERVED.get((subject.repository, subject.repository_id))
+    if workers is None:
         names = " or ".join(f"{name} with ID {number}" for name, number in SERVED)
         raise SetupError(
             f"Outpost works only on {names}. Correct repository "
             "and repo_check.repository_id in live.json"
         )
-    return subject, profile
+    return subject, _worker(config, workers)
+
+
+def _worker(config: Settings, workers: Mapping[str, Profile]) -> Profile:
+    """Take the worker that the owner names. Never derive it from other settings."""
+    if config.worker is None:
+        raise SetupError(
+            'Set worker in live.json to "disposable" or "real". See the setup steps'
+        )
+    profile = workers.get(config.worker)
+    if profile is None:
+        raise SetupError(f"{config.repository} cannot use worker {config.worker}")
+    if profile.real_repository and config.environment is None:
+        raise SetupError("Check live.json: worker is real, so add environment")
+    if not profile.real_repository and config.environment is not None:
+        raise SetupError("Check live.json: worker is disposable, so remove environment")
+    # The higher price of a long request is a fixed multiple of this one.
+    if profile.model is not None and config.model != profile.model:
+        raise SetupError(f"Check live.json: model must be {profile.model}")
+    prices = (config.input_price, config.output_price)
+    if profile.prices is not None and prices != profile.prices:
+        wanted = "input_price must be {} and output_price {}".format(*profile.prices)
+        raise SetupError(f"Check live.json: {wanted}")
+    limits = profile.limits
+    if limits is not None and config.daily_cents > limits.daily_cents:
+        raise SetupError(
+            f"Check live.json: daily_cents must be at most {limits.daily_cents}"
+        )
+    return profile
 
 
 class _Notices:
@@ -420,8 +571,8 @@ def run(
     config = load(root)
     subject, profile = _served(config)
     _key(root / APP_KEY)
-    discord = _discord(root, config)
-    require_images()
+    discord = _discord(root, config, profile)
+    require_images(*([config.environment.image] if config.environment else []))
     path = root / QUEUE
     if stop.is_set():
         raise SetupError("Stopped before starting")
@@ -459,6 +610,8 @@ def _start_core(
     files: FileLimits,
     discord: DiscordConfig | None,
     owner_check: Callable[[], Status],
+    dependencies: Dependencies | None,
+    before_task: Callable[[], None],
 ) -> Future[None]:
     core: Future[None] = Future()
 
@@ -485,6 +638,8 @@ def _start_core(
                 locked=True,
                 discord=discord,
                 owner_check=owner_check,
+                dependencies=dependencies,
+                before_task=before_task,
             )
         except BaseException as error:
             core.set_exception(error)
@@ -523,8 +678,14 @@ def _run_locked(
     policy = RepositoryPolicy(name.split("/")[0], name, number)
     owner = _owner(root)
     checked = time.time()
-    route = _route(root, config, accept_limits, profile)
+    environment = config.environment
+    # The core and the worker must agree on the folders, so take both from here.
+    dependencies = (
+        Dependencies(_packages(root), environment.folders) if environment else None
+    )
+    # Read once, so that the core uses exactly the key that it checked.
     router_key = _secret(root / "router-key")
+    route = _route(router_key, config, accept_limits, profile)
     if stop.is_set():
         raise SetupError("Stopped before starting")
     TaskEngine(path).set_daily_budget(config.daily_cents)
@@ -542,6 +703,7 @@ def _run_locked(
                 pin,
                 live_model=config.model,
                 real_repository=profile.real_repository,
+                environment=environment,
             )
         )
         notices = _Notices(owner_check, notify)
@@ -566,6 +728,13 @@ def _run_locked(
                 config.files,
                 discord,
                 owner_check.status,
+                dependencies,
+                _key_check(
+                    router_key,
+                    profile.key,
+                    accepted=accept_limits is not None,
+                    stop=stop,
+                ),
             )
             try:
                 try:

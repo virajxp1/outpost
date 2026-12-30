@@ -14,6 +14,7 @@ from outpost.adapters.openrouter import OpenRouter
 from outpost.app import Core
 from outpost.db.lock import core_lock
 from outpost.features.access import AccessCleanupError, PrivateAccess, cancel_task
+from outpost.features.dependencies import Dependencies
 from outpost.features.files import DEFAULT_LIMITS, FileLimits
 from outpost.features.gateway import Route
 from outpost.features.owner_check import Status
@@ -45,6 +46,8 @@ def run_core(
     locked: bool = False,
     discord: DiscordConfig | None = None,
     owner_check: Callable[[], Status] | None = None,
+    dependencies: Dependencies | None = None,
+    before_task: Callable[[], None] = lambda: None,
 ) -> None:
     """Take the queue before restart recovery and keep it until both ports close."""
     lock = nullcontext() if locked else core_lock(path)
@@ -62,6 +65,8 @@ def run_core(
                 access=access,
                 stop=stop,
                 owner_check=owner_check,
+                dependencies=dependencies,
+                before_task=before_task,
             )
             serve(
                 core.owner,

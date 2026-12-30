@@ -38,6 +38,10 @@ class KeyRule:
 REAL_KEY = KeyRule(usd=2, reset="daily", days=90)
 
 
+class KeyRejected(ConnectionError):
+    """The key has expired, was deleted or is wrong. Trying again cannot help."""
+
+
 def _raise_if_busy(reply: HTTPResponse) -> None:
     """Raise Busy for a refusal that passes and came before the model could run.
 
@@ -87,6 +91,8 @@ def _reply(
             reply = client.getresponse()
             if reply.status != 200:
                 _raise_if_busy(reply)
+                if reply.status == 401:
+                    raise KeyRejected("OpenRouter rejected the key (HTTP 401)")
                 raise ConnectionError(f"OpenRouter answered HTTP {reply.status}")
             yield reply
         finally:
@@ -116,6 +122,7 @@ def check_key(
     accept_limits: Callable[[str], None] | None = None,
     *,
     rule: KeyRule | None = None,
+    abort: Event | None = None,
 ) -> None:
     """Free check that the key itself caps any loss. Raise ValueError if not.
 
@@ -124,7 +131,7 @@ def check_key(
     Without a rule, apply the strict one for the disposable repository.
     """
     rule = rule or KeyRule(MAX_KEY_USD, None, 1)
-    with _reply(key, "GET", "key", None, Event()) as reply:
+    with _reply(key, "GET", "key", None, abort or Event()) as reply:
         info: Any = json.loads(reply.read(_REPLY_BYTES))["data"]
     limit, reset, expires = info["limit"], info["limit_reset"], info["expires_at"]
     capped = type(limit) in (int, float) and limit > 0

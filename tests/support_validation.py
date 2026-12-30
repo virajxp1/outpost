@@ -16,6 +16,9 @@ from pathlib import Path
 
 args = sys.argv[1:]
 assert args[:2] == ["--host", "unix:///fake"]
+if args[2] in ("version", "image"):  # What the core asks before it starts.
+    print("arm64")
+    sys.exit(0)
 assert args[2] in ("run", "ps", "rm")
 end = args.index("-c") + 1 if args[2] == "run" else len(args)
 with Path(__file__).with_suffix(".jsonl").open("a") as log:

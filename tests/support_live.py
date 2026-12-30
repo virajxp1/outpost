@@ -4,7 +4,7 @@ import json
 import re
 import time
 from base64 import b64encode
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -88,13 +88,16 @@ class Socket:
         self.hosts: list[str] = []
         self.sock = self
         self.closed = 0
+        self.key: Callable[[], Reply] | None = None  # Answers after the first check.
         self.on_shutdown: Callable[[], None] = lambda: None
+        self.on_connect: Callable[[], None] = lambda: None
 
     def __call__(self, host: str, timeout: float) -> "Socket":
         self.hosts.append(host)
         return self
 
-    def connect(self) -> None: ...
+    def connect(self) -> None:
+        self.on_connect()
 
     def shutdown(self, how: int) -> None:
         self.on_shutdown()
@@ -105,6 +108,10 @@ class Socket:
         self.requests.append((method, path, body and json.loads(body), headers))
 
     def getresponse(self) -> Reply:
+        path = self.requests[-1][1]
+        if self.key and [r[1] for r in self.requests].count(path) > 1:
+            if path.endswith("/key"):
+                return self.key()
         return self.replies.pop(0)
 
     def close(self) -> None:
@@ -476,6 +483,7 @@ def installed(
 
 
 MODEL = "vendor/live-model"
+REAL_MODEL = "anthropic/claude-haiku-5.5"  # The only one for real repositories.
 KEY = "sk-or-v1-" + "0" * 40
 
 
@@ -520,10 +528,15 @@ def repository_turn(index: int, model: str) -> list[str]:
     return turn
 
 
-def live_folder(root: Path, remote: GitHub) -> Path:
+def live_folder(
+    root: Path,
+    remote: GitHub,
+    files: Mapping[str, str | bytes] = FILES,
+    **change: object,
+) -> Path:
     """Everything the owner prepares, for a remote with one small repository."""
     remote.source = root / "source"
-    base, _ = commit(remote.source, FILES)
+    base, _ = commit(remote.source, files)
     git(remote.source, "branch", remote.default, base)
     remote.refs = {remote.default: base}
     folder = root / "live"
@@ -538,8 +551,9 @@ def live_folder(root: Path, remote: GitHub) -> Path:
         "output_price": 50,
         "daily_cents": 20,
         "repo_check": {"repository_id": NUMBER},
+        "worker": "disposable",
     }
-    (folder / "live.json").write_text(json.dumps(settings))
+    (folder / "live.json").write_text(json.dumps(settings | change))
     owner_check(remote, folder)
     for name in ("router-key", "app.pem"):
         (folder / name).touch(mode=0o600)
@@ -548,11 +562,23 @@ def live_folder(root: Path, remote: GitHub) -> Path:
 
 
 @contextmanager
-def rehearsal(remote: GitHub, **key: object) -> Generator[Socket]:
-    """Both services in memory. The model replays one correct repair."""
-    turns = [Reply("".join(repository_turn(i, MODEL)).encode()) for i in range(3)]
-    checks = [Reply(key_info(**key)), Reply(zero_retention(MODEL, "vendor"))]
-    server = Socket(checks + turns)
+def rehearsal(
+    remote: GitHub, turns: Sequence[str] | None = None, /, **key: object
+) -> Generator[Socket]:
+    """Both services in memory. By default the model replays one correct repair."""
+    if turns is None:
+        turns = ["".join(repository_turn(i, MODEL)) for i in range(3)]
+    routes = [
+        row
+        for model in (MODEL, REAL_MODEL)
+        for row in json.loads(zero_retention(model, "vendor"))["data"]
+    ]
+    checks = [
+        Reply(key_info(**key)),
+        Reply(json.dumps({"data": routes}).encode()),
+    ]
+    server = Socket(checks + [Reply(text.encode()) for text in turns])
+    server.key = lambda: Reply(key_info(**key))
     with (
         key_clock(),
         offline(remote),

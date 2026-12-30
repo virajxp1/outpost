@@ -39,7 +39,7 @@ from outpost.db.queue import Task
 from outpost.features.handoff import Work
 from outpost.features.index import holds_branch, task_holds_branch
 from outpost.features.publication import Publisher
-from outpost.kernel.tasks import Signal, State
+from outpost.kernel.tasks import Signal, State, TaskRefused
 from outpost.private import private_read
 from outpost.surfaces.cli import app
 
@@ -300,11 +300,61 @@ def test_outage_during_request(tmp_path: Path, fault: Exception | None) -> None:
     reply = owner.post(CONTINUE, json=FOLLOW)
     assert reply.status_code == 503
     assert reply.json() == {
-        "detail": "Cannot check the branch now. No task was created. Try again later."
+        "detail": "Cannot check the branch or the model key now. "
+        "No task was created. Try again later."
     }
     assert core.runner.engine.last_number() == 1
     remote.fail_at, remote.fault = "", None
     assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 2}
+
+
+class KeyCheck:
+    """The check that the live core repeats before each task."""
+
+    problem: Exception | None = None
+
+    def __call__(self) -> None:
+        if self.problem:
+            raise self.problem
+
+
+# CONT-2 LIVE-12
+@pytest.mark.parametrize(
+    ("problem", "status"), [(TaskRefused("Wrong key"), 409), (OSError("private"), 503)]
+)
+def test_continuing_needs_a_valid_key(
+    tmp_path: Path, problem: Exception, status: int
+) -> None:
+    key = KeyCheck()
+    core, _, owner, _ = finished(tmp_path, before_task=key)
+    key.problem = problem
+    reply = owner.post(CONTINUE, json=FOLLOW)
+    assert reply.status_code == status and "private" not in reply.text
+    if status == 409:
+        assert reply.json() == {"detail": "Wrong key"}
+    assert core.runner.engine.last_number() == 1
+    key.problem = None
+    assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": 2}
+
+
+# CONT-4 LIVE-12
+def test_queued_continuation_checks_the_key_again(tmp_path: Path, clock: Clock) -> None:
+    key = KeyCheck()
+    core, backend, owner, _ = finished(tmp_path, clock, key)
+    for number in (2, 3):
+        assert owner.post(CONTINUE, json=FOLLOW).json() == {"number": number}
+        key.problem = TaskRefused("Wrong key") if number == 2 else OSError("private")
+        launched = len(backend.launches)
+        state = drive(core, clock, number)
+        assert len(backend.launches) == launched  # No worker, so no model call.
+        if number == 2:
+            assert state == State.FAILED
+            assert core.runner.engine.view(2).reason == "Wrong key"
+            key.problem = None
+    assert state == State.QUEUED
+    key.problem = None
+    assert drive(core, clock, 3) == State.STARTING
+    assert len(backend.launches) == launched + 1
 
 
 def _corrupt(file: Path) -> None:

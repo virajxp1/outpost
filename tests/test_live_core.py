@@ -42,6 +42,7 @@ from outpost.features.installation import stop_marker
 from outpost.features.keep_awake import KeepAwake
 from outpost.features.owner_check import FILE, OwnerCheck
 from outpost.features.tasks import TaskEngine
+from outpost.kernel.images import Environment
 from outpost.kernel.tasks import FINAL, State, TaskRequest
 from outpost.surfaces.cli import app
 from outpost.worker import main as worker
@@ -61,9 +62,10 @@ class Threaded(Fake):
         *,
         live_model: str,
         real_repository: bool,
+        environment: Environment | None,
     ) -> None:
         super().__init__()
-        assert not real_repository  # Nothing selects the other profile yet.
+        assert not real_repository and environment is None
         self.endpoint, self.pin, self.model = endpoint, pin, live_model
         self.threads: list[Thread] = []
 
@@ -130,7 +132,7 @@ def folder(
     agent.api.return_value = replies("lib/add.sh")
     with (
         core_clock(Clock(now)),
-        patch.object(live, "SERVED", {(REPO, NUMBER): live.DISPOSABLE}),
+        patch.object(live, "SERVED", {(REPO, NUMBER): live.WORKERS}),
         patch.object(
             live, "time", SimpleNamespace(time=lambda: now + (time.monotonic() - start))
         ),
@@ -176,7 +178,9 @@ def test_one_draft_then_nothing(
     assert not remote.tokens
     for path in folder.rglob("*"):
         assert not path.is_file() or b"ghs_synthetic" not in path.read_bytes()
-    for _, _, body, _ in model.requests[2:]:
+    chats = [body for _, _, body, _ in model.requests if body]
+    assert len(chats) == 3
+    for body in chats:
         assert body["model"] == MODEL and body["provider"]["zdr"] is True
     engine = TaskEngine(folder / live.QUEUE, create=False)
     assert engine.get(1).state == State.SUCCEEDED and engine.daily_budget() == 20
@@ -503,16 +507,17 @@ def test_only_the_disposable_repository(
     folder: Path, remote: GitHub, allowed: tuple[str, int]
 ) -> None:
     """Both the name and the ID must match."""
-    served = {allowed: live.DISPOSABLE}
+    served = {allowed: live.WORKERS}
     with patch.object(live, "SERVED", served):
         refuse(folder, remote, "works only on")
 
 
 # LIVE-9
-def test_only_the_sandbox_is_served_with_the_strict_rules() -> None:
+def test_only_the_sandbox_is_served() -> None:
     sandbox = ("virajxp1/outpost-sandbox", 1507786477)
-    assert live.SERVED == {sandbox: live.DISPOSABLE}
-    assert not live.DISPOSABLE.real_repository and live.DISPOSABLE != live.REAL
+    assert live.SERVED == {sandbox: live.WORKERS}
+    assert live.WORKERS == {"disposable": live.DISPOSABLE, "real": live.REAL}
+    assert not live.DISPOSABLE.real_repository and live.REAL.real_repository
 
 
 # LIVE-2 LIVE-9

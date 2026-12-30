@@ -9,7 +9,7 @@ its SHA-512 hash. The core never unpacks or runs a package.
 
 Treat the lockfile, the registry's answers and the name service as written by an
 attacker. A file counts only if its bytes match the hash in the lockfile. The
-[install step](install.md) hands the files to a worker. Nothing selects it yet. The
+[install step](install.md) hands the files to the [real worker](live.md#live-core). The
 tests use a local stand-in for the registry.
 
 | ID | Behavior | Verification |
