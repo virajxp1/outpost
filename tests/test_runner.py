@@ -10,6 +10,7 @@ from outpost.features.handoff import Assignment, Work
 from outpost.features.runner import Runner
 from outpost.features.sessions import SessionDenied
 from outpost.features.tasks import TaskEngine
+from outpost.kernel.stops import Stop
 from outpost.kernel.tasks import Signal, State, TaskRequest
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
@@ -88,6 +89,30 @@ def submit(engine: TaskEngine, limit: int = 3600) -> None:
             time_limit_seconds=limit,
         )
     )
+
+
+# TASK-21 TASK-17
+def test_checked_work_survives_a_worker_that_gives_up(
+    tmp_path: Path, clock: Clock
+) -> None:
+    """Only the reply to the result was lost, so deliver the checkpoint as before."""
+    engine = core(tmp_path / "q", 1, clock=clock)
+    fake = Fake()
+    runner = Runner(engine, fake)
+    submit(engine)
+    runner.tick()
+    sid, token = fake.ready(engine)
+    save_checkpoint(engine, 1, sid, token)
+    text = Stop.FAILED.value
+    assert engine.worker_stopped(1, sid, token, text.encode()) == State.RUNNING
+    fake.gone.add(sid)
+    clock.now = 59
+    runner.tick()
+    assert engine.get(1).state == State.RUNNING
+    clock.now = 60
+    runner.tick()
+    assert engine.get(1).state == State.LOST and len(fake.recovered) == 1
+    assert text in [event.log for event in engine.updates(1, 0)[0]]
 
 
 # TASK-16

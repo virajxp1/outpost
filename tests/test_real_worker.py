@@ -118,6 +118,9 @@ def note(seen: SimpleNamespace, action: str, body: bytes) -> None:
     match action:
         case "log":
             seen.logs.append(body.decode())
+        case "stop":
+            seen.logs.append(body.decode())
+            seen.stops.append(body.decode())
         case "activity":
             seen.reports.append(json.loads(body))
         case "checkpoint" | "result":
@@ -149,6 +152,7 @@ def execute(
         source=tmp_path / "source",
         chats=[],
         logs=[],
+        stops=[],
         reports=[],
         uploads={},
         text="",
@@ -259,7 +263,9 @@ def test_owner_reads_the_command_for_a_missing_image() -> None:
             live_model=MODEL,
             activity=lambda: None,
         )
-    (text,) = logs
+    text, reason = logs
+    # The core ends the task with a text of its own list. The log has the command.
+    assert reason == Stop.FAILED.value.encode()
     assert text.decode().endswith(f"Run: docker pull {reference}")
     assert text in events._LABELS  # pyright: ignore[reportPrivateUsage]
 
@@ -350,6 +356,7 @@ def test_result_refused(tmp_path: Path, kind: str) -> None:
     seen = execute(tmp_path, work)
     assert isinstance(seen.failure, Stopped) and str(seen.failure) == reason.value
     assert seen.logs[-1] == reason.value and not seen.uploads
+    assert seen.stops == [reason.value]  # The core ends the task at once.
 
 
 # REAL-12
@@ -837,7 +844,7 @@ def test_any_other_failure_has_a_reason(
     logs: list[bytes] = []
 
     def send(action: str, body: bytes) -> bytes:
-        assert action == "log"
+        assert action == "stop"
         logs.append(body)
         return b""
 

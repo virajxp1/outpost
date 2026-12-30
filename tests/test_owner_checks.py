@@ -45,6 +45,7 @@ def test_nothing_the_agent_left_can_pass_a_check(tmp_path: Path) -> None:
     seen = execute(tmp_path, fake, environment=owner(line))
     assert str(seen.failure) == check_text(1, Fault.FAILED, base=False)
     assert seen.logs[-1] == str(seen.failure) and not seen.uploads
+    assert seen.stops == [str(seen.failure)]
     # The same check in the agent's own folder passes, so only a fresh one tells.
     agent = Workspace(seen.folders[1])
     agent.run(("sh", "-c", line))
@@ -81,6 +82,7 @@ def test_failure_on_the_base_refuses_the_task(tmp_path: Path) -> None:
     text = check_text(2, Fault.FAILED, base=True)
     assert str(seen.failure) == text and "fix that first" in text
     assert seen.logs == ["checkout", "checking the base", text]
+    assert seen.stops == [text]
     # No model call and no agent, and the worker never said that it was ready.
     assert not seen.chats and len(seen.folders) == 2 and not seen.ready
 
