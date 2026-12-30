@@ -54,6 +54,7 @@ from outpost.kernel.tasks import (
     can_transition,
     check_transition,
     is_draft_url,
+    owner_reason,
     timeout,
     within,
 )
@@ -1432,6 +1433,28 @@ class TaskEngine:
             if not _expire_due(db, task, now):
                 _transition(db, task, State.FAILED, now, reason=reason)
         _log.error("Task %d refused: %s", number, reason)
+
+    def worker_stopped(
+        self, number: int, session_id: str, token: str, data: bytes
+    ) -> State:
+        """End the task of a worker that gave up, with one of the fixed reasons.
+
+        Leave a session with a checkpoint to the silence rule, which delivers it.
+        """
+        reason = events.stop_reason(data)
+        if reason is None:
+            raise ValueError("unknown reason")
+        with self._queue.write() as db:
+            task = _worker_session(db, number, session_id, token)
+            now = max(self._clock(), _report_floor(task, include_contact=True))
+            if not _expire_due(db, task, now):
+                if db.get(Artifact, (number, False)) is not None:
+                    events.record(db, task, now, data)
+                else:
+                    _transition(
+                        db, task, State.FAILED, now, reason=owner_reason(reason)
+                    )
+            return task.state
 
     def held_seconds(self, number: int) -> float:
         """How long finished or partial work has waited for its delivery."""

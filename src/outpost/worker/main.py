@@ -101,7 +101,7 @@ class Job(WorkerBootstrap):
                 task_path(self.number, self.session_id, action),
                 self.token.get_secret_value(),
                 body,
-                timeout=timeout(_SECONDS.get(action, 5 if action == "log" else 30)),
+                timeout=timeout(_SECONDS.get(action, 5 if action in ("log", "stop") else 30)),
                 limit=limit,
             )
         except HTTPException:
@@ -291,7 +291,8 @@ def run_real(
 ) -> None:
     """Let the agent work over many turns, then submit the files it changed.
 
-    Report a fixed reason before stopping. The core judges only the result.
+    Before stopping, end the task with a fixed reason. The core judges only the
+    result.
     """
     ends: list[float] = []
 
@@ -301,9 +302,9 @@ def run_real(
         with launch(snapshot) as worker:
             yield worker
 
-    def explain(reason: str) -> None:
+    def give_up(reason: str) -> None:
         with suppress(OSError):  # The session may already be closed.
-            request("log", reason.encode())
+            request("stop", reason.encode())
 
     try:
         text = partial(real.instructions, prompt, environment=environment)
@@ -311,17 +312,18 @@ def run_real(
             request, base, text, timed, live_model, environment, started, activity
         )
     except Stopped as error:
-        explain(str(error))
+        give_up(str(error))
         raise
     except ChangeRefused:
         raise  # The rule is in the log already.
     except ImageMissing as error:
-        explain(str(error))
+        _progress(request, str(error).encode())
+        give_up(Stop.FAILED)
         raise
     except Exception:
         # Docker ends the container at its limit, which looks like any failure.
         ended = bool(ends) and monotonic() >= ends[-1]
-        explain(Stop.TIME if ended else Stop.FAILED)
+        give_up(Stop.TIME if ended else Stop.FAILED)
         raise
 
 

@@ -731,6 +731,7 @@ def _worker_posts(
         try:
             limits = {
                 "log": 1024,
+                "stop": 1024,
                 "ready": 0,
                 "heartbeat": 0,
                 "model": gateway.request_bytes,
@@ -766,6 +767,13 @@ def _worker_posts(
                 return {
                     "state": await run_in_threadpool(engine.worker_log, *args, data)
                 }
+            if action == "stop":
+                try:
+                    state = await run_in_threadpool(engine.worker_stopped, *args, data)
+                except ValueError:
+                    raise HTTPException(422) from None
+                await reap()
+                return {"state": state}
             if action == "model":
                 payload = _model_payload(data)
                 text = await run_in_threadpool(gateway.complete, *args, payload)

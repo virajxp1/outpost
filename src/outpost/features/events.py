@@ -28,6 +28,8 @@ _LABELS = {
     b"checking the change": "checking the change",
 } | {text.encode(): text for text in _FIXED}
 
+_STOPS = {text.encode(): str(text) for text in (*Stop, *CHECK_TEXTS)}
+
 
 def record(db: Session, task: Task, now: float, data: bytes) -> None:
     count = db.exec(
@@ -44,6 +46,11 @@ def record(db: Session, task: Task, now: float, data: bytes) -> None:
         )
 
 
+def stop_reason(data: bytes) -> str | None:
+    """The reason a worker may end its own task with, or None for any other text."""
+    return _STOPS.get(data)
+
+
 def note(db: Session, task: Task, now: float, text: str) -> None:
     """Tell the owner something about finished work, once. Only the core can."""
     known = select(Event).where(Event.number == task.number, Event.log == text)
@@ -52,7 +59,7 @@ def note(db: Session, task: Task, now: float, text: str) -> None:
 
 
 def refusal(number: SQLColumnExpression[int] | int):
-    """Why the core refused the task or its change. Workers cannot set this."""
+    """Why the task failed. A worker can only pick one of the texts in _STOPS."""
     return select(Event.log).where(
         Event.number == number,
         Event.state == State.FAILED,
