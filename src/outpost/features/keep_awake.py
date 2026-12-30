@@ -72,6 +72,10 @@ class KeepAwake:
     def deadline_seconds(self) -> int | None:
         return self._compute.deadline_seconds
 
+    @property
+    def checks(self) -> tuple[str, ...]:
+        return self._compute.checks
+
     def launch(
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
     ) -> None:
