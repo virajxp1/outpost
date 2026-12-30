@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
-from support import Clock, Publisher, accept, core, example_bundle
+from support import Clock, Publisher, accept, core, example_bundle, report
 
 from outpost.features.handoff import Assignment, Work
 from outpost.features.runner import Runner
@@ -75,6 +75,7 @@ class Fake:
 
 
 def save_checkpoint(engine: TaskEngine, number: int, sid: str, token: str) -> None:
+    report(engine, number, sid, token, example_bundle()[2])
     engine.save_checkpoint(
         number, sid, token, BytesIO(example_bundle()[2]), max_bytes=65536, max_commits=1
     )

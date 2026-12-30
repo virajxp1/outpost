@@ -123,7 +123,7 @@ def note(seen: SimpleNamespace, action: str, body: bytes) -> None:
             seen.stops.append(body.decode())
         case "activity":
             seen.reports.append(json.loads(body))
-        case "checkpoint" | "result":
+        case "checkpoint" | "result" | "checked":
             seen.uploads[action] = body
         case "ready":
             seen.ready = True
@@ -287,6 +287,8 @@ def test_long_session(tmp_path: Path) -> None:
         assert parse_chat(chat, real.TOOLS)[0] == MODEL
     source, tip = seen.source, seen.uploads["result"].splitlines()[1].split()[0]
     assert seen.uploads["checkpoint"] == seen.uploads["result"]
+    assert list(seen.uploads) == ["checked", "checkpoint", "result"]
+    assert seen.uploads["checked"] == tip
     git(source, "bundle", "unbundle", "-", data=seen.uploads["result"])
     tip = tip.decode()
     assert git(source, "rev-parse", f"{tip}^").decode().strip() == seen.base
@@ -377,21 +379,24 @@ def test_result_refused(tmp_path: Path, kind: str) -> None:
 def test_change_rules_apply_early(
     tmp_path: Path, name: str, text: str, rule: str
 ) -> None:
-    """Say why at once. The core then refuses the same commit and names the file."""
+    """Say why at once, and never send work whose checks did not run."""
 
     def work(root: Path) -> None:
         put(root, name, text)
         if rule == "executable":
             (root / name).chmod(0o755)
 
-    seen = execute(tmp_path, work, deny="checkpoint")
+    seen = execute(tmp_path, work)
     assert isinstance(seen.failure, ChangeRefused) and seen.failure.rule == rule
-    assert seen.logs[-1] == f"Change refused: {RULES[rule]}"
-    assert f'"{name}"' not in str(seen.logs) and not seen.uploads
-    # Even a core that accepted the checkpoint would never get a result.
+    assert seen.stops == [f"Change refused: {RULES[rule]}"]
+    assert f'"{name}"' not in str(seen.logs)
+    # The core could accept what the worker refused, and would then publish it.
+    assert not seen.uploads
+    # A worker without these rules changes nothing: the core has the same ones.
     (tmp_path / "again").mkdir()
-    seen = execute(tmp_path / "again", work)
-    assert seen.uploads.keys() == {"checkpoint"}
+    with patch.object(repository, "check_changes"):
+        seen = execute(tmp_path / "again", work)
+    assert "checkpoint" in seen.uploads
     with pytest.raises(ChangeRefused, match=re.escape(RULES[rule])):
         _validate(tmp_path / "check", seen)
 
@@ -802,8 +807,7 @@ def test_change_may_remove_what_a_linked_agents_file_names(tmp_path: Path) -> No
     """The final files need no rules for an agent, so finished work must not stop."""
     repo, bundle, base = linked(tmp_path, {"AGENTS.md": "README.md"})
     checkout_real(repo, bundle, base)
-    _, refusal = commit_files(repo, base, {"README.md": None})
-    assert refusal is None
+    commit_files(repo, base, {"README.md": None})
     final = committed(repo)
     assert final.snapshot.get("README.md") is None and "AGENTS.md" in final.links
 

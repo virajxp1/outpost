@@ -20,7 +20,7 @@ def _copy_database(source: Path, target: Path) -> None:
         db.backup(copy)
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
 def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None:
     path = tmp_path / "tasks.db"
     legacy_database(path, version)
@@ -40,7 +40,7 @@ def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None
         assert engine.updates(1, 3)[0][0].log == "testing"
     with pytest.raises(TaskConflict):
         engine.extend(1, 181 if version >= 10 else 1)
-    assert active.origin is None and active.checks == ()
+    assert active.origin is None and (active.checks, active.checked_tip) == ((), None)
     assert active.state == State.STARTING
     assert active.session_id == SESSION
     assert active.claimed_at == 0
@@ -82,7 +82,7 @@ def test_upgrade_and_restore(tmp_path: Path, clock: Clock, version: int) -> None
         assert list(db.iterdump()) == original
     with closing(sqlite3.connect(path)) as db:
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
-        assert db.execute("PRAGMA user_version").fetchone() == (14,)
+        assert db.execute("PRAGMA user_version").fetchone() == (15,)
         assert db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' "
             "AND name IN ('launchintent', 'coreliveness') ORDER BY name"

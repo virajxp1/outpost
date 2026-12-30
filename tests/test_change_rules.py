@@ -313,6 +313,33 @@ def test_package_must_be_readable(repo: Path, base: str) -> None:
     )
 
 
+# CHANGE-6
+@pytest.mark.usefixtures("validation_cli")
+@pytest.mark.parametrize("nest", ["[{}]", '{{"a":{}}}'])
+def test_package_depth_has_a_fixed_limit(repo: Path, base: str, nest: str) -> None:
+    """The worker and the validator run different interpreters with this file."""
+
+    def nested(levels: int, inner: str = "1") -> str:
+        """Return a change whose package.json has this many levels."""
+        for _ in range(levels - 1):
+            inner = nest.format(inner)
+        text = f'{{"scripts": {inner}}}'
+        return change(repo, base, {"package.json": text.encode()})
+
+    # Brackets in a string are not levels, also after an escaped quote.
+    for tip in (nested(100), nested(100, '"' + "[{" * 200 + '\\"[["')):
+        check_changes(repo, [tip])
+        validate_result(
+            io.BytesIO(bundle(repo)), base, 1, max_bytes=1 << 20, max_commits=1
+        )
+    deep = nested(101)
+    assert "100 levels" in refused(repo, deep)
+    with pytest.raises(ChangeRefused, match="100 levels"):
+        validate_result(
+            io.BytesIO(bundle(repo)), base, 1, max_bytes=1 << 20, max_commits=1
+        )
+
+
 # CHANGE-7
 def test_commit_text_is_fixed(repo: Path, base: str) -> None:
     good = change(repo, base, {"a.txt": b"x\n"})

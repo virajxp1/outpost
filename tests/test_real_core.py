@@ -197,7 +197,7 @@ def test_worker_that_gives_up_ends_the_task_with_its_reason(
         b"all checks passed",
         Stop.CALLS.value.encode() + b" ",
         Stop.CALLS.value.upper().encode(),
-        refusal_text("ci").encode(),
+        refusal_text("ci", ".github/x").encode(),
         missing_image("evil.example/x").encode(),
         "check 1 failed on the chänge".encode(),
         b"\xff",
