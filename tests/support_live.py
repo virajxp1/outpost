@@ -4,7 +4,7 @@ import json
 import re
 import time
 from base64 import b64encode
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -520,10 +520,15 @@ def repository_turn(index: int, model: str) -> list[str]:
     return turn
 
 
-def live_folder(root: Path, remote: GitHub) -> Path:
+def live_folder(
+    root: Path,
+    remote: GitHub,
+    files: Mapping[str, str | bytes] = FILES,
+    **change: object,
+) -> Path:
     """Everything the owner prepares, for a remote with one small repository."""
     remote.source = root / "source"
-    base, _ = commit(remote.source, FILES)
+    base, _ = commit(remote.source, files)
     git(remote.source, "branch", remote.default, base)
     remote.refs = {remote.default: base}
     folder = root / "live"
@@ -538,8 +543,9 @@ def live_folder(root: Path, remote: GitHub) -> Path:
         "output_price": 50,
         "daily_cents": 20,
         "repo_check": {"repository_id": NUMBER},
+        "worker": "disposable",
     }
-    (folder / "live.json").write_text(json.dumps(settings))
+    (folder / "live.json").write_text(json.dumps(settings | change))
     owner_check(remote, folder)
     for name in ("router-key", "app.pem"):
         (folder / name).touch(mode=0o600)
@@ -548,11 +554,14 @@ def live_folder(root: Path, remote: GitHub) -> Path:
 
 
 @contextmanager
-def rehearsal(remote: GitHub, **key: object) -> Generator[Socket]:
-    """Both services in memory. The model replays one correct repair."""
-    turns = [Reply("".join(repository_turn(i, MODEL)).encode()) for i in range(3)]
+def rehearsal(
+    remote: GitHub, turns: Sequence[str] | None = None, **key: object
+) -> Generator[Socket]:
+    """Both services in memory. By default the model replays one correct repair."""
+    if turns is None:
+        turns = ["".join(repository_turn(i, MODEL)) for i in range(3)]
     checks = [Reply(key_info(**key)), Reply(zero_retention(MODEL, "vendor"))]
-    server = Socket(checks + turns)
+    server = Socket(checks + [Reply(text.encode()) for text in turns])
     with (
         key_clock(),
         offline(remote),
