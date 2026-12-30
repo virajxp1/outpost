@@ -24,14 +24,21 @@ def _unpacked(work: Work) -> Generator[Path]:
         yield path
 
 
-def changed(work: Work, base: str) -> list[str]:
-    """List the files that differ from a commit in the work's own history."""
+def changed(work: Work, base: str) -> dict[str, int]:
+    """Count the changed lines of each file since a commit in the work's own history.
+
+    A binary file has none.
+    """
     with _unpacked(work) as path:
         for oid in (base, work.tip):
             require_commit(path, oid)
-        diff = ("diff-tree", "-r", "-z", "--name-only", "--no-renames")
+        diff = ("diff-tree", "-r", "-z", "--numstat", "--no-renames", "--no-ext-diff")
         output = git(path, *diff, base, work.tip)
-    return output.decode(errors="surrogateescape").split("\0")[:-1]
+    files: dict[str, int] = {}
+    for row in output.decode(errors="surrogateescape").split("\0")[:-1]:
+        added, removed, path = row.split("\t", 2)
+        files[path] = 0 if added == "-" else int(added) + int(removed)
+    return files
 
 
 def verify(work: Work, head: str | None) -> None:

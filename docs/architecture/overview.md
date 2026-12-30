@@ -162,6 +162,8 @@ Schema 11 adds a table of [task files](../spec/files.md). The names are row
 keys, so no upload can reach a filesystem path. Keeping the bytes in SQLite
 lets one transaction check access, quota and cancellation with the write.
 Small caps keep the database and its backups bounded.
+Schema 14 adds the [check commands](../spec/owner-checks.md) that a task had at its
+claim. Older tasks have none, so their drafts get no text.
 Stop writers before upgrading. Use SQLite backup to save the database,
 restore it to a separate path and check integrity and balances there before
 rollout. To roll back before serving new work, restore that backup with the
@@ -216,15 +218,17 @@ reconciler. Only the cloud canary does so today. See the
 
 ## Dependencies
 
-A worker has no network, so the core downloads its npm packages before launch.
+A worker's containers have no network. After the worker starts, it asks the core
+for the packages. The core downloads them, and the worker
+[installs](../spec/install.md) them in each container. Nothing selects this path
+yet.
 The [package cache](../spec/packages.md) accepts only files that the base's
 lockfile pins by SHA-512 and gives a task only the files on its own list. The
 [registry policy](../../src/outpost/features/registry.py) for container images
 allows redirects between hosts and does not apply here. The addresses come from
 the lockfile's package names, never from an address in the lockfile. Files are
 keyed by hash, so tasks can share the cache without trusting each other. A lock
-that ends with its process marks files in use, so a crash needs no repair. No
-worker receives packages yet.
+that ends with its process marks files in use, so a crash needs no repair.
 
 ## Worker contact
 

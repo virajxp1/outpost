@@ -202,7 +202,7 @@ def test_sandbox_draft_has_no_text(job: Job) -> None:
 
 # CHECK-7
 def test_owner_sees_the_warning_in_the_draft(tmp_path: Path, clock: Clock) -> None:
-    with patch.object(ancestry, "changed", return_value=["package.json"]) as changed:
+    with patch.object(ancestry, "changed", return_value={"package.json": 3}) as changed:
         runner, remote = checked(tmp_path, clock, "npm run lint")
         runner.tick()
     assert remote.texts[0] and WARNING in remote.texts[0]

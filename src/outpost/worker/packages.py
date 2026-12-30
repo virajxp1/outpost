@@ -19,7 +19,7 @@ from outpost.worker.repository import Base
 
 type Request = Callable[[str, bytes], bytes]
 type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
-# With the base and the download, these fit in the 30 minutes that a task may start.
+# With the download and both runs of the checks, these fit in a task's hour.
 TRANSFER_SECONDS = 300
 INSTALL_SECONDS = 420
 _FOLDER = "/tmp/packages"

@@ -39,7 +39,7 @@ def test_publication_ancestry(tmp_path: Path) -> None:
             verify(corrupt, None)
 
 
-# CHECK-7
+# CHECK-7 CHECK-9
 def test_changed_files_of_the_whole_branch(tmp_path: Path) -> None:
     git(tmp_path, "init", "--template=", "--object-format=sha1", "-b", "result")
     base = commit(tmp_path, "base")
@@ -51,6 +51,6 @@ def test_changed_files_of_the_whole_branch(tmp_path: Path) -> None:
     data = header + data[data.index(b"PACK") :]
     assigned = Assignment(17, "session", "tester/sample", parent)
     work = Work(assigned, tip, sha256(data).hexdigest(), data)
-    names = {"first\nline", "base", "moved", "last"}
-    assert set(changed(work, base)) == names
-    assert set(changed(work, parent)) == names - {"first\nline"}
+    names = {"first\nline": 1, "base": 1, "moved": 1, "last": 1}
+    assert changed(work, base) == names
+    assert changed(work, parent) == {k: 1 for k in names if k != "first\nline"}

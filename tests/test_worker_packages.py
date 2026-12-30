@@ -310,7 +310,7 @@ def test_install_folder_needs_its_own_package_file() -> None:
             packages.require_installable(base, (folder,))
 
 
-# INSTALL-6
+# INSTALL-6 CHECK-5
 def test_every_part_fits_in_the_start_of_a_task() -> None:
     seconds = main._SECONDS  # pyright: ignore[reportPrivateUsage]
     total = seconds["base"] + seconds["packages"]
@@ -321,7 +321,7 @@ def test_every_part_fits_in_the_start_of_a_task() -> None:
     assert total + 2 * RUN_SECONDS <= REAL.seconds - 300
 
 
-# INSTALL-8
+# INSTALL-8 CHECK-5
 @pytest.mark.parametrize(
     "fields",
     [

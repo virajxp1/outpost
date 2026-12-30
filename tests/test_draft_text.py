@@ -2,7 +2,7 @@
 
 import pytest
 
-from outpost.kernel.draft_text import END, START, WARNING, place, section, weakens
+from outpost.kernel.draft_text import END, START, WARNING, kind, place, section, weakens
 
 TIP = "b" * 40
 CHECKS = ("npm run lint", "npx --no-install tsc --noEmit")
@@ -10,11 +10,11 @@ CHECKS = ("npm run lint", "npx --no-install tsc --noEmit")
 
 # CHECK-6
 def test_text_names_the_commands_and_the_commit() -> None:
-    text = section(CHECKS, TIP, ["src/a.ts"])
+    text = section(CHECKS, TIP, {"src/a.ts": 1})
     assert text.startswith(START) and text.endswith(END) and TIP in text
     assert "\n    npm run lint\n    npx --no-install tsc --noEmit\n" in text
     assert "does not prove" in text and WARNING not in text
-    warned = section(CHECKS, TIP, ["src/a.ts", "a.test.ts"])
+    warned = section(CHECKS, TIP, {"src/a.ts": 1, "a.test.ts": 1})
     assert WARNING in warned and "a.test.ts" not in warned
 
 
@@ -45,8 +45,35 @@ def test_other_change_has_no_warning(path: str) -> None:
     assert not weakens([path])
 
 
-NEW = section(CHECKS, TIP, [])
-OLD = section(("old",), "a" * 40, ["a.test.ts"])
+# CHECK-9
+@pytest.mark.parametrize(
+    ("expected", "paths"),
+    {
+        "code": "src/a.ts app/(shop)/page.tsx unknown strange.xyz src/latest.ts",
+        "tests": "src/a.test.ts tests/data.json test_a.py a.cy.ts e2e/login.ts",
+        "generated files": "package-lock.json web/uv.lock a.min.js dist/a.js "
+        "src/__snapshots__/a.snap",
+        "docs": "README.md docs/a.png guide.mdx LICENSE",
+        "configuration": "package.json tsconfig.json .eslintrc.cjs next.config.js "
+        "a.yml Makefile",
+    }.items(),
+)
+def test_kind_of_a_file(expected: str, paths: str) -> None:
+    assert {kind(path) for path in paths.split()} == {expected}
+
+
+# CHECK-9
+def test_text_counts_lines_by_kind_and_names_no_file() -> None:
+    hostile = "docs/@owner\n\n# [x](https://example.invalid)<!--.md"
+    changed = {"a.ts": 7, "b.ts": 5, "a.test.ts": 3, hostile: 2, "logo.png": 0}
+    text = section(CHECKS, TIP, changed)
+    assert "\nLines added and removed: 12 code, 3 tests, 2 docs.\n" in text
+    assert "@" not in text and "example" not in text and text.count("<!--") == 2
+    assert "Lines added and removed: none." in section(CHECKS, TIP, {"logo.png": 0})
+
+
+NEW = section(CHECKS, TIP, {})
+OLD = section(("old",), "a" * 40, {"a.test.ts": 1})
 
 
 # CHECK-8

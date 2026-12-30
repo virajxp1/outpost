@@ -504,7 +504,7 @@ def drafted(
     app.snapshot(REPO, REF)
     app.apply(replace(target(github, tip, tip), text=text), None)
     (draft,) = app.snapshot(REPO, REF).pulls
-    text = section(("new",), tip, ["package.json"])
+    text = section(("new",), tip, {"package.json": 1})
     return replace(target(github, tip, tip), draft=draft, text=text)
 
 
@@ -522,7 +522,7 @@ def test_update_only_the_section(
     remote: tuple[GitHub, str, bytes], app: GitHubApp
 ) -> None:
     github = remote[0]
-    goal = drafted(remote, app, section(("old",), "a" * 40, []))
+    goal = drafted(remote, app, section(("old",), "a" * 40, {}))
     pull = github.pulls[0]
     pull["body"] = "Mine.\n" + pull["body"] + "\nAlso mine."
     before = {key: value for key, value in pull.items() if key != "body"}
@@ -547,7 +547,7 @@ def test_damaged_section_is_never_written(
     remote: tuple[GitHub, str, bytes], app: GitHubApp
 ) -> None:
     github = remote[0]
-    goal = drafted(remote, app, section(("old",), "a" * 40, []))
+    goal = drafted(remote, app, section(("old",), "a" * 40, {}))
     for body in ("Only mine.", None):
         github.pulls[0]["body"] = body
         app.snapshot(REPO, REF)
@@ -564,7 +564,7 @@ def test_no_update_after_a_change(
 ) -> None:
     """The text gets the same checks as a push and a draft."""
     github = remote[0]
-    goal = drafted(remote, app, section(("old",), "a" * 40, []))
+    goal = drafted(remote, app, section(("old",), "a" * 40, {}))
     pull = github.pulls[0]
     body = pull["body"]
     match change:

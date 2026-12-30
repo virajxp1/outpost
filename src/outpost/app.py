@@ -406,6 +406,8 @@ def _package_routes(
         token = _bearer(request)
         check = partial(engine.check_worker, number, session, token)
         check()
+        if (known := dependencies.listing(session)) is not None:
+            return known
         try:
             with mirrored(number, session, token) as commits:
                 chosen = dependencies.select(*commits)

@@ -1,0 +1,38 @@
+# The owner's checks
+
+After the agent finishes in a [real repository](real-repositories.md), the
+[worker](../../src/outpost/worker/checks.py) runs the owner's check commands on
+the files of the commit. Agent code, its packages and everything in a container
+are untrusted, so each command gets its own fresh container, with the packages
+[installed](install.md) again from the core's files.
+
+The commands stand in the owner's
+[settings](../../src/outpost/kernel/images.py) in the core, beside the image and
+the install folders. Neither the repository nor the agent can change them. They
+appear in a public draft, so never put a secret in one. Nothing selects this path
+yet.
+
+| ID | Behavior | Verification |
+| --- | --- | --- |
+| CHECK-1 | Run each command with `sh` in a new container without a network, on exactly the committed files. Close the previous container first. The agent's processes, packages, changed tools and other files, and those of an earlier command, are gone. | [test_nothing_the_agent_left_can_pass_a_check, test_each_command_gets_its_own_container, test_checks_run_on_the_committed_files](../../tests/test_owner_checks.py), [real Docker](../../scripts/check_install.py) |
+| CHECK-2 | Before the agent starts, run every command on the untouched base. If one does not pass, refuse the task and name the check by its number. Call no model. The worker reports that it is ready only after this, so the task ends as FAILED at once. | [test_failure_on_the_base_refuses_the_task](../../tests/test_owner_checks.py), [real Docker](../../scripts/check_install.py) |
+| CHECK-3 | Send no checkpoint and no result before all commands pass on the change. If one does not pass, or the worker is lost during the checks, the agent's work is lost and nothing is published. | [test_no_checkpoint_before_the_checks_pass](../../tests/test_owner_checks.py), [real Docker](../../scripts/check_install.py) |
+| CHECK-4 | A command passes only if it exits with 0 within its time and prints at most 1 MiB. Tell a failed command, a slow one and a noisy one apart with fixed reasons. A lost container is none of these and ends the task with a general reason. Drop the output. It never reaches GitHub, Discord or a log. Set `CI=true`, so that test tools do not write new expected results. | [test_fault_has_a_fixed_reason, test_lost_container_is_not_a_failed_check, test_every_reason_is_known, test_command_results_differ, test_both_streams_count_as_output](../../tests/test_owner_checks.py), [real Docker](../../scripts/check_install.py) |
+| CHECK-5 | Allow one to five commands. Each gets five minutes, or up to ten if the owner says so. One run of all commands, with its containers and packages, gets 15 minutes, and a task has two runs. Count 30 seconds for each container and 90 for each install folder. Refuse settings that need more when the core starts, with the sum. Stop a run at 15 minutes. | [test_settings_that_cannot_fit_are_refused_at_the_start, test_a_run_never_passes_its_budget](../../tests/test_owner_checks.py), [test_owner_settings, test_every_part_fits_in_the_start_of_a_task](../../tests/test_worker_packages.py) |
+| CHECK-6 | Say in the draft which commands passed and on which commit. The core writes this text from the commands that the task had when it started, even if the settings change later. A task without checks opens its draft without a text, as before. | [test_draft_names_the_checks_of_its_own_task, test_sandbox_draft_has_no_text](../../tests/test_publication.py), [test_text_names_the_commands_and_the_commit](../../tests/test_draft_text.py), [test_draft_text_is_sent_only_with_checks](../../tests/test_github_live.py) |
+| CHECK-7 | Add a fixed warning if the branch changes test files, `package.json` or the settings of lint, type or test tools. The core decides this from the verified commit, by file name. | [test_owner_sees_the_warning_in_the_draft](../../tests/test_publication.py), [test_change_that_can_weaken_a_check, test_other_change_has_no_warning](../../tests/test_draft_text.py), [test_changed_files_of_the_whole_branch](../../tests/test_ancestry.py) |
+| CHECK-8 | When a task continues a draft, bring its text up to date after the push. Change only the section between Outpost's two markers, only in the task's own open draft, and only after the same checks as before every other write. If a marker is missing or repeated, leave the text alone and show that and the warning in the task's activity. | [test_only_the_marked_section_changes](../../tests/test_draft_text.py), [test_update_only_the_section, test_damaged_section_is_never_written, test_no_update_after_a_change](../../tests/test_github_live.py), [test_continuation_updates_the_text_of_its_draft, test_damaged_text_is_left_alone_and_the_panel_warns](../../tests/test_continuation.py) |
+| CHECK-9 | Give the number of added and removed lines of the branch by kind: code, tests, generated files, docs and configuration. The core counts them in the verified commit and sorts by file name. An unknown file is code. This is information only and decides nothing. No file name enters the text. | [test_kind_of_a_file, test_text_counts_lines_by_kind_and_names_no_file](../../tests/test_draft_text.py), [test_changed_files_of_the_whole_branch](../../tests/test_ancestry.py) |
+
+## Limits
+
+- A pass shows that the commands exited with 0. It does not prove that the change
+  is right. A change can weaken its own check, for example with a comment that
+  turns off a lint rule, which no file name shows.
+- The warning goes by name. It can miss a file, and it can appear without need.
+- A symbolic link of the repository is not in the container, so a check that needs
+  one fails on the base.
+- If the agent uses most of the task's hour, the checks may not finish in time.
+  The task then ends as EXPIRED and publishes nothing.
+- GitHub cannot make an update depend on the text that was just read. If a person
+  saves the draft's text in the same moment, their edit can be lost.
