@@ -308,7 +308,7 @@ def test_discord_defaults_follow_the_worker(folder: Path, remote: GitHub) -> Non
 
 # LIVE-4
 def test_disposable_check_refuses_the_real_worker(folder: Path, remote: GitHub) -> None:
-    with rehearsal(remote) as model:
+    with rehearsal(remote) as model, patch("signal.signal"):
         with pytest.raises(SystemExit, match='needs "worker": "disposable"'):
             CHECK.main([str(folder), "--live"])
     assert not remote.calls and not model.requests
