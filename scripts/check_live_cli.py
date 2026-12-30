@@ -253,6 +253,8 @@ def _check_locked(root, config, repository, path, accept_limits):
 
 def check(root, accept_limits=None):
     config = live.load(root)
+    if config.worker == "real":  # Its prompt, limits and proof fit no other worker.
+        raise live.SetupError('This check needs "worker": "disposable" in live.json')
     repository, path = config.repository, root / live.QUEUE
     with core_lock(path):
         _check_locked(root, config, repository, path, accept_limits)

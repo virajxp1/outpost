@@ -137,7 +137,7 @@ provider key. Each model request signals agent activity. The heartbeat
 thread never calls that callback.
 
 The core owns the container and requests its deletion. It has a separate path for [real repositories](../spec/real-repositories.md),
-which nothing selects yet. On the other path, without a live model
+which the owner selects in the [live settings](../spec/live.md#live-core). On the other path, without a live model
 the worker accepts only the fixture repository. With one it accepts a
 [small text repository](../spec/worker.md) and still drives the same three
 turns: one edit, one test, one closing message. It replaces the four recorded

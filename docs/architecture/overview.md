@@ -225,8 +225,9 @@ reconciler. Only the cloud canary does so today. See the
 
 A worker's containers have no network. After the worker starts, it asks the core
 for the packages. The core downloads them, and the worker
-[installs](../spec/install.md) them in each container. Nothing selects this path
-yet.
+[installs](../spec/install.md) them in each container. The owner selects this path
+with the [real worker](../spec/live.md#live-core), which builds the core's cache and
+the worker's folders from one setting.
 The [package cache](../spec/packages.md) accepts only files that the base's
 lockfile pins by SHA-512 and gives a task only the files on its own list. The
 [registry policy](../../src/outpost/features/registry.py) for container images

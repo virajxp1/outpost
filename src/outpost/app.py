@@ -149,9 +149,10 @@ def _surface(access: PrivateAccess | None = None) -> FastAPI:
 
 
 def _admission(
-    approve: Callable[[TaskRequest], str],
+    approve: Callable[[TaskRequest], str], before_task: Callable[[], None]
 ) -> Callable[[TaskRequest], str | None]:
     def admit(task: TaskRequest) -> str | None:
+        before_task()
         try:
             return approve(task)
         except InspectionUnavailable:
@@ -236,8 +237,13 @@ class Core:
         stop: Event | None = None,
         owner_check: Callable[[], Status] | None = None,
         dependencies: Dependencies | None = None,
+        before_task: Callable[[], None] = lambda: None,
     ) -> None:
-        """Set `stop` to end calls that wait for GitHub when the core stops."""
+        """Set `stop` to end calls that wait for GitHub when the core stops.
+
+        `before_task` runs before each task starts, also a continued one. It raises
+        TaskRefused if the task cannot run, or OSError to try again later.
+        """
         key = owner_key(owner_token)
         path = path.resolve()
         self.owner = _surface()
@@ -251,10 +257,14 @@ class Core:
                 return policy.check(app, policy.owner, task.repository).tip
 
         def continuation_base(number: int) -> tuple[str, str | None]:
+            before_task()
             return self.publisher.continuation_base(number)
 
         engine = TaskEngine(
-            path, capacity=1, admit=_admission(approve), continue_base=continuation_base
+            path,
+            capacity=1,
+            admit=_admission(approve, before_task),
+            continue_base=continuation_base,
         )
         if access is not None:
             access.bind(engine)

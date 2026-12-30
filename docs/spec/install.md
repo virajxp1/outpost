@@ -9,7 +9,7 @@ npm installs them from a small server inside the container.
 Each of the [owner's checks](owner-checks.md) gets its own container and installs
 the packages again. The owner's settings in the core name an [image](../../src/outpost/kernel/images.py)
 and up to five install folders. Neither the repository nor the agent can change
-them. Nothing selects this path yet.
+them. The [real worker](live.md#live-core) selects this path.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |

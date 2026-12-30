@@ -6,7 +6,7 @@ its HTTPS listeners, its queue and the worker process are the real ones.
 
 import json
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -16,10 +16,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from support_live import MODEL, GitHub, live_folder, rehearsal
+from support_live import REAL_MODEL, GitHub, Reply, key_info, live_folder, rehearsal
 from support_long import Step, turn
 from support_packages import Standin, certificate, entry, lockfile, package
-from test_live_core import CHECK, enable_discord, refuse
+from test_live_core import CHECK, enable_discord
 from test_repositories import NUMBER, REPO
 
 from outpost import live
@@ -67,7 +67,12 @@ def remote() -> GitHub:
 def folder(
     tmp_path: Path, remote: GitHub, fake_validation_cli: Path
 ) -> Generator[Path]:
-    settings = {"worker": "real", "daily_cents": 200, "environment": OWNER}
+    settings = {
+        "worker": "real",
+        "model": REAL_MODEL,
+        "daily_cents": 200,
+        "environment": OWNER,
+    }
     root = live_folder(tmp_path, remote, FILES, **settings)
     with (
         patch.object(live, "SERVED", {(REPO, NUMBER): live.WORKERS}),
@@ -90,7 +95,7 @@ def script(text: str) -> list[str]:
         ("write", {"path": PAGE, "content": text}),
         "Done.",
     ]
-    return [turn(index, step, MODEL) for index, step in enumerate(steps)]
+    return [turn(index, step, REAL_MODEL) for index, step in enumerate(steps)]
 
 
 @contextmanager
@@ -156,9 +161,11 @@ def test_real_task_returns_a_draft(
     assert npm.paths == [package().path]
     assert (folder / "packages/files" / package().digest).read_bytes() == b"tarball"
     # The model got the tools and limits for real repositories.
-    for _, _, body, _ in model.requests[2:]:
+    chats = [body for _, _, body, _ in model.requests if body]
+    assert len(chats) == 3
+    for body in chats:
         names = [tool["function"]["name"] for tool in body["tools"]]
-        assert names == ["edit", "shell", "write"] and body["max_tokens"] == 4096
+        assert names == ["edit", "write", "shell"] and body["max_tokens"] == 4096
         assert body["provider"]["zdr"] is True
     log = fake_validation_cli.read_text()
     assert '"ps"' in log  # The core confirmed that no container is left.
@@ -196,6 +203,9 @@ def test_failed_check_ends_a_real_task_with_its_reason(
         ({"environment": OWNER | {"checks": ["a\nb"]}}, "one line of up to 200"),
         ({"environment": OWNER | {"check_seconds": 600}}, "over the 15 minutes"),
         ({"environment": OWNER | {"network": "on"}}, "environment.network"),
+        ({"model": "vendor/live-model"}, f"model must be {REAL_MODEL}"),
+        ({"input_price": 50}, "input_price must be 10 and output_price 50"),
+        ({"output_price": 40}, "input_price must be 10 and output_price 50"),
         ({"daily_cents": 201}, "daily_cents must be at most 200"),
     ],
 )
@@ -228,13 +238,50 @@ def test_missing_image_stops_the_start(folder: Path, remote: GitHub) -> None:
 
 
 # LIVE-11 REAL-9
-@pytest.mark.parametrize("key", [{}, {"limit": 5, "limit_reset": "daily"}])
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [({}, "reset daily"), ({"limit": 5, "limit_reset": "daily"}, r"to \$2")],
+)
 def test_real_worker_needs_its_own_key(
-    folder: Path, remote: GitHub, key: dict[str, Any]
+    folder: Path, remote: GitHub, key: dict[str, Any], message: str
 ) -> None:
-    with rehearsal(remote, **key) as model, pytest.raises(ValueError, match=r"\$2"):
+    with rehearsal(remote, **key) as model, pytest.raises(ValueError, match=message):
         live.run(folder, Event(), lambda _: None)
     assert not remote.calls and len(model.requests) == 1
+
+
+# LIVE-12
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        (lambda: Reply(key_info(limit=5, limit_reset="daily")), "limit to $2"),
+        (lambda: Reply(key_info(limit=2, limit_reset=None)), "reset daily"),
+        (lambda: Reply(b"", 401), "OpenRouter rejected the key"),
+    ],
+)
+def test_key_is_checked_again_before_each_task(
+    folder: Path, remote: GitHub, reply: Callable[[], Reply], reason: str
+) -> None:
+    """The owner can widen or delete the key while the core runs."""
+    with rehearsal(remote, **REAL_KEY) as model:
+        model.key = reply
+        task = serve(folder)
+    assert task.state == State.FAILED and reason in (task.reason or "")
+    assert not remote.pulls and not any(body for _, _, body, _ in model.requests)
+
+
+# LIVE-12
+def test_task_waits_while_the_key_cannot_be_checked(
+    folder: Path, remote: GitHub
+) -> None:
+    text = script("export const price = 2\n")
+    with registry(folder.parent), rehearsal(remote, text, **REAL_KEY) as model:
+        answers = [Reply(b"", 503), Reply(b"{"), Reply(b"{}")]
+        good = model.key
+        assert good
+        model.key = lambda: answers.pop(0) if answers else good()
+        task = serve(folder)
+    assert task.state == State.SUCCEEDED and not answers
 
 
 # LIVE-11 REAL-9
@@ -270,7 +317,7 @@ def test_disposable_check_refuses_the_real_worker(folder: Path, remote: GitHub) 
 # LIVE-9
 def test_real_worker_serves_no_other_repository(folder: Path, remote: GitHub) -> None:
     with patch.object(live, "SERVED", {(REPO, NUMBER + 1): live.WORKERS}):
-        refuse(folder, remote, "works only on")
+        refuse_start(folder, remote, "works only on")
 
 
 # LIVE-11

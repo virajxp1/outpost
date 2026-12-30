@@ -357,7 +357,7 @@ def serve(
         ),
     ] = False,
 ) -> None:
-    """Run a core for the disposable test repository until Ctrl-C."""
+    """Run a core for the sandbox repository until Ctrl-C."""
     if not live:
         raise typer.BadParameter("Real calls need --live")
     try:

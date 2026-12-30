@@ -134,7 +134,11 @@ uv run --locked --extra core outpost serve ~/outpost-live --live
 While a task runs, the core keeps a Mac from going to sleep when idle. A closed
 lid or an empty battery still stops the work.
 
-Rehearse it first with the images above. This makes no external call:
+Its settings name one of two workers: `disposable`, or `real` for
+[work with packages and your own checks](docs/engineering/live-setup.md#use-the-real-worker).
+
+Rehearse both first with the images above and the one for the real worker. This
+only downloads packages from the public npm registry:
 
 ```sh
 uv run --locked --extra core python scripts/rehearse_live.py

@@ -178,7 +178,9 @@ def test_one_draft_then_nothing(
     assert not remote.tokens
     for path in folder.rglob("*"):
         assert not path.is_file() or b"ghs_synthetic" not in path.read_bytes()
-    for _, _, body, _ in model.requests[2:]:
+    chats = [body for _, _, body, _ in model.requests if body]
+    assert len(chats) == 3
+    for body in chats:
         assert body["model"] == MODEL and body["provider"]["zdr"] is True
     engine = TaskEngine(folder / live.QUEUE, create=False)
     assert engine.get(1).state == State.SUCCEEDED and engine.daily_budget() == 20

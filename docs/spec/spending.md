@@ -17,8 +17,8 @@ process enforces the latest value.
 ## Limits for real repositories
 
 [Fixed limits](../../src/outpost/kernel/spending.py) for
-[work in a real repository](real-repositories.md). Nothing selects them yet. The disposable
-repository keeps its smaller budget, output, key and [worker](worker.md) limits.
+[work in a real repository](real-repositories.md). The owner selects them
+with the [real worker](live.md#live-core). The disposable worker keeps its smaller budget, output, key and [worker](worker.md) limits.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |
@@ -33,5 +33,6 @@ Claude Haiku 5.5 costs [five times more](https://platform.claude.com/docs/en/mod
 for the whole request from 100,000 input tokens. A token is at least one byte,
 so a request of 98,000 bytes stays below that. The gap leaves room for tokens
 the provider adds. The largest request reserves 11 cents, so 39 calls settled
-at one cent and one full reservation are exactly 50 cents. Check the price
-again before using another model, because the factor is fixed.
+at one cent and one full reservation are exactly 50 cents. The real
+worker therefore serves only this model at this base price (LIVE-11). Check the
+price again before adding another model, because the factor is fixed.

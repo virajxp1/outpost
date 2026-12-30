@@ -130,9 +130,14 @@ Run this only after both checks above pass. The core serves only
      "input_price": 10,
      "output_price": 50,
      "daily_cents": 20,
+     "worker": "disposable",
      "repo_check": {"repository_id": 789}
    }
    ```
+
+   `worker` has no default. The core refuses to start without it. These steps use
+   the disposable worker. The [real worker](#use-the-real-worker) needs more
+   settings.
 
    To change how long [task files](../spec/files.md) stay or how much space
    they use, add
@@ -164,8 +169,8 @@ printf '%s\n' 'Fix lib/add.sh' | uv run --locked outpost submit OWNER/REPO \
 ```
 
 You can merge drafts, push and work on other branches while the core runs.
-Create the OpenRouter key shortly before the start, because tasks fail once it
-has expired. The core stops after 23 hours. Start it again with the same
+Create the OpenRouter key shortly before the start. The core checks it before each
+task and refuses the task once the key has expired or has wider limits. The core stops after 23 hours. Start it again with the same
 command.
 
 While a task runs, the core keeps a Mac from going to sleep when idle. A closed
@@ -216,6 +221,110 @@ an environment, a runner, a webhook or who has access. The core cannot see most
 of these by itself, so it learns of them only at your next check. Turn off
 auto-merge on every open pull request before you loosen a ruleset, because a
 waiting one could then merge.
+
+### Use the real worker
+
+The real worker installs npm packages, lets the agent work over many turns and
+runs your checks ([LIVE-11](../spec/live.md#live-core)). It too serves only
+`virajxp1/outpost-sandbox`. The files that it needs do not fit the limits of the
+disposable worker, so the live task check above no longer works after step 1.
+
+1. Merge the [files for the real worker](#files-for-the-real-worker) into the
+   default branch as yourself.
+2. Stop the core. Pull the image for the agent and the checks, in addition to the
+   three from the README:
+
+   ```sh
+   docker pull node@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
+   ```
+
+3. Create a new OpenRouter key with a credit limit of **$2**, a **daily** reset and
+   an expiry **within 90 days**. Save it as in the
+   [model check](#model-check) and delete the old key. The real worker refuses any
+   other key, and `--accept-key-limits` too.
+4. Change `~/outpost-live/live.json`. Keep the other settings:
+
+   ```json
+   {
+     "model": "anthropic/claude-haiku-5.5",
+     "provider": "amazon-bedrock",
+     "input_price": 10,
+     "output_price": 50,
+     "daily_cents": 200,
+     "worker": "real",
+     "environment": {
+       "image": "node-22-alpine",
+       "folders": ["."],
+       "checks": ["npx --no-install tsc --noEmit index.ts"],
+       "check_seconds": 300
+     }
+   }
+   ```
+
+   The model and both prices must be these. `daily_cents` may be lower. `folders`
+   names up to five folders that hold a `package-lock.json`. `checks` are one to
+   five commands. They appear in public drafts, so put no secret in them. Every
+   check must pass on the default branch, or each task ends before the agent
+   starts. A `discord` setting may ask for at most 50 cents.
+5. [Check the repository](#prepare-the-sandbox) until it says `READY`.
+6. Serve the folder and submit a task from a second terminal:
+
+   ```sh
+   uv run --locked --extra core outpost serve ~/outpost-live --live
+   printf '%s\n' 'Set the price in index.ts to 2' | uv run --locked outpost submit \
+     virajxp1/outpost-sandbox --seconds 2700 --budget-cents 50 --wait \
+     --core URL --token-file FILE
+   ```
+
+7. Read the draft. It names the checks and the commit. `outpost status NUMBER`
+   gives the reason if the task failed.
+
+To go back to the disposable worker, set `worker` to `disposable`, remove
+`environment` and bring back a $1 key and the [example files](#example-files).
+
+### Files for the real worker
+
+`package.json`
+
+```json
+{"name": "outpost-sandbox", "private": true, "devDependencies": {"typescript": "5.9.3"}}
+```
+
+`package-lock.json`: run `npm install --package-lock-only` beside `package.json`
+and commit the result. Every package must come from the public npm registry with
+a SHA-512 hash.
+
+`index.ts`
+
+```ts
+export const price: number = 1
+```
+
+`.gitignore`
+
+```text
+node_modules
+```
+
+`.github/workflows/check.yml`
+
+```yaml
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts
+      - run: npx --no-install tsc --noEmit index.ts
+```
+
+The [workflow rules](../spec/workflows.md) allow no secrets, no write access and
+no environment in a workflow that a push or a draft can start.
 
 ### Example files
 

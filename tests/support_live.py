@@ -88,6 +88,7 @@ class Socket:
         self.hosts: list[str] = []
         self.sock = self
         self.closed = 0
+        self.key: Callable[[], Reply] | None = None  # Answers after the first check.
         self.on_shutdown: Callable[[], None] = lambda: None
 
     def __call__(self, host: str, timeout: float) -> "Socket":
@@ -105,6 +106,10 @@ class Socket:
         self.requests.append((method, path, body and json.loads(body), headers))
 
     def getresponse(self) -> Reply:
+        path = self.requests[-1][1]
+        if self.key and [r[1] for r in self.requests].count(path) > 1:
+            if path.endswith("/key"):
+                return self.key()
         return self.replies.pop(0)
 
     def close(self) -> None:
@@ -476,6 +481,7 @@ def installed(
 
 
 MODEL = "vendor/live-model"
+REAL_MODEL = "anthropic/claude-haiku-5.5"  # The only one for real repositories.
 KEY = "sk-or-v1-" + "0" * 40
 
 
@@ -555,13 +561,22 @@ def live_folder(
 
 @contextmanager
 def rehearsal(
-    remote: GitHub, turns: Sequence[str] | None = None, **key: object
+    remote: GitHub, turns: Sequence[str] | None = None, /, **key: object
 ) -> Generator[Socket]:
     """Both services in memory. By default the model replays one correct repair."""
     if turns is None:
         turns = ["".join(repository_turn(i, MODEL)) for i in range(3)]
-    checks = [Reply(key_info(**key)), Reply(zero_retention(MODEL, "vendor"))]
+    routes = [
+        row
+        for model in (MODEL, REAL_MODEL)
+        for row in json.loads(zero_retention(model, "vendor"))["data"]
+    ]
+    checks = [
+        Reply(key_info(**key)),
+        Reply(json.dumps({"data": routes}).encode()),
+    ]
     server = Socket(checks + [Reply(text.encode()) for text in turns])
+    server.key = lambda: Reply(key_info(**key))
     with (
         key_clock(),
         offline(remote),

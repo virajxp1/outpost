@@ -9,8 +9,8 @@ are untrusted, so each command gets its own fresh container, with the packages
 The commands stand in the owner's
 [settings](../../src/outpost/kernel/images.py) in the core, beside the image and
 the install folders. Neither the repository nor the agent can change them. They
-appear in a public draft, so never put a secret in one. Nothing selects this path
-yet.
+appear in a public draft, so never put a secret in one. The
+[real worker](live.md#live-core) selects this path.
 
 | ID | Behavior | Verification |
 | --- | --- | --- |

@@ -57,7 +57,7 @@ class Environment(BaseModel):
     @model_validator(mode="after")
     def supported(self) -> Self:
         if self.image not in IMAGES:
-            raise ValueError("unknown image")
+            raise ValueError(f"unknown image, use {' or '.join(IMAGES)}")
         if len(self.folders) > _MAX_FOLDERS or len(set(self.folders)) != len(
             self.folders
         ):
