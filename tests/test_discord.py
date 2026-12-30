@@ -1027,6 +1027,7 @@ def test_live_check(
     assert printed.count("Simulated lost response") == 2
     assert BOT_TOKEN not in printed
     settings = json.loads(printed[printed.index("{") : printed.rindex("}") + 1])
+    assert '"time_limit_seconds": 600' in printed  # An option, not a default.
     # No limits, so the ones of the chosen worker apply.
     assert settings == {"owner": "11", "channel": "22"}
 

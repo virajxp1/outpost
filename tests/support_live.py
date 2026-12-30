@@ -90,12 +90,14 @@ class Socket:
         self.closed = 0
         self.key: Callable[[], Reply] | None = None  # Answers after the first check.
         self.on_shutdown: Callable[[], None] = lambda: None
+        self.on_connect: Callable[[], None] = lambda: None
 
     def __call__(self, host: str, timeout: float) -> "Socket":
         self.hosts.append(host)
         return self
 
-    def connect(self) -> None: ...
+    def connect(self) -> None:
+        self.on_connect()
 
     def shutdown(self, how: int) -> None:
         self.on_shutdown()

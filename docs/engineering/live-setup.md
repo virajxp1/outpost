@@ -58,7 +58,9 @@ request refuses a higher price.
 1. Create a **public** repository with the four [example files](#example-files)
    and nothing else. Protected branches on GitHub Free
    [need a public repository](https://docs.github.com/en/rest/branches/branch-protection).
-   Add no workflows, secrets, environments or collaborators.
+   Add no workflows, secrets, environments or collaborators. Only the
+   [real worker](#files-for-the-real-worker) comes with a workflow, which you add
+   later.
 2. Protect the default branch. In the repository open **Settings**,
    **Branches**, **Add classic branch protection rule**. Enter the default
    branch name. Turn on **Require a pull request before merging**, **Require

@@ -15,6 +15,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import monotonic
 from typing import Annotated, Any, Literal, Self, cast
 
 from pydantic import (
@@ -100,6 +101,8 @@ _RUN_SECONDS = 23 * 3600
 _ROUTE_SECONDS = 3600
 _ROUTE_RETRY_SECONDS = 60
 _ROUTE_GRACE_SECONDS = 600
+# How long one check of the key may hold up the queue.
+_KEY_SECONDS = 20
 # No reply, or one that is cut or malformed. A plain ValueError is a real refusal.
 _NO_ANSWER = (OSError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError)
 Amount = Annotated[int, Field(gt=0, le=MAX_INT32)]
@@ -360,6 +363,15 @@ def _owner(root: Path) -> SecretStr:
     return _secret(path)
 
 
+def _packages(root: Path) -> PackageCache:
+    try:
+        return PackageCache(root / PACKAGES)
+    except PermissionError:
+        raise SetupError(
+            f"Only you may have access to {PACKAGES} and its folders (chmod 700)"
+        ) from None
+
+
 def _certificate(folder: Path) -> tuple[Path, Path, str]:
     """Create the worker listener's identity for this run and return its pin."""
     try:
@@ -393,16 +405,43 @@ def _route(
     )
 
 
+def _bounded(ask: Callable[[Event], None], stop: Event) -> None:
+    """Ask on another thread, because nothing can interrupt a connect.
+
+    A stalled call stays behind and ends as soon as it has connected.
+    """
+    answer, abort = Future[None](), Event()
+
+    def run() -> None:
+        try:
+            answer.set_result(ask(abort))
+        except Exception as error:
+            answer.set_exception(error)
+
+    Thread(target=run, daemon=True).start()
+    deadline = monotonic() + _KEY_SECONDS
+    try:
+        while not answer.done():
+            if stop.wait(0.05) or monotonic() > deadline:
+                raise TimeoutError
+        answer.result()
+    finally:
+        abort.set()
+
+
 def _key_check(
     key: SecretStr, rule: KeyRule | None, *, accepted: bool, stop: Event
 ) -> Callable[[], None]:
     """Repeat the start's check of the key, because its owner can change it."""
 
+    def accept(_: str) -> None: ...
+
+    def ask(abort: Event) -> None:
+        check_key(key, accept if accepted else None, rule=rule, abort=abort)
+
     def check() -> None:
         try:
-            check_key(
-                key, (lambda _: None) if accepted else None, rule=rule, abort=stop
-            )
+            _bounded(ask, stop)
         except KeyRejected as error:
             raise TaskRefused(str(error)) from None
         except _NO_ANSWER:
@@ -639,19 +678,17 @@ def _run_locked(
     policy = RepositoryPolicy(name.split("/")[0], name, number)
     owner = _owner(root)
     checked = time.time()
+    environment = config.environment
+    # The core and the worker must agree on the folders, so take both from here.
+    dependencies = (
+        Dependencies(_packages(root), environment.folders) if environment else None
+    )
     # Read once, so that the core uses exactly the key that it checked.
     router_key = _secret(root / "router-key")
     route = _route(router_key, config, accept_limits, profile)
     if stop.is_set():
         raise SetupError("Stopped before starting")
     TaskEngine(path).set_daily_budget(config.daily_cents)
-    environment = config.environment
-    # The core and the worker must agree on the folders, so take both from here.
-    dependencies = (
-        Dependencies(PackageCache(root / PACKAGES), environment.folders)
-        if environment
-        else None
-    )
     app = (config.installation_id, config.app_id, root / APP_KEY, name, number)
     rules = LiveRules(subject, owner_check, stop)
     started: Future[tuple[int, int]] = Future()

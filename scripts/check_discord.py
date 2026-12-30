@@ -204,6 +204,10 @@ def main(args: list[str] | None = None) -> None:
         print(
             f'To turn Discord on, add to live.json: "discord": {json.dumps(settings)}'
         )
+        print(
+            "A task then gets the limits of your worker. With the disposable one that "
+            'is 120 seconds. For longer tasks add "time_limit_seconds": 600.'
+        )
     except (Denied, Missing) as error:
         raise SystemExit(f"FAIL {error}. Check the token and bot access") from None
     except OSError as error:

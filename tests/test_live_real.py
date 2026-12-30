@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
+from pydantic import SecretStr
 from support_live import REAL_MODEL, GitHub, Reply, key_info, live_folder, rehearsal
 from support_long import Step, turn
 from support_packages import Standin, certificate, entry, lockfile, package
@@ -284,6 +285,68 @@ def test_task_waits_while_the_key_cannot_be_checked(
         model.key = lambda: answers.pop(0) if answers else good()
         task = serve(folder)
     assert task.state == State.SUCCEEDED and not answers
+
+
+# LIVE-12
+def test_stop_does_not_wait_for_a_stalled_key_check(
+    folder: Path, remote: GitHub
+) -> None:
+    """The core must end before its workers and GitHub access do."""
+    stop, stalled, release = Event(), Event(), Event()
+
+    def stall() -> None:
+        stalled.set()
+        release.wait(40)  # Longer than the core may take to stop.
+
+    def work(url: str) -> None:
+        model.on_connect = stall
+        owner = Client(url, read_token(folder / live.OWNER_TOKEN))
+        task = TaskRequest(
+            repository=REPO, prompt="Test", budget_cents=50, time_limit_seconds=2700
+        )
+        owner.submit(task)
+        assert stalled.wait(20)
+        stop.set()
+
+    with rehearsal(remote, **REAL_KEY) as model:
+        try:
+            live.run(folder, stop, lambda url: Thread(target=work, args=(url,)).start())
+            assert stalled.is_set() and not release.is_set()
+        finally:
+            release.set()
+    assert not remote.tokens
+
+
+# LIVE-12
+@pytest.mark.parametrize("stopped", [True, False])
+def test_key_check_gives_up_and_closes_its_call(stopped: bool) -> None:
+    stop, closed = Event(), Event()
+
+    def ask(*_: object, abort: Event, **__: object) -> None:
+        if stopped:
+            stop.set()
+        assert abort.wait(10)
+        closed.set()
+
+    check = live._key_check(  # pyright: ignore[reportPrivateUsage]
+        SecretStr("key"), None, accepted=False, stop=stop
+    )
+    seconds = 10 if stopped else 0.1
+    with (
+        patch.object(live, "check_key", ask),
+        patch.object(live, "_KEY_SECONDS", seconds),
+        pytest.raises(OSError, match="could not confirm"),
+    ):
+        check()
+    assert closed.wait(5)
+
+
+# LIVE-11
+def test_shared_package_folder_stops_the_start(folder: Path, remote: GitHub) -> None:
+    (folder / live.PACKAGES).mkdir()
+    (folder / live.PACKAGES).chmod(0o755)
+    refuse_start(folder, remote, "Only you may have access to packages")
+    assert not (folder / live.QUEUE).exists()
 
 
 # LIVE-11 REAL-9
