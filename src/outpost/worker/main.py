@@ -6,8 +6,8 @@ inside the devcontainer and reach it only through exec streams.
 
 import json
 import sys
-from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, contextmanager, suppress
+from collections.abc import Callable, Generator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPException
@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, time
+from typing import Protocol
 
 from outpost.adapters.compute.devcontainer import Snapshot, Worker, launch
 from outpost.adapters.compute.docker import REAL, ImageMissing
@@ -29,7 +30,7 @@ from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import Stop, Stopped
 from outpost.listeners import pinned_request
 from outpost.worker import activity as reports
-from outpost.worker import packages, real, workspace
+from outpost.worker import checks, packages, real, workspace
 from outpost.worker.exchange import Exchange
 from outpost.worker.opencode import Agent, approved_edit, repair, server
 from outpost.worker.repository import (
@@ -38,6 +39,7 @@ from outpost.worker.repository import (
     checkout,
     checkout_real,
     commit_files,
+    committed,
     editable,
     proposal,
     read_file,
@@ -65,7 +67,6 @@ _SECONDS = {
     "result": 120,
 }
 _MAX_LIST = 4 << 20
-type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
 
 
 def test_output(data: bytes) -> tuple[bytes, bool]:
@@ -116,11 +117,30 @@ class Job(WorkerBootstrap):
         return reply
 
 
+class Watched(Protocol):
+    def exited(self) -> bool: ...
+
+    def kill(self) -> None: ...
+
+
+@dataclass
+class _Current:
+    """The agent while it works. Contact continues before and after that."""
+
+    agent: Agent | None = None
+
+    def exited(self) -> bool:
+        agent = self.agent
+        # The heartbeat asks from its own thread, and a planned end is no exit.
+        return agent is not None and agent.exited() and self.agent is agent
+
+    def kill(self) -> None:
+        if agent := self.agent:
+            agent.kill()
+
+
 @contextmanager
-def contact(
-    request: Request, agent: Agent, *, finished: Event | None = None
-) -> Generator[Callable[[], None]]:
-    """Once finished is set, contact continues without the agent."""
+def contact(request: Request, agent: Watched) -> Generator[Callable[[], None]]:
     stop = Event()
     refused = Event()
 
@@ -132,7 +152,7 @@ def contact(
         due = monotonic() + INTERVAL
         while not stop.wait(max(0, due - monotonic())):
             # Contact must not outlive the agent, even during a model call.
-            if agent.exited() and not (finished and finished.is_set()):
+            if agent.exited():
                 return
             try:
                 request("heartbeat", b"")
@@ -192,7 +212,7 @@ def run(
     base: str,
     prompt: str,
     *,
-    launch: Launch,
+    launch: packages.Launch,
     live_model: str | None = None,
     continued: bool = False,
     started: Callable[[Agent], None] = lambda _: None,
@@ -263,10 +283,9 @@ def run_real(
     base: str,
     prompt: str,
     *,
-    launch: Launch,
+    launch: packages.Launch,
     live_model: str,
     environment: Environment,
-    checks: Sequence[str] = (),
     started: Callable[[Agent], None] = lambda _: None,
     activity: Callable[[], None],
 ) -> None:
@@ -287,9 +306,7 @@ def run_real(
             request("log", reason.encode())
 
     try:
-        text = partial(
-            real.instructions, prompt, checks=checks, environment=environment
-        )
+        text = partial(real.instructions, prompt, environment=environment)
         _run_real(
             request, base, text, timed, live_model, environment, started, activity
         )
@@ -303,7 +320,7 @@ def run_real(
         raise
     except Exception:
         # Docker ends the container at its limit, which looks like any failure.
-        ended = bool(ends) and monotonic() >= ends[0]
+        ended = bool(ends) and monotonic() >= ends[-1]
         explain(Stop.TIME if ended else Stop.FAILED)
         raise
 
@@ -343,38 +360,43 @@ def _allowed(request: Request, bundle: bytes, refusal: ChangeRefused | None) -> 
     raise refusal
 
 
-@contextmanager
-def _prepared(
-    request: Request,
-    found: Base,
-    launch: Launch,
-    environment: Environment,
-    progress: Callable[[bytes], None],
-) -> Generator[Worker]:
-    """Install the packages before any code of the repository runs."""
-    folders = environment.folders
-    packages.require_installable(found, folders)
-    files = packages.listed(request) if folders else {}
-    with launch(found.snapshot) as worker:
-        if folders:
-            progress(b"installing")
-            packages.install(worker, request, files, folders)
-        yield worker
+class _RealModel:
+    """Pass the agent's requests to the core, and its replies back."""
+
+    def __init__(
+        self, exchange: Exchange, model: str, activity: Callable[[], None]
+    ) -> None:
+        self._exchange, self._activity = exchange, activity
+        self._chat = real.Conversation(model)
+
+    def __call__(self, body: bytes) -> bytes:
+        data = self._chat.request(body)
+        self._activity()
+        try:
+            reply: object = json.loads(self._exchange.request("model", data))["text"]
+        except PermissionError:
+            raise Stopped(Stop.REFUSED) from None
+        except OSError:
+            raise Stopped(Stop.PROVIDER) from None
+        if not isinstance(reply, str):
+            raise Stopped(Stop.REPLY)
+        self._exchange.refresh()
+        return self._chat.reply(reply)
 
 
 def _run_real(
     request: Request,
     base: str,
     instructions: Callable[[Base], str],
-    launch: Launch,
+    launch: packages.Launch,
     live_model: str,
     environment: Environment,
     started: Callable[[Agent], None],
     activity: Callable[[], None],
 ) -> None:
     progress = _once(request)
-    chat = real.Conversation(live_model)
-    finished = Event()
+    current = _Current()
+    folders = environment.folders
     with TemporaryDirectory() as directory:
         repo = Path(directory) / "objects.git"
         bundle_base = _real_base(request)
@@ -382,50 +404,54 @@ def _run_real(
         found = checkout_real(repo, bundle_base, base)
         del bundle_base
         text = instructions(found)
-        with _prepared(request, found, launch, environment, progress) as worker:
-            exchange = Exchange(worker, request, progress)
-            exchange.refresh()
-
-            def model(body: bytes) -> bytes:
-                data = chat.request(body)
-                activity()
-                try:
-                    reply: object = json.loads(request("model", data))["text"]
-                except PermissionError:
-                    raise Stopped(Stop.REFUSED) from None
-                except OSError:
-                    raise Stopped(Stop.PROVIDER) from None
-                if not isinstance(reply, str):
-                    raise Stopped(Stop.REPLY)
+        packages.require_installable(found, folders)
+        files = packages.listed(request) if folders else {}
+        with contact(request, current) as check:
+            judge = partial(
+                checks.run, launch, request, files, environment, contact=check
+            )
+            progress(b"checking the base")
+            judge(found.snapshot, base=True)
+            # The task may only take 30 minutes until here.
+            request("ready", b"")
+            if folders:
+                progress(b"installing")
+            # Close the agent's container before the next one opens. Two would need
+            # twice the memory.
+            with packages.prepared(
+                launch, found.snapshot, request, files, folders
+            ) as worker:
+                exchange = Exchange(worker, request, progress)
                 exchange.refresh()
-                return chat.reply(reply)
-
-            with (
-                server(
+                model = _RealModel(exchange, live_model, activity)
+                with server(
                     worker,
                     settings=real.config(),
                     environment=real_environment(),
                     libraries=False,
-                ) as agent,
-            ):
-                request("ready", b"")
-                with contact(request, agent, finished=finished) as check:
+                ) as agent:
+                    current.agent = agent
                     started(agent)
                     progress(b"editing")
                     agent.converse(text, model, REAL_REPOSITORY.calls)
                     check()
-                    finished.set()
+                    current.agent = None
                     agent.kill()
                     worker.run(real.STOP_ALL)
                     changed = workspace.changes(worker, found)
                     bundle = _allowed(request, *commit_files(repo, base, changed))
                     reports.edit(request, list(changed), repo)
                     check()
-                    request("checkpoint", bundle)
-                    check()
                     exchange.collect()
-                    check()
-                    request("result", bundle)
+            check()
+            progress(b"checking the change")
+            final = committed(repo)
+            packages.require_installable(final, folders)
+            judge(final.snapshot, base=False)
+            # Send nothing earlier, so that no unchecked work can be published.
+            request("checkpoint", bundle)
+            check()
+            request("result", bundle)
 
 
 def main() -> None:
@@ -442,7 +468,6 @@ def main() -> None:
                 launch=partial(launch, session_id=job.session_id, image=image),
                 live_model=job.live_model,
                 environment=job.environment,
-                checks=job.checks,
                 activity=lambda: None,
             )
             return

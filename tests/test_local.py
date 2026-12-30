@@ -79,7 +79,6 @@ def test_private_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         prompt="private é",
         continued=False,
         real_repository=False,
-        checks=[],
     )
     assert "GITHUB_TOKEN" not in environment and "PATH" in environment
     assert "session-token" not in str(args) + str(environment)
@@ -108,19 +107,31 @@ def test_real_launch_passes_the_environment(tmp_path: Path) -> None:
     where = (lambda: ("127.0.0.1", 7), PIN)
     with pytest.raises(ValueError, match="environment"):
         LocalCompute(*where, live_model="vendor/model", real_repository=True)
+    environment = Environment(
+        image="node-22-alpine", folders=("web",), checks=("npm test",)
+    )
+    # The draft would name checks that never ran.
+    with pytest.raises(ValueError, match="environment"):
+        LocalCompute(*where, live_model="vendor/model", environment=environment)
     compute = LocalCompute(
         *where,
         command=command,
         live_model="vendor/model",
         real_repository=True,
-        environment=Environment(image="node-22-alpine", folders=("web",)),
+        environment=environment,
     )
+    assert compute.checks == ("npm test",) and LocalCompute(*where).checks == ()
     assert compute.deadline_seconds == 3600
     assert LocalCompute(*where).deadline_seconds == 1800
     compute.launch(JOB, REQUEST, SecretStr("session-token"))
     until((tmp_path / "job").exists)
     job, _, _ = json.loads((tmp_path / "job").read_text())
-    assert job["environment"] == {"image": "node-22-alpine", "folders": ["web"]}
+    assert job["environment"] == {
+        "image": "node-22-alpine",
+        "folders": ["web"],
+        "checks": ["npm test"],
+        "check_seconds": 300,
+    }
     assert main.Job.model_validate_json(json.dumps(job)).environment
 
 

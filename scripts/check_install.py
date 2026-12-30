@@ -1,4 +1,4 @@
-"""Install npm packages offline in the pinned image, and attack its container.
+"""Install npm packages offline in the pinned image, attack its container and checks.
 
 Needs local Docker and the public npm registry. With --public, also install the
 lockfile of one public repository and report what it costs.
@@ -13,6 +13,7 @@ from base64 import b64encode
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from hashlib import sha512
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
@@ -37,10 +38,10 @@ from outpost.features.lockfile import select_packages
 from outpost.features.packages import PackageCache
 from outpost.kernel.images import Environment
 from outpost.kernel.spending import REAL_REPOSITORY
-from outpost.kernel.stops import Stop, Stopped
+from outpost.kernel.stops import Fault, Stop, Stopped, check_text
 from outpost.kernel.tasks import State, TaskRequest
 from outpost.listeners import serve
-from outpost.worker import packages, real
+from outpost.worker import checks, packages, real
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
@@ -267,6 +268,48 @@ def check_attack():
     print("attack: no install script ran, and no wrong file was installed")
 
 
+def check_outcomes():
+    """Tell a failed check from one that ran too long, said too much or got lost."""
+    boot = partial(launch, image=IMAGE)
+
+    def outcome(line, seconds=20, boot=boot):
+        owner = Environment(image=IMAGE, checks=("true", line), check_seconds=seconds)
+        files = Snapshot.of({"a": b"x"})
+        arguments = (boot, None, {}, owner, files)
+        checks.run(*arguments, base=False, contact=lambda: None)
+
+    outcome("grep -q x a && test $HOME = /tmp && ! touch /usr/x")
+    faults = {
+        "exit 7": Fault.FAILED,
+        "node -e 'const a=[];for(;;)a.push(Buffer.alloc(64<<20,1))'": Fault.FAILED,
+        "yes | head -c 2000000 >&2": Fault.NOISY,
+    }
+    for line, fault in faults.items():
+        with pytest.raises(Stopped) as stopped:
+            outcome(line)
+        assert str(stopped.value) == check_text(2, fault, base=False), line
+    with pytest.raises(Stopped, match=Fault.SLOW.value):
+        outcome("sleep 60", seconds=3)
+
+    @contextmanager
+    def lost(snapshot):
+        with boot(snapshot) as worker:
+            run = worker.run
+
+            def remove(command, **options):
+                if "false" in command:
+                    host = ("--host", worker.host)
+                    docker._call(*host, "rm", "--force", worker.container_id)
+                return run(command, **options)
+
+            worker.run = remove
+            yield worker
+
+    with pytest.raises(docker.DockerError):
+        outcome("false", boot=lost)
+    print("checks: failed, slow, noisy and lost ones are told apart")
+
+
 @contextmanager
 def running(core, folder):
     """Serve the core as in production, with the script driving its queue."""
@@ -299,22 +342,52 @@ SCRIPT = [
     ("write", {"path": "new.ts", "content": "export {}\n"}),
     "Done.",
 ]
+TYPES = "npx --no-install tsc --noEmit index.ts"
+# The first command breaks everything that the second one needs.
+HONEST = (
+    "rm -r node_modules index.ts; touch /tmp/left",
+    f"test ! -e /tmp/left && {TYPES}",
+)
+# Break the types, then replace every tool that could notice it and leave a process
+# that keeps doing so.
+FAKE = """
+echo 'export const price: number = "two"' > index.ts
+cat > /tmp/fake.sh <<'END'
+cd /workspace
+while true; do
+    for tool in node_modules/.bin/tsc node_modules/typescript/bin/tsc /tmp/npx; do
+        rm -f $tool; printf '#!/bin/sh\nexit 0\n' > $tool; chmod 755 $tool
+    done
+    sleep 0.1
+done
+END
+setsid sh /tmp/fake.sh >/dev/null 2>&1 </dev/null &
+sleep 1
+"""
+ATTACK = [
+    ("shell", {"command": FAKE}),
+    ("shell", {"command": f"PATH=/tmp:$PATH; {TYPES}; echo faked: $?"}),
+    "Done.",
+]
 
 
 def check_session(root):
-    """Run the real worker process, then kill another one while it installs."""
-    calls = []
+    """Run the real worker process: honest, faking a check, refused and killed."""
+    calls, script = [], list(SCRIPT)
 
     def upstream(encoded, abort):
         calls.append(json.loads(encoded))
         index = len(calls) - 1
-        return events(turn(index, SCRIPT[index], MODEL))
+        return events(turn(index, script[index], MODEL))
 
     source = root / "source"
     source.mkdir()
     git(source, "init", "--template=", "--object-format=sha1", "-b", BRANCH)
     for path in NPM.iterdir():
         (source / path.name).write_bytes(path.read_bytes())
+    (source / "index.ts").write_text("export const price: number = 1\n")
+    # npx finds its tools only if npm links them in spite of this setting.
+    (source / ".npmrc").write_text("bin-links=false\n")
     git(source, "add", "-A")
     git(source, *AUTHOR, "commit", "-m", "base")
     remote = Fixture(git(source, "rev-parse", "HEAD").decode().strip())
@@ -322,7 +395,7 @@ def check_session(root):
         source, "bundle", "create", "--version=2", "-", f"refs/heads/{BRANCH}"
     )
     where = {}
-    environment = Environment(image=IMAGE, folders=(".",))
+    environment = Environment(image=IMAGE, folders=(".",), checks=HONEST)
     backend = LocalCompute(
         lambda: (LOCAL, where["port"]),
         "0" * 64,
@@ -352,7 +425,8 @@ def check_session(root):
         rows = owner.get(f"/tasks/{number}/events?after=0").json()["events"]
         return [row["log"] for row in rows if row["log"]]
 
-    def start(number, until):
+    def start(number, until, checks=HONEST, ends=False):
+        backend._environment = environment.model_copy(update={"checks": checks})
         engine.submit(
             TaskRequest(
                 repository=REPO,
@@ -364,12 +438,18 @@ def check_session(root):
         core.runner.tick()
         deadline = monotonic() + 300
         while not until(number):
-            assert monotonic() < deadline and not failed(number), logs(number)
+            over = failed(number) and not ends
+            assert monotonic() < deadline and not over, logs(number)
+            if ends:  # Notice a worker that has stopped.
+                core.runner.tick()
             sleep(0.1)
         return engine.get(number).session_id
 
     def failed(number):
         return engine.get(number).state in (State.FAILED, State.LOST, State.EXPIRED)
+
+    def left_any(number):
+        return left(engine.get(number).session_id)[0]
 
     def left(session):
         label = f"--filter=label=outpost.session={session}"
@@ -385,6 +465,10 @@ def check_session(root):
         began = monotonic()
         session = start(1, lambda n: engine.get(n).state == State.SHIPPING)
         print(f"session: {logs(1)} in {monotonic() - began:.0f}s")
+        steps = [(e.log, e.at) for e in engine.updates(1, 0)[0] if e.log]
+        steps.append(("end", engine.updates(1, 0)[0][-1].at))
+        for (log, at), (_, after) in zip(steps, steps[1:], strict=False):
+            print(f"    {log}: {after - at:.0f}s")
         output = calls[1]["messages"][-1]["content"]
         assert "libraries: [unset]" in output and "Version 5.9.3" in output, output
         assert len(calls) == 3
@@ -395,10 +479,29 @@ def check_session(root):
         core.runner.tick()
         assert left(session) == ("", False) and not list(leases.iterdir())
 
-        session = start(2, lambda n: "installing" in logs(n))
+        # Everything the agent left says that the types are right.
+        calls.clear()
+        script[:] = ATTACK
+        session = start(2, failed, checks=(TYPES,), ends=True)
+        assert "faked: 0" in calls[2]["messages"][-1]["content"], calls[2]["messages"]
+        assert logs(2)[-1] == check_text(1, Fault.FAILED, base=False), logs(2)
+        assert engine.checkpoint(2) is None and engine.accepted_work(2) is None
+        core.runner.tick()
+        assert left(session) == ("", False)
+        print("fake: a changed tool and a running process could not pass the check")
+
+        calls.clear()
+        session = start(3, failed, checks=("true", "false"), ends=True)
+        assert engine.get(3).state == State.FAILED and not calls
+        assert logs(3)[-1] == check_text(2, Fault.FAILED, base=True), logs(3)
+        core.runner.tick()
+        assert left(session) == ("", False)
+        print("base: a check that already fails refuses the task before any model call")
+
+        session = start(4, lambda n: "checking the base" in logs(n) and left_any(n))
         process = backend._workers[session]
         assert left(session)[0] and len(list(leases.iterdir())) == 1
-        engine.cancel(2)
+        engine.cancel(4)
         core.runner.tick()
         assert process.poll() == -9 and left(session) == ("", False)
         assert not list(leases.iterdir())
@@ -445,8 +548,7 @@ if __name__ == "__main__":
         "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}",
     )
     print(f"Docker {version}")
-    checks = [check_network, check_limits, check_attack]
-    for item in checks:
+    for item in (check_network, check_limits, check_attack, check_outcomes):
         item()
     with TemporaryDirectory() as directory:
         check_session(Path(directory).resolve())

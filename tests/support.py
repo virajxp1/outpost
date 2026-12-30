@@ -75,7 +75,11 @@ def proposal(repo: Path) -> tuple[str, str, bytes]:
 
 
 def accept(
-    engine: TaskEngine, number: int, session: str, token: str | None = None
+    engine: TaskEngine,
+    number: int,
+    session: str,
+    token: str | None = None,
+    data: bytes | None = None,
 ) -> Task:
     if token is None:
         token = engine.issue_token(number, session).get_secret_value()
@@ -83,7 +87,7 @@ def accept(
         number,
         session,
         token,
-        BytesIO(example_bundle()[2]),
+        BytesIO(data or example_bundle()[2]),
         max_bytes=65536,
         max_commits=1,
     )

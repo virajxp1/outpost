@@ -8,7 +8,7 @@ import pytest
 from test_bundles import bundle, commit, git, validate
 
 from outpost.adapters.git import BundleError
-from outpost.features.ancestry import verify
+from outpost.features.ancestry import changed, verify
 from outpost.features.handoff import Assignment, Work
 
 
@@ -37,3 +37,20 @@ def test_publication_ancestry(tmp_path: Path) -> None:
     ):
         with pytest.raises(BundleError):
             verify(corrupt, None)
+
+
+# CHECK-7 CHECK-9
+def test_changed_files_of_the_whole_branch(tmp_path: Path) -> None:
+    git(tmp_path, "init", "--template=", "--object-format=sha1", "-b", "result")
+    base = commit(tmp_path, "base")
+    parent = commit(tmp_path, "first\nline")
+    git(tmp_path, "mv", "base", "moved")
+    tip = commit(tmp_path, "last")
+    data = bundle(tmp_path)
+    header = f"# v2 git bundle\n{tip} refs/heads/outpost/17\n\n".encode()
+    data = header + data[data.index(b"PACK") :]
+    assigned = Assignment(17, "session", "tester/sample", parent)
+    work = Work(assigned, tip, sha256(data).hexdigest(), data)
+    names = {"first\nline": 1, "base": 1, "moved": 1, "last": 1}
+    assert changed(work, base) == names
+    assert changed(work, parent) == {k: 1 for k in names if k != "first\nline"}

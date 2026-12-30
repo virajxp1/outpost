@@ -33,7 +33,12 @@ from outpost.adapters.compute.devcontainer import (
     Snapshot,
     Worker,
 )
-from outpost.adapters.compute.docker import REAL, DockerError, ImageMissing
+from outpost.adapters.compute.docker import (
+    REAL,
+    CommandFailed,
+    DockerError,
+    ImageMissing,
+)
 from outpost.adapters.git import (
     MAX_CHANGE_BYTES,
     MAX_CHANGED_FILES,
@@ -49,11 +54,18 @@ from outpost.kernel.spending import REAL_REPOSITORY
 from outpost.kernel.stops import NAME_RULE, Stop, Stopped
 from outpost.worker import main, opencode, packages, real, repository
 from outpost.worker.opencode import COMMAND_SECONDS, Agent
-from outpost.worker.repository import Base, checkout_real, valid_path
+from outpost.worker.repository import (
+    Base,
+    checkout_real,
+    commit_files,
+    committed,
+    valid_path,
+)
 
 MODEL = "vendor/model"
 MOST = 192 << 10
-NODE = Environment(image="node-22-alpine")
+CHECK = "echo npm run lint"
+NODE = Environment(image="node-22-alpine", checks=(CHECK,))
 
 
 def stopped(reason: Stop) -> Any:
@@ -74,7 +86,12 @@ class Workspace:
             path.chmod(0o755 if executable else 0o644)
 
     def run(
-        self, command: tuple[str, ...], *, data: bytes = b"", most: int = 1 << 20
+        self,
+        command: tuple[str, ...],
+        *,
+        data: bytes = b"",
+        most: int = 1 << 20,
+        seconds: float = 60,
     ) -> bytes:
         if command == real.STOP_ALL:
             return b""
@@ -85,12 +102,14 @@ class Workspace:
         )
         assert len(done.stdout) <= most
         if done.returncode:
-            raise DockerError("command failed or exceeded limits")
+            raise CommandFailed("command failed")
         return done.stdout
 
     def freeze_outputs(self) -> bytes:
         return b""
 
+
+PASSED = ["checkout", "checking the base", "editing", "checking the change"]
 
 type Work = Callable[[Path], object]
 
@@ -103,6 +122,8 @@ def note(seen: SimpleNamespace, action: str, body: bytes) -> None:
             seen.reports.append(json.loads(body))
         case "checkpoint" | "result":
             seen.uploads[action] = body
+        case "ready":
+            seen.ready = True
         case _:
             pass
 
@@ -120,11 +141,10 @@ def execute(
 ) -> SimpleNamespace:
     """Run one session. `work` changes the container's files after the last turn."""
     base, bundle = commit(tmp_path / "source")
-    folder = tmp_path / "workspace"
-    folder.mkdir()
-    space = Workspace(folder)
+    folders: list[Path] = []  # One for each container, in order.
     script = script or steps()
     seen = SimpleNamespace(
+        folders=folders,
         base=base,
         source=tmp_path / "source",
         chats=[],
@@ -132,6 +152,7 @@ def execute(
         reports=[],
         uploads={},
         text="",
+        ready=False,
         failure=None,
     )
 
@@ -149,6 +170,10 @@ def execute(
 
     @contextmanager
     def launch(snapshot: Snapshot) -> Generator[Worker]:
+        folder = tmp_path / f"container-{len(folders)}"
+        folder.mkdir()
+        folders.append(folder)
+        space = Workspace(folder)
         space.load(snapshot)
         yield cast(Worker, cast(Any, space))
 
@@ -161,7 +186,7 @@ def execute(
             assert calls == 40
             seen.agent = FakeOpenCode(text)
             seen.agent.converse(model)
-            work(folder)
+            work(folders[-1])
 
         agent.converse.side_effect = drive
         try:
@@ -172,7 +197,6 @@ def execute(
                 launch=launch,
                 live_model=MODEL,
                 environment=environment,
-                checks=("npm run lint",),
                 activity=lambda: None,
             )
         except Exception as error:
@@ -182,7 +206,7 @@ def execute(
 
 # INSTALL-6
 def test_packages_come_before_the_agent(tmp_path: Path) -> None:
-    folders = Environment(image="node-22-alpine", folders=(".", "web"))
+    folders = Environment(image="node-22-alpine", folders=(".", "web"), checks=(CHECK,))
     order: list[str] = []
     listed = {"/a/-/a-1.0.0.tgz": "0" * 128}
 
@@ -196,16 +220,19 @@ def test_packages_come_before_the_agent(tmp_path: Path) -> None:
         patch.object(packages, "install", side_effect=note("install")) as install,
     ):
         seen = execute(tmp_path, edit, environment=folders)
-    assert seen.failure is None and order == ["listed", "install"]
-    assert install.call_args.args[2:] == (listed, (".", "web"))
-    assert seen.logs == ["checkout", "installing", "editing"]
+    assert seen.failure is None and order == ["listed", *["install"] * 3]
+    assert install.call_args.args[2:4] == (listed, (".", "web"))
+    assert seen.logs == [
+        *("checkout", "checking the base", "installing", "editing"),
+        "checking the change",
+    ]
     assert "Node 22 and npm are available." in seen.text
     assert "already installed in: the root folder, web." in seen.text
 
 
 # INSTALL-7
 def test_tracked_packages_stop_before_any_download(tmp_path: Path) -> None:
-    folders = Environment(image="node-22-alpine", folders=(".",))
+    folders = Environment(image="node-22-alpine", folders=(".",), checks=(CHECK,))
     names = {"node_modules/own/a.js": b"x", ".gitignore": b"dist\n"}
     with (
         patch.dict(FILES, names),
@@ -261,7 +288,7 @@ def test_long_session(tmp_path: Path) -> None:
     assert changed == PAGE + "\0"
     # The link stays in the commit although the container never had it.
     assert git(source, "ls-tree", tip, LINK).startswith(b"120000 ")
-    assert seen.logs == ["checkout", "editing"]
+    assert seen.logs == PASSED
 
 
 # REAL-2
@@ -279,12 +306,12 @@ def test_prompt_lists_names_only(tmp_path: Path) -> None:
 # REAL-2
 def test_prompt_is_bounded() -> None:
     names = {f"{n:04}/{'a' * 40}.txt": b"" for n in range(2000)}
-    text = real.instructions("Do it.", Base(Snapshot.of(names)), (), NODE)
+    text = real.instructions("Do it.", Base(Snapshot.of(names)), NODE)
     listed = [line for line in text.splitlines() if line.endswith("a.txt")]
     assert sum(len(line) + 1 for line in listed) <= 16 << 10
     assert f"{2000 - len(listed)} more" in text
     with stopped(Stop.PROMPT):
-        real.instructions("x" * MOST, Base(Snapshot.of({})), (), NODE)
+        real.instructions("x" * MOST, Base(Snapshot.of({})), NODE)
 
 
 def replace(root: Path, name: str) -> None:
@@ -380,7 +407,7 @@ def test_edit_add_and_delete_together(tmp_path: Path) -> None:
         put(root, ".venv/bin/python")
 
     seen = execute(tmp_path, lambda r: ((r / "README.md").unlink(), work(r)))
-    assert seen.failure is None and seen.logs == ["checkout", "editing"]
+    assert seen.failure is None and seen.logs == PASSED
     _validate(tmp_path / "check", seen)
     git(seen.source, "bundle", "unbundle", "-", data=seen.uploads["result"])
     tip = seen.uploads["result"].splitlines()[1].split()[0].decode()
@@ -741,7 +768,7 @@ def linked(tmp_path: Path, links: dict[str, str]) -> tuple[Path, bytes, str]:
 )
 def test_linked_rules_reach_the_prompt(tmp_path: Path, links: dict[str, str]) -> None:
     found = checkout_real(*linked(tmp_path, links))
-    text = real.instructions("Do it.", found, (), NODE)
+    text = real.instructions("Do it.", found, NODE)
     assert "The repository's AGENTS.md:\nA shop.\n" in text
 
 
@@ -761,6 +788,17 @@ def test_linked_rules_reach_the_prompt(tmp_path: Path, links: dict[str, str]) ->
 def test_linked_rules_refused(tmp_path: Path, links: dict[str, str]) -> None:
     with stopped(Stop.RULES):
         checkout_real(*linked(tmp_path, links))
+
+
+# CHECK-3
+def test_change_may_remove_what_a_linked_agents_file_names(tmp_path: Path) -> None:
+    """The final files need no rules for an agent, so finished work must not stop."""
+    repo, bundle, base = linked(tmp_path, {"AGENTS.md": "README.md"})
+    checkout_real(repo, bundle, base)
+    _, refusal = commit_files(repo, base, {"README.md": None})
+    assert refusal is None
+    final = committed(repo)
+    assert final.snapshot.get("README.md") is None and "AGENTS.md" in final.links
 
 
 # REAL-8
@@ -836,7 +874,10 @@ def test_repeated_notices_leave_room_for_the_reason(tmp_path: Path) -> None:
     script: list[Any] = [("shell", {"command": "ls"})] * 40
     seen = execute(tmp_path, lambda _: None, script=[*script, "Done."], files=b"x")
     notice = "file transfer incomplete"
-    assert seen.logs == ["checkout", notice, "editing", Stop.UNCHANGED.value]
+    assert seen.logs == [
+        *("checkout", "checking the base", notice, "editing"),
+        Stop.UNCHANGED.value,
+    ]
 
 
 # REAL-8
@@ -855,13 +896,13 @@ def test_name_rule_matches_the_check(tmp_path: Path) -> None:
     assert not valid_path("a/.git/b") and valid_path("a/.github/b")
     assert NAME_RULE in Stop.NAME
     found = checkout_real(*grown(tmp_path, {"x": b""}))
-    assert f"may have {NAME_RULE}." in real.instructions("Do it.", found, (), NODE)
+    assert f"may have {NAME_RULE}." in real.instructions("Do it.", found, NODE)
 
 
 # REAL-11
 def test_prompt_explains_package_folders(tmp_path: Path) -> None:
     text = real.instructions(
-        "Do it.", checkout_real(*grown(tmp_path, {"x": b""})), (), NODE
+        "Do it.", checkout_real(*grown(tmp_path, {"x": b""})), NODE
     )
     assert "New files that the repository ignores are left out of the change" in text
     assert "so are installed packages in node_modules, .venv and venv" in text

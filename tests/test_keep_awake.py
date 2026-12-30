@@ -59,6 +59,7 @@ class Starter:
 
 class FakeCompute:
     deadline_seconds = 1800
+    checks: tuple[str, ...] = ("npm test",)
 
     def __init__(self) -> None:
         self.launches: list[str] = []
@@ -128,6 +129,15 @@ def warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 def start(keeper: KeepAwake, session_id: str = "one") -> None:
     keeper.launch(assignment(session_id), request(), SecretStr("token"))
+
+
+# CHECK-6
+def test_passes_on_the_settings_of_the_backend() -> None:
+    """The core stores the checks at the claim and names them in the draft."""
+    compute = FakeCompute()
+    keeper = guard(compute, Starter())
+    assert keeper.checks == compute.checks
+    assert keeper.deadline_seconds == compute.deadline_seconds
 
 
 # LIVE-10

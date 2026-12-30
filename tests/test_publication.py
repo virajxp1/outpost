@@ -1,10 +1,12 @@
 """Exercise real queue restarts against an offline installation."""
 
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 from support import Clock, accept, core, example_bundle
@@ -21,11 +23,13 @@ from outpost.adapters.github import (
     Target,
     TaskDenied,
 )
+from outpost.features import ancestry
 from outpost.features.handoff import Work
 from outpost.features.installation import Installation, stop_marker
 from outpost.features.publication import HOLD_SECONDS, Publisher
 from outpost.features.runner import Runner
 from outpost.features.tasks import TaskEngine
+from outpost.kernel.draft_text import PANEL_WARNING, WARNING
 from outpost.kernel.tasks import Signal, State, TaskRequest
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
@@ -42,6 +46,19 @@ class Remote(Fixture):
         self.crash = ""
         self.race = ""
         self.reviewed: Live | None = None
+        self.texts: list[str | None] = []
+        self.placed = True  # False once a person has damaged the marked section.
+
+    def describe(self, target: Target) -> bool:
+        self.authenticate(target.repository, "write")
+        assert target.draft and target.draft.tip == target.head == target.tip
+        assert target.text
+        if self.race == "describe":
+            self.race = ""
+            raise OSError
+        if self.placed:
+            self.texts.append(target.text)
+        return self.placed
 
     def move(self, sha: str, ref: str = REF) -> None:
         self.refs()[ref] = {"sha": sha}
@@ -81,6 +98,7 @@ class Remote(Fixture):
             effect = "push"
         else:
             assert target.head == tip
+            self.texts.append(target.text)
             number = 8 + len(self.pulls)
             self.pulls.append(Pull(REPO, ref, tip, BRANCH, number, REPO, True, True))
             effect = "draft"
@@ -147,6 +165,67 @@ def test_restart(job: Job, tmp_path: Path, clock: Clock, effect: str) -> None:
     assert engine.get(1).draft_url == f"https://github.com/{REPO}/pull/8"
     assert [e.state for e in engine.history(1)].count(State.SUCCEEDED) == 1
     assert remote.live(None).tip == example_bundle()[0]
+
+
+def checked(
+    path: Path, clock: Clock, *checks: str, save: Callable[..., object] = accept
+) -> tuple[Runner, Remote]:
+    engine = core(path / "db", 1, clock=clock)
+    engine.submit(
+        TaskRequest(repository=REPO, prompt="x", budget_cents=5, time_limit_seconds=120)
+    )
+    remote = Remote()
+    backend = Backend(engine, remote, path)
+    backend.checks = checks
+    runner = Runner(engine, backend)
+    runner.tick()
+    save(engine, 1, *backend.ready(engine))
+    return runner, remote
+
+
+# CHECK-6
+def test_draft_names_the_checks_of_its_own_task(tmp_path: Path, clock: Clock) -> None:
+    runner, remote = checked(tmp_path, clock, "npm run lint")
+    # The owner changes the settings while the finished work waits.
+    cast(Backend, runner.backend).checks = ("other",)
+    engine = reopen(tmp_path, clock, remote)
+    assert engine.get(1).state == State.SUCCEEDED
+    (text,) = remote.texts
+    assert text and "    npm run lint\n" in text and "other" not in text
+    assert example_bundle()[1] in text and WARNING not in text
+
+
+# CHECK-6
+def test_sandbox_draft_has_no_text(job: Job) -> None:
+    runner, remote, sid, token = job
+    accept(runner.engine, 1, sid, token)
+    runner.tick()
+    assert remote.texts == [None]
+
+
+# CHECK-7
+def test_owner_sees_the_warning_in_the_draft(tmp_path: Path, clock: Clock) -> None:
+    with patch.object(ancestry, "changed", return_value={"package.json": 3}) as changed:
+        runner, remote = checked(tmp_path, clock, "npm run lint")
+        runner.tick()
+    assert remote.texts[0] and WARNING in remote.texts[0]
+    # The whole branch counts, since that is what the owner merges.
+    assert changed.call_args.args[1] == remote.base
+
+
+# CHECK-7
+@pytest.mark.parametrize(
+    ("path", "logs"), [("package.json", [PANEL_WARNING]), ("src/a.ts", [])]
+)
+def test_recovered_branch_without_a_draft_warns_in_the_panel(
+    tmp_path: Path, clock: Clock, path: str, logs: list[str]
+) -> None:
+    with patch.object(ancestry, "changed", return_value={path: 3}):
+        runner, remote = checked(tmp_path, clock, "npm test", save=save_checkpoint)
+        clock.now = 60
+        runner.tick()
+    assert runner.engine.get(1).recovered and remote.writes == ["push"]
+    assert [e.log for e in runner.engine.updates(1, 0)[0] if e.log] == logs
 
 
 # PUB-2

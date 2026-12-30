@@ -1,5 +1,7 @@
 """Check publication against the core's rebuilt, self-contained bundle."""
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -13,6 +15,32 @@ from outpost.features.handoff import Work
 from outpost.kernel.validation import SHA1_ID
 
 
+@contextmanager
+def _unpacked(work: Work) -> Generator[Path]:
+    with TemporaryDirectory() as temp:
+        path = Path(temp)
+        git(path, "init", "--bare", "--template=", "--object-format=sha1")
+        index_pack(path, work.data, len(work.header))
+        yield path
+
+
+def changed(work: Work, base: str) -> dict[str, int]:
+    """Count the changed lines of each file since a commit in the work's own history.
+
+    A binary file has none.
+    """
+    with _unpacked(work) as path:
+        for oid in (base, work.tip):
+            require_commit(path, oid)
+        diff = ("diff-tree", "-r", "-z", "--numstat", "--no-renames", "--no-ext-diff")
+        output = git(path, *diff, base, work.tip)
+    files: dict[str, int] = {}
+    for row in output.decode(errors="surrogateescape").split("\0")[:-1]:
+        added, removed, path = row.split("\t", 2)
+        files[path] = 0 if added == "-" else int(added) + int(removed)
+    return files
+
+
 def verify(work: Work, head: str | None) -> None:
     """Allow creation, a fast-forward from the assigned history, or replay."""
     base = work.assignment.base
@@ -24,10 +52,7 @@ def verify(work: Work, head: str | None) -> None:
     if base == tip or not work.intact():
         raise BundleError("Publication artifact mismatch")
 
-    with TemporaryDirectory() as temp:
-        path = Path(temp)
-        git(path, "init", "--bare", "--template=", "--object-format=sha1")
-        index_pack(path, work.data, len(work.header))
+    with _unpacked(work) as path:
         for oid in {base, current, tip}:
             require_commit(path, oid)
         if current != base:

@@ -46,7 +46,7 @@ from test_runner import Fake  # noqa: E402
 from test_worker_repository import fixture  # noqa: E402
 
 
-NODE = Environment(image="node-22-alpine")
+NODE = Environment(image="node-22-alpine", checks=("test -e run.sh",))
 
 
 class Unpublished(Fixture):
@@ -84,10 +84,18 @@ class Local(Fake):
         self.stack, self.image = stack, image
 
     def boot(self, snapshot):
+        if self.image:
+            return self._real(snapshot)
         self.worker = self.stack.enter_context(
             launch(snapshot, opencode=True, image=self.image)
         )
         return nullcontext(self.worker)
+
+    @contextmanager
+    def _real(self, snapshot):
+        """Close each container before the next one opens, as in production."""
+        with launch(snapshot, image=self.image) as self.worker:
+            yield self.worker
 
     def delete(self, session_id):
         self.stack.close()

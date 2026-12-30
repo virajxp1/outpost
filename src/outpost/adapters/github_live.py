@@ -37,6 +37,7 @@ from outpost.adapters.github import (
     TaskDenied,
 )
 from outpost.adapters.openssl import OpenSslError, run_openssl
+from outpost.kernel.draft_text import place
 from outpost.kernel.validation import TASK_REF
 from outpost.private import private_regular
 
@@ -764,6 +765,16 @@ class _Transport:
             raise RepositoryPaused("GitHub sent a malformed pull request") from None
 
     def apply(self, target: Target, bundle: bytes | None) -> None:
+        if target.draft is not None and bundle is None:
+            raise OSError("Publication changed")
+        self._write(target, bundle)
+
+    def describe(self, target: Target) -> bool:
+        if target.draft is None or not target.text:
+            raise OSError("Publication changed")
+        return self._write(target, None)
+
+    def _write(self, target: Target, bundle: bytes | None) -> bool:
         writes = _DRAFT if bundle is None else _PUSH
         previous = self.previous
         if (
@@ -772,7 +783,6 @@ class _Transport:
             or not previous
             or self.previous_key != (target.repository, target.ref)
             or previous.pulls != ((target.draft,) if target.draft else ())
-            or (target.draft is not None and bundle is None)
             or (previous.live.default, previous.live.head)
             != (target.default, target.head)
         ):
@@ -781,7 +791,7 @@ class _Transport:
             raise TaskDenied("The branch does not hold the tested commit")
         try:
             with _workspace() as path:
-                self._apply(path, writes, target, bundle, previous)
+                return self._apply(path, writes, target, bundle, previous)
         except GitUnavailable:
             raise OSError("Git transfer unavailable") from None
 
@@ -796,7 +806,8 @@ class _Transport:
         target: Target,
         bundle: bytes | None,
         previous: Snapshot,
-    ) -> None:
+    ) -> bool:
+        """Return False if the text of the draft cannot take the new section."""
         app = (self.number, self.app_id, self.key)
         if bundle is not None:
             _unpack(path, target, bundle)
@@ -816,6 +827,8 @@ class _Transport:
                 self._same_pulls(reader, target, previous)
                 if previous.live != self._review(reader, target.repository, target.ref):
                     raise OSError("Publication changed")
+                if target.draft and bundle is None:
+                    return _update_text(token, target)
                 if bundle is None:
                     _open_draft(token, target)
                 else:
@@ -827,6 +840,7 @@ class _Transport:
                         f"https://github.com/{target.repository}.git",
                         f"{target.tip}:{target.ref}",
                     )
+        return True
 
 
 def _unpack(path: Path, target: Target, bundle: bytes) -> None:
@@ -869,11 +883,13 @@ def _draft_ok(pull: dict[str, Any], target: Target) -> bool:
 
 
 def _open_draft(token: SecretStr, target: Target) -> None:
+    text: dict[str, object] = {"body": target.text} if target.text else {}
     created = _use(
         token,
         f"/repos/{target.repository}/pulls",
         "POST",
-        dict(
+        text
+        | dict[str, object](
             draft=True,
             title="Outpost task",
             head=target.ref.removeprefix("refs/heads/"),
@@ -888,6 +904,25 @@ def _open_draft(token: SecretStr, target: Target) -> None:
             with suppress(OSError, InstallationStop):
                 _close(token, f"/repos/{target.repository}", number)
     raise OSError("GitHub did not confirm the draft")
+
+
+_MAX_TEXT = 65_536  # GitHub refuses a longer text of a pull request.
+
+
+def _update_text(token: SecretStr, target: Target) -> bool:
+    """Send only the text. GitHub cannot make this depend on the text just read."""
+    assert target.draft is not None and target.text is not None
+    path = f"/repos/{target.repository}/pulls/{target.draft.number}"
+    pull = _use(token, path)
+    if not isinstance(pull, dict) or not _draft_ok(cast(dict[str, Any], pull), target):
+        raise OSError("Publication changed")
+    old = cast(dict[str, Any], pull).get("body")
+    new = place(old if isinstance(old, str) else None, target.text)
+    if new is None or len(new) > _MAX_TEXT:
+        return False
+    if new != old:
+        _use(token, path, "PATCH", {"body": new})
+    return True
 
 
 @contextmanager

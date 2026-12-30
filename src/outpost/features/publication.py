@@ -17,12 +17,13 @@ from outpost.adapters.github import (
     TransportFault,
 )
 from outpost.db.queue import Task
-from outpost.features.ancestry import verify
+from outpost.features import ancestry
 from outpost.features.handoff import Work
 from outpost.features.index import continuation_artifact, saved_artifact
 from outpost.features.installation import Installation, InstallationHalted
 from outpost.features.repositories import RepositoryNotAllowed, RepositoryPolicy
 from outpost.features.tasks import TaskEngine, next_step
+from outpost.kernel.draft_text import PANEL_WARNING, UNPLACED, WARNING, section
 from outpost.kernel.tasks import State, TaskConflict, TaskRefused, owner_reason
 
 # With the retry schedule this spans about 8.5 minutes, so a short outage that
@@ -207,7 +208,7 @@ class Publisher:
 
     def _deliver(self, app: GitHubApp, work: Work, *, final: bool) -> str | None:
         target, pulls = self._observe(app, work)
-        verify(work, target.head)
+        ancestry.verify(work, target.head)
         if target.head != work.tip:
             if pulls and not target.draft:
                 raise RepositoryDenied("Conflicting pull")
@@ -216,13 +217,38 @@ class Publisher:
         if not final:
             if pulls and not target.draft:
                 raise RepositoryDenied("Unexpected pull for checkpoint")
+            self._describe(app, target, work)
             return None
         if not pulls:
-            app.apply(target, None)
+            app.apply(replace(target, text=self._text(work, target)), None)
             target, pulls = self._confirm(app, target, work)
             if not pulls:
                 raise OSError("Draft not yet visible")
+        elif target.draft:
+            self._describe(app, target, work)
         return _url(target, pulls)
+
+    def _text(self, work: Work, target: Target) -> str | None:
+        """Describe the whole branch, since that is what the owner merges."""
+        checks = self.engine.get(work.assignment.number).checks
+        if not checks:
+            return None
+        return section(checks, work.tip, ancestry.changed(work, target.base))
+
+    def _describe(self, app: GitHubApp, target: Target, work: Work) -> None:
+        """Bring the text of an earlier draft up to date with its new commit.
+
+        A recovered first task has no draft, so only the panel can warn.
+        """
+        text = self._text(work, target)
+        if text is None:
+            return
+        if target.draft:
+            if app.describe(replace(target, text=text)):
+                return
+            self.engine.note(work.assignment.number, UNPLACED)
+        if WARNING in text:
+            self.engine.note(work.assignment.number, PANEL_WARNING)
 
     def _confirm(
         self, app: GitHubApp, previous: Target, work: Work

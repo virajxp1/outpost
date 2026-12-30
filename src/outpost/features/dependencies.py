@@ -29,6 +29,7 @@ class PackageFile:
 class _Held:
     packages: TaskPackages
     stack: ExitStack
+    listing: dict[str, str]
     places: BoundedSemaphore = field(default_factory=lambda: BoundedSemaphore(_READS))
 
 
@@ -51,6 +52,11 @@ class Dependencies:
                     raise PackageRefused("one file has two hashes", package.label)
         return list(chosen.values())
 
+    def listing(self, session: str) -> dict[str, str] | None:
+        """Return what `hold` answered, for a worker that lost the reply."""
+        held = self._held.get(session)
+        return held.listing if held else None
+
     def hold(
         self, session: str, packages: list[Package], check: Callable[[], None]
     ) -> dict[str, str]:
@@ -70,7 +76,8 @@ class Dependencies:
             if not ready:
                 stack = ExitStack()
                 held = self.cache.hold(packages, self.registry, check)
-                self._held[session] = _Held(stack.enter_context(held), stack)
+                listing = {package.path: package.digest for package in packages}
+                self._held[session] = _Held(stack.enter_context(held), stack, listing)
             check()
         except BaseException:
             self.release(session)

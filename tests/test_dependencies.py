@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,6 +23,7 @@ from outpost.adapters.git import git
 from outpost.app import Core
 from outpost.features.dependencies import Dependencies, PackageFile
 from outpost.features.packages import PackageCache
+from outpost.features.repositories import RepositoryPolicy
 from outpost.kernel.routes import task_path
 from outpost.kernel.tasks import State, TaskRequest
 
@@ -115,7 +116,9 @@ def test_worker_gets_the_files_of_its_lockfiles(
         assert (
             session.get(f"packages/{item.digest}").content == item.name.encode() * 100
         )
-    assert session.get("packages").json() == listed.json()  # A lost reply.
+    with patch.object(RepositoryPolicy, "prepare") as again:
+        assert session.get("packages").json() == listed.json()  # A lost reply.
+    assert not again.called
     assert len(standin.requests) == 2 and len(list(session.leases.iterdir())) == 1
 
 

@@ -3,6 +3,7 @@
 import os
 import subprocess
 from collections.abc import Generator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -27,6 +28,7 @@ from outpost.adapters.github import (
     TransportFault,
 )
 from outpost.features.installation import Installation, stop_marker
+from outpost.kernel.draft_text import section
 
 REF = "refs/heads/outpost/1"
 
@@ -466,8 +468,6 @@ def test_git_keeps_token_private(tmp_path: Path) -> None:
 
 # PUB-8
 def test_advance_draft(remote: tuple[GitHub, str, bytes], app: GitHubApp) -> None:
-    from dataclasses import replace
-
     github, tip, data = remote
     app.snapshot(REPO, REF)
     app.apply(target(github, tip, None), data)
@@ -492,6 +492,115 @@ def test_advance_draft(remote: tuple[GitHub, str, bytes], app: GitHubApp) -> Non
     app.apply(replace(target(github, new, tip), draft=draft), data)
     assert git(github.source, "rev-parse", REF).decode().strip() == new
     assert len(github.pulls) == 1
+
+
+def drafted(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp, text: str | None
+) -> Target:
+    """Open a draft, and return the target of a later update to its text."""
+    github, tip, data = remote
+    app.snapshot(REPO, REF)
+    app.apply(target(github, tip, None), data)
+    app.snapshot(REPO, REF)
+    app.apply(replace(target(github, tip, tip), text=text), None)
+    (draft,) = app.snapshot(REPO, REF).pulls
+    text = section(("new",), tip, {"package.json": 1})
+    return replace(target(github, tip, tip), draft=draft, text=text)
+
+
+# CHECK-6
+def test_draft_text_is_sent_only_with_checks(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp
+) -> None:
+    with patch.object(remote[0], "draft", wraps=remote[0].draft) as sent:
+        drafted(remote, app, None)
+    assert sent.call_args.args[0].keys() == {"draft", "title", "head", "base"}
+
+
+# CHECK-8
+def test_update_only_the_section(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp
+) -> None:
+    github = remote[0]
+    goal = drafted(remote, app, section(("old",), "a" * 40, {}))
+    pull = github.pulls[0]
+    pull["body"] = "Mine.\n" + pull["body"] + "\nAlso mine."
+    before = {key: value for key, value in pull.items() if key != "body"}
+    assert app.describe(goal)
+    assert pull["body"] == f"Mine.\n{goal.text}\nAlso mine."
+    assert {key: value for key, value in pull.items() if key != "body"} == before
+    # The write token could change nothing but pull requests.
+    writes = [i.permissions for _, i in github.minted if "write" in str(i.permissions)]
+    assert writes[-1] == {
+        "pull_requests": "write",
+        "contents": "read",
+        "metadata": "read",
+    }
+    app.snapshot(REPO, REF)
+    github.calls.clear()
+    assert app.describe(goal)
+    assert not any(call.startswith("PATCH") for call in github.calls)
+
+
+# CHECK-8
+def test_damaged_section_is_never_written(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp
+) -> None:
+    github = remote[0]
+    goal = drafted(remote, app, section(("old",), "a" * 40, {}))
+    for body in ("Only mine.", None):
+        github.pulls[0]["body"] = body
+        app.snapshot(REPO, REF)
+        assert not app.describe(goal)
+        assert github.pulls[0]["body"] == body
+
+
+# CHECK-8
+def test_text_over_the_limit_of_github_is_left_alone(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp
+) -> None:
+    """GitHub would refuse it, and finished work must not wait for that."""
+    github = remote[0]
+    old = section(("old",), "a" * 40, {})
+    goal = drafted(remote, app, old)
+    assert goal.text and len(goal.text) > len(old)
+    for spare, sent in ((0, False), (len(goal.text) - len(old), True)):
+        body = old + "x" * (65_536 - len(old) - spare)
+        github.pulls[0]["body"] = body
+        app.snapshot(REPO, REF)
+        assert app.describe(goal) == sent
+        assert (github.pulls[0]["body"] != body) == sent
+
+
+# CHECK-8
+@pytest.mark.parametrize(
+    "change", ["ruleset", "head", "closed", "ready", "other", "text"]
+)
+def test_no_update_after_a_change(
+    remote: tuple[GitHub, str, bytes], app: GitHubApp, change: str
+) -> None:
+    """The text gets the same checks as a push and a draft."""
+    github = remote[0]
+    goal = drafted(remote, app, section(("old",), "a" * 40, {}))
+    pull = github.pulls[0]
+    body = pull["body"]
+    match change:
+        case "ruleset":
+            del github.rulesets[1]
+        case "head":
+            github.refs["outpost/1"] = github.refs[github.default]
+        case "closed":
+            pull["state"] = "closed"
+        case "ready":
+            pull["draft"] = False
+        case "other":
+            assert goal.draft
+            goal = replace(goal, draft=replace(goal.draft, number=2))
+        case _:
+            goal = replace(goal, text=None)
+    with pytest.raises((OSError, RepositoryPaused)):
+        app.describe(goal)
+    assert pull["body"] == body
 
 
 # PUB-10

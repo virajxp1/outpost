@@ -5,7 +5,6 @@ the calls that the model made, and only the files left behind become the result.
 """
 
 import json
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -115,9 +114,7 @@ def _names(snapshot: Snapshot, links: frozenset[str]) -> str:
     return "".join(lines) + (f"({rest} more, use ls)\n" if rest else "")
 
 
-def instructions(
-    prompt: str, base: Base, checks: Sequence[str], environment: Environment
-) -> str:
+def instructions(prompt: str, base: Base, environment: Environment) -> str:
     """Name the files. The agent reads their contents with its shell."""
     limits = REAL_REPOSITORY
     parts = [
@@ -143,7 +140,8 @@ def instructions(
         "the settings of CI, hosting, editors or agents. If the task needs one, say so "
         "and stop.",
         file_instructions("Your commands"),
-        "Checks for this repository:\n" + "\n".join(checks) if checks else "",
+        "When you finish, Outpost runs these commands on your change. Each one starts "
+        "in a fresh container and must exit with 0:\n" + "\n".join(environment.checks),
         "The repository's AGENTS.md:\n" + base.rules.decode(errors="replace")
         if base.rules
         else "",

@@ -1,5 +1,6 @@
 """Local task storage. One short transaction per public operation."""
 
+import json
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -38,10 +39,16 @@ class Task(SQLModel, table=True):
     recovered: bool = False
     recovery_digest: str | None = None
     startup_grace: float = 0.0
+    checks_json: str | None = None
 
     @property
     def request(self) -> TaskRequest:
         return TaskRequest.model_validate_json(self.request_json)
+
+    @property
+    def checks(self) -> tuple[str, ...]:
+        """The owner's commands at the time of the claim."""
+        return tuple(json.loads(self.checks_json or "[]"))
 
     @property
     def view(self) -> TaskView:
@@ -138,7 +145,7 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in range(1, 14):
+    elif app_id != 0x4F555450 or version not in range(1, 15):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
@@ -254,6 +261,14 @@ def _migrate_owner(connection: sa.Connection, op: Operations, version: int) -> N
             )
         """)
         connection.exec_driver_sql("PRAGMA user_version = 13")
+    if version < 14:
+        op.add_column("task", sa.Column("checks_json", sa.String))
+        connection.exec_driver_sql("""
+            CREATE TRIGGER immutable_checks BEFORE UPDATE OF checks_json ON task
+            WHEN OLD.session_id IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'immutable checks'); END
+        """)
+        connection.exec_driver_sql("PRAGMA user_version = 14")
 
 
 def _migrate_continuation(

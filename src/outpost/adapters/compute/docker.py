@@ -98,6 +98,14 @@ class ImageMissing(DockerError):
         self.reference = reference
 
 
+class CommandFailed(DockerError):
+    """The command ended with an error, or its container is gone."""
+
+
+class CommandTimeout(DockerError):
+    """The command did not end in time. It may still run in its container."""
+
+
 class TooMuchOutput(DockerError):
     """The command sent more than its caller accepts."""
 

@@ -22,7 +22,7 @@ from support_long import commit, steps, turn, used  # noqa: E402
 TRACE = ROOT / "tests/fixtures/opencode/long.json"
 # Longer than the two minutes after which OpenCode moves a command away.
 SLOW = "sleep 130"
-NODE = Environment(image="node-22-alpine")
+NODE = Environment(image="node-22-alpine", checks=("true",))
 
 
 def normalize(messages):
@@ -49,7 +49,7 @@ def record(worker, base):
     with server(
         worker, settings=settings, environment=environment, libraries=False
     ) as agent:
-        prompt = real.instructions("Fix the price.", base, (), NODE)
+        prompt = real.instructions("Fix the price.", base, NODE)
         agent.converse(prompt, reply, REAL_REPOSITORY.calls)
     last = requests[-1]
     messages = last.pop("messages")

@@ -17,6 +17,7 @@ pytestmark = pytest.mark.usefixtures("validation_cli")
 
 class Fake:
     deadline_seconds = 1800
+    checks: tuple[str, ...] = ()
 
     def __init__(self) -> None:
         self.launches: list[tuple[Assignment, SecretStr]] = []

@@ -21,6 +21,7 @@ from outpost.app import Core
 from outpost.features.installation import stop_marker
 from outpost.features.runner import Runner
 from outpost.features.tasks import SessionDenied, TaskEngine
+from outpost.kernel.draft_text import PANEL_WARNING, UNPLACED, WARNING
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
@@ -126,6 +127,104 @@ def test_chain(tmp_path: Path, clock: Clock) -> None:
     assert remote.writes == ["push", "draft", "push", "push"]
     assert remote.live(None).tip == remote.base
     check_refusals(engine, remote)
+
+
+def send(engine: TaskEngine, remote: Review, path: Path, n: int) -> str | None:
+    work = engine.accepted_work(n)
+    assert work
+    return Backend(engine, remote, path).publisher.publish(work)
+
+
+def continued(
+    path: Path, clock: Clock, remote: Review, *, lost: bool = False
+) -> TaskEngine:
+    """Ship a first task, then save its continuation. Both have checks."""
+    engine = opened(path, clock, remote)
+    engine.submit(request(1))
+    repo = path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-b", "result")
+    git(repo, "bundle", "unbundle", "-", data=example_bundle()[2])
+    git(repo, "reset", "--hard", example_bundle()[1])
+    for n, data in ((1, example_bundle()[2]), (2, b"")):
+        if n == 2:
+            engine.continue_task(1, request(2), context="note")
+            commit(repo, "package.json", "{}")
+            data = bundle(repo)
+        task = engine.claim(managed=True, checks=(f"check {n}",))
+        assert task and task.session_id
+        engine.signal(n, task.session_id, Signal.READY)
+        if n == 2 and lost:
+            token = engine.issue_token(n, task.session_id).get_secret_value()
+            engine.save_checkpoint(
+                *(n, task.session_id, token, BytesIO(data)),
+                max_bytes=65536,
+                max_commits=1,
+            )
+            continue
+        accept(engine, n, task.session_id, data=data)
+        if n == 1:
+            engine.finish_publication(1, send(engine, remote, path, 1))
+            engine.mark_cleaned(1)
+    return engine
+
+
+# CHECK-8
+def test_continuation_updates_the_text_of_its_draft(
+    tmp_path: Path, clock: Clock
+) -> None:
+    remote = Review()
+    engine = continued(tmp_path, clock, remote)
+    first = remote.texts[0]
+    assert first and "check 1" in first and WARNING not in first
+    remote.race = "describe"  # GitHub fails once, after the push.
+    with pytest.raises(OSError):
+        send(engine, remote, tmp_path, 2)
+    clock.now += 300
+    assert send(engine, remote, tmp_path, 2)
+    assert remote.writes == ["push", "draft", "push"]
+    second = remote.texts[-1]
+    assert len(remote.texts) == 2 and second and remote.pulls[0].tip in second
+    assert "check 2" in second and "check 1" not in second and WARNING in second
+    assert not [e.log for e in engine.updates(2, 0)[0] if e.log]
+
+
+# CHECK-8
+def test_damaged_text_is_left_alone_and_the_panel_warns(
+    tmp_path: Path, clock: Clock
+) -> None:
+    remote = Review()
+    engine = continued(tmp_path, clock, remote)
+    remote.placed = False
+    for _ in range(2):  # A crash before the outcome was stored repeats this.
+        assert send(engine, remote, tmp_path, 2)
+    logs = [e.log for e in engine.updates(2, 0)[0] if e.log]
+    assert logs == [UNPLACED, PANEL_WARNING] and len(remote.texts) == 1
+
+
+# CHECK-7 CHECK-8
+@pytest.mark.parametrize("placed", [True, False])
+def test_recovered_continuation_updates_the_text(
+    tmp_path: Path, clock: Clock, placed: bool
+) -> None:
+    """The worker was lost after its checks passed, so its work is still pushed."""
+    remote = Review()
+    engine = continued(tmp_path, clock, remote, lost=True)
+    remote.placed = placed
+    clock.now += 3600
+    engine.sweep()
+    assert engine.get(2).state in (State.LOST, State.EXPIRED)
+    assert engine.select_recovery(2)
+    work = engine.checkpoint(2)
+    assert work
+    Backend(engine, remote, tmp_path).publisher.recover(work)
+    assert remote.writes == ["push", "draft", "push"]
+    logs = [e.log for e in engine.updates(2, 0)[0] if e.log]
+    if placed:
+        text = remote.texts[-1]
+        assert text and work.tip in text and WARNING in text and not logs
+    else:
+        assert logs == [UNPLACED, PANEL_WARNING] and len(remote.texts) == 1
 
 
 def check_refusals(engine: TaskEngine, remote: Remote) -> None:
