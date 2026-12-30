@@ -344,7 +344,10 @@ SCRIPT = [
 ]
 TYPES = "npx --no-install tsc --noEmit index.ts"
 # The first command breaks everything that the second one needs.
-HONEST = ("rm -r node_modules index.ts; touch /tmp/left", f"test ! -e /tmp/left && {TYPES}")
+HONEST = (
+    "rm -r node_modules index.ts; touch /tmp/left",
+    f"test ! -e /tmp/left && {TYPES}",
+)
 # Break the types, then replace every tool that could notice it and leave a process
 # that keeps doing so.
 FAKE = """

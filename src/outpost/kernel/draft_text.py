@@ -7,7 +7,8 @@ START = "<!-- outpost checks: start -->"
 END = "<!-- outpost checks: end -->"
 WARNING = (
     "**Warning:** this change edits tests, `package.json`, scripts or settings that "
-    "the checks may depend on. It can weaken its own check, so review those files first."
+    "the checks may depend on. It can weaken its own check, so review those files "
+    "first."
 )
 # The panel shows plain text.
 PANEL_WARNING = WARNING.replace("**", "").replace("`", "")
