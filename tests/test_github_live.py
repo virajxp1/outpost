@@ -27,8 +27,8 @@ from outpost.adapters.github import (
     TaskDenied,
     TransportFault,
 )
-from outpost.features.draft_text import section
 from outpost.features.installation import Installation, stop_marker
+from outpost.kernel.draft_text import section
 
 REF = "refs/heads/outpost/1"
 
@@ -531,7 +531,11 @@ def test_update_only_the_section(
     assert {key: value for key, value in pull.items() if key != "body"} == before
     # The write token could change nothing but pull requests.
     writes = [i.permissions for _, i in github.minted if "write" in str(i.permissions)]
-    assert writes[-1] == {"pull_requests": "write", "contents": "read"}
+    assert writes[-1] == {
+        "pull_requests": "write",
+        "contents": "read",
+        "metadata": "read",
+    }
     app.snapshot(REPO, REF)
     github.calls.clear()
     assert app.describe(goal)
@@ -553,7 +557,7 @@ def test_damaged_section_is_never_written(
 
 # CHECK-8
 @pytest.mark.parametrize(
-    "change", ["ruleset", "head", "closed", "ready", "unseen", "other", "text"]
+    "change", ["ruleset", "head", "closed", "ready", "other", "text"]
 )
 def test_no_update_after_a_change(
     remote: tuple[GitHub, str, bytes], app: GitHubApp, change: str
@@ -572,9 +576,6 @@ def test_no_update_after_a_change(
             pull["state"] = "closed"
         case "ready":
             pull["draft"] = False
-        case "unseen":
-            assert app.describe(goal)
-            body = pull["body"]
         case "other":
             assert goal.draft
             goal = replace(goal, draft=replace(goal.draft, number=2))

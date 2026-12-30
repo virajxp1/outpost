@@ -21,6 +21,11 @@ class Compute(Protocol):
     @property
     def deadline_seconds(self) -> int | None: ...
 
+    @property
+    def checks(self) -> tuple[str, ...]:
+        """The owner's commands that each worker runs before it sends a result."""
+        ...
+
     def launch(
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
     ) -> None:
@@ -120,6 +125,7 @@ class Runner:
                         task = self.engine.claim(
                             managed=True,
                             deadline_seconds=self.backend.deadline_seconds,
+                            checks=self.backend.checks,
                         )
                     except OSError:
                         _log.warning("Admission unavailable, retrying next tick")

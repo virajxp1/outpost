@@ -1,5 +1,6 @@
 """Trusted core operations on the local task queue."""
 
+import json
 import logging
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
@@ -541,6 +542,11 @@ class TaskEngine:
                 return task.state
         raise SessionDenied
 
+    def note(self, number: int, text: str) -> None:
+        """Show the owner a fixed text about finished work. Repeats do nothing."""
+        with self._queue.write() as db:
+            events.note(db, _get(db, number), self._clock(), text)
+
     def _candidate(self, db: Session, now: float) -> Task | None:
         if self._capacity is None:
             raise ValueError("claim requires a configured capacity")
@@ -612,6 +618,7 @@ class TaskEngine:
         probe: bool = False,
         managed: bool = False,
         deadline_seconds: int | None = None,
+        checks: tuple[str, ...] = (),
     ) -> Task | None:
         """Resolve a fresh base outside the lock. Never transfer it to another job."""
         with self._queue.write() as db:
@@ -642,6 +649,8 @@ class TaskEngine:
             if managed and within(deadline_seconds, 1, MAX_DEADLINE_SECONDS):
                 task.deadline_seconds = deadline_seconds
             task.base = base
+            # The owner can change the settings while finished work waits.
+            task.checks_json = json.dumps(checks) if checks else None
             return _transition(db, task, State.STARTING, now)
 
     def extend(self, number: int, seconds: int) -> Task:

@@ -2,6 +2,8 @@
 
 from enum import StrEnum
 
+from outpost.kernel.images import MAX_CHECKS
+
 NAME_RULE = (
     "only A-Z, a-z, 0-9 and _ . @ + ( ) [ ] - in each part, "
     "without a - at the start of a part and without a part named .git"
@@ -55,8 +57,35 @@ class Stop(StrEnum):
         "the agent changed a node_modules, .venv or venv folder that has files in Git"
     )
     UNREADABLE = "the agent's files could not be copied out of the container"
+    CHECKS = (
+        "the checks and their packages took over 15 minutes, so set fewer or faster "
+        "checks"
+    )
     TIME = "the container reached its limit of 60 minutes"
     FAILED = "the worker, its container or a check by the core failed"
+
+
+class Fault(StrEnum):
+    """How one of the owner's checks can end badly."""
+
+    FAILED = "failed"
+    SLOW = "ran out of time"
+    NOISY = "printed over 1 MiB"
+
+
+def check_text(number: int, fault: Fault, *, base: bool) -> str:
+    """Name a check by its place in the owner's settings, never by its output."""
+    if base:
+        return f"check {number} {fault} before any change, so fix that first"
+    return f"check {number} {fault} on the change, so nothing was published"
+
+
+CHECK_TEXTS = tuple(
+    check_text(number, fault, base=base)
+    for number in range(1, MAX_CHECKS + 1)
+    for fault in Fault
+    for base in (True, False)
+)
 
 
 def missing_image(reference: str) -> str:
@@ -67,5 +96,5 @@ def missing_image(reference: str) -> str:
 class Stopped(OSError):
     """End the session with a fixed reason. Never quote the repository."""
 
-    def __init__(self, reason: Stop) -> None:
-        super().__init__(reason.value)
+    def __init__(self, reason: str) -> None:
+        super().__init__(str(reason))

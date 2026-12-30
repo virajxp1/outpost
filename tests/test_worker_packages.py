@@ -180,7 +180,13 @@ def test_repository_cannot_leave_out_the_programs(tmp_path: Path) -> None:
         folder.mkdir()
     needs = {"name": "web", "version": "1.0.0", "dependencies": {"a": "1.0.0"}}
     lock = json.loads(
-        lockfile({"node_modules/a": entry("a", "1.0.0", buffer.getvalue())})
+        lockfile(
+            {
+                "node_modules/a": entry(
+                    "a", "1.0.0", buffer.getvalue(), bin={"tool": "run.js"}
+                )
+            }
+        )
     )
     lock["packages"][""] = needs
     (work / "package.json").write_text(json.dumps(needs))

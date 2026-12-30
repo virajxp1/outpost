@@ -20,6 +20,8 @@ from outpost.adapters.compute.docker import (
     ALPINE,
     DISPOSABLE,
     REAL,
+    CommandFailed,
+    CommandTimeout,
     Docker,
     DockerError,
     TooMuchOutput,
@@ -262,16 +264,18 @@ def _exec(
                         if not chunk:
                             if process.wait(timeout=deadline - monotonic()) == 0:
                                 return bytes(output)
-                            break
+                            raise CommandFailed("command failed")
                         output.extend(chunk)
                         if len(output) > most:
                             raise TooMuchOutput("command sent too much")
                 finally:
                     if process.poll() is None:
                         process.kill()
+    except subprocess.TimeoutExpired:
+        pass
     except (OSError, subprocess.SubprocessError):
         raise DockerError("devcontainer transport failed") from None
-    raise DockerError("command failed or exceeded limits")
+    raise CommandTimeout("command took too long")
 
 
 @dataclass

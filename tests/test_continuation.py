@@ -18,10 +18,10 @@ from test_runner import Fake, save_checkpoint
 
 from outpost.adapters.github import Base, Target
 from outpost.app import Core
-from outpost.features.draft_text import PANEL_WARNING, UNPLACED, WARNING
 from outpost.features.installation import stop_marker
 from outpost.features.runner import Runner
 from outpost.features.tasks import SessionDenied, TaskEngine
+from outpost.kernel.draft_text import PANEL_WARNING, UNPLACED, WARNING
 from outpost.kernel.tasks import Signal, State, TaskConflict, TaskRequest
 
 pytestmark = pytest.mark.usefixtures("validation_cli")
@@ -146,8 +146,8 @@ def continued(path: Path, clock: Clock, remote: Review) -> TaskEngine:
     git(repo, "reset", "--hard", example_bundle()[1])
     for n, data in ((1, example_bundle()[2]), (2, b"")):
         if n == 2:
-            engine.continue_task(1, request(2))
-            commit(repo, "package.json")
+            engine.continue_task(1, request(2), context="note")
+            commit(repo, "package.json", "{}")
             data = bundle(repo)
         task = engine.claim(managed=True, checks=(f"check {n}",))
         assert task and task.session_id

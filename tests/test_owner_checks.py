@@ -130,7 +130,7 @@ def scripted(
     gone: bool = False,
     installs: float = 0,
 ) -> tuple[Scripted, Exception | None]:
-    clock = Clock()
+    clock, nothing = Clock(), dict[str, str]()
     space = Scripted(clock, takes, error)
     space.gone = gone
 
@@ -151,8 +151,7 @@ def scripted(
     ):
         try:
             checks.run(
-                *(launch, Snapshot.of(FILES | {"package.json": b"{}"}), MagicMock()),
-                *({}, environment),
+                *(launch, MagicMock(), nothing, environment, Snapshot.of(FILES)),
                 base=False,
                 contact=lambda: None,
             )
@@ -259,7 +258,7 @@ def test_both_streams_count_as_output(tmp_path: Path) -> None:
     space = Workspace(tmp_path)
     worker = cast(Worker, cast(Any, space))
     with (
-        patch.object(checks, "MAX_OUTPUT", 10),
+        patch.object(checks, "MAX_OUTPUT", 100),
         patch.object(space, "run", wraps=space.run) as run,
     ):
         checks.passes(worker, "echo out; echo err >&2; echo $HOME $CI", 5)

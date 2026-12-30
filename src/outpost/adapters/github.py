@@ -168,6 +168,9 @@ class GitHubApp:
     def apply(self, target: "Target", bundle: bytes | None) -> None:
         self._call(lambda writer: writer.apply(target, bundle))
 
+    def describe(self, target: "Target") -> bool:
+        return self._call(lambda writer: writer.describe(target))
+
 
 def _clean(error: RepositoryDenied) -> RepositoryDenied:
     """Keep the outcome and its fixed text. Drop everything attached to it."""
@@ -199,6 +202,7 @@ class Target:
     head: str | None
     tip: str
     draft: Pull | None = None
+    text: str | None = None  # The core's own section of the draft's text.
 
 
 @dataclass(frozen=True)
@@ -222,6 +226,14 @@ class PublicationTransport(Protocol):
         With bytes, fast-forward only the target ref. Otherwise create one
         draft using fixed text. Raise OSError on races or ambiguous writes.
         Never retry internally.
+        """
+        ...
+
+    def describe(self, target: Target) -> bool:
+        """Replace only the core's marked section in the text of the target's draft.
+
+        Apply every rule as for the other writes. Return False, and write nothing,
+        if the section is missing or damaged.
         """
         ...
 

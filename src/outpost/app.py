@@ -178,6 +178,10 @@ class _Backend:
     def deadline_seconds(self) -> int | None:
         return self.compute.deadline_seconds
 
+    @property
+    def checks(self) -> tuple[str, ...]:
+        return self.compute.checks
+
     def launch(
         self, assignment: Assignment, request: TaskRequest, token: SecretStr
     ) -> None:

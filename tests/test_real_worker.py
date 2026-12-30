@@ -215,7 +215,7 @@ def test_packages_come_before_the_agent(tmp_path: Path) -> None:
     ):
         seen = execute(tmp_path, edit, environment=folders)
     assert seen.failure is None and order == ["listed", *["install"] * 3]
-    assert install.call_args.args[2:] == (listed, (".", "web"))
+    assert install.call_args.args[2:4] == (listed, (".", "web"))
     assert seen.logs == [
         *("checkout", "checking the base", "installing", "editing"),
         "checking the change",

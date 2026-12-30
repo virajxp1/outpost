@@ -23,12 +23,12 @@ from outpost.adapters.github import (
     TaskDenied,
 )
 from outpost.features import ancestry
-from outpost.features.draft_text import WARNING
 from outpost.features.handoff import Work
 from outpost.features.installation import Installation, stop_marker
 from outpost.features.publication import HOLD_SECONDS, Publisher
 from outpost.features.runner import Runner
 from outpost.features.tasks import TaskEngine
+from outpost.kernel.draft_text import WARNING
 from outpost.kernel.tasks import Signal, State, TaskRequest
 
 pytestmark = pytest.mark.usefixtures("validation_cli")

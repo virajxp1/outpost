@@ -118,8 +118,17 @@ def checkout_real(repo: Path, data: bytes, base: str) -> Base:
     if len(data) > MAX_BASE_BYTES - _ROOM:
         raise Stopped(Stop.HISTORY)
     _import(repo, data, base)
+    return _read(repo, base)
+
+
+def committed(repo: Path) -> Base:
+    """Read back the change that `commit_files` made, as the core will receive it."""
+    return _read(repo, _RESULT)
+
+
+def _read(repo: Path, commit: str) -> Base:
     form = "--format=%(objectmode) %(objectname) %(objectsize) %(path)"
-    listing = git(repo, "ls-tree", "-r", "-z", form, base)
+    listing = git(repo, "ls-tree", "-r", "-z", form, commit)
     entries = listing.decode(errors="replace").split("\0")[:-1]
     rows = [entry.split(" ", 3) for entry in entries]
     if any(mode == _MODULE for mode, _, _, _ in rows):
@@ -137,7 +146,7 @@ def checkout_real(repo: Path, data: bytes, base: str) -> Base:
             for (mode, _, _, path), blob in zip(files, blobs, strict=True)
         )
     )
-    return Base(snapshot, links, _rules(repo, base, snapshot, links))
+    return Base(snapshot, links, _rules(repo, commit, snapshot, links))
 
 
 def _rules(repo: Path, base: str, snapshot: Snapshot, links: frozenset[str]) -> bytes:

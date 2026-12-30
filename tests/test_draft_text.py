@@ -2,7 +2,7 @@
 
 import pytest
 
-from outpost.features.draft_text import END, START, WARNING, place, section, weakens
+from outpost.kernel.draft_text import END, START, WARNING, place, section, weakens
 
 TIP = "b" * 40
 CHECKS = ("npm run lint", "npx --no-install tsc --noEmit")

@@ -106,6 +106,10 @@ class CloudCompute:
     def deadline_seconds(self) -> int | None:
         return self._adapter.deadline_seconds
 
+    @property
+    def checks(self) -> tuple[str, ...]:
+        return ()  # Cloud workers do not serve real repositories yet.
+
     def _job(
         self,
         number: int,

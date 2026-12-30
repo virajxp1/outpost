@@ -225,10 +225,9 @@ class WorkerTarget(BaseModel):
     port: int = Field(ge=1, le=65535)
     pin: str = Field(pattern=PIN_ANCHORED)
     live_model: str | None = Field(default=None, min_length=1)
-    # Nothing selects this yet. The checks are only shown to the agent.
+    # Nothing selects this yet.
     real_repository: bool = False
     environment: Environment | None = None
-    checks: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def real_needs_model(self) -> Self:

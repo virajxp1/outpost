@@ -52,6 +52,7 @@ class LocalCompute:
         limits = REAL if real_repository else DISPOSABLE
         self.deadline_seconds = limits.seconds
         self._environment = environment
+        self.checks = environment.checks if environment else ()
         self._endpoint = endpoint
         self._pin = pin
         self._command = command

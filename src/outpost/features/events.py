@@ -7,11 +7,16 @@ from outpost.adapters.compute.docker import OPENCODE_IMAGE
 from outpost.adapters.git import RULES, refusal_text
 from outpost.db.queue import Event, Task
 from outpost.kernel.images import IMAGES
-from outpost.kernel.stops import Stop, missing_image
+from outpost.kernel.stops import CHECK_TEXTS, Stop, missing_image
 from outpost.kernel.tasks import State
 
 _IMAGES = (OPENCODE_IMAGE, *(image.reference for image in IMAGES.values()))
-_FIXED = (*Stop, *map(refusal_text, RULES), *map(missing_image, _IMAGES))
+_FIXED = (
+    *Stop,
+    *CHECK_TEXTS,
+    *map(refusal_text, RULES),
+    *map(missing_image, _IMAGES),
+)
 _LABELS = {
     b"file transfer incomplete": "file transfer incomplete",
     b"checkout": "checkout",
@@ -19,6 +24,8 @@ _LABELS = {
     b"building": "building",
     b"editing": "editing",
     b"installing": "installing",
+    b"checking the base": "checking the base",
+    b"checking the change": "checking the change",
 } | {text.encode(): text for text in _FIXED}
 
 
@@ -35,6 +42,13 @@ def record(db: Session, task: Task, now: float, data: bytes) -> None:
                 log=_LABELS.get(data, "[redacted]"),
             )
         )
+
+
+def note(db: Session, task: Task, now: float, text: str) -> None:
+    """Tell the owner something about finished work, once. Only the core can."""
+    known = select(Event).where(Event.number == task.number, Event.log == text)
+    if db.exec(known).first() is None:
+        db.add(Event(number=task.number, state=task.state, at=now, log=text))
 
 
 def refusal(number: SQLColumnExpression[int] | int):

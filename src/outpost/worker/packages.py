@@ -6,15 +6,19 @@ the container answers npm on the loopback interface. No code of a package runs.
 
 import json
 from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from hashlib import sha512
+from math import inf
+from time import monotonic
 from typing import cast
 
-from outpost.adapters.compute.devcontainer import Worker
+from outpost.adapters.compute.devcontainer import Snapshot, Worker
 from outpost.adapters.compute.docker import DockerError
 from outpost.kernel.stops import Stop, Stopped
 from outpost.worker.repository import Base
 
 type Request = Callable[[str, bytes], bytes]
+type Launch = Callable[[Snapshot], AbstractContextManager[Worker]]
 # With the base and the download, these fit in the 30 minutes that a task may start.
 TRANSFER_SECONDS = 300
 INSTALL_SECONDS = 420
@@ -43,11 +47,12 @@ process.exit(missing ? 1 : 0);
 """
 # The repository's .npmrc still applies, but a flag overrides it. Without the later
 # flags it could name a program to run as Git, make npm report success without an
-# install, hide the reason of a failure, or let npm install in a folder above this one.
+# install, hide the reason of a failure, let npm install in a folder above this one, or
+# leave out the programs that npm scripts call.
 _NPM = f"""npm ci --ignore-scripts --registry=http://127.0.0.1:{_PORT}/ \\
     --replace-registry-host=always --include=dev --no-audit --no-fund \\
     --git=/bin/false --dry-run=false --package-lock-only=false --prefix=. \\
-    --usage=false --install-strategy=hoisted \\
+    --usage=false --install-strategy=hoisted --bin-links=true \\
     --no-update-notifier --fetch-retries=0 --loglevel=warn --logs-max=0 \\
     --color=false --heading=npm --cache={_FOLDER}/cache \\
     --userconfig={_FOLDER}/user.npmrc --globalconfig={_FOLDER}/global.npmrc"""
@@ -89,6 +94,22 @@ _REASONS = {
 }
 
 
+@contextmanager
+def prepared(
+    launch: Launch,
+    snapshot: Snapshot,
+    request: Request,
+    files: Mapping[str, str],
+    folders: Sequence[str],
+    end: float = inf,
+) -> Generator[Worker]:
+    """Start a container with these files and packages. None of the code has run yet."""
+    with launch(snapshot) as worker:
+        if folders:
+            install(worker, request, files, folders, end)
+        yield worker
+
+
 def require_installable(base: Base, folders: Sequence[str]) -> None:
     """Refuse a base that npm cannot install, or whose own files it would replace."""
     files = {name for name, _, _ in base.snapshot.files}
@@ -115,15 +136,28 @@ def listed(request: Request) -> dict[str, str]:
 
 
 def install(
-    worker: Worker, request: Request, files: Mapping[str, str], folders: Sequence[str]
+    worker: Worker,
+    request: Request,
+    files: Mapping[str, str],
+    folders: Sequence[str],
+    end: float = inf,
 ) -> None:
-    """Call this before any code of the repository runs in the container."""
+    """Call this before any code of the repository runs in the container.
+
+    Give up at `end` on the monotonic clock, if that comes before the usual limits.
+    """
+
+    def most(seconds: float) -> float:
+        return max(0.1, min(seconds, end - monotonic()))
+
     reason = Stop.SPACE  # The likely fault while the files arrive.
     try:
-        worker.feed(("sh", "-c", _FEED), _contents(request, files), TRANSFER_SECONDS)
+        worker.feed(
+            ("sh", "-c", _FEED), _contents(request, files), most(TRANSFER_SECONDS)
+        )
         reason = Stop.INSTALL
         command = ("sh", "-c", _INSTALL, "install", *folders)
-        code = worker.run(command, seconds=INSTALL_SECONDS)
+        code = worker.run(command, seconds=most(INSTALL_SECONDS))
     except TimeoutError:
         raise Stopped(Stop.DOWNLOAD) from None
     except DockerError:
