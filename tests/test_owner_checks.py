@@ -138,6 +138,27 @@ def test_lost_worker_opens_no_further_container(
     assert len(seen.folders) == containers
 
 
+# WORKER-2
+def test_agent_does_not_start_after_contact_is_lost(tmp_path: Path) -> None:
+    """The heartbeat has already ended, so nothing would stop this agent later."""
+    clock, installs = Clock(), list[int]()
+
+    def install(*_: object, **__: object) -> None:
+        installs.append(1)
+        if len(installs) == 2:  # The first one is for the check of the base.
+            clock.now += main.CONTACT_SECONDS
+
+    with (
+        patch.dict(FILES, {"package.json": b"{}"}),
+        patch.object(main, "monotonic", clock),
+        patch.object(packages, "listed", return_value={}),
+        patch.object(packages, "install", side_effect=install),
+    ):
+        seen = execute(tmp_path, edit, environment=owner("true", folders=(".",)))
+    assert "lost contact" in str(seen.failure)
+    assert len(installs) == 2 and not seen.chats
+
+
 class Clock:
     now = 0.0
 

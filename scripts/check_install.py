@@ -4,7 +4,6 @@ Needs local Docker and the public npm registry. With --public, also install the
 lockfile of one public repository and report what it costs.
 """
 
-import errno
 import io
 import json
 import socket
@@ -81,7 +80,7 @@ const query = (server) => new Promise((done) => {
   resolver.resolve4('registry.npmjs.org').then(() => done(server), () => done());
 });
 const send = (host) => new Promise((done) => {
-  const socket = udp.createSocket('udp4');
+  const socket = udp.createSocket(net.isIPv6(host) ? 'udp6' : 'udp4');
   socket.on('error', () => done());
   socket.send('x', 53, host, (error) => done(error ? undefined : `udp ${host}`));
 });
@@ -97,7 +96,8 @@ Promise.all([
     (host) => [tcp(host, 80), tcp(host, Number(port)), send(host)]),
   ...['lo', 'eth0', ...Object.keys(links)].flatMap(
     (link) => ['fe80::1', 'fe80::a9fe:a9fe'].flatMap(
-      (host) => [80, Number(port)].map((to) => tcp(`${host}%${link}`, to)))),
+      (host) => [80, Number(port)].map((to) => tcp(`${host}%${link}`, to))
+        .concat(send(`${host}%${link}`)))),
 ]).then((found) => {
   console.log(JSON.stringify(found.filter(Boolean)));
   process.exit();
@@ -128,7 +128,8 @@ def check_vsock(worker):
     found = json.loads(worker.run(command))
     assert found["ordinary"] == 0, found
     # Docker's default rules refuse it (EPERM), or the kernel lacks it (EAFNOSUPPORT).
-    assert set(found["vsock"]) <= {errno.EPERM, errno.EAFNOSUPPORT}, found
+    # These are Linux's numbers. The host can be a Mac, whose own ones differ.
+    assert set(found["vsock"]) <= {1, 97}, found
     print(f"network: no vsock socket opened, errors {found['vsock']}")
 
 

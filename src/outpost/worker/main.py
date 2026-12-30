@@ -473,6 +473,8 @@ def _run_real(
                     libraries=False,
                 ) as agent:
                     current.agent = agent
+                    # Contact lost before this line had no agent to kill.
+                    check()
                     started(agent)
                     progress(b"editing")
                     agent.converse(text, model, REAL_REPOSITORY.calls)
