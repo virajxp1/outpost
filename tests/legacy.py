@@ -161,8 +161,18 @@ BEGIN SELECT RAISE(ABORT, 'immutable continuation'); END;
 """
 
 
+_V13 = """
+PRAGMA user_version = 13;
+ALTER TABLE task ADD COLUMN activity_limited BOOLEAN DEFAULT 0 NOT NULL;
+CREATE TABLE activity (
+    id INTEGER PRIMARY KEY, number INTEGER NOT NULL REFERENCES task(number),
+    kind TEXT NOT NULL, data BLOB NOT NULL, UNIQUE(number,kind)
+);
+"""
+
+
 def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None:
-    assert 1 <= version <= 12 and (not shipping or version >= 2)
+    assert 1 <= version <= 13 and (not shipping or version >= 2)
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript(_V1)
         db.execute(
@@ -173,7 +183,7 @@ def legacy_database(path: Path, version: int, *, shipping: bool = False) -> None
             "INSERT INTO event VALUES "
             "(1,1,'QUEUED',0.0),(2,1,'STARTING',0.0),(3,2,'QUEUED',0.0)"
         )
-        later = (_V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10, _V11, _V12)
+        later = (_V2, _V3, _V4, _V5, _V6, _V7, _V8, _V9, _V10, _V11, _V12, _V13)
         for additions in later[: version - 1]:
             db.executescript(additions)
         if shipping:

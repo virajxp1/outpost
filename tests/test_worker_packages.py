@@ -15,18 +15,20 @@ from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
-from support_packages import package
+from support_packages import entry, lockfile, package
 
 from outpost.adapters.compute import devcontainer, docker
 from outpost.adapters.compute.devcontainer import Snapshot, Worker
-from outpost.adapters.compute.docker import DockerError, ImageMissing
-from outpost.kernel.images import IMAGES, Environment
+from outpost.adapters.compute.docker import REAL, DockerError, ImageMissing
+from outpost.kernel.images import IMAGES, RUN_SECONDS, Environment
 from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import main, packages
 from outpost.worker.repository import Base
 
 A, B = package("a", data=b"a" * 100), package("@x/b", data=b"b" * 100)
-NODE = Environment(image="node-22-alpine", folders=(".", "web"))
+NODE = Environment(
+    image="node-22-alpine", folders=(".", "web"), checks=("npm run lint",)
+)
 
 
 class Fed(Worker):
@@ -158,6 +160,44 @@ def test_script_reports_what_npm_only_warns_about(
 
 
 # INSTALL-6
+def test_repository_cannot_leave_out_the_programs(tmp_path: Path) -> None:
+    """Run the real npm. Its scripts find their tools only in node_modules/.bin."""
+    manifest = b'{"name": "a", "version": "1.0.0", "bin": {"tool": "run.js"}}'
+    contents = {"package.json": manifest, "run.js": b"#!/usr/bin/env node\n"}
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for name, data in contents.items():
+            info = tarfile.TarInfo(f"package/{name}")
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    item = package("a", "1.0.0", buffer.getvalue())
+    work, files = tmp_path / "work", tmp_path / "files"
+    script = packages._INSTALL  # pyright: ignore[reportPrivateUsage]
+    script = script.replace("/workspace", str(work)).replace(
+        "/tmp/packages", str(files)
+    )
+    for folder in (work, files):
+        folder.mkdir()
+    needs = {"name": "web", "version": "1.0.0", "dependencies": {"a": "1.0.0"}}
+    lock = json.loads(
+        lockfile({"node_modules/a": entry("a", "1.0.0", buffer.getvalue())})
+    )
+    lock["packages"][""] = needs
+    (work / "package.json").write_text(json.dumps(needs))
+    (work / "package-lock.json").write_text(json.dumps(lock))
+    (work / ".npmrc").write_text("bin-links=false\n")
+    (files / "serve.js").write_text(packages._SERVER)  # pyright: ignore[reportPrivateUsage]
+    (files / "check.js").write_text(packages._CHECK)  # pyright: ignore[reportPrivateUsage]
+    (files / "list.json").write_text(json.dumps({item.path: item.digest}))
+    (files / item.digest).write_bytes(buffer.getvalue())
+    done = subprocess.run(
+        ["sh", "-c", script, "install", "."], capture_output=True, timeout=60
+    )
+    assert done.stdout == b"OK" and (work / "node_modules/a/run.js").exists()
+    assert (work / "node_modules/.bin/tool").exists()
+
+
+# INSTALL-6
 @pytest.mark.parametrize(
     ("entry", "complete"),
     [
@@ -268,8 +308,11 @@ def test_install_folder_needs_its_own_package_file() -> None:
 def test_every_part_fits_in_the_start_of_a_task() -> None:
     seconds = main._SECONDS  # pyright: ignore[reportPrivateUsage]
     total = seconds["base"] + seconds["packages"]
+    # The checks of the base come before the worker is ready.
+    assert total + RUN_SECONDS <= 1800 - 120
+    # The agent's packages and the checks of its change must also fit the hour.
     total += packages.TRANSFER_SECONDS + packages.INSTALL_SECONDS
-    assert total <= 1800 - 300  # Leave time to start the container and the agent.
+    assert total + 2 * RUN_SECONDS <= REAL.seconds - 300
 
 
 # INSTALL-8
@@ -286,11 +329,22 @@ def test_every_part_fits_in_the_start_of_a_task() -> None:
         {"folders": ("-x",)},
         {"folders": tuple("abcdef")},
         {"commands": ("x",)},
+        {"checks": ()},
+        {"checks": ("true",) * 6},
+        {"checks": (" ",)},
+        {"checks": ("a\nb",)},
+        {"checks": ("caf\u00e9",)},
+        {"checks": ("x" * 201,)},
+        {"checks": ("echo '<!-- x -->'",)},
+        {"check_seconds": 0},
+        {"check_seconds": 601},
     ],
 )
 def test_owner_settings(fields: dict[str, Any]) -> None:
     with pytest.raises(ValidationError):
-        Environment.model_validate({"image": "node-22-alpine"} | fields)
+        Environment.model_validate(
+            {"image": "node-22-alpine", "checks": ("npm test",)} | fields
+        )
 
 
 # INSTALL-8

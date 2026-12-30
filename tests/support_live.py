@@ -361,7 +361,10 @@ class GitHub:
             case "POST", "":
                 return self.draft(body)
             case "PATCH", "/pulls":
-                self.pulls[int(route[7:]) - 1]["state"] = body["state"]
+                pull = self.pulls[int(route[7:]) - 1]
+                assert body.keys() <= {"state", "body"}
+                pull.update(body)
+                return pull
             case "POST", "/git":
                 self.refs[body["ref"].removeprefix("refs/heads/")] = body["sha"]
             case "PUT", "/contents":
@@ -410,6 +413,7 @@ class GitHub:
             "draft": True,
             "state": "open",
             "auto_merge": None,
+            "body": body.get("body"),
             "head": head,
             "base": {"ref": self.default, "repo": repo},
         }

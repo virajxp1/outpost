@@ -79,7 +79,6 @@ def test_private_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         prompt="private é",
         continued=False,
         real_repository=False,
-        checks=[],
     )
     assert "GITHUB_TOKEN" not in environment and "PATH" in environment
     assert "session-token" not in str(args) + str(environment)
@@ -113,14 +112,22 @@ def test_real_launch_passes_the_environment(tmp_path: Path) -> None:
         command=command,
         live_model="vendor/model",
         real_repository=True,
-        environment=Environment(image="node-22-alpine", folders=("web",)),
+        environment=Environment(
+            image="node-22-alpine", folders=("web",), checks=("npm test",)
+        ),
     )
+    assert compute.checks == ("npm test",) and LocalCompute(*where).checks == ()
     assert compute.deadline_seconds == 3600
     assert LocalCompute(*where).deadline_seconds == 1800
     compute.launch(JOB, REQUEST, SecretStr("session-token"))
     until((tmp_path / "job").exists)
     job, _, _ = json.loads((tmp_path / "job").read_text())
-    assert job["environment"] == {"image": "node-22-alpine", "folders": ["web"]}
+    assert job["environment"] == {
+        "image": "node-22-alpine",
+        "folders": ["web"],
+        "checks": ["npm test"],
+        "check_seconds": 300,
+    }
     assert main.Job.model_validate_json(json.dumps(job)).environment
 
 
