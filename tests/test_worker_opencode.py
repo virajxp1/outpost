@@ -1,14 +1,17 @@
+import json
 import subprocess
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from io import BufferedReader
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 from test_opencode_contract import load_trace
 
 from outpost.adapters.compute.devcontainer import Worker
+from outpost.adapters.git import MAX_FILE_BYTES
 from outpost.kernel.stops import Stop, Stopped
 from outpost.worker import opencode
 from outpost.worker.opencode import Agent, require_success, server
@@ -225,6 +228,40 @@ def test_a_large_edit_fits_one_reply(monkeypatch: pytest.MonkeyPatch) -> None:
         with pytest.raises(OSError, match="Oversized"):
             agent.api("session")
         assert agent.api("session", most=100) == {"data": []}
+
+
+# REAL-1
+def test_largest_edit_fits_and_a_larger_reply_is_not_parsed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The largest message: a whole file replaced, with old and new text and a diff."""
+    line = '\t"é\\' * 16 + "\n"  # Most characters need an escape.
+    old = line * (MAX_FILE_BYTES // len(line.encode()))
+    diff = "".join(f"-{row}\n+{row}\n" for row in old.splitlines())
+    state = {"input": {"content": old}, "metadata": {"diff": diff, "before": old}}
+    rows = [{"type": "assistant", "content": [{"name": "write", "state": state}]}]
+    message = json.dumps({"data": rows}).encode()
+    limits: list[int] = []
+
+    def api(path: str, data: object = None, *, most: int = 0) -> dict[str, Any]:
+        limits.append(most)
+        return {"data": [{"type": "idle", "outcome": "succeeded"}]}
+
+    with running(Container("")) as agent, agent.worker.stream(("nc", "-l")) as client:
+        monkeypatch.setattr(agent, "api", api)
+        assert agent._next(client, "session/s") is False  # pyright: ignore[reportPrivateUsage]
+    (most,) = limits
+    assert 2 * len(message) < most <= 4 << 20
+
+    # A larger one is an unanswered poll (test_failed_polls_do_not_end_the_session).
+    monkeypatch.setattr(opencode, "MAX_REPLY", 64)
+    with (
+        running(Container("", http("[" * 65))) as agent,
+        patch.object(opencode.json, "loads") as parse,
+        pytest.raises(OSError, match="Oversized"),
+    ):
+        agent.api("session")
+    parse.assert_not_called()
 
 
 # REAL-4
