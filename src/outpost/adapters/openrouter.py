@@ -15,6 +15,18 @@ class Withheld:
     cost_cents: int
 
 
+class Busy(ConnectionError):
+    """OpenRouter refused a call before any provider accepted it.
+
+    Raise it only then, since the gateway sends the same call again. `wait` is
+    the least number of seconds that OpenRouter asked for.
+    """
+
+    def __init__(self, status: int, wait: float) -> None:
+        super().__init__(f"OpenRouter answered HTTP {status}")
+        self.wait = wait
+
+
 def pinned(provider: str) -> dict[str, object]:
     """Allow one provider that keeps nothing, and no fallback."""
     return {

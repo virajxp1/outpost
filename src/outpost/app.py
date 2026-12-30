@@ -273,7 +273,9 @@ class Core:
             after_sweep=sweep,
         )
         gate = PublicGate(engine, installation, policy.repository, stop or Event())
-        gateway = Gateway(engine, routes, chat_routes=chat_routes, gate=gate)
+        gateway = Gateway(
+            engine, routes, chat_routes=chat_routes, gate=gate, stop=gate.stop
+        )
 
         _index_routes(self.owner, engine, key, policy.repository)
         _standing_route(self.owner, key, policy.repository, installation, owner_check)

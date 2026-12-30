@@ -66,7 +66,8 @@ The recording and the source of the pin show what the
 - **Midnight.** The system message shows the date in the container's time zone.
   When the date changes, OpenCode adds a user message.
 - **Slow replies.** OpenCode repeats a request that gets no HTTP response for five
-  minutes, so the worker sends the response head at once.
+  minutes, so the worker sends the response head at once in every session. The core
+  can wait for 90 seconds before its last attempt of a [model call](../spec/gateway.md).
 
 ## How to read the trace
 

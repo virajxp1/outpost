@@ -333,7 +333,8 @@ class Agent:
                 if turn + 1 < turns:
                     # Listen again before the agent can send its next request.
                     waiting.append(stack.enter_context(self._listen()))
-                _send(connection, REPLY_HEAD + reply(body))
+                _send(connection, REPLY_HEAD)  # See converse.
+                _send(connection, reply(body))
                 hold(path)
                 assert connection.stdin is not None
                 connection.stdin.close()
