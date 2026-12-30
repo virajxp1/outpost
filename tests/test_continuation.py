@@ -1,5 +1,6 @@
 """CONT-1 CONT-2 PUB-8. Real Git histories and private queue, offline transport."""
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from io import BytesIO
@@ -349,11 +350,15 @@ def test_parent_finishes_during_submission(tmp_path: Path) -> None:
 
 
 def finished(
-    path: Path, clock: Clock | None = None
+    path: Path,
+    clock: Clock | None = None,
+    before_task: Callable[[], None] = lambda: None,
 ) -> tuple[Core, Fake, TestClient, Review]:
     """Publish task 1 so the owner can continue it."""
     remote = Review()
-    core, backend, owner = wired(path / "db", remote, clock=clock)
+    core, backend, owner = wired(
+        path / "db", remote, clock=clock, before_task=before_task
+    )
     assert owner.post("/tasks", json=TASK).status_code == 201
     core.runner.tick()
     accept(core.runner.engine, 1, *backend.ready(core.runner.engine))

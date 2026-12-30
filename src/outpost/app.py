@@ -656,7 +656,8 @@ def _continuation_route(app: FastAPI, engine: TaskEngine, key: str) -> None:
         except OSError:
             raise HTTPException(
                 503,
-                "Cannot check the branch now. No task was created. Try again later.",
+                "Cannot check the branch or the model key now. No task was created. "
+                "Try again later.",
             ) from None
         return {"number": queued.number}
 

@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import Event, Thread
 from time import monotonic, sleep
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from support_live import REAL_MODEL, GitHub, Reply, key_info, live_folder, rehearsal
@@ -167,6 +167,8 @@ def test_real_task_returns_a_draft(
         names = [tool["function"]["name"] for tool in body["tools"]]
         assert names == ["edit", "write", "shell"] and body["max_tokens"] == 4096
         assert body["provider"]["zdr"] is True
+        prompt = json.dumps(body["messages"])
+        assert all(json.dumps(check)[1:-1] in prompt for check in (INSTALLED, KNOWN))
     log = fake_validation_cli.read_text()
     assert '"ps"' in log  # The core confirmed that no container is left.
 
@@ -304,6 +306,11 @@ def test_discord_defaults_follow_the_worker(folder: Path, remote: GitHub) -> Non
     assert limits(live.DISPOSABLE) == (120, 10)
     enable_discord(folder, budget_cents=51)
     refuse_start(folder, remote, "discord.budget_cents must be at most 50")
+    # The container ends after 60 minutes, whatever the task may use.
+    enable_discord(folder, budget_cents=50, time_limit_seconds=3601)
+    refuse_start(folder, remote, "discord.time_limit_seconds must be at most 3600")
+    enable_discord(folder, budget_cents=50, time_limit_seconds=3600)
+    assert limits(live.REAL) == (3600, 50)
 
 
 # LIVE-4
@@ -321,8 +328,22 @@ def test_real_worker_serves_no_other_repository(folder: Path, remote: GitHub) ->
 
 
 # LIVE-11
-def test_one_environment_reaches_every_part(folder: Path) -> None:
-    found = live.load(folder).environment
-    assert found == Environment(
-        image="node-22-alpine", folders=(".",), checks=(INSTALLED, KNOWN)
+def test_one_environment_reaches_every_part(folder: Path, remote: GitHub) -> None:
+    change(folder, environment=OWNER | {"folders": ["web"], "check_seconds": 77})
+    wanted = Environment(
+        image="node-22-alpine",
+        folders=("web",),
+        checks=(INSTALLED, KNOWN),
+        check_seconds=77,
     )
+    compute, packages = Mock(side_effect=live.SetupError("Halt")), Mock()
+    with (
+        patch.object(live, "LocalCompute", compute),
+        patch.object(live, "Dependencies", packages),
+        rehearsal(remote, **REAL_KEY),
+        pytest.raises(live.SetupError, match="Halt"),
+    ):
+        live.run(folder, Event(), lambda _: None)
+    assert compute.call_args.kwargs["environment"] == wanted
+    assert compute.call_args.kwargs["real_repository"] is True
+    assert packages.call_args.args[1] == wanted.folders

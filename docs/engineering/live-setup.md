@@ -265,7 +265,8 @@ disposable worker, so the live task check above no longer works after step 1.
    names up to five folders that hold a `package-lock.json`. `checks` are one to
    five commands. They appear in public drafts, so put no secret in them. Every
    check must pass on the default branch, or each task ends before the agent
-   starts. A `discord` setting may ask for at most 50 cents.
+   starts. A `discord` setting may ask for at most 50 cents
+   and 3600 seconds.
 5. [Check the repository](#prepare-the-sandbox) until it says `READY`.
 6. Serve the folder and submit a task from a second terminal:
 

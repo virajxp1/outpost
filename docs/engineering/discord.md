@@ -73,9 +73,9 @@ Discord is off unless `live.json` has a `discord` setting:
 Keep the quotes around both IDs. The limits apply to each Discord task and
 default to 120 seconds and 10 cents with the disposable worker, and to 45 minutes
 and 50 cents with the [real worker](live-setup.md#use-the-real-worker), which
-allows no more than 50 cents. The budget, including the default, cannot exceed `daily_cents`. The
-token stays in `discord-token`, never in `live.json` or on the command line.
-Then start `outpost serve` as in the [live setup](live-setup.md#live-task). To
+allows no more than 3600 seconds and 50 cents. The budget, including the default,
+cannot exceed `daily_cents`. The token stays in `discord-token`, never in
+`live.json` or on the command line. Then start `outpost serve` as in the [live setup](live-setup.md#live-task). To
 turn Discord off, remove the setting. Use one bot per queue. The listener shares
 the core lock, repository policy, dispatch checks and access revocation.
 

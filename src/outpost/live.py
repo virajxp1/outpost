@@ -28,6 +28,7 @@ from pydantic import (
 )
 from pydantic_core import ErrorDetails
 
+from outpost.adapters.compute.docker import REAL as CONTAINER
 from outpost.adapters.compute.docker import DockerError, require_images
 from outpost.adapters.github import RepositoryDenied
 from outpost.adapters.github_live import installation, refuse_outpost
@@ -123,6 +124,8 @@ class Profile:
     # For a Discord task, unless the owner sets others.
     task_seconds: int = DEFAULT_SECONDS
     task_cents: int = DEFAULT_CENTS
+    # The container ends then, so a longer task could never use its time.
+    most_seconds: int | None = None
 
     def __post_init__(self) -> None:
         if self.real_repository and (self.limits is None or self.key is None):
@@ -140,6 +143,7 @@ REAL = Profile(
     (10, 50),
     45 * 60,
     REAL_REPOSITORY.task_cents,
+    CONTAINER.seconds,
 )
 WORKERS: dict[str, Profile] = {"disposable": DISPOSABLE, "real": REAL}
 # Every repository that a core may work on, by name and by GitHub's own ID, with the
@@ -313,11 +317,17 @@ def _discord(root: Path, config: Settings, profile: Profile) -> DiscordConfig | 
         )
     if cents > config.daily_cents:
         raise SetupError("Check live.json: discord.budget_cents exceeds daily_cents")
+    seconds = wanted.time_limit_seconds or profile.task_seconds
+    if profile.most_seconds is not None and seconds > profile.most_seconds:
+        raise SetupError(
+            "Check live.json: discord.time_limit_seconds must be at most "
+            f"{profile.most_seconds}"
+        )
     return DiscordConfig(
         wanted.owner,
         wanted.channel,
         _secret(root / DISCORD_TOKEN),
-        wanted.time_limit_seconds or profile.task_seconds,
+        seconds,
         cents,
     )
 
@@ -358,14 +368,13 @@ def _certificate(folder: Path) -> tuple[Path, Path, str]:
 
 
 def _route(
-    root: Path,
+    key: SecretStr,
     config: Settings,
     accept_limits: Callable[[str], None] | None,
     profile: Profile,
 ) -> OpenRouter:
     if profile.real_repository and accept_limits is not None:
         raise SetupError("A real repository cannot use a key with other limits")
-    key = _secret(root / "router-key")
     check_key(key, accept_limits, rule=profile.key)
     check_route(key, config.model, config.provider)
     prices = (config.input_price, config.output_price)
@@ -628,8 +637,9 @@ def _run_locked(
     policy = RepositoryPolicy(name.split("/")[0], name, number)
     owner = _owner(root)
     checked = time.time()
-    route = _route(root, config, accept_limits, profile)
+    # Read once, so that the core uses exactly the key that it checked.
     router_key = _secret(root / "router-key")
+    route = _route(router_key, config, accept_limits, profile)
     if stop.is_set():
         raise SetupError("Stopped before starting")
     TaskEngine(path).set_daily_budget(config.daily_cents)

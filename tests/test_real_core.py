@@ -256,11 +256,7 @@ def test_profile_needs_both_limits(missing: str) -> None:
     assert not live.DISPOSABLE.real_repository and live.REAL.real_repository
 
 
-def route(
-    tmp_path: Path, limit: int, reset: str | None, *, accept: bool = False
-) -> Any:
-    (tmp_path / "router-key").touch(mode=0o600)
-    (tmp_path / "router-key").write_text(KEY)
+def route(limit: int, reset: str | None, *, accept: bool = False) -> Any:
     config = live.Settings(
         repository=REPO,
         app_id=1,
@@ -275,20 +271,20 @@ def route(
     server = Socket([*replies, Reply(zero_retention(MODEL, "vendor"))])
     with key_clock(), patch.object(openrouter_live, "HTTPSConnection", server):
         return live._route(  # pyright: ignore[reportPrivateUsage]
-            tmp_path, config, print if accept else None, live.REAL
+            SecretStr(KEY), config, print if accept else None, live.REAL
         )
 
 
 # REAL-9
-def test_real_route(tmp_path: Path) -> None:
+def test_real_route() -> None:
     assert KEY_NOW
-    made = route(tmp_path, 2, "daily")
+    made = route(2, "daily")
     assert made.limits == REAL_REPOSITORY and made.max_output_tokens == 4096
     assert made.approved_tools == real.TOOLS
     with pytest.raises(ValueError, match="daily"):
-        route(tmp_path, 2, None)
+        route(2, None)
     with pytest.raises(live.SetupError, match="other limits"):
-        route(tmp_path, 5, "daily", accept=True)
+        route(5, "daily", accept=True)
 
 
 # REAL-9
