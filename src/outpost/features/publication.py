@@ -33,6 +33,7 @@ _MAX_FAULTS = 10
 _SLOW_SECONDS = 3600
 # Finished work waits this long for a paused repository.
 HOLD_SECONDS = 7 * 24 * 3600
+UNREPORTED = "The worker did not report passed checks on this commit"
 FOREIGN_REPOSITORY = "Repository is not the one this core serves"
 _log = logging.getLogger(__name__)
 
@@ -207,6 +208,8 @@ class Publisher:
         return target, pulls
 
     def _deliver(self, app: GitHubApp, work: Work, *, final: bool) -> str | None:
+        if not self.engine.get(work.assignment.number).publishable(work.tip):
+            raise TaskDenied(UNREPORTED)
         target, pulls = self._observe(app, work)
         ancestry.verify(work, target.head)
         if target.head != work.tip:
@@ -230,10 +233,12 @@ class Publisher:
 
     def _text(self, work: Work, target: Target) -> str | None:
         """Describe the whole branch, since that is what the owner merges."""
-        checks = self.engine.get(work.assignment.number).checks
-        if not checks:
+        task = self.engine.get(work.assignment.number)
+        if not task.checks or task.checked_tip is None:
             return None
-        return section(checks, work.tip, ancestry.changed(work, target.base))
+        return section(
+            task.checks, task.checked_tip, ancestry.changed(work, target.base)
+        )
 
     def _describe(self, app: GitHubApp, target: Target, work: Work) -> None:
         """Bring the text of an earlier draft up to date with its new commit.

@@ -40,6 +40,8 @@ class Task(SQLModel, table=True):
     recovery_digest: str | None = None
     startup_grace: float = 0.0
     checks_json: str | None = None
+    # The one commit whose checks passed, as the worker reported it.
+    checked_tip: str | None = None
 
     @property
     def request(self) -> TaskRequest:
@@ -49,6 +51,10 @@ class Task(SQLModel, table=True):
     def checks(self) -> tuple[str, ...]:
         """The owner's commands at the time of the claim."""
         return tuple(json.loads(self.checks_json or "[]"))
+
+    def publishable(self, tip: str) -> bool:
+        """A task with checks may only publish the commit that passed them."""
+        return not self.checks or self.checked_tip == tip
 
     @property
     def view(self) -> TaskView:
@@ -145,7 +151,7 @@ def _migrate(connection: sa.Connection, *, create: bool) -> None:
         connection.exec_driver_sql("PRAGMA application_id = 0x4F555450")
         _create_tables(op)
         version = 1
-    elif app_id != 0x4F555450 or version not in range(1, 15):
+    elif app_id != 0x4F555450 or version not in range(1, 16):
         raise ValueError("unsupported task database")
     if version == 1:
         for name in ("last_contact", "restarted_at"):
@@ -269,6 +275,15 @@ def _migrate_owner(connection: sa.Connection, op: Operations, version: int) -> N
             BEGIN SELECT RAISE(ABORT, 'immutable checks'); END
         """)
         connection.exec_driver_sql("PRAGMA user_version = 14")
+    if version < 15:
+        # Existing rows have no such report. Never invent one.
+        op.add_column("task", sa.Column("checked_tip", sa.String))
+        connection.exec_driver_sql("""
+            CREATE TRIGGER immutable_checked_tip BEFORE UPDATE OF checked_tip ON task
+            WHEN OLD.checked_tip IS NOT NULL AND NEW.checked_tip IS NOT OLD.checked_tip
+            BEGIN SELECT RAISE(ABORT, 'immutable checked tip'); END
+        """)
+        connection.exec_driver_sql("PRAGMA user_version = 15")
 
 
 def _migrate_continuation(

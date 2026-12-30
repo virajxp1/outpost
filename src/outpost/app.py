@@ -714,12 +714,18 @@ def _model_payload(data: bytes) -> object:
         raise HTTPException(422) from None
 
 
-def _stop(
-    engine: TaskEngine, number: int, session: str, token: str, data: bytes
+def _report(
+    engine: TaskEngine, action: str, number: int, session: str, token: str, data: bytes
 ) -> State:
+    """Handle the short messages of a worker about its own task."""
+    if action == "log":
+        return engine.worker_log(number, session, token, data)
+    if action not in ("stop", "checked"):
+        return engine.worker_contact(number, session, token, Signal[action.upper()])
+    report = engine.worker_stopped if action == "stop" else engine.record_checked
     try:
-        return engine.worker_stopped(number, session, token, data)
-    except ValueError:  # Not one of the fixed reasons, so change nothing.
+        return report(number, session, token, data)
+    except ValueError:  # Not a fixed reason or a commit, so nothing changed.
         raise HTTPException(422) from None
 
 
@@ -742,6 +748,7 @@ def _worker_posts(
             limits = {
                 "log": 1024,
                 "stop": 1024,
+                "checked": 40,
                 "ready": 0,
                 "heartbeat": 0,
                 "model": gateway.request_bytes,
@@ -773,21 +780,13 @@ def _worker_posts(
                         await reap()
                     return {"state": task.state}
             data = await _body(request, limits[action])
-            if action == "log":
-                return {
-                    "state": await run_in_threadpool(engine.worker_log, *args, data)
-                }
-            if action == "stop":
-                state = await run_in_threadpool(_stop, engine, *args, data)
-                await reap()
-                return {"state": state}
             if action == "model":
                 payload = _model_payload(data)
                 text = await run_in_threadpool(gateway.complete, *args, payload)
                 return {"text": text}
-            state = await run_in_threadpool(
-                engine.worker_contact, *args, Signal[action.upper()]
-            )
+            state = await run_in_threadpool(_report, engine, action, *args, data)
+            if state not in ACTIVE_STATES:
+                await reap()
             return {"state": state}
         except (TaskConflict, ModelRefused, ChangeRefused):
             await reap()

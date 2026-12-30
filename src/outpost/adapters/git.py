@@ -41,6 +41,8 @@ _COMMIT = re.compile(
 MAX_CHANGED_FILES = 20
 MAX_FILE_BYTES = 256 << 10
 MAX_CHANGE_BYTES = 1 << 20
+# Far below what any interpreter can read, so both sides give the same answer.
+MAX_JSON_DEPTH = 100
 
 REFUSED = 40
 RULES = {
@@ -59,7 +61,8 @@ RULES = {
     "total": f"a change may hold at most {MAX_CHANGE_BYTES >> 20} MiB",
     "files": f"a change may touch at most {MAX_CHANGED_FILES} files",
     "package": "agents may not change dependencies or overrides in package.json",
-    "json": "package.json must be valid JSON without repeated fields",
+    "json": "package.json must be valid JSON without repeated fields, "
+    f"nested at most {MAX_JSON_DEPTH} levels deep",
     "commits": "a change must be one commit",
     "commit": "the commit must have Outpost's fixed author and message",
 }
@@ -251,10 +254,25 @@ def _constant(name: str) -> None:
     raise ValueError(name)
 
 
+def _require_shallow(text: str) -> None:
+    """Count brackets outside strings before the parser recurses into them."""
+    depth, quoted = 0, False
+    for match in re.finditer(r'\\.|["\[\]{}]', text, re.DOTALL):
+        mark = match[0]
+        if mark == '"':
+            quoted = not quoted
+        elif not quoted and mark in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("Nested too deep")
+        elif not quoted and mark in "]}":
+            depth -= 1
+
+
 def _package_fields(data: bytes) -> str:
-    value: Any = json.loads(
-        data.decode("utf-8-sig"), object_pairs_hook=_unique, parse_constant=_constant
-    )
+    text = data.decode("utf-8-sig")
+    _require_shallow(text)
+    value: Any = json.loads(text, object_pairs_hook=_unique, parse_constant=_constant)
     if not isinstance(value, dict):
         raise ValueError("Expected an object")
     chosen: dict[str, Any] = {

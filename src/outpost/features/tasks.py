@@ -1278,18 +1278,9 @@ class TaskEngine:
             or assigned.session_id != session_id
         ):
             raise SessionDenied
-        try:
-            record = handoff.stage(
-                self._queue.work,
-                assigned,
-                stream,
-                final=final,
-                max_bytes=max_bytes,
-                max_commits=max_commits,
-            )
-        except ChangeRefused as error:
-            self._refuse_change(assigned, token, redact(str(error)))
-            raise
+        record = self._stage(
+            task, assigned, token, stream, (max_bytes, max_commits), final=final
+        )
         with self._queue.write() as db:
             task = _worker_session(db, number, session_id, token)
             if task.state != State.RUNNING or handoff.assignment(task) != assigned:
@@ -1318,6 +1309,36 @@ class TaskEngine:
         if previous:
             handoff.discard(self._queue.work, previous)
         return task
+
+    def _stage(
+        self,
+        task: Task,
+        assigned: handoff.Assignment,
+        token: str,
+        stream: BytesIO | FileIO,
+        limits: tuple[int, int],
+        *,
+        final: bool,
+    ) -> Artifact:
+        """Validate and store an upload. Take only the commit that passed its checks."""
+        if task.checks and task.checked_tip is None:
+            raise TaskConflict("no report of passed checks")
+        try:
+            record = handoff.stage(
+                self._queue.work,
+                assigned,
+                stream,
+                final=final,
+                max_bytes=limits[0],
+                max_commits=limits[1],
+            )
+        except ChangeRefused as error:
+            self._refuse_change(assigned, token, redact(str(error)))
+            raise
+        if not task.publishable(record.tip):
+            handoff.discard(self._queue.work, record.key)
+            raise TaskConflict("the checks passed on another commit")
+        return record
 
     def _refuse_change(
         self, assigned: handoff.Assignment, token: str, reason: str
@@ -1456,6 +1477,28 @@ class TaskEngine:
                     )
             return task.state
 
+    def record_checked(
+        self, number: int, session_id: str, token: str, data: bytes
+    ) -> State:
+        """Store which commit passed the owner's checks, as the worker reports it.
+
+        It is a claim, not a proof. It holds for one commit and never changes.
+        """
+        tip = data.decode("ascii", "replace")
+        if not SHA1_ID.fullmatch(tip):
+            raise ValueError("invalid commit")
+        with self._queue.write() as db:
+            task = _worker_session(db, number, session_id, token)
+            now = max(self._clock(), _report_floor(task, include_contact=True))
+            if not _expire_due(db, task, now):
+                if task.state != State.RUNNING or not task.checks:
+                    raise TaskConflict("no checks to report")
+                if task.checked_tip not in (None, tip):
+                    raise TaskConflict("the checks passed on another commit")
+                task.checked_tip = tip
+                return task.state
+        raise SessionDenied
+
     def held_seconds(self, number: int) -> float:
         """How long finished or partial work has waited for its delivery."""
         with Session(self._queue.engine) as db:
@@ -1520,6 +1563,9 @@ class TaskEngine:
             if work is None and db.get(Artifact, (number, False)) is not None:
                 raise OSError("checkpoint unavailable")
             if work is None or not self._collection_open(at):
+                return None
+            if not task.publishable(work.tip):
+                _log.error("Task %d: checkpoint without passed checks", number)
                 return None
             task.recovery_digest = work.digest
             return work.digest

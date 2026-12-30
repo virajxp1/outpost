@@ -43,6 +43,7 @@ from outpost.worker.repository import (
     editable,
     proposal,
     read_file,
+    result_tip,
 )
 from outpost.worker.tools import instructions, live_chat
 
@@ -316,8 +317,10 @@ def run_real(
     except Stopped as error:
         give_up(str(error))
         raise
-    except ChangeRefused:
-        raise  # The rule is in the log already.
+    except ChangeRefused as error:
+        # Name the rule only. A file name is the agent's own text.
+        give_up(refusal_text(error.rule))
+        raise
     except ImageMissing as error:
         _progress(request, str(error).encode())
         give_up(Stop.FAILED)
@@ -352,16 +355,6 @@ def _real_base(request: Request) -> bytes:
         return request("base", b"")
     except PermissionError:
         raise Stopped(Stop.BASE) from None
-
-
-def _allowed(request: Request, bundle: bytes, refusal: ChangeRefused | None) -> bytes:
-    if refusal is None:
-        return bundle
-    _progress(request, refusal_text(refusal.rule).encode())
-    # The core refuses the commit too, names the file and ends the task.
-    with suppress(OSError):
-        request("checkpoint", bundle)
-    raise refusal
 
 
 class _RealModel:
@@ -443,7 +436,7 @@ def _run_real(
                     agent.kill()
                     worker.run(real.STOP_ALL)
                     changed = workspace.changes(worker, found)
-                    bundle = _allowed(request, *commit_files(repo, base, changed))
+                    bundle = commit_files(repo, base, changed)
                     reports.edit(request, list(changed), repo)
                     check()
                     exchange.collect()
@@ -452,7 +445,9 @@ def _run_real(
             final = committed(repo)
             packages.require_installable(final, folders)
             judge(final.snapshot, base=False)
-            # Send nothing earlier, so that no unchecked work can be published.
+            # Send nothing earlier, so that no unchecked work can be published. The
+            # core keeps work only for the commit that is named here.
+            request("checked", result_tip(repo).encode())
             request("checkpoint", bundle)
             check()
             request("result", bundle)

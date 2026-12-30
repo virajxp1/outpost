@@ -164,6 +164,10 @@ lets one transaction check access, quota and cancellation with the write.
 Small caps keep the database and its backups bounded.
 Schema 14 adds the [check commands](../spec/owner-checks.md) that a task had at its
 claim. Older tasks have none, so their drafts get no text.
+Schema 15 adds the one commit that the worker reported as checked. Existing
+tasks have no such report. Those without checks keep working, and saved work of
+a task with checks is not published. The previous engine refuses this schema, so
+only the backup below can roll it back.
 Stop writers before upgrading. Use SQLite backup to save the database,
 restore it to a separate path and check integrity and balances there before
 rollout. To roll back before serving new work, restore that backup with the

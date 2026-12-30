@@ -28,7 +28,10 @@ _LABELS = {
     b"checking the change": "checking the change",
 } | {text.encode(): text for text in _FIXED}
 
-_STOPS = {text.encode(): str(text) for text in (*Stop, *CHECK_TEXTS)}
+_STOPS = {
+    text.encode(): str(text)
+    for text in (*Stop, *CHECK_TEXTS, *map(refusal_text, RULES))
+}
 
 
 def record(db: Session, task: Task, now: float, data: bytes) -> None:
