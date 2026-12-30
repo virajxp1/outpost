@@ -308,6 +308,25 @@ def test_giving_up_opens_no_way_to_publish(site: Site) -> None:
     nothing_sent()
 
 
+@pytest.mark.parametrize("stored", [True, False])
+def test_lost_answer_to_the_report_keeps_the_work(site: Site, stored: bool) -> None:
+    """The report is the last step before an hour of work is safe."""
+    number, send, lost = site.session[0], site.request, [1, 1]
+
+    def flaky(action: str, body: bytes) -> bytes:
+        if action == "checked" and lost:
+            lost.pop()
+            if stored:
+                send(action, body)
+            raise OSError
+        return send(action, body)
+
+    with patch.object(site, "request", flaky), patch.object(main, "sleep"):
+        assert site.work({"b.ts": "x\n"}) is None
+    site.core.runner.tick()
+    assert site.view(number).state == State.SUCCEEDED and not lost
+
+
 # TASK-21
 def test_giving_up_during_the_upload_keeps_the_work(site: Site) -> None:
     """The connection broke, but the core is still validating the checkpoint."""

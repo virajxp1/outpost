@@ -7,7 +7,7 @@ inside the devcontainer and reach it only through exec streams.
 import json
 import sys
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPException
@@ -57,13 +57,14 @@ _TEST = (
     'cd "$(mktemp -d -p "$PWD")" && tar -xf - && '
     f'( {TEST_COMMAND}; printf "\\n%s" "$?" )'
 )
-_STOP_WAITS = (1, 3)  # The core may be starting again.
+_REPORT_WAITS = (1, 3)  # The core may be starting again.
 # The core validates uploads in a container and waits for the model provider.
 # It allows ten minutes to download a task's packages.
 _SECONDS = {
     "activity": 2,
     "log": 5,
     "stop": 5,
+    "checked": 5,
     "base": 120,
     "packages": 660,
     "model": 600,
@@ -282,18 +283,24 @@ def run(
                     request("result", bundle)
 
 
-def _give_up(request: Request, reason: str) -> None:
-    """End the task with a fixed reason. Retry only while the core gives no answer."""
-    for wait in (*_STOP_WAITS, None):
+def _insist(request: Request, action: str, body: bytes) -> None:
+    """Send a short report again while the core gives no answer. Repeats are safe."""
+    for wait in _REPORT_WAITS:
         try:
-            request("stop", reason.encode())
+            request(action, body)
         except PermissionError:
-            return  # The session is already closed.
+            raise  # The core has answered.
         except OSError:
-            if wait is not None:
-                sleep(wait)
+            sleep(wait)
         else:
             return
+    request(action, body)
+
+
+def _give_up(request: Request, reason: str) -> None:
+    """End the task with a fixed reason."""
+    with suppress(OSError):  # The session may already be closed.
+        _insist(request, "stop", reason.encode())
 
 
 def run_real(
@@ -458,7 +465,7 @@ def _run_real(
             judge(final.snapshot, base=False)
             # Send nothing earlier, so that no unchecked work can be published. The
             # core keeps work only for the commit that is named here.
-            request("checked", result_tip(repo).encode())
+            _insist(request, "checked", result_tip(repo).encode())
             request("checkpoint", bundle)
             check()
             request("result", bundle)

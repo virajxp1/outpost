@@ -93,7 +93,7 @@ def submit(engine: TaskEngine, limit: int = 3600) -> None:
 
 
 # TASK-21 TASK-17
-def test_checked_work_survives_a_worker_that_gives_up(
+def test_saved_work_survives_a_worker_that_gives_up(
     tmp_path: Path, clock: Clock
 ) -> None:
     """Only the reply to the result was lost, so deliver the checkpoint as before."""
